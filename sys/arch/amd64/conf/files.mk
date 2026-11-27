@@ -120,6 +120,7 @@ MI_SRCS         := sys/kern/init_main.c \
                    sys/netinet/tpi_opt.c \
                    sys/netinet/udp.c \
                    sys/dev/ic/ns16550.c \
+                   sys/dev/ic/pckbd.c \
                    sys/dev/fb/fbcons.c
 
 MD_SRCS         := sys/arch/amd64/amd64/locore.S \

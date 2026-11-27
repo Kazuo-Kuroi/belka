@@ -3739,6 +3739,8 @@ This implements the framebuffer part of the [initial driver set](#drivers).
   has replaced the boot loader's page tables and initialized KVA.
 - Mirror console output to the display through the existing print
   lock. The UART supplies the early messages and terminal input.
+  Local input was added in
+  [PS/2 console keyboard](#ps2-console-keyboard-2026-11-27).
   Missing or unsupported display modes and the `nofb` boot option
   leave the serial console as the sole output.
 - Use an 80×24 ASCII grid to match the tty's default dimensions.
@@ -3769,3 +3771,17 @@ This implements the framebuffer part of the [initial driver set](#drivers).
 - After exercising disks and network devices, the self-test checks
   assignment counts, hardware delivery, and thread affinity. The
   hardware counters report which CPUs actually received messages.
+
+## PS/2 console keyboard (2026-11-27)
+
+- On IA-PC use the FADT 8042 presence bit on non-reduced hardware before
+  touching ports 0x60 and 0x64. Allow `nops2` on the kernel command line
+  to bypass initialization.
+- Use bounded controller waits and keyboard command acknowledgements.
+  Disable the auxiliary port and translation, select native scan set 2,
+  and route IRQ 1 through the MADT's ISA mapping. Arm the interrupt
+  before opening the first port's clock for input.
+- Decode scan codes in the IRQ thread and pass ASCII and navigation
+  sequences to the same console line discipline as the UART. The
+  initial map is US, with key repeat, modifiers, and software Caps Lock
+  and Num Lock. Indicator LEDs and the auxiliary port are deferred.

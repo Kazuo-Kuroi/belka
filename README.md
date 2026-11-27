@@ -38,8 +38,9 @@ make test-all           # every test above
 ```
 
 When Limine supplies a supported framebuffer, it mirrors kernel and
-`/dev/console` output after kernel memory setup. Use the serial terminal
-to type. See the QEMU guide for local VNC. [Running under QEMU](doc/qemu-setup.md)
+`/dev/console` output after kernel memory setup. An ACPI-advertised PS/2
+keyboard provides local input, and the serial terminal also works.
+See the QEMU guide for local VNC. [Running under QEMU](doc/qemu-setup.md)
 
 The system programs are built statically against mlibc and put on an
 ext2 root image by `tools/mkroot.sh` (it needs `fakeroot`): NetBSD's

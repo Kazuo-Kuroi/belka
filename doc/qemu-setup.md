@@ -112,12 +112,18 @@ can be added with `useradd` and given a password with `passwd`.
 Use `make run QEMU_DISPLAY=gtk` to show the console in a QEMU window.
 On a host without a local GUI, use
 `make run QEMU_DISPLAY=vnc=127.0.0.1:0` and connect a VNC viewer to
-127.0.0.1:5900. Type into the serial terminal in either case.
+127.0.0.1:5900. Type in the QEMU window or VNC viewer to use the emulated
+PS/2 keyboard. The serial terminal accepts input as well.
 
 The display mirrors kernel messages after memory setup and the
 `/dev/console` session. It uses an 80×24 ASCII text grid and handles
 basic ANSI cursor movement and erasure. Add `nofb` to the Limine kernel
 command line for serial-only output.
+
+The PS/2 keyboard uses a US layout and supports terminal editing keys,
+Ctrl, Alt and the numeric keypad. It attaches when ACPI advertises the
+8042 controller. Add `nops2` to the Limine kernel command line to skip
+keyboard initialization on a machine with incorrect firmware reporting.
 
 ### Leaving
 

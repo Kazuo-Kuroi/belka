@@ -43,6 +43,7 @@
 #include <vm/page.h>
 
 #include "dev/acpi/acpivar.h"
+#include "dev/ic/pckbdvar.h"
 #include "dev/ic/ns16550var.h"
 #include "dev/pci/pcivar.h"
 
@@ -784,6 +785,8 @@ configure(void)
         /* Console input, for the console terminal. */
         (void)ns16550_intr_attach(&console_softc, CONSOLE_IRQ, cons_input,
             cons_disconnect);
+        if (acpi_has_i8042() && !boot_option("nops2"))
+                pckbd_attach(cons_input);
 }
 
 /*

@@ -58,6 +58,7 @@ extern struct madt_info madt;
 
 /* Parse the MADT and FADT; called after acpi_init(). */
 void acpi_md_init(void);
+int acpi_has_i8042(void);
 
 /*
  * Map ISA IRQ irq to its global system interrupt, applying any MADT

@@ -38,10 +38,14 @@
 
 #include "dev/acpi/acpivar.h"
 
+#define FADT_REVISION           8       /* common ACPI header */
+#define FADT_BOOT_ARCH          109
+#define FADT_BOOT_8042          0x0002
 #define FADT_FLAGS              112
 #define FADT_RESET_REG          116
 #define FADT_RESET_VALUE        128
 #define FADT_RESET_REG_SUP      0x00000400
+#define FADT_HW_REDUCED         0x00100000
 
 #define GAS_SPACE_MEMORY        0
 #define GAS_SPACE_IO            1
@@ -49,6 +53,7 @@
 struct madt_info madt;
 
 static int fadt_reset_ok;
+static int fadt_i8042;
 static uint8_t fadt_reset_space;
 static uint64_t fadt_reset_addr;
 static uint8_t fadt_reset_value;
@@ -126,6 +131,10 @@ madt_parse(const uint8_t *t, size_t len)
 static void
 fadt_parse(const uint8_t *t, size_t len)
 {
+        if (len >= FADT_FLAGS + 4 && t[FADT_REVISION] >= 3 &&
+            (acpi_le32(t + FADT_FLAGS) & FADT_HW_REDUCED) == 0)
+                fadt_i8042 = (acpi_le16(t + FADT_BOOT_ARCH) &
+                    FADT_BOOT_8042) != 0;
         if (len <= FADT_RESET_VALUE)
                 return;
         if ((acpi_le32(t + FADT_FLAGS) & FADT_RESET_REG_SUP) == 0)
@@ -136,6 +145,12 @@ fadt_parse(const uint8_t *t, size_t len)
         if (fadt_reset_addr != 0 && (fadt_reset_space == GAS_SPACE_IO ||
             fadt_reset_space == GAS_SPACE_MEMORY))
                 fadt_reset_ok = 1;
+}
+
+int
+acpi_has_i8042(void)
+{
+        return fadt_i8042;
 }
 
 void
