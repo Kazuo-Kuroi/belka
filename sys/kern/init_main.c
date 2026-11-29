@@ -10,6 +10,7 @@
 
 #include <stdint.h>
 
+#include <sys/blkdev.h>
 #include <sys/buf.h>
 #include <sys/cred.h>
 #include <sys/kmem.h>
@@ -41,6 +42,33 @@ static const char version[] = "Belka 0.0-dev";
 static const char copyright[] =
     "Copyright (c) 2026 Setsuna Software L.C. All rights reserved.";
 
+#define ROOT_WAIT       (30 * HZ)       /* for a root disk found late */
+
+/*
+ * Wait for the disk named for the root to be registered. A disk on USB
+ * is found by the controller's own thread, after configure(), and on
+ * real hardware can take seconds (port power, reset, the disk spinning
+ * up). If it never comes, the disks there are listed.
+ */
+static void
+root_wait(const char *dev)
+{
+        struct blkdev *bd;
+
+        if (blkdev_lookup(dev) != NULL)
+                return;
+        printf("init: waiting for the root disk %s\n", dev);
+        for (int t = 0; t < ROOT_WAIT; t += HZ / 10) {
+                if (blkdev_lookup(dev) != NULL)
+                        return;
+                delay(HZ / 10);
+        }
+        printf("init: no %s; the disks are:", dev);
+        for (int i = 0; (bd = blkdev_index(i)) != NULL; i++)
+                printf(" %s", bd->bd_name);
+        printf("\n");
+}
+
 /*
  * A normal boot: the root file system is ext2 on the disk the command
  * line names (root=vdN; vd0 if none), devfs goes on /dev and procfs on
@@ -64,6 +92,7 @@ start_init(void)
         (void)boot_option_value("init", path, sizeof(path));
         if (boot_option("single"))
                 argv[1] = single;
+        root_wait(dev);
         if ((error = vfs_mountroot("ext2fs", &args)) != 0)
                 panic("cannot mount the root file system from %s: "
                     "error %d", dev, error);

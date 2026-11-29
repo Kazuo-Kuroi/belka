@@ -4254,3 +4254,24 @@ root image was clean for e2fsck.
 - NVMe: the self-test boot's controllers come up with 4 queues on 4
   processors (and one with `SMP=1`). The block, concurrent-read,
   ext2 and lost-completion recovery self-tests pass.
+
+## Waiting for the root disk (2026-11-29)
+
+**Context:** The first live-stick boot on a real machine panicked with
+"cannot mount the root file system from ud0p2: error 6". The xHCI
+driver finds devices on its own thread, which runs after
+`configure()`. Under QEMU the stick is registered before the root is
+mounted, but on hardware it comes later: the ports have to power up
+and reset, and the stick has to become ready.
+
+**Decision:** If the disk named by `root=` is not registered yet,
+`start_init` waits for it: up to 30 seconds, checking every tenth of
+a second, after printing "init: waiting for the root disk". If the
+disk never appears, it lists the disks it found before panicking, so
+that a boot with no serial console still shows on screen what went
+wrong.
+
+**Testing:** The live image boots in QEMU to a login prompt with the
+stick behind a hub. With `root=ud9p2` it waits, prints "the disks
+are: ud0 ud0p1 ud0p2", and panics as before. `make test` and
+`test-boot` pass.
