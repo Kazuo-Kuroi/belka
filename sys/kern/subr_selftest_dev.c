@@ -33,6 +33,7 @@
 #include <vm/page.h>
 
 #include "dev/ic/pckbdvar.h"
+#include "dev/usb/ukbdvar.h"
 #include "dev/pci/pcivar.h"
 
 #define DISK_SECTORS    16384
@@ -244,6 +245,18 @@ out:
         kmem_free(save, 2 * SECSIZE);
 }
 
+/*
+ * USB: the self-test boot's xHCI controller has a keyboard on a root
+ * port, which the controller's thread finds (a few seconds at most).
+ */
+static void
+test_usb(void)
+{
+        for (int i = 0; i < 50 && ukbd_count() == 0; i++)
+                delay(HZ / 10);
+        CHECK(ukbd_count() == 1);
+}
+
 /* CRC-32 (libkern/crc32.c): the check value, and in two pieces. */
 static void
 test_crc32(void)
@@ -384,6 +397,8 @@ selftest_dev(void)
         test_crc32();
         failures += fbcons_selftest();
         failures += pckbd_selftest();
+        failures += ukbd_selftest();
+        test_usb();
         /* The same disk image on each kind of disk (Makefile, QEMU_FLAGS). */
         for (size_t i = 0; i < sizeof(disks) / sizeof(disks[0]); i++) {
                 test_block_io(disks[i]);

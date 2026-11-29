@@ -1,0 +1,106 @@
+/*
+ * Copyright (c) 2026 Setsuna Software L.C.
+ * Created: 2026-11-28
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
+ * USB devices, as a host controller driver (xhci.c) offers them to the
+ * class drivers (ukbd.c): the standard requests and descriptors, written
+ * from the USB 2.0 specification, chapter 9, and the HID class's, and a
+ * small interface: a control transfer, waited for, and an interrupt IN
+ * pipe, whose data comes to a callback.
+ */
+
+#ifndef _DEV_USB_USBVAR_H_
+#define _DEV_USB_USBVAR_H_
+
+#include <stddef.h>
+#include <stdint.h>
+
+/* bmRequestType. */
+#define UT_READ                 0x80
+#define UT_WRITE                0x00
+#define UT_CLASS                0x20
+#define UT_DEVICE               0x00
+#define UT_INTERFACE            0x01
+
+/* Standard requests. */
+#define UR_GET_DESCRIPTOR       6
+#define UR_SET_CONFIGURATION    9
+
+/* HID class requests. */
+#define UR_HID_SET_REPORT       0x09
+#define UR_HID_SET_IDLE         0x0a
+#define UR_HID_SET_PROTOCOL     0x0b
+
+/* Descriptor types. */
+#define UDESC_DEVICE            1
+#define UDESC_CONFIG            2
+#define UDESC_INTERFACE         4
+#define UDESC_ENDPOINT          5
+
+/* The device descriptor (18 bytes), by byte offset. */
+#define UDD_MAXPACKET0          7
+#define UDD_VENDOR              8
+#define UDD_PRODUCT             10
+#define UDD_NCONFIGS            17
+#define UDD_SIZE                18
+
+/* The configuration descriptor (9 bytes). */
+#define UCD_TOTALLEN            2
+#define UCD_VALUE               5
+#define UCD_SIZE                9
+
+/* The interface descriptor. */
+#define UID_NUMBER              2
+#define UID_ALTSETTING          3
+#define UID_NENDPOINTS          4
+#define UID_CLASS               5
+#define UID_SUBCLASS            6
+#define UID_PROTOCOL            7
+
+/* The endpoint descriptor. */
+#define UED_ADDRESS             2               /* bit 7: IN */
+#define UED_ATTRIBUTES          3               /* bits 1-0: type */
+#define UED_MAXPACKET           4
+#define UED_INTERVAL            6
+#define UE_DIR_IN               0x80
+#define UE_INTERRUPT            3
+
+/* HID: the class, the boot subclass, the keyboard protocol. */
+#define UICLASS_HID             3
+#define UISUBCLASS_BOOT         1
+#define UIPROTO_KEYBOARD        1
+
+struct usb_dev;
+
+/*
+ * A control transfer on the device's endpoint 0: the setup packet's
+ * fields, and len bytes at buf (read if type has UT_READ). Thread
+ * context; waited for. The bytes moved, or -1.
+ */
+int usb_control(struct usb_dev *, uint8_t type, uint8_t request,
+    uint16_t value, uint16_t index, void *buf, uint16_t len);
+
+/*
+ * Receive from interrupt IN endpoint ep (its address) of maxpacket bytes
+ * at most, each interval (the descriptor's bInterval), for good: each
+ * transfer's data is given to fn(arg, data, len), from the controller's
+ * interrupt thread. 0, or -1.
+ */
+int usb_intr_open(struct usb_dev *, uint8_t ep, uint16_t maxpacket,
+    uint8_t interval, void (*fn)(void *, const uint8_t *, size_t),
+    void *arg);
+
+/* The device's name, for messages ("usb0.1": controller and slot). */
+const char *usb_name(const struct usb_dev *);
+
+/*
+ * The class drivers: offered an interface of a configured device (its
+ * descriptor, then the rest of the configuration from there, len
+ * bytes). 0 if taken.
+ */
+int ukbd_probe(struct usb_dev *, const uint8_t *, size_t);
+
+#endif /* _DEV_USB_USBVAR_H_ */

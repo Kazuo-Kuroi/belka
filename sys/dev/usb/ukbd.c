@@ -1,0 +1,428 @@
+/*
+ * Copyright (c) 2026 Setsuna Software L.C.
+ * Created: 2026-11-28
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
+ * USB keyboards, in the HID boot protocol (HID 1.11, appendix B), for
+ * the console: what they type goes to cons_input, as the PS/2 keyboard
+ * sends it (dev/ic/pckbd.c): a VT100's keys, the cursor keys following
+ * the output's mode (cons_appcursor).
+ *
+ * A boot keyboard sends an 8-byte report whenever its keys change: the
+ * modifiers, a reserved byte, and up to six keys down (HID usages). A
+ * key is pressed when it is in a report and was not in the one before.
+ * USB keyboards do not repeat: a kernel thread per keyboard repeats the
+ * last key pressed while it is held (after half a second, thirty times
+ * a second), and sets the Caps Lock and Num Lock LEDs (SET_REPORT): a
+ * control transfer, which the reports' callback, in the controller's
+ * interrupt thread, cannot wait for itself.
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include <sys/cons.h>
+#include <sys/kmem.h>
+#include <sys/kthread.h>
+#include <sys/param.h>
+#include <sys/synch.h>
+#include <sys/systm.h>
+
+#include "dev/usb/ukbdvar.h"
+#include "dev/usb/usbvar.h"
+
+#define UKBD_REPORT     8
+#define UKBD_NKEYS      6
+#define UKBD_DELAY      (HZ / 2)        /* before a key repeats */
+#define UKBD_RATE       (HZ / 30)       /* between repeats */
+#define UKBD_ROLLOVER   0x01            /* too many keys: ignore it */
+
+/* Modifier bits in the report's first byte. */
+#define UKBD_CTRL       (0x01 | 0x10)
+#define UKBD_SHIFT      (0x02 | 0x20)
+#define UKBD_ALT        (0x04 | 0x40)
+
+/* HID usages. */
+#define U_A             0x04
+#define U_Z             0x1d
+#define U_ENTER         0x28
+#define U_CAPSLOCK      0x39
+#define U_F1            0x3a
+#define U_F12           0x45
+#define U_NUMLOCK       0x53
+#define U_KP_FIRST      0x54
+#define U_KP_LAST       0x63
+
+/* The usages that type characters: unshifted, shifted. */
+static const unsigned char plain[0x39][2] = {
+        [0x1e] = { '1', '!' }, [0x1f] = { '2', '@' }, [0x20] = { '3', '#' },
+        [0x21] = { '4', '$' }, [0x22] = { '5', '%' }, [0x23] = { '6', '^' },
+        [0x24] = { '7', '&' }, [0x25] = { '8', '*' }, [0x26] = { '9', '(' },
+        [0x27] = { '0', ')' }, [0x28] = { '\r', '\r' }, [0x29] = { 27, 27 },
+        [0x2a] = { 127, 127 }, [0x2b] = { '\t', '\t' }, [0x2c] = { ' ', ' ' },
+        [0x2d] = { '-', '_' }, [0x2e] = { '=', '+' }, [0x2f] = { '[', '{' },
+        [0x30] = { ']', '}' }, [0x31] = { '\\', '|' }, [0x32] = { '#', '~' },
+        [0x33] = { ';', ':' }, [0x34] = { '\'', '"' }, [0x35] = { '`', '~' },
+        [0x36] = { ',', '<' }, [0x37] = { '.', '>' }, [0x38] = { '/', '?' },
+};
+
+/* F1 to F12, as the PS/2 keyboard sends them. */
+static const char *const fkey[12] = {
+        "\033OP", "\033OQ", "\033OR", "\033OS", "\033[15~", "\033[17~",
+        "\033[18~", "\033[19~", "\033[20~", "\033[21~", "\033[23~", "\033[24~",
+};
+
+/* The cursor keys, and Home and End: ESC [ x, or ESC O x. */
+static unsigned char
+ukbd_cursor(unsigned int u)
+{
+        switch (u) {
+        case 0x52: return 'A';
+        case 0x51: return 'B';
+        case 0x4f: return 'C';
+        case 0x50: return 'D';
+        case 0x4a: return 'H';
+        case 0x4d: return 'F';
+        default: return 0;
+        }
+}
+
+/* The editing keys: ESC [ n ~. */
+static unsigned char
+ukbd_tilde(unsigned int u)
+{
+        switch (u) {
+        case 0x49: return 2;
+        case 0x4c: return 3;
+        case 0x4b: return 5;
+        case 0x4e: return 6;
+        default: return 0;
+        }
+}
+
+/* The keypad (0x54 to 0x63): with Num Lock, and as the editing keys. */
+static const struct {
+        unsigned char   num;
+        unsigned char   nav;            /* the usage it stands for, or 0 */
+        unsigned char   c;              /* what it types anyway */
+} keypad[U_KP_LAST - U_KP_FIRST + 1] = {
+        { 0, 0, '/' }, { 0, 0, '*' }, { 0, 0, '-' }, { 0, 0, '+' },
+        { 0, 0, '\r' },
+        { '1', 0x4d, 0 }, { '2', 0x51, 0 }, { '3', 0x4e, 0 },
+        { '4', 0x50, 0 }, { '5', 0, 0 },    { '6', 0x4f, 0 },
+        { '7', 0x4a, 0 }, { '8', 0x52, 0 }, { '9', 0x4b, 0 },
+        { '0', 0x49, 0 }, { '.', 0x4c, 0 },
+};
+
+static void
+ukbd_send(struct ukbd *k, const char *s)
+{
+        while (*s != '\0')
+                k->k_input((unsigned char)*s++);
+}
+
+static int
+ukbd_control(int c)
+{
+        if (c >= 'a' && c <= 'z')
+                return c - 'a' + 1;
+        if (c >= 'A' && c <= 'Z')
+                return c - 'A' + 1;
+        if (c >= '@' && c <= '_')
+                return c - '@';
+        if (c == ' ')
+                return 0;
+        if (c == '?')
+                return 127;
+        return c;
+}
+
+/* Usage u pressed, with the report's modifiers mods: what it types. */
+static void
+ukbd_key(struct ukbd *k, unsigned int u, unsigned int mods)
+{
+        int shift = (mods & UKBD_SHIFT) != 0, c = 0;
+        unsigned char x;
+
+        if (u >= U_KP_FIRST && u <= U_KP_LAST) {
+                const unsigned int i = u - U_KP_FIRST;
+
+                if (keypad[i].c != 0) {
+                        c = keypad[i].c;
+                } else if (keypad[i].num != 0 && k->k_num != shift) {
+                        c = keypad[i].num;
+                } else if (keypad[i].nav != 0) {
+                        u = keypad[i].nav;
+                } else {
+                        return;
+                }
+        }
+        if (c == 0) {
+                if (u >= U_A && u <= U_Z) {
+                        c = 'a' + (int)(u - U_A);
+                        if (shift != k->k_caps)
+                                c -= 'a' - 'A';
+                } else if (u < sizeof(plain) / sizeof(plain[0]) &&
+                    plain[u][0] != 0) {
+                        if (u == 0x2b && shift) {
+                                ukbd_send(k, "\033[Z"); /* Shift-Tab */
+                                return;
+                        }
+                        c = plain[u][shift];
+                } else if (u >= U_F1 && u <= U_F12) {
+                        ukbd_send(k, fkey[u - U_F1]);
+                        return;
+                } else if ((x = ukbd_cursor(u)) != 0) {
+                        char seq[4] = { 27, '[', (char)x, '\0' };
+
+                        if (k->k_appcursor != NULL && k->k_appcursor())
+                                seq[1] = 'O';
+                        ukbd_send(k, seq);
+                        return;
+                } else if ((x = ukbd_tilde(u)) != 0) {
+                        char seq[5] = { 27, '[', (char)('0' + x), '~', '\0' };
+
+                        ukbd_send(k, seq);
+                        return;
+                } else {
+                        return;
+                }
+        }
+        if ((mods & UKBD_CTRL) != 0)
+                c = ukbd_control(c);
+        if ((mods & UKBD_ALT) != 0)
+                k->k_input(27);
+        k->k_input(c);
+}
+
+/* Whether the keys of report r include usage u. */
+static int
+ukbd_has(const uint8_t *r, unsigned int u)
+{
+        for (int i = 2; i < UKBD_REPORT; i++)
+                if (r[i] == u)
+                        return 1;
+        return 0;
+}
+
+int
+ukbd_report(struct ukbd *k, const uint8_t *r, size_t len)
+{
+        int repeat = 0;
+
+        if (len < UKBD_REPORT || r[2] == UKBD_ROLLOVER)
+                return 0;
+        for (int i = 2; i < UKBD_REPORT; i++) {
+                unsigned int u = r[i];
+
+                if (u < U_A || ukbd_has(k->k_last, u))
+                        continue;
+                if (u == U_CAPSLOCK || u == U_NUMLOCK) {
+                        if (u == U_CAPSLOCK)
+                                k->k_caps = !k->k_caps;
+                        else
+                                k->k_num = !k->k_num;
+                        k->k_leds = 1;
+                        continue;
+                }
+                ukbd_key(k, u, r[0]);
+                k->k_repeat = u;
+                repeat = 1;
+        }
+        /* The key repeating, released: no more of it. */
+        if (k->k_repeat != 0 && !ukbd_has(r, k->k_repeat))
+                k->k_repeat = 0;
+        memcpy(k->k_last, r, UKBD_REPORT);
+        return repeat || k->k_leds;
+}
+
+/* --- Attached keyboards. --- */
+
+static void
+ukbd_input(void *arg, const uint8_t *data, size_t len)
+{
+        struct ukbd *k = arg;
+        int wake;
+
+        mutex_lock(&k->k_lock);
+        wake = ukbd_report(k, data, len);
+        k->k_gen++;
+        mutex_unlock(&k->k_lock);
+        if (wake)
+                vsema(&k->k_wake);
+}
+
+/* The keyboard's thread: the LEDs, and the held key repeated. */
+static void
+ukbd_thread(void *arg)
+{
+        struct ukbd *k = arg;
+
+        for (;;) {
+                unsigned int key, gen;
+                int leds, mods;
+                uint8_t out;
+
+                psema(&k->k_wake);
+                mutex_lock(&k->k_lock);
+                leds = k->k_leds;
+                k->k_leds = 0;
+                out = (uint8_t)((k->k_num ? 1 : 0) | (k->k_caps ? 2 : 0));
+                key = k->k_repeat;
+                gen = k->k_gen;
+                mutex_unlock(&k->k_lock);
+                if (leds)
+                        (void)usb_control(k->k_dev, UT_WRITE | UT_CLASS |
+                            UT_INTERFACE, UR_HID_SET_REPORT, 0x0200, k->k_iface,
+                            &out, 1);
+                if (key == 0)
+                        continue;
+                /* Held through the delay, with no report since: repeat. */
+                delay(UKBD_DELAY);
+                for (;;) {
+                        mutex_lock(&k->k_lock);
+                        if (k->k_repeat != key || k->k_gen != gen) {
+                                mutex_unlock(&k->k_lock);
+                                break;
+                        }
+                        mods = k->k_last[0];
+                        ukbd_key(k, key, (unsigned int)mods);
+                        mutex_unlock(&k->k_lock);
+                        delay(UKBD_RATE > 0 ? UKBD_RATE : 1);
+                }
+        }
+}
+
+static unsigned int ukbd_nunits;
+
+int
+ukbd_probe(struct usb_dev *ud, const uint8_t *id, size_t len)
+{
+        struct ukbd *k;
+        size_t off;
+
+        if (id[UID_CLASS] != UICLASS_HID ||
+            id[UID_SUBCLASS] != UISUBCLASS_BOOT ||
+            id[UID_PROTOCOL] != UIPROTO_KEYBOARD)
+                return -1;
+        /* Its interrupt IN endpoint, before the next interface. */
+        for (off = id[0]; off + 7 <= len && id[off] >= 2; off += id[off]) {
+                if (id[off + 1] == UDESC_INTERFACE)
+                        break;
+                if (id[off + 1] == UDESC_ENDPOINT &&
+                    (id[off + UED_ADDRESS] & UE_DIR_IN) != 0 &&
+                    (id[off + UED_ATTRIBUTES] & 3) == UE_INTERRUPT)
+                        break;
+        }
+        if (off + 7 > len || id[off + 1] != UDESC_ENDPOINT)
+                return -1;
+        k = kmem_zalloc(sizeof(*k), KM_SLEEP);
+        k->k_dev = ud;
+        k->k_iface = id[UID_NUMBER];
+        k->k_input = cons_input;
+        k->k_appcursor = cons_appcursor;
+        mutex_init(&k->k_lock, "ukbd");
+        sema_init(&k->k_wake, 0, "ukbd");
+        /* The boot protocol; a report only on a change (some refuse it). */
+        (void)usb_control(ud, UT_WRITE | UT_CLASS | UT_INTERFACE,
+            UR_HID_SET_PROTOCOL, 0, k->k_iface, NULL, 0);
+        (void)usb_control(ud, UT_WRITE | UT_CLASS | UT_INTERFACE,
+            UR_HID_SET_IDLE, 0, k->k_iface, NULL, 0);
+        if (usb_intr_open(ud, id[off + UED_ADDRESS],
+            (uint16_t)(id[off + UED_MAXPACKET] |
+            (id[off + UED_MAXPACKET + 1] & 0x07) << 8),
+            id[off + UED_INTERVAL], ukbd_input, k) != 0) {
+                kmem_free(k, sizeof(*k));
+                return -1;
+        }
+        (void)kthread_create(ukbd_thread, k, PRI_KERNEL, "ukbd");
+        printf("ukbd%u: %s, boot keyboard, for the console\n", ukbd_nunits++,
+            usb_name(ud));
+        return 0;
+}
+
+/* --- The self-test: reports to a keyboard of its own. --- */
+
+static char ukt_out[64];
+static size_t ukt_len;
+static int ukt_app;
+
+static void
+ukt_input(int c)
+{
+        if (ukt_len + 1 < sizeof(ukt_out))
+                ukt_out[ukt_len++] = (char)c;
+        ukt_out[ukt_len] = '\0';
+}
+
+static int
+ukt_appcursor(void)
+{
+        return ukt_app;
+}
+
+int
+ukbd_selftest(void)
+{
+        struct ukbd k;
+        int bad = 0;
+
+#define UKT(want, ...) do {                                             \
+                static const uint8_t r_[][UKBD_REPORT] = { __VA_ARGS__ }; \
+                ukt_len = 0;                                            \
+                ukt_out[0] = '\0';                                      \
+                for (size_t i_ = 0; i_ < sizeof(r_) / sizeof(r_[0]); i_++) \
+                        (void)ukbd_report(&k, r_[i_], UKBD_REPORT);     \
+                if (strcmp(ukt_out, (want)) != 0) {                     \
+                        printf("selftest: ukbd: %d: got \"%s\"\n",      \
+                            __LINE__, ukt_out);                         \
+                        bad++;                                          \
+                }                                                       \
+        } while (0)
+        memset(&k, 0, sizeof(k));
+        k.k_input = ukt_input;
+        k.k_appcursor = ukt_appcursor;
+
+        /* a, then a held while b is added: only b is new. */
+        UKT("ab", { 0, 0, 0x04 }, { 0, 0, 0x04, 0x05 }, { 0 });
+        /* Shift; Caps Lock; Ctrl-C; a rollover report changes nothing. */
+        UKT("A", { 0x02, 0, 0x04 }, { 0 });
+        UKT("Bb", { 0, 0, 0x39 }, { 0 }, { 0, 0, 0x05 }, { 0 },
+            { 0x20, 0, 0x05 }, { 0 }, { 0, 0, 0x39 }, { 0 });
+        UKT("\003", { 0x01, 0, 0x06 }, { 0x01, 0, 1, 1, 1, 1, 1, 1 }, { 0 });
+        /* Cursor keys in both modes, F-keys, the editing keys. */
+        ukt_app = 0;
+        UKT("\033[A", { 0, 0, 0x52 }, { 0 });
+        ukt_app = 1;
+        UKT("\033OB", { 0, 0, 0x51 }, { 0 });
+        ukt_app = 0;
+        UKT("\033OP\033[24~\033[3~", { 0, 0, 0x3a }, { 0, 0, 0x45 },
+            { 0, 0, 0x4c }, { 0 });
+        /* The keypad without Num Lock, then with it; Shift-Tab; Enter. */
+        UKT("\033[D", { 0, 0, 0x5c }, { 0 });
+        UKT("4", { 0, 0, 0x53 }, { 0 }, { 0, 0, 0x5c }, { 0 },
+            { 0, 0, 0x53 }, { 0 });
+        UKT("\033[Z\r-", { 0x02, 0, 0x2b }, { 0 }, { 0, 0, 0x28 },
+            { 0, 0, 0x56 }, { 0 });
+        /* The key held is the one to repeat, until released. */
+        UKT("x", { 0, 0, 0x1b });
+        if (k.k_repeat != 0x1b) {
+                printf("selftest: ukbd: no repeat key\n");
+                bad++;
+        }
+        UKT("", { 0 });
+        if (k.k_repeat != 0) {
+                printf("selftest: ukbd: still repeating\n");
+                bad++;
+        }
+#undef UKT
+        return bad;
+}
+
+int
+ukbd_count(void)
+{
+        return (int)ukbd_nunits;
+}

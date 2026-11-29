@@ -38,8 +38,9 @@ make test-all           # every test above
 ```
 
 When Limine supplies a supported framebuffer, it mirrors kernel and
-`/dev/console` output after kernel memory setup. An ACPI-advertised PS/2
-keyboard provides local input, and the serial terminal also works.
+`/dev/console` output after kernel memory setup, as a VT100. A PS/2
+keyboard, or a USB keyboard on an xHCI controller (`sys/dev/usb`),
+provides local input, and the serial terminal also works.
 See the QEMU guide for local VNC. [Running under QEMU](doc/qemu-setup.md)
 
 The system programs are built statically against mlibc and put on an

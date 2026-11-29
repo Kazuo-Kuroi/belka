@@ -3854,3 +3854,70 @@ By hand, under QEMU with its PS/2 keyboard driven through the monitor
 (`sendkey`) and the screen read back (`screendump`): a login, vi with
 the arrow keys, and a `printf` of reverse, bold, underline, a box and
 red all came out right. `test-console` passes as before.
+
+## xHCI and USB keyboards (2026-11-29)
+
+Most machines now have no serial port and no PS/2 keyboard. Their
+keyboards are USB, on an xHCI controller, so the console needs USB.
+The work was written from the xHCI 1.2, USB 2.0 (chapter 9) and HID
+1.11 specifications. For now it covers the root ports and HID boot
+keyboards.
+
+- **The controller** (`dev/usb/xhci.c`, `xhcireg.h`). At attach:
+  - it is taken from the firmware through the USB legacy support
+    capability. It asks for ownership and waits a second for the BIOS
+    to let go, then takes it anyway and turns off the SMIs;
+  - it is halted, reset, and given the device context array, any
+    scratchpad buffers it asks for, a command ring, and one event ring
+    on interrupter 0, by MSI-X, MSI or else INTx;
+  - every memory structure is a page below 4 GiB (`PA_DMA32`), so a
+    controller without 64-bit addressing works the same;
+  - rings are one page of 256 TRBs, ending in a link with the cycle
+    toggled;
+  - the ports are powered, and the devices on them brought up at once,
+    in the attaching thread, so that they are all there before the
+    self-tests start.
+- **Devices:** for each connected root port, the port is reset (USB 2;
+  USB 3 ports enable themselves), a slot is enabled, and the device
+  addressed with endpoint 0. Its packet size is read from the first 8
+  bytes of the device descriptor, and set by Evaluate Context at full
+  speed. Then the device descriptor is read, the first configuration
+  read and set, and each interface offered to the class drivers. A
+  kernel thread per controller does this again at each port status
+  change; a device gone has its slot disabled and its events ignored.
+- **The device interface** (`dev/usb/usbvar.h`):
+  - `usb_control` is a control transfer on endpoint 0, one at a time
+    per device, waited for. The status stage's event wakes it, or the
+    data stage's on an error.
+  - `usb_intr_open` configures an interrupt IN endpoint, with its
+    interval converted to the xHCI's form. It keeps four transfers
+    queued; on each event the data is copied out, the transfer queued
+    again, and the copy given to the class driver.
+  - Waits are by `cpsema` and `delay(1)` up to a deadline, as there is
+    no timed semaphore, which costs up to a tick per command or control
+    transfer at enumeration. A callback must not wait on the
+    controller, since the interrupt thread it runs in is the one that
+    would deliver the answer.
+- **The keyboard** (`dev/usb/ukbd.c`): a HID boot keyboard (class 3,
+  subclass 1, protocol 1), put in the boot protocol with SET_IDLE 0.
+  - A key is pressed when it appears in a report; a report of
+    ErrorRollOver is ignored. Keys produce what the PS/2 keyboard
+    sends, the cursor keys following `cons_appcursor`.
+  - USB keyboards do not repeat: a thread per keyboard repeats the
+    last key pressed while it is held, after half a second, thirty
+    times a second.
+  - The same thread sets the Caps Lock and Num Lock LEDs with
+    SET_REPORT, a control transfer the report callback cannot wait for.
+- **Not yet:** hubs (so not a keyboard behind one, as on many desktops
+  and docks), other devices (mice, storage), several event ring
+  segments, and anything faster than polling for a command's answer.
+
+**Testing:** the self-test boot has a `qemu-xhci` with a `usb-kbd`.
+The self-tests check that the keyboard is found, and run
+`ukbd_selftest`, which feeds reports to a keyboard of its own: keys
+added while one is held, Shift, Caps Lock, Ctrl, ErrorRollOver, the
+cursor keys in both modes, F-keys, the editing keys, the keypad with
+and without Num Lock, Shift-Tab, and which key repeats until it is
+released. By hand, with QEMU's 8042 taken away (`i8042=off`) so every
+key came through xHCI: a login, vi with the arrow keys, and a key held
+for 1.5 seconds giving 27 characters.

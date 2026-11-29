@@ -116,14 +116,20 @@ On a host without a local GUI, use
 PS/2 keyboard. The serial terminal accepts input as well.
 
 The display mirrors kernel messages after memory setup and the
-`/dev/console` session. It uses an 80×24 ASCII text grid and handles
-basic ANSI cursor movement and erasure. Add `nofb` to the Limine kernel
-command line for serial-only output.
+`/dev/console` session. It is an 80×24 VT100, as the console's TERM
+says, so vi, less and other curses programs draw correctly on it. Add
+`nofb` to the Limine kernel command line for serial-only output.
 
-The PS/2 keyboard uses a US layout and supports terminal editing keys,
-Ctrl, Alt and the numeric keypad. It attaches when ACPI advertises the
-8042 controller. Add `nops2` to the Limine kernel command line to skip
+The PS/2 keyboard uses a US layout and supports the cursor and editing
+keys, F1 to F12, Ctrl, Alt and the numeric keypad, with the Caps Lock
+and Num Lock LEDs. It attaches when the FADT or the ACPI namespace says
+there is one. Add `nops2` to the Limine kernel command line to skip
 keyboard initialization on a machine with incorrect firmware reporting.
+
+A USB keyboard works the same way, on an xHCI controller's root ports
+(no hubs yet). To try one, add `-device qemu-xhci -device usb-kbd` to
+QEMU, and `i8042=off` to its `-machine` option to take the PS/2
+keyboard away.
 
 ### Leaving
 
