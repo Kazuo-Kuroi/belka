@@ -17,6 +17,7 @@
 
 #include <sys/blkdev.h>
 #include <sys/errno.h>
+#include <sys/fbcons.h>
 #include <sys/kmem.h>
 #include <sys/kthread.h>
 #include <sys/param.h>
@@ -31,6 +32,7 @@
 #include <vm/kva.h>
 #include <vm/page.h>
 
+#include "dev/ic/pckbdvar.h"
 #include "dev/pci/pcivar.h"
 
 #define DISK_SECTORS    16384
@@ -380,6 +382,8 @@ selftest_dev(void)
         test_random();
         test_siphash();
         test_crc32();
+        failures += fbcons_selftest();
+        failures += pckbd_selftest();
         /* The same disk image on each kind of disk (Makefile, QEMU_FLAGS). */
         for (size_t i = 0; i < sizeof(disks) / sizeof(disks[0]); i++) {
                 test_block_io(disks[i]);

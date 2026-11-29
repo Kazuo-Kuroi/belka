@@ -52,6 +52,20 @@ cnmirror(struct consdev *cp)
         cn_mirror = cp;
 }
 
+static volatile int cn_appcursor;
+
+int
+cons_appcursor(void)
+{
+        return cn_appcursor;
+}
+
+void
+cons_set_appcursor(int on)
+{
+        cn_appcursor = on != 0;
+}
+
 /* Write one character, expanding a newline to carriage return and newline. */
 void
 cnputc(int c)

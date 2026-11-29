@@ -215,3 +215,24 @@ acpi_poweroff(void)
 
         printf("acpi: cannot power off: %s\n", uacpi_status_to_string(st));
 }
+
+static uacpi_iteration_decision
+acpi_found(void *arg, uacpi_namespace_node *node, uacpi_u32 depth)
+{
+        (void)node;
+        (void)depth;
+        *(int *)arg = 1;
+        return UACPI_ITERATION_DECISION_BREAK;
+}
+
+int
+acpi_device_present(const char *const *hids)
+{
+        int found = 0;
+
+        if (!acpi_ready)
+                return 0;
+        (void)uacpi_find_devices_at(uacpi_namespace_root(), hids, acpi_found,
+            &found);
+        return found;
+}

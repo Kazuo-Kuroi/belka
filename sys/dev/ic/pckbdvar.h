@@ -10,4 +10,7 @@
 /* Called once on an IA-PC with an 8042-compatible controller. */
 void pckbd_attach(void (*)(int));
 
+/* The decoder's self-test, on a keyboard of its own; its failures. */
+int pckbd_selftest(void);
+
 #endif /* _DEV_IC_PCKBDVAR_H_ */

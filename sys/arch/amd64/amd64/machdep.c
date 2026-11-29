@@ -232,7 +232,6 @@ md_cons_init(void)
         for (uint32_t i = 0; i < bootinfo.bi_nmem; i++) {
                 const struct bootmem *m = &bootinfo.bi_mem[i];
                 uint64_t offset;
-                uint32_t fg, bg;
                 void *pixels;
 
                 if (m->bm_type != BOOTMEM_FRAMEBUFFER || f->bf_pa < m->bm_base)
@@ -241,12 +240,8 @@ md_cons_init(void)
                 if (offset > m->bm_length || len > m->bm_length - offset)
                         continue;
                 pixels = kva_map_phys(f->bf_pa, len, HAT_WRITE | HAT_WCOMBINE);
-                fg = UINT32_C(0xd8) << f->bf_red |
-                    UINT32_C(0xe5) << f->bf_green | UINT32_C(0xf0) << f->bf_blue;
-                bg = UINT32_C(0x10) << f->bf_red |
-                    UINT32_C(0x18) << f->bf_green | UINT32_C(0x20) << f->bf_blue;
                 fbcons_init(pixels, f->bf_width, f->bf_height, f->bf_pitch,
-                    fg, bg);
+                    f->bf_red, f->bf_green, f->bf_blue);
                 printf("framebuffer: %ju x %ju, 32-bit RGB\n",
                     (uintmax_t)f->bf_width, (uintmax_t)f->bf_height);
                 return;
@@ -776,6 +771,10 @@ rtc_time_of_day(void)
 void
 configure(void)
 {
+        static const char *const pckbd_hids[] = {
+                "PNP0303", "PNP030B", NULL
+        };
+
         boottime_sec = rtc_time_of_day();
         /* The namespace first: the PCI drivers need its interrupt routes. */
         acpi_namespace_init();
@@ -785,7 +784,12 @@ configure(void)
         /* Console input, for the console terminal. */
         (void)ns16550_intr_attach(&console_softc, CONSOLE_IRQ, cons_input,
             cons_disconnect);
-        if (acpi_has_i8042() && !boot_option("nops2"))
+        /*
+         * A PS/2 keyboard, if the FADT says there is an 8042 or the
+         * namespace has a keyboard (many machines say one, not the other).
+         */
+        if ((acpi_has_i8042() || acpi_device_present(pckbd_hids)) &&
+            !boot_option("nops2"))
                 pckbd_attach(cons_input);
 }
 

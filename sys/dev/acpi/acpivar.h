@@ -70,6 +70,12 @@ int acpi_namespace_ready(void);
 int acpi_pci_route(unsigned int, unsigned int, unsigned int, uint32_t *,
     int *);
 
+/*
+ * Whether the namespace has a device, present (_STA), whose _HID or _CID
+ * is one of hids (ending in NULL).
+ */
+int acpi_device_present(const char *const *);
+
 /* Power off by ACPI S5: prepare (interrupts on; 0, or -1), then do it. */
 int acpi_poweroff_prepare(void);
 void acpi_poweroff(void);

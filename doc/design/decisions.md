@@ -3748,6 +3748,8 @@ This implements the framebuffer part of the [initial driver set](#drivers).
   ANSI cursor movement and erasure. Scroll the RAM character grid and
   repaint changed cells without reading from display memory. Choose
   2× glyphs on a large enough mode and center the grid in either case.
+- Revised 2026-11-28: the grid is now a VT100; see "The console as a
+  VT100, and the keyboard's keys".
 
 ## MSI and MSI-X interrupt affinity (2026-11-26)
 
@@ -3785,3 +3787,70 @@ This implements the framebuffer part of the [initial driver set](#drivers).
   sequences to the same console line discipline as the UART. The
   initial map is US, with key repeat, modifiers, and software Caps Lock
   and Num Lock. Indicator LEDs and the auxiliary port are deferred.
+- Revised 2026-11-28 (detection, set 1, keys, LEDs): see "The console
+  as a VT100, and the keyboard's keys".
+
+## The console as a VT100, and the keyboard's keys (2026-11-28)
+
+A review of the framebuffer console and the PS/2 keyboard. With a PS/2
+keyboard, the framebuffer can be the whole interface, with no serial
+terminal behind it. So it must be the terminal the console claims to
+be: `vt100` (`/etc/ttys`, getty, `/etc/profile`).
+
+- **The framebuffer is now a VT100** (`dev/fb/fbcons.c`). It understood
+  only cursor motion and erasure. curses on a VT100, which has no
+  insert or delete line, scrolls with a scroll region and (reverse)
+  index, keeps the cursor with save and restore, shows vi's and less's
+  status lines in reverse, and draws boxes with the special graphics
+  set; all of that came out wrong. Now:
+  - the scroll region (`CSI r`), index, reverse index and next line
+    (`ESC D M E`), save and restore (`ESC 7 8`, `CSI s u`), and reset
+    (`ESC c`);
+  - attributes (`CSI m`: bold, underline, reverse, and the eight ANSI
+    colors), and the character sets (`ESC ( 0`, `ESC ) 0` with SO and
+    SI). The line pieces are drawn as lines; the rest of the graphics
+    set as ASCII stand-ins;
+  - insert and delete line and character (`CSI L M @ P`) and erase
+    character (`CSI X`), which a VT100 lacks but which cost nothing;
+  - private modes: cursor keys (`?1`), autowrap (`?7`) and the cursor
+    (`?25`). Others, and OSC strings, are passed over.
+
+  Each cell holds its character and attributes, so a cell is still
+  drawn only when it changes. The colors are computed from the mode's
+  channel shifts, which `fbcons_init` now takes instead of two packed
+  colors.
+- **Cursor keys follow the output** (`cons_appcursor`). curses sends
+  `ESC [ ? 1 h` and then expects `ESC O A`, not `ESC [ A`. The
+  framebuffer, which sees all console output, records the mode for the
+  console, and the keyboard asks it. Without this, vi and less on the
+  keyboard ignored the arrow keys.
+- **More keys:** F1 to F4 send the VT100's `ESC O P` to `S`, and F5 to
+  F12 xterm's `ESC [ 15 ~` to `24 ~`. Shift-Tab sends `ESC [ Z`. Home
+  and End send `ESC [ H` and `F` (`ESC O` in application mode), but the
+  `vt100` entry has no `khome` or `kend`, so curses programs do not know
+  them. That is a choice of TERM, not of the keyboard.
+- **Detection:** the keyboard is probed if the FADT's IAPC_BOOT_ARCH
+  says there is an 8042, or if the ACPI namespace has a keyboard
+  (PNP0303, PNP030B) (`acpi_device_present`). Many machines clear the
+  flag while still listing a keyboard.
+- **Set 1:** if the keyboard will not take scan set 2 (some firmware's
+  USB-keyboard emulations will not), the controller translates
+  whatever it sends to set 1, and set 1 is decoded through a table to
+  the same set-2 key codes. In set 1, `0xaa` is left Shift's release, so
+  only in set 2 is it taken for the keyboard's self-test (a reset).
+- **LEDs:** Caps Lock and Num Lock set their LEDs (`ED`). The IRQ thread
+  sends them after it has read what was waiting, and decodes anything
+  that arrives while it waits for the acknowledgements.
+
+**Testing:** two self-tests run on instances of their own.
+`fbcons_selftest` drives a terminal that draws nothing and checks its
+grid: wrapping, a scroll region with index and reverse index, insert
+and delete of lines and characters, erasure, save and restore,
+attributes, both character sets, the modes, and sequences it must pass
+over. `pckbd_selftest` feeds scan codes to a decoder of its own, in
+both sets: letters, Shift, Caps Lock, Ctrl, the cursor keys in both
+modes, function and editing keys, Shift-Tab, the keypad, and Pause.
+By hand, under QEMU with its PS/2 keyboard driven through the monitor
+(`sendkey`) and the screen read back (`screendump`): a login, vi with
+the arrow keys, and a `printf` of reverse, bold, underline, a box and
+red all came out right. `test-console` passes as before.

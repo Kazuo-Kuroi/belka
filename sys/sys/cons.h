@@ -30,6 +30,14 @@ void cnwrite(const char *, size_t);
 void cons_input(int);
 void cons_disconnect(void);
 
+/*
+ * Whether the console's cursor keys send application sequences (ESC O A,
+ * not ESC [ A): the DECCKM mode the output last set, as the output
+ * mirror (the framebuffer) sees it, for the console's own keyboard.
+ */
+int cons_appcursor(void);
+void cons_set_appcursor(int);
+
 struct vnode;
 struct vnode *cons_vnode(void);
 struct vnode *cons_open_vnode(void);
