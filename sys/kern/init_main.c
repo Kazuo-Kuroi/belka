@@ -38,7 +38,7 @@
 #include <vm/page.h>
 #include <vm/pvn.h>
 
-static const char version[] = "Belka 0.0-dev";
+static const char version[] = "Belka 0.1-CURRENT";
 static const char copyright[] =
     "Copyright (c) 2026 Setsuna Software L.C. All rights reserved.";
 

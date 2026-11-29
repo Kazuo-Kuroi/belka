@@ -75,7 +75,7 @@ sys_gettimeofday(const uint64_t *args, uint64_t *rv __unused)
  * which sysinfo(SI_SET_HOSTNAME) changes, under uts_lock.
  */
 static struct utsname uts = {
-        "Belka", "belka", "0.0", "dev", "amd64"
+        "Belka", "belka", "0.1", "CURRENT", "amd64"
 };
 static struct spinlock uts_lock = SPINLOCK_INITIALIZER("uts");
 
