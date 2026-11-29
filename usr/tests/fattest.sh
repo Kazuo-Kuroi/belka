@@ -6,9 +6,9 @@
 #
 # FAT on the boot test's blank disk (vd2), with newfs_msdos and
 # fsck_msdos: made as FAT16 and then FAT32, checked, mounted, filled,
-# unmounted, checked again, and read back read-only. The disk's node
-# is refused writes while it is mounted. Prints "fattest: ok" at the
-# end; anything else is a failure.
+# unmounted, checked again, and read back read-only (mount finding its
+# type). The disk's node is refused writes while it is mounted. Prints
+# "fattest: ok" at the end; anything else is a failure.
 #
 
 set -eu
@@ -45,7 +45,7 @@ one() {         # FAT type, newfs_msdos options
         df "$mnt" >/dev/null || fail "df FAT$type"
         umount "$mnt" || fail "umount FAT$type"
         fsck_msdos -n "$dev" >/dev/null || fail "fsck_msdos: FAT$type used"
-        mount -F dosfs -r "$dev" "$mnt" || fail "mount -r FAT$type"
+        mount -r "$dev" "$mnt" || fail "mount -r FAT$type (its type found)"
         cmp /etc/rc.conf "$mnt/directory one/SETTINGS.CONF" ||
             fail "FAT$type: settings.conf"
         cmp /usr/bin/ls "$mnt/Directory One/two/ls copy" ||

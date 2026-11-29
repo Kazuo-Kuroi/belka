@@ -4029,7 +4029,8 @@ description, and the tools from NetBSD.
   sector size from `fstat`, and there are no snapshots (`-x`) or fstab.
   These changes are marked in the files.
 - **Not yet:** `mount` still takes an untyped disk to be ext2, so FAT
-  needs `-F dosfs`. Lookups fold only ASCII case. Nothing is
+  needs `-F dosfs`. (Superseded: see
+  [dmesg, mount's probe and the power button](#dmesg-mounts-probe-and-the-power-button-2026-11-29).) Lookups fold only ASCII case. Nothing is
   preallocated, and a cluster larger than a page is zeroed on disk
   before its pages are written over it.
 
@@ -4163,3 +4164,39 @@ to be tried on a Skylake machine from the live stick. Its attach says
 what fails at each step: MDIO ownership, the PHY not answering before
 or after reset, no LAN_INIT_DONE. It also prints the PHY's identifier
 and address, and whether management firmware is present.
+
+## dmesg, mount's probe and the power button (2026-11-29)
+
+Three things for running on a real machine with no serial port, such
+as a Skylake machine booted from the live stick.
+
+- **The message buffer.** Everything the kernel prints (printf, not
+  what processes write to the console) is also kept in a 64 KB ring in
+  the kernel's data, `subr_prf.c`, under printf's own lock. It is
+  there from the first message, before the console exists.
+  `/dev/msgbuf` (devfs, 0444) reads the buffer as it is at each read,
+  oldest first. Belka's `dmesg` (`/sbin`, static) copies it out, so
+  `dmesg > /mnt/boot.log` on the stick's ESP brings a boot's messages
+  home after they have scrolled off the screen.
+- **mount's probe.** Since disk nodes read, `mount` with no type looks
+  at the disk's first 2 KB: ext2's magic at byte 1080 means ext2fs.
+  A FAT boot sector means dosfs: a jump, a sector size of 512 to 4096,
+  sectors per cluster, and the 0x55 0xaa signature. Anything else is
+  still taken to be ext2.
+- **The power button** asks for an orderly power-off. Machines report
+  it either as ACPI's fixed event or as a PNP0C0C device that notifies
+  0x80, so both get uACPI handlers. They call `shutdown_request`, which
+  only wakes a kernel thread, being safe in an interrupt. The thread
+  does what `poweroff` does: init starts no more logins (SIGTSTP),
+  every process is asked to end (SIGTERM) and given two seconds. Then
+  `uadmin`'s A_SHUTDOWN runs, its work now a function of its own: the
+  rest killed, the file systems written back and clean, the devices'
+  shutdown hooks, ACPI S5. Only the first press counts. Belka's init,
+  NetBSD's, has no signal for power-off, so the kernel does it.
+
+**Testing:** `boottest` checks that `dmesg` has the boot loader's line,
+printed before the console came up, and the root's mount. It also checks
+that `dmesg` refuses an operand. `fattest.sh` mounts its FAT
+volumes read-only with no type given. The power button, pressed from
+QEMU's monitor at the login prompt, powered the machine off, and the
+root image was clean for e2fsck.

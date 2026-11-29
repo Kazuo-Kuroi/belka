@@ -438,6 +438,18 @@ test_utilities(void)
 }
 
 /*
+ * The kernel's messages, from the start (the boot loader it names before
+ * the console is up) to the root's mount, through dmesg.
+ */
+static void
+test_dmesg(void)
+{
+        CHECK(system("/sbin/dmesg | grep -q '^boot loader: Limine'") == 0);
+        CHECK(system("/sbin/dmesg | grep -q '^vfs: root is ext2fs'") == 0);
+        CHECK(system("/sbin/dmesg extra 2>/dev/null") != 0);
+}
+
+/*
  * FAT on the blank third disk, with newfs_msdos and fsck_msdos
  * (/usr/tests/fattest.sh, which says what fails).
  */
@@ -1733,6 +1745,7 @@ main(int argc, char **argv)
         test_hierarchy();
         test_utilities();
         test_fat();
+        test_dmesg();
         test_xn_suite();
         test_network();
         test_ping();

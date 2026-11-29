@@ -24,8 +24,10 @@
 
 #include <sys/intr.h>
 #include <sys/systm.h>
+#include <sys/uadmin.h>
 
 #include <uacpi/event.h>
+#include <uacpi/notify.h>
 #include <uacpi/resources.h>
 #include <uacpi/sleep.h>
 #include <uacpi/uacpi.h>
@@ -65,6 +67,50 @@ acpi_root_found(void *arg, uacpi_namespace_node *node, uacpi_u32 depth)
         return UACPI_ITERATION_DECISION_CONTINUE;
 }
 
+/*
+ * The power button: a fixed event on most machines; on others a device
+ * (PNP0C0C) that notifies 0x80 when pressed. Either asks for an orderly
+ * power-off (shutdown_request), from the SCI or from uACPI's work
+ * thread.
+ */
+static uacpi_interrupt_ret
+acpi_power_button(uacpi_handle ctx __unused)
+{
+        printf("acpi: power button\n");
+        shutdown_request(AD_POWEROFF);
+        return UACPI_INTERRUPT_HANDLED;
+}
+
+static uacpi_status
+acpi_power_notify(uacpi_handle ctx __unused, uacpi_namespace_node *node
+    __unused, uacpi_u64 value)
+{
+        if (value == 0x80) {
+                printf("acpi: power button\n");
+                shutdown_request(AD_POWEROFF);
+        }
+        return UACPI_STATUS_OK;
+}
+
+static uacpi_iteration_decision
+acpi_power_found(void *arg __unused, uacpi_namespace_node *node,
+    uacpi_u32 depth __unused)
+{
+        (void)uacpi_install_notify_handler(node, acpi_power_notify, NULL);
+        return UACPI_ITERATION_DECISION_CONTINUE;
+}
+
+static void
+acpi_power_init(void)
+{
+        static const uacpi_char *const buttons[] = { "PNP0C0C", UACPI_NULL };
+
+        (void)uacpi_install_fixed_event_handler(UACPI_FIXED_EVENT_POWER_BUTTON,
+            acpi_power_button, NULL);
+        (void)uacpi_find_devices_at(uacpi_namespace_root(), buttons,
+            acpi_power_found, NULL);
+}
+
 void
 acpi_namespace_init(void)
 {
@@ -95,6 +141,7 @@ acpi_namespace_init(void)
         if ((st = uacpi_finalize_gpe_initialization()) != UACPI_STATUS_OK)
                 printf("acpi: cannot enable the events: %s\n",
                     uacpi_status_to_string(st));
+        acpi_power_init();
         acpi_ready = 1;
         (void)uacpi_find_devices_at(uacpi_namespace_root(), roots,
             acpi_root_found, NULL);

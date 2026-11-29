@@ -8,6 +8,7 @@
 #
 #   /sbin/init          NetBSD's (contrib/netbsd/sbin/init)
 #   /sbin/reboot, halt  Belka's (usr/sbin/reboot), through uadmin
+#   /sbin/dmesg        Belka's (usr/sbin/dmesg), from /dev/msgbuf
 #   /sbin/mount, umount Belka's (usr/sbin/mount), System V's, over vfstab
 #   /sbin/rcorder       Belka's (usr/sbin/rcorder), for /etc/rc and rc.d
 #   /sbin/netcfg        Belka's (usr/sbin/netcfg), the network's plumbing
@@ -156,6 +157,12 @@ $(SYS_OBJ)/reboot.o: usr/sbin/reboot/reboot.c $(MLIBC)
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
 $(SYS_DIR)/reboot: $(SYS_OBJ)/reboot.o $(SYS_DEPS)
 	$(call SYS_LINK,$(SYS_OBJ)/reboot.o)
+
+$(SYS_OBJ)/dmesg.o: usr/sbin/dmesg/dmesg.c $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/dmesg: $(SYS_OBJ)/dmesg.o $(SYS_DEPS)
+	$(call SYS_LINK,$(SYS_OBJ)/dmesg.o)
 
 $(SYS_OBJ)/mount.o: usr/sbin/mount/mount.c $(MLIBC)
 	@mkdir -p $(dir $@)
@@ -904,7 +911,7 @@ TEXT_PROGS      := $(addprefix $(SYS_DIR)/,sed grep awk vi $(FILE_TOOLS) \
 TERM_PROGS      := $(addprefix $(SYS_DIR)/,tic infocmp tput ed) \
                    $(SYS_DIR)/passwd $(SYS_DIR)/su $(TEXT_PROGS)
 
-SYS_PROGS       := $(addprefix $(SYS_DIR)/,init login getty reboot mount rcorder \
+SYS_PROGS       := $(addprefix $(SYS_DIR)/,init login getty reboot dmesg mount rcorder \
                    netcfg newfs_msdos fsck_msdos mksh tcsh accounts nologin)
 
 sys-progs: $(SYS_PROGS)

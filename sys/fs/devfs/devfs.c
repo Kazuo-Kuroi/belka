@@ -46,7 +46,7 @@
 #include <sys/vnode.h>
 
 enum { DV_ROOT, DV_PTS, DV_NULL, DV_ZERO, DV_TTY, DV_PTMX, DV_MNTTAB,
-    DV_RANDOM, DV_URANDOM, DV_N };
+    DV_RANDOM, DV_URANDOM, DV_MSGBUF, DV_N };
 
 static struct specattr dv_attr[DV_N];
 static struct vnode dv_vn[DV_N];
@@ -62,7 +62,7 @@ static int dv_nstr;
 static struct vfs *devfs_vfs;
 
 static const struct vnodeops devfs_dirops, devfs_memops, devfs_cloneops,
-    devfs_mntops, devfs_blkops;
+    devfs_mntops, devfs_blkops, devfs_msgops;
 
 /* The root's names, in order; NULL: the console's own vnode. */
 static const struct {
@@ -77,6 +77,7 @@ static const struct {
         { "tty", DV_TTY },
         { "ptmx", DV_PTMX },
         { "mnttab", DV_MNTTAB },
+        { "msgbuf", DV_MSGBUF },
         { "pts", DV_PTS },
 };
 #define NNAMES  (sizeof(devfs_names) / sizeof(devfs_names[0]))
@@ -106,6 +107,7 @@ devfs_mount(struct vfs *vfsp, const void *data __unused,
                 [DV_PTMX] = { VCHR, 0666, makedev(DEV_PTM_MAJOR, 0xffff),
                     &devfs_cloneops },
                 [DV_MNTTAB] = { VREG, 0444, 0, &devfs_mntops },
+                [DV_MSGBUF] = { VREG, 0444, 0, &devfs_msgops },
         };
 
         if (devfs_vfs != NULL)
@@ -471,6 +473,40 @@ mnt_write(struct vnode *vp __unused, struct uio *uio __unused,
 
 static const struct vnodeops devfs_mntops = {
         devfs_open, devfs_close, mnt_read, mnt_write, spec_getattr,
+        spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
+        spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
+        spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
+        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL
+};
+
+/* --- msgbuf: what the kernel has printed, for dmesg. --- */
+
+/* The buffer as it is at each read, read from the offset on. */
+static int
+msg_read(struct vnode *vp __unused, struct uio *uio, int ioflag __unused,
+    struct cred *cr __unused)
+{
+        char *buf;
+        size_t len;
+        int error = 0;
+
+        if (uio->uio_offset < 0)
+                return EINVAL;
+        buf = kmem_alloc(MSGBUF_SIZE, KM_SLEEP);
+        len = msgbuf_copy(buf, MSGBUF_SIZE);
+        if ((uint64_t)uio->uio_offset < len) {
+                size_t n = len - (size_t)uio->uio_offset;
+
+                if ((ssize_t)n > uio->uio_resid)
+                        n = (size_t)uio->uio_resid;
+                error = uiomove(buf + uio->uio_offset, n, UIO_READ, uio);
+        }
+        kmem_free(buf, MSGBUF_SIZE);
+        return error;
+}
+
+static const struct vnodeops devfs_msgops = {
+        devfs_open, devfs_close, msg_read, mnt_write, spec_getattr,
         spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, devfs_inactive,

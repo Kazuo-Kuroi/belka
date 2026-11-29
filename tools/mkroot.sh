@@ -7,7 +7,7 @@
 # Build a root file system image (ext2) that boots to init and logins:
 #
 #   laid out as doc/design/hierarchy.md says:
-#   /sbin: init, reboot and halt, mount and umount, rcorder, netcfg,
+#   /sbin: init, reboot and halt, dmesg, mount and umount, rcorder, netcfg,
 #     newfs_msdos and fsck_msdos, and copies of sh and ed, all static, to
 #     start and recover the system
 #   /usr/bin/sh (mksh), mksh, tcsh, ls, cat, cp ... (ksenon-utils), ps
@@ -89,6 +89,7 @@ for name in usermod userdel groupadd groupmod groupdel acctrecover; do
 done
 install_prog init sbin/init
 install_prog reboot sbin/reboot
+install_prog dmesg sbin/dmesg
 ln "$src/sbin/reboot" "$src/sbin/halt"
 ln "$src/sbin/reboot" "$src/sbin/poweroff"
 install_prog mount sbin/mount

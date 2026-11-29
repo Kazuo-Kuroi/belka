@@ -32,7 +32,10 @@
 #include <sys/sysent.h>
 #include <sys/systm.h>
 #include <sys/uadmin.h>
+#include <sys/synch.h>
 #include <sys/vfs.h>
+
+#include <machine/atomic.h>
 
 #define SHUTDOWN_WAIT   (5 * HZ)        /* for the killed to exit */
 #define SHUTDOWN_NHOOKS 16
@@ -91,6 +94,8 @@ shutdown_kill(int sig)
         return ks.ks_left;
 }
 
+static void shutdown_now(int, int);
+
 int
 sys_uadmin(const uint64_t *args, uint64_t *rv __unused)
 {
@@ -103,6 +108,53 @@ sys_uadmin(const uint64_t *args, uint64_t *rv __unused)
         if (fcn != AD_HALT && fcn != AD_BOOT && fcn != AD_IBOOT &&
             fcn != AD_POWEROFF)
                 return EINVAL;
+        shutdown_now(cmd, fcn);
+        return 0;
+}
+
+/*
+ * A shutdown asked for by the hardware (the power button), from any
+ * context, interrupts included: a thread of its own does what poweroff
+ * does. init is told to start no more logins (SIGTSTP), every process
+ * is asked to end (SIGTERM) and given two seconds, and then the system
+ * stops as A_SHUTDOWN stops it. Only the first request counts.
+ */
+static struct sema shutdown_sema;
+static volatile uint32_t shutdown_fcn;
+static volatile uint32_t shutdown_asked;
+
+static void
+shutdown_thread(void *arg __unused)
+{
+        psema(&shutdown_sema);
+        printf("uadmin: shutting down at the hardware's request\n");
+        if (initproc != NULL)
+                psignal(initproc, SIGTSTP);
+        (void)shutdown_kill(SIGTERM);
+        delay(2 * HZ);
+        shutdown_now(A_SHUTDOWN, (int)shutdown_fcn);
+}
+
+void
+shutdown_init(void)
+{
+        sema_init(&shutdown_sema, 0, "shutdown");
+        (void)kthread_create(shutdown_thread, NULL, PRI_KERNEL, "shutdown");
+}
+
+void
+shutdown_request(int fcn)
+{
+        if (atomic_swap_32(&shutdown_asked, 1) != 0)
+                return;
+        shutdown_fcn = (uint32_t)fcn;
+        vsema(&shutdown_sema);
+}
+
+/* A_REBOOT or A_SHUTDOWN, then fcn; it does not come back. */
+static void
+shutdown_now(int cmd, int fcn)
+{
         if (cmd == A_SHUTDOWN) {
                 printf("uadmin: shutting down\n");
                 (void)shutdown_kill(SIGKILL);
@@ -117,5 +169,4 @@ sys_uadmin(const uint64_t *args, uint64_t *rv __unused)
         for (unsigned int i = shutdown_nhooks; i-- > 0;)
                 shutdown_hooks[i].sh_fn(shutdown_hooks[i].sh_arg);
         mdboot(fcn, 0);
-        return 0;
 }

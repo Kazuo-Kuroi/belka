@@ -48,7 +48,8 @@ See the QEMU guide for local VNC. [Running under QEMU](doc/qemu-setup.md)
 The system programs are built statically against mlibc and put on an
 ext2 root image by `tools/mkroot.sh` (it needs `fakeroot`): NetBSD's
 `init`, `login` and `su` (`contrib/netbsd`), its `newfs_msdos` and
-`fsck_msdos` for FAT disks, mksh as `/usr/bin/sh`
+`fsck_msdos` for FAT disks, Belka's `dmesg` (the kernel's messages,
+from `/dev/msgbuf`), mksh as `/usr/bin/sh`
 (`contrib/mksh`), and Belka's own `getty`, `reboot`/`halt`, System
 V's `mount`/`umount` and `rcorder` (`usr/sbin`), over a small compat
 library (`usr/lib/compat`), and in `/usr/bin` the Ksenon utilities, `ls`,

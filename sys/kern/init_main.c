@@ -114,6 +114,7 @@ main(void)
         bootloader_reclaim();
         spl0();
         str_init();
+        shutdown_init();
         configure();
 
         pvn_sysinit();

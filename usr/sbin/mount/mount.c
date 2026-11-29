@@ -27,12 +27,14 @@
  * where at_boot is "yes" or "no"; fsckdev and fsckpass are for fsck,
  * which Belka does not have yet. A type of ext2fs or dosfs (FAT) needs a
  * disk's block device (/dev/vd1) as special; tmpfs takes any name
- * ("swap"). A disk with no type given is taken to be ext2.
+ * ("swap"). A disk with no type given is what its first sectors say
+ * (ext2 or FAT), else taken to be ext2.
  */
 
 #define _DEFAULT_SOURCE
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -168,6 +170,34 @@ parse_opts(char *opts, int *rdonly)
         return 0;
 }
 
+/*
+ * What a disk holds, by its first sectors: "ext2fs" (its magic at byte
+ * 1080), "dosfs" (a FAT boot sector: a jump, a sector size of 512 to 4096,
+ * the 0x55 0xaa signature), or NULL if neither can be read or told.
+ */
+static const char *
+probe(const char *special)
+{
+        unsigned char b[2048];
+        const char *type = NULL;
+        unsigned int bps;
+        int fd;
+
+        if ((fd = open(special, O_RDONLY)) < 0)
+                return NULL;
+        if (read(fd, b, sizeof(b)) == (ssize_t)sizeof(b)) {
+                bps = b[11] | (unsigned int)b[12] << 8;
+                if (b[1080] == 0x53 && b[1081] == 0xef)
+                        type = "ext2fs";
+                else if ((b[0] == 0xeb || b[0] == 0xe9) && b[510] == 0x55 &&
+                    b[511] == 0xaa && bps >= 512 && bps <= 4096 &&
+                    (bps & (bps - 1)) == 0 && b[13] != 0)
+                        type = "dosfs";
+        }
+        close(fd);
+        return type;
+}
+
 static int
 do_mount(const char *special, const char *mountp, const char *fstype,
     int rdonly)
@@ -175,9 +205,10 @@ do_mount(const char *special, const char *mountp, const char *fstype,
         struct stat st;
 
         if (fstype == NULL) {
-                /* A disk is ext2; anything else must be named. */
+                /* A disk is what it holds, else ext2; others are named. */
                 if (stat(special, &st) == 0 && S_ISBLK(st.st_mode)) {
-                        fstype = "ext2fs";
+                        if ((fstype = probe(special)) == NULL)
+                                fstype = "ext2fs";
                 } else {
                         fprintf(stderr, "%s: %s: give its type with -F\n",
                             prog, special);

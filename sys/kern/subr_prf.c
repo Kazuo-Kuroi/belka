@@ -64,10 +64,21 @@ static struct spinlock prf_lock = SPINLOCK_INITIALIZER("prf");
 static volatile uint32_t panicking;
 const char *volatile panicstr;
 
+/*
+ * The message buffer: the last MSGBUF_SIZE bytes the kernel printed, for
+ * /dev/msgbuf and dmesg. It is in the kernel's data, so it holds what
+ * came before the console did. Written under prf_lock (unlocked only
+ * once the system is stopping).
+ */
+static char msgbuf[MSGBUF_SIZE];
+static uint64_t msgbuf_total;          /* bytes ever written */
+
 static void
 prf_cons_put(struct prf_sink *ps __unused, int c)
 {
         cnputc(c);
+        msgbuf[msgbuf_total % MSGBUF_SIZE] = (char)c;
+        msgbuf_total++;
 }
 
 static void
@@ -462,4 +473,26 @@ panic(const char *fmt, ...)
         va_end(ap);
         printf("\n");
         mdboot(AD_HALT, 1);
+}
+
+/*
+ * The message buffer's contents, oldest first, into buf (room for len
+ * bytes; MSGBUF_SIZE holds all). Returns the bytes copied.
+ */
+size_t
+msgbuf_copy(char *buf, size_t len)
+{
+        uint64_t start;
+        size_t n;
+        int s;
+
+        s = spin_lock(&prf_lock);
+        n = msgbuf_total < MSGBUF_SIZE ? (size_t)msgbuf_total : MSGBUF_SIZE;
+        if (n > len)
+                n = len;
+        start = msgbuf_total - n;
+        for (size_t i = 0; i < n; i++)
+                buf[i] = msgbuf[(start + i) % MSGBUF_SIZE];
+        spin_unlock(&prf_lock, s);
+        return n;
 }

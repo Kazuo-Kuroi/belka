@@ -21,6 +21,9 @@
 
 /* subr_prf.c */
 int printf(const char *, ...) __printflike(1, 2);
+/* The last MSGBUF_SIZE bytes printed, oldest first (/dev/msgbuf). */
+#define MSGBUF_SIZE     65536
+size_t msgbuf_copy(char *, size_t);
 int vprintf(const char *, va_list) __printflike(1, 0);
 int snprintf(char *, size_t, const char *, ...) __printflike(3, 4);
 int vsnprintf(char *, size_t, const char *, va_list) __printflike(3, 0);
@@ -96,5 +99,11 @@ void mdboot(int, int) __dead;
  * devices. From thread context; at most SHUTDOWN_NHOOKS. 0, or -1.
  */
 int shutdown_hook_establish(void (*)(void *), void *);
+/*
+ * A shutdown the hardware asks for (the power button), from any context:
+ * fcn is uadmin's (AD_POWEROFF). shutdown_init starts its thread.
+ */
+void shutdown_init(void);
+void shutdown_request(int);
 
 #endif /* _SYS_SYSTM_H_ */

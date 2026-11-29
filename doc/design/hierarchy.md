@@ -50,7 +50,7 @@ no BSD-style slices.
 | `/opt` | The prefix for software installed for the whole system, as `/usr/local` elsewhere: `/opt/bin`, `/opt/sbin`, `/opt/lib`, `/opt/include`, `/opt/share` and so on. One merged prefix, not a tree per package. The administrator's. |
 | `/opt/people/USER` | A user's own installation prefix, laid out as `/opt` is. |
 | `/proc` | Processes (procfs): Belka's own interface, after IRIX's, not Linux's. |
-| `/sbin` | Statically linked programs for starting and recovering the system: init, the shell, mount and umount, halt and reboot, netcfg, rcorder, ed, newfs_msdos and fsck_msdos, and fsck for ext2 when there is one. They run when the shared C library, the runtime linker or `/usr` is damaged. |
+| `/sbin` | Statically linked programs for starting and recovering the system: init, the shell, mount and umount, halt and reboot, netcfg, rcorder, dmesg, ed, newfs_msdos and fsck_msdos, and fsck for ext2 when there is one. They run when the shared C library, the runtime linker or `/usr` is damaged. |
 | `/stand` | Reserved for the kernel and its boot files, if the system is installed to a disk. |
 | `/tmp` | Scratch space, a tmpfs: empty at every boot. |
 | `/usr/bin` | The base system's commands. |
