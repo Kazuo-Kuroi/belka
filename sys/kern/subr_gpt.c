@@ -27,6 +27,7 @@
 #include <sys/blkdev.h>
 #include <sys/errno.h>
 #include <sys/kmem.h>
+#include <sys/synch.h>
 #include <sys/systm.h>
 
 #define GPT_SIGNATURE   "EFI PART"
@@ -294,30 +295,53 @@ blkdev_gpt_probe(struct blkdev *disk, int *backup)
         return gpt_scan(disk, 0, backup);
 }
 
+/*
+ * The boot's scan and a disk found late (a USB disk, found by its
+ * controller's thread) can come at once: gpt_lock makes them one at a
+ * time, and each disk is scanned once (bd_scanned). The boot's scan
+ * takes the disks as they are then, to the end of the list, so one
+ * registered while it runs is still scanned, by it or by
+ * blkdev_disk_added after it.
+ */
+static struct mutex gpt_lock;
 static int gpt_scanned;
+
+static void
+gpt_scan_once(struct blkdev *disk)
+{
+        if (disk->bd_parent == NULL && !disk->bd_scanned) {
+                disk->bd_scanned = 1;
+                (void)gpt_scan(disk, 1, NULL);
+        }
+}
 
 void
 blkdev_scan_partitions(void)
 {
-        struct blkdev *disks[BLKDEV_MAX];
-        int n = 0;
+        struct blkdev *bd;
 
-        /* The disks there are now: the partitions follow them. */
-        for (struct blkdev *bd; (bd = blkdev_index(n)) != NULL; n++)
-                disks[n] = bd;
-        for (int i = 0; i < n; i++)
-                if (disks[i]->bd_parent == NULL)
-                        (void)gpt_scan(disks[i], 1, NULL);
+        mutex_lock(&gpt_lock);
+        for (int i = 0; (bd = blkdev_index(i)) != NULL; i++)
+                gpt_scan_once(bd);
         gpt_scanned = 1;
+        mutex_unlock(&gpt_lock);
 }
 
 /*
- * A disk that came after the boot's scan (plugged in): its partitions.
- * One that comes before is left to that scan.
+ * A disk registered after the boot's scan began: its partitions, if
+ * that scan is over (otherwise it reaches the disk itself).
  */
 void
 blkdev_disk_added(struct blkdev *disk)
 {
-        if (gpt_scanned && disk->bd_parent == NULL)
-                (void)gpt_scan(disk, 1, NULL);
+        mutex_lock(&gpt_lock);
+        if (gpt_scanned)
+                gpt_scan_once(disk);
+        mutex_unlock(&gpt_lock);
+}
+
+void
+blkdev_gpt_init(void)
+{
+        mutex_init(&gpt_lock, "gpt");
 }

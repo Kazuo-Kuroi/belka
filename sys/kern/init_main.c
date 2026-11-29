@@ -144,6 +144,7 @@ main(void)
         spl0();
         str_init();
         shutdown_init();
+        blkdev_init();
         configure();
 
         pvn_sysinit();

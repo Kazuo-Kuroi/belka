@@ -25,6 +25,18 @@ static int nblkdevs;
 static struct mutex blkdev_lock;
 static int blkdev_ready;
 
+/*
+ * The registry and the partition scan's lock, before any driver can
+ * register a disk (a USB controller's thread among them).
+ */
+void
+blkdev_init(void)
+{
+        mutex_init(&blkdev_lock, "blkdev");
+        blkdev_gpt_init();
+        blkdev_ready = 1;
+}
+
 long blkdev_timeout = 30 * HZ;
 volatile uint32_t blkdev_lose;
 
@@ -46,10 +58,8 @@ blkdev_is_unit(const char *name, const char *prefix)
 static int
 blkdev_add(struct blkdev *bd, const char *prefix)
 {
-        if (!blkdev_ready) {
-                mutex_init(&blkdev_lock, "blkdev");
-                blkdev_ready = 1;
-        }
+        if (!blkdev_ready)
+                blkdev_init();
         mutex_lock(&blkdev_lock);
         if (nblkdevs == BLKDEV_MAX) {
                 mutex_unlock(&blkdev_lock);

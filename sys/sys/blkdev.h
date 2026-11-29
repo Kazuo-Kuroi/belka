@@ -43,6 +43,7 @@ struct blkdev {
         void                    *bd_softc;
         struct blkdev           *bd_parent;     /* a partition's disk, or NULL */
         uint64_t                bd_start;       /* its first sector there */
+        int                     bd_scanned;     /* its partitions looked for */
 };
 
 /* Register bd under a name built from prefix and a unit number. */
@@ -58,6 +59,9 @@ int blkdev_register_name(struct blkdev *);
 void blkdev_scan_partitions(void);
 /* A disk registered after that scan: its partitions, registered too. */
 void blkdev_disk_added(struct blkdev *);
+/* The registry and the scan (kern/subr_blkdev.c, subr_gpt.c), at boot. */
+void blkdev_init(void);
+void blkdev_gpt_init(void);
 
 /*
  * The partitions disk's table has, without registering them, or -1 if
