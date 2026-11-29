@@ -36,8 +36,12 @@ __RCSID("$NetBSD: boot.c,v 1.27 2022/08/28 11:32:19 mlelstv Exp $");
 #include <inttypes.h>
 #include <stdio.h>
 #include <unistd.h>
+#ifdef BELKA_ONE_DISK_NODE	/* Belka: the sector size from fstat */
+#include <sys/stat.h>
+#else
 #include <sys/ioctl.h>
 #include <sys/dkio.h>
+#endif
 
 #include "ext.h"
 #include "fsutil.h"
@@ -53,7 +57,17 @@ readboot(int dosfs, struct bootblock *boot)
 	u_int secsize;
 
 	secsize = 0;
+#ifdef BELKA_ONE_DISK_NODE	/* Belka: a disk's node gives its sector size */
+	{
+		struct stat st;
+
+		err = fstat(dosfs, &st);
+		if (err == 0 && S_ISBLK(st.st_mode))
+			secsize = (u_int)st.st_blksize;
+	}
+#else
 	err = ioctl(dosfs, DIOCGSECTORSIZE, &secsize);
+#endif
 	if (err != 0 || secsize == 0)
 		secsize = DOSBOOTBLOCKSIZE;
 

@@ -155,6 +155,18 @@ void strmode(mode_t, char *);
 void *setmode(const char *);
 mode_t getmode(const void *, mode_t);
 
+/* <sys/param.h>: whether x is a power of two (or 0). */
+#ifndef powerof2
+#define powerof2(x)     ((((x) - 1) & (x)) == 0)
+#endif
+
+/* <strings.h>: NetBSD's count of the bits set. */
+static inline unsigned int
+popcount(unsigned int x)
+{
+        return (unsigned int)__builtin_popcount(x);
+}
+
 /* <sys/time.h> */
 #ifndef timespeccmp
 #define timespeccmp(a, b, op) \

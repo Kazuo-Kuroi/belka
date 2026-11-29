@@ -41,7 +41,9 @@ __RCSID("$NetBSD: main.c,v 1.24 2015/06/16 23:18:55 christos Exp $");
 #include <signal.h>
 
 #include "fsutil.h"
+#ifndef BELKA_ONE_DISK_NODE	/* Belka: no snapshots */
 #include "snapshot.h"
+#endif
 #include "ext.h"
 #include "exitvalues.h"
 
@@ -109,6 +111,12 @@ main(int argc, char **argv)
 		warnx("Cannot use -x without -n");
 		snap_backup = NULL;
 	}
+#ifdef BELKA_ONE_DISK_NODE	/* Belka: no snapshots */
+	if (snap_backup != NULL) {
+		warnx("Snapshots (-x) are not supported");
+		snap_backup = NULL;
+	}
+#endif
 	argc -= optind;
 	argv += optind;
 
@@ -122,8 +130,14 @@ main(int argc, char **argv)
 
 	while (--argc >= 0) {
 		setcdevname(*argv, preen);
+#ifdef BELKA_ONE_DISK_NODE	/* Belka: no snapshots; -x is refused above */
+		if (0) {
+			snapfd = -1;
+			snap_dev = NULL;
+#else
 		if (snap_backup != NULL) {
 			snapfd = snap_open(*argv, snap_backup, NULL, &snap_dev);
+#endif
 			if (snapfd < 0) {
 				warn("can't take snapshot of %s", *argv);
 				erg = checkfilesys(*argv);

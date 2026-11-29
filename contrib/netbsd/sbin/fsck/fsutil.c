@@ -52,7 +52,9 @@ __RCSID("$NetBSD: fsutil.c,v 1.27 2020/04/03 19:36:32 joerg Exp $");
 #include <stdlib.h>
 #include <stdarg.h>
 #include <errno.h>
+#ifndef BELKA_ONE_DISK_NODE	/* Belka: no fstab */
 #include <fstab.h>
+#endif
 #include <fcntl.h>
 #include <unistd.h>
 #include <err.h>
@@ -184,6 +186,9 @@ panic(const char *fmt, ...)
 const char *
 blockcheck(const char *origname)
 {
+#ifdef BELKA_ONE_DISK_NODE	/* Belka: a disk has one node, and no fstab */
+	return origname;
+#else
 	struct stat stslash, stblock, stchar;
 	const char *newname, *raw, *cooked;
 	struct fstab *fsp;
@@ -248,6 +253,7 @@ retry:
 	 * let the user decide whether to use it.
 	 */
 	return origname;
+#endif
 }
 
 const char *

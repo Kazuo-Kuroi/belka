@@ -63,7 +63,9 @@ __RCSID("$NetBSD: mkfs_msdos.c,v 1.15 2019/10/12 09:42:38 martin Exp $");
 #include <signal.h>
 
 #include <util.h>
+#ifndef BELKA_ONE_DISK_NODE	/* Belka: no disktab */
 #include <disktab.h>
+#endif
 
 #ifndef MAKEFS
 #include "partutil.h"
@@ -304,7 +306,11 @@ again:
 	if (check_mounted(fname, sb.st_mode) == -1)
 	    return -1;
 #endif
+#ifdef BELKA_ONE_DISK_NODE	/* Belka: a disk's node is a block device */
+    if (!S_ISBLK(sb.st_mode) && !S_ISREG(sb.st_mode) && !o.create_size) {
+#else
     if (!S_ISCHR(sb.st_mode) && !o.create_size) {
+#endif
 	warnx("warning, %s is not a character device", fname);
 	return -1;
     }
@@ -879,6 +885,10 @@ getbpbinfo(int fd, const char *fname, const char *dtype, int iflag,
 		warnx("Can't get disk size for `%s'", fname);
 		return -1;
 	    }
+#ifdef BELKA_ONE_DISK_NODE	/* Belka: a disk's node gives its sector size */
+	    if (S_ISBLK(st.st_mode) && st.st_blksize >= 512)
+		sector_size = (u_int)st.st_blksize;
+#endif
 	    size = st.st_size / sector_size;
 	}
     } else {
