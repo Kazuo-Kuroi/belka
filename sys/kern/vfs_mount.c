@@ -28,12 +28,14 @@
 
 extern const struct vfsops tmpfs_vfsops;
 extern const struct vfsops ext2fs_vfsops;
+extern const struct vfsops dosfs_vfsops;
 extern const struct vfsops devfs_vfsops;
 extern const struct vfsops procfs_vfsops;
 
 const struct vfssw vfssw[] = {
         { "tmpfs", &tmpfs_vfsops },
         { "ext2fs", &ext2fs_vfsops },
+        { "dosfs", &dosfs_vfsops },
         { "devfs", &devfs_vfsops },
         { "proc", &procfs_vfsops },
         { NULL, NULL }

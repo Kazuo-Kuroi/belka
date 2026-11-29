@@ -25,8 +25,9 @@
  *   special  fsckdev  mount_point  type  fsckpass  at_boot  options
  *
  * where at_boot is "yes" or "no"; fsckdev and fsckpass are for fsck,
- * which Belka does not have yet. A type of ext2fs needs a disk's block
- * device (/dev/vd1) as special; tmpfs takes any name ("swap").
+ * which Belka does not have yet. A type of ext2fs or dosfs (FAT) needs a
+ * disk's block device (/dev/vd1) as special; tmpfs takes any name
+ * ("swap"). A disk with no type given is taken to be ext2.
  */
 
 #define _DEFAULT_SOURCE

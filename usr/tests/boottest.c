@@ -438,6 +438,24 @@ test_utilities(void)
 }
 
 /*
+ * FAT on the blank third disk, with newfs_msdos and fsck_msdos
+ * (/usr/tests/fattest.sh, which says what fails).
+ */
+static void
+test_fat(void)
+{
+        pid_t pid;
+        int status = -1;
+
+        if ((pid = fork()) == 0) {
+                execl("/bin/sh", "sh", "/usr/tests/fattest.sh", (char *)NULL);
+                _exit(127);
+        }
+        CHECK(pid > 0 && waitpid(pid, &status, 0) == pid);
+        CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/*
  * ksenon-utils' own suite (/usr/tests/xn/tests/run.sh, over the 45
  * utilities in /usr/tests/xn/cmd), as on GNU/Linux: it prints each
  * failed check and "N passed, M failed", and must find no failures.
@@ -1714,6 +1732,7 @@ main(int argc, char **argv)
         test_proc();
         test_hierarchy();
         test_utilities();
+        test_fat();
         test_xn_suite();
         test_network();
         test_ping();

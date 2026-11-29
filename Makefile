@@ -77,6 +77,15 @@ E2FSCK          ?= /sbin/e2fsck
 MKE2FS          ?= /sbin/mke2fs
 DEBUGFS         ?= /sbin/debugfs
 
+# FAT images, empty, rebuilt with the ext2 ones (tools/mkfat.sh): vd4 to
+# vd6, and vd7, a copy of Limine's EFI image, which is only read.
+FAT12           := build/test-fat12.img
+FAT16           := build/test-fat16.img
+FAT32           := build/test-fat32.img
+FAT_LIMINE      := build/test-fat-limine.img
+FSCK_FAT        ?= /sbin/fsck.fat
+MKFS_FAT        ?= /sbin/mkfs.fat
+
 KERNEL          := $(BUILD)/belka
 ISO             := $(BUILD)/belka.iso
 TEST_ISO        := $(BUILD)/belka-test.iso
@@ -237,6 +246,14 @@ QEMU_FLAGS      := $(QEMU_BASE) \
                    -device virtio-blk-pci,drive=vd2,disable-legacy=on \
                    -drive file=$(DISK_GPT),if=none,id=vd3,format=raw \
                    -device virtio-blk-pci,drive=vd3,disable-legacy=on \
+                   -drive file=$(FAT12),if=none,id=vd4,format=raw \
+                   -device virtio-blk-pci,drive=vd4,disable-legacy=on \
+                   -drive file=$(FAT16),if=none,id=vd5,format=raw \
+                   -device virtio-blk-pci,drive=vd5,disable-legacy=on \
+                   -drive file=$(FAT32),if=none,id=vd6,format=raw \
+                   -device virtio-blk-pci,drive=vd6,disable-legacy=on \
+                   -drive file=$(FAT_LIMINE),if=none,id=vd7,format=raw,readonly=on \
+                   -device virtio-blk-pci,drive=vd7,disable-legacy=on \
                    -drive file=$(DISK_NVME),if=none,id=nv0,format=raw \
                    -device nvme,drive=nv0,serial=belka0 \
                    -drive file=$(EXT2_4KN),if=none,id=nv1,format=raw \
@@ -502,7 +519,9 @@ EXT2_DIRS       = $(LIBC_DIR) usr/lib64=$(LIBC_SODIR) \
 MKEXT2          = @mkdir -p build && \
                   sh tools/mkext2.sh $(EXT2_1K) 1024 $(EXT2_DIRS) && \
                   sh tools/mkext2.sh $(EXT2_4K) 4096 $(EXT2_DIRS) && \
-                  cp $(EXT2_4K) $(EXT2_4KN)
+                  cp $(EXT2_4K) $(EXT2_4KN) && \
+                  MKFS_FAT=$(MKFS_FAT) sh tools/mkfat.sh build \
+                  $(LIMINE_DIR)/limine-uefi-cd.bin
 
 ext2-images: $(LIBC_BINS)
 	$(MKEXT2)
@@ -540,6 +559,7 @@ test: $(TEST_ISO) $(LIBC_BINS)
 	$(E2FSCK) -fn $(EXT2_4K)
 	$(E2FSCK) -fn $(EXT2_4KN)
 	sh tools/check-ext2.sh $(DEBUGFS) $(EXT2_1K) $(EXT2_4K)
+	sh tools/check-fat.sh $(FSCK_FAT) $(FAT12) $(FAT16) $(FAT32)
 
 test-fault: $(FAULT_ISO) $(LIBC_BINS)
 	$(MKEXT2)
@@ -580,16 +600,21 @@ test-reboot: $(REBOOT_ISO) $(LIBC_BINS)
 # halts through uadmin, which must leave the image clean; the console
 # must have shown init's getty.
 test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest usr/tests/utiltest.sh \
+                usr/tests/fattest.sh \
                 usr/tests/compiler.sh usr/tests/buildtools.sh \
                 contrib/ksenon-utils/tests/run.sh
 	$(MKROOT_TEST)
 	$(MKDATA_TEST)
+	$(MKFAT_TEST)
 	QEMU_TIMEOUT="$(if $(QEMU_TIMEOUT),$(QEMU_TIMEOUT),$(if $(wildcard build/native-compiler-sdk/compiler.stamp),600,60))" \
 	QEMU_EXPECT="boottest: 0 failures$$(printf '\nlogin: ')" \
 	    sh tools/qemu-test.sh pass $(BUILD)/test-boot-serial.log \
 	    $(QEMU) $(call QEMU_ROOT_FLAGS,$(ROOT_TEST_IMG)) -cdrom $(BOOT_ISO) \
 	    -drive file=$(DATA_TEST_IMG),if=none,id=vd1,format=raw \
-	    -device virtio-blk-pci,drive=vd1,disable-legacy=on
+	    -device virtio-blk-pci,drive=vd1,disable-legacy=on \
+	    -drive file=$(FAT_TEST_IMG),if=none,id=vd2,format=raw \
+	    -device virtio-blk-pci,drive=vd2,disable-legacy=on
+	$(FSCK_FAT) -n $(FAT_TEST_IMG)
 	$(E2FSCK) -fn $(ROOT_TEST_IMG)
 	$(E2FSCK) -fn $(DATA_TEST_IMG)
 

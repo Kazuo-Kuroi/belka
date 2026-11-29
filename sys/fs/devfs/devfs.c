@@ -479,16 +479,108 @@ static const struct vnodeops devfs_mntops = {
 
 /* --- the disks. --- */
 
-/* Not yet: a disk is only named, for mount(2). */
-static int
-blk_rw(struct vnode *vp __unused, struct uio *uio __unused,
-    int ioflag __unused, struct cred *cr __unused)
+/*
+ * A disk's node reads and writes the disk itself, unbuffered, for the
+ * tools that make and check file systems. A part of a sector is read
+ * whole, changed, and written back. Writing is refused while the disk,
+ * the disk it is part of, or a part of it is mounted, as the mounted
+ * file system's cache would undo it or be undone.
+ */
+
+#define BLK_CHUNK       (64 * 1024)     /* bytes per request */
+
+static struct blkdev *
+blk_of(struct vnode *vp)
 {
-        return ENODEV;
+        return blkdev_index((int)(vp - dv_blkvn));
+}
+
+static int
+blk_mounted(struct blkdev *bd)
+{
+        char *path = kmem_alloc(MAXPATHLEN, KM_SLEEP);
+        int busy = vfs_mntpt_of(bd->bd_name, path, MAXPATHLEN) == 0 ||
+            (bd->bd_parent != NULL &&
+            vfs_mntpt_of(bd->bd_parent->bd_name, path, MAXPATHLEN) == 0);
+
+        for (int i = 0; i < dv_nblk && !busy; i++) {
+                struct blkdev *p = blkdev_index(i);
+
+                busy = p->bd_parent == bd &&
+                    vfs_mntpt_of(p->bd_name, path, MAXPATHLEN) == 0;
+        }
+        kmem_free(path, MAXPATHLEN);
+        return busy;
+}
+
+static int
+blk_rw(struct vnode *vp, struct uio *uio, int ioflag __unused,
+    struct cred *cr __unused)
+{
+        struct blkdev *bd = blk_of(vp);
+        uint64_t size = bd->bd_nsectors * bd->bd_secsize;
+        ssize_t start = uio->uio_resid;
+        size_t ss = bd->bd_secsize;
+        char *buf;
+        int error = 0;
+
+        if (uio->uio_offset < 0)
+                return EINVAL;
+        if (uio->uio_rw == UIO_WRITE) {
+                if (bd->bd_readonly)
+                        return EROFS;
+                if (blk_mounted(bd))
+                        return EBUSY;
+        }
+        buf = kmem_alloc(BLK_CHUNK, KM_SLEEP);
+        while (uio->uio_resid > 0 && (uint64_t)uio->uio_offset < size &&
+            error == 0) {
+                uint64_t off = (uint64_t)uio->uio_offset;
+                uint64_t first = off / ss;
+                size_t skip = (size_t)(off % ss);
+                size_t n = BLK_CHUNK - skip, nsec;
+
+                if (n > (size_t)uio->uio_resid)
+                        n = (size_t)uio->uio_resid;
+                if (n > size - off)
+                        n = (size_t)(size - off);
+                nsec = (skip + n + ss - 1) / ss;
+                if (uio->uio_rw == UIO_READ) {
+                        if ((error = blkdev_read(bd, first, buf, nsec)) == 0)
+                                error = uiomove(buf + skip, n, UIO_READ, uio);
+                        continue;
+                }
+                /* A partial first or last sector is read first. */
+                if ((skip != 0 || (skip + n) % ss != 0) &&
+                    (error = blkdev_read(bd, first, buf, nsec)) != 0)
+                        break;
+                if ((error = uiomove(buf + skip, n, UIO_WRITE, uio)) == 0)
+                        error = blkdev_write(bd, first, buf, nsec);
+        }
+        kmem_free(buf, BLK_CHUNK);
+        /* At the end: a short write, or none at all. */
+        if (error == 0 && uio->uio_rw == UIO_WRITE && uio->uio_resid == start &&
+            start > 0)
+                error = ENOSPC;
+        return error;
+}
+
+/* A disk's size and sector size, for lseek and the tools. */
+static int
+blk_getattr(struct vnode *vp, struct vattr *va, struct cred *cr)
+{
+        struct blkdev *bd = blk_of(vp);
+        int error;
+
+        if ((error = spec_getattr(vp, va, cr)) != 0)
+                return error;
+        va->va_size = (off_t)(bd->bd_nsectors * bd->bd_secsize);
+        va->va_blksize = bd->bd_secsize;
+        return 0;
 }
 
 static const struct vnodeops devfs_blkops = {
-        devfs_open, devfs_close, blk_rw, blk_rw, spec_getattr,
+        devfs_open, devfs_close, blk_rw, blk_rw, blk_getattr,
         spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, devfs_inactive,

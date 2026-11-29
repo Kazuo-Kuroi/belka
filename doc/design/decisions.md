@@ -1791,10 +1791,11 @@ Recorded 2026-11-07.
 - **mount(2) and umount(2)** are System V's (21, 22): `MS_DATA` with a
   type name; ext2fs on a disk's block device, tmpfs on any name, and
   `MS_RDONLY`; the superuser's. devfs has a block node per disk
-  (`/dev/vd0`, major 6), not yet readable. The mount table names a disk
-  by its node. `mount` and `umount` are Belka's own, System V's, over
-  `/etc/vfstab`; `/tmp` is a tmpfs, 1777. Not yet: remounting, nosuid,
-  file system options.
+  (`/dev/vd0`, major 6), not yet readable (superseded: see
+  [FAT](#fat-dosfs-newfs_msdos-and-fsck_msdos-2026-11-29)). The mount
+  table names a disk by its node. `mount` and `umount` are Belka's own,
+  System V's, over `/etc/vfstab`; `/tmp` is a tmpfs, 1777. Not yet:
+  remounting, nosuid, file system options.
 - **rc.d:** NetBSD's `rc.subr` and its marker scripts, Belka's own
   `rcorder` (NetBSD's has a four-clause licence with an advertising
   clause), and `/etc/rc` as a small driver of its own: NetBSD's `rc`
@@ -3973,3 +3974,79 @@ found. QEMU's hubs are full speed, so the transaction translator path
 the QEMU monitor: a hub with a keyboard unplugged (both reported gone),
 then a keyboard and a hub with one more plugged in (both found, slots
 reused), and typing through the last at a shell.
+
+## FAT: dosfs, newfs_msdos and fsck_msdos (2026-11-29)
+
+An EFI system partition is FAT, and so are memory cards and USB sticks,
+so Belka needs to read and write FAT to install itself and to update
+its boot loader. This adds the file system, written from Microsoft's
+published FAT specification (version 1.03) and its long-name
+description, and the tools from NetBSD.
+
+- **The file system** (`sys/fs/dosfs`, type `dosfs`, after UnixWare's
+  name) reads and writes FAT12, FAT16 and FAT32 with long names. It is
+  laid out like ext2fs, which it follows for locking, the vnode cache,
+  and file data in the page cache:
+  - the FAT type is from the cluster count alone, as the specification
+    says; every FAT copy is written, unless a FAT32 volume says only one
+    is in use; FAT32's FSInfo keeps the free count and the next-free
+    hint, though the count is always recounted at mount;
+  - a volume whose clean bit is clear is mounted read-only, as ext2 is;
+    a read-write mount clears the bit until unmount or shutdown;
+  - clusters may be smaller than a page, the same size, or larger
+    (up to 64 KB). There are no holes: a write past the end first
+    grows the file with zeroes;
+  - names are UTF-8, and UTF-16 on disk; case is kept but ignored in
+    lookups (ASCII only). A name that fits 8.3 in one case per part gets
+    a short entry alone, with its case in the NT bits, as Windows does.
+    Any other also gets a long name, with a short one made from it with
+    a numeric tail. Names Windows would alter (a trailing dot or
+    space) or cannot hold (`"*/:<>?\|`, control characters) are refused
+    with EINVAL;
+  - FAT has no inodes, owners or modes. A directory's node number is
+    its first cluster. A file's is where its entry is, so it changes when
+    the file is renamed, as on every FAT implementation. Everything is
+    the superuser's, directories 0755, files 0644, or 0444 with the
+    read-only attribute, which chmod sets. There are no links, special
+    files, or other owners (EPERM). Times are UTC, kept to two seconds;
+  - a file removed while open keeps its clusters until its last
+    reference goes;
+  - the root of FAT12 and FAT16 has a fixed number of entries, and
+    ENOSPC once they are used. Other directories grow a cluster at a
+    time, to FAT's limit of 65536 entries.
+- **Disk nodes** (`/dev/vd0` and the rest) now read and write the disk,
+  unbuffered, so the tools can work on them. A partial sector is read,
+  changed and written back. `stat` gives the disk's size and, as
+  `st_blksize`, its sector size, since Belka has no disk ioctls. Writing
+  is refused (EBUSY) while the disk, the disk it is part of, or a part
+  of it is mounted.
+- **Tools:** NetBSD's `newfs_msdos` and `fsck_msdos`
+  (`contrib/netbsd/sbin`), static in `/sbin`. `newfs_msdos` is built as
+  `makefs` builds it, without disklabels. Both take a disk's size and
+  sector size from `fstat`, and there are no snapshots (`-x`) or fstab.
+  These changes are marked in the files.
+- **Not yet:** `mount` still takes an untyped disk to be ext2, so FAT
+  needs `-F dosfs`. Lookups fold only ASCII case. Nothing is
+  preallocated, and a cluster larger than a page is zeroed on disk
+  before its pages are written over it.
+
+**Testing:** the self-test boot attaches empty FAT12, FAT16 and FAT32
+volumes made by the host's `mkfs.fat`, with clusters of 1 KB, 512 bytes
+and 8 KB. The self-tests cover:
+- long and short names, case, UTF-8, the generated tails, 255-unit
+  names and the names refused;
+- data across clusters and pages, a write past the end, truncation
+  down and up;
+- directories over several clusters, renames across directories, over
+  files and empty directories, and of a name's case only;
+- a file removed while open;
+- filling FAT16's fixed root;
+- persistence across remounts, and a read-only mount.
+
+Afterwards the host's `fsck.fat` must find each volume clean and list
+the files left there by their long names. A copy of Limine's EFI image,
+written by mtools, is read as well, by long and short names.
+`test-boot` gives the normal system a blank disk. On it
+`/usr/tests/fattest.sh` makes FAT16 and then FAT32 with `newfs_msdos`,
+checks them with `fsck_msdos`, mounts and fills each, checks again,
+and reads back read-only. The host's `fsck.fat` checks the result.

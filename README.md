@@ -46,7 +46,8 @@ See the QEMU guide for local VNC. [Running under QEMU](doc/qemu-setup.md)
 
 The system programs are built statically against mlibc and put on an
 ext2 root image by `tools/mkroot.sh` (it needs `fakeroot`): NetBSD's
-`init`, `login` and `su` (`contrib/netbsd`), mksh as `/usr/bin/sh`
+`init`, `login` and `su` (`contrib/netbsd`), its `newfs_msdos` and
+`fsck_msdos` for FAT disks, mksh as `/usr/bin/sh`
 (`contrib/mksh`), and Belka's own `getty`, `reboot`/`halt`, System
 V's `mount`/`umount` and `rcorder` (`usr/sbin`), over a small compat
 library (`usr/lib/compat`), and in `/usr/bin` the Ksenon utilities, `ls`,
@@ -82,6 +83,12 @@ self-tests use as they do `vd2`. One more copy of the test disk,
 partitions (`vd3p1`, `vd3p2`, `vd3p4`: `sys/kern/subr_gpt.c`) are
 checked against the pattern, and against the backup table when the
 primary is broken. Only GPT is read, not MBR partitions or disklabels.
+Empty FAT12, FAT16 and FAT32 volumes made by the host's `mkfs.fat`
+(`tools/mkfat.sh`) are attached as `vd4` to `vd6`, and a copy of
+Limine's EFI image as `vd7`; the self-tests of `dosfs`
+(`sys/fs/dosfs`, FAT with long names) use them, and afterwards the host
+checks each with `fsck.fat` (`tools/check-fat.sh`, from dosfstools:
+`FSCK_FAT` and `MKFS_FAT` name the programs).
 Two ext2 images are attached as `vd1` (1 KB blocks) and `vd2` (4 KB
 blocks). `tools/mkext2.sh` rebuilds them with `mke2fs` before every
 boot, because the tests write to them. After `make test`, the host
@@ -181,7 +188,7 @@ downloads a pinned, checksummed Limine release into `build/`.
 | `sys/dev/ic` | drivers for chips, independent of the bus |
 | `sys/dev/acpi`, `sys/dev/pci` | ACPI tables, PCI bus support |
 | `sys/dev/virtio` | virtio transport, virtqueues, and drivers |
-| `sys/fs` | file systems: tmpfs and ext2 |
+| `sys/fs` | file systems: tmpfs, ext2, and FAT (dosfs) |
 | `sys/netinet` | IPv4, ICMP and ARP, as the `/dev/ip` STREAMS driver, and UDP and TCP as `/dev/udp` and `/dev/tcp` |
 | `sys/arch/amd64/amd64` | amd64 machine-dependent code |
 | `sys/arch/amd64/include/machine` | amd64 headers (`<machine/...>`) |

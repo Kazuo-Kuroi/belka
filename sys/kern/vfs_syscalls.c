@@ -33,6 +33,7 @@
 #include <sys/vfs.h>
 #include <sys/vnode.h>
 
+#include <fs/dosfs/dosfs.h>
 #include <fs/ext2fs/ext2fs.h>
 
 /*
@@ -739,7 +740,8 @@ sys_utimensat(const uint64_t *args, uint64_t *rv __unused)
 
 /*
  * mount(spec, dir, mflag, fstype, dataptr, datalen): see <sys/mount.h>.
- * ext2fs and tmpfs may be mounted; devfs and /proc are the kernel's.
+ * ext2fs, dosfs and tmpfs may be mounted; devfs and /proc are the
+ * kernel's.
  */
 int
 sys_mount(const uint64_t *args, uint64_t *rv __unused)
@@ -747,6 +749,7 @@ sys_mount(const uint64_t *args, uint64_t *rv __unused)
         int mflag = (int)args[2];
         char fstype[FSTYPSZ], special[VFS_SPECSZ] = "";
         struct ext2fs_args ea;
+        struct dosfs_args da;
         struct blkdev *bd;
         struct upath dir;
         struct vnode *vp;
@@ -761,7 +764,7 @@ sys_mount(const uint64_t *args, uint64_t *rv __unused)
         if ((error = copyinstr((const char *)(uintptr_t)args[3], fstype,
             sizeof(fstype), NULL)) != 0)
                 return error == ENAMETOOLONG ? EINVAL : error;
-        if (strcmp(fstype, "ext2fs") == 0) {
+        if (strcmp(fstype, "ext2fs") == 0 || strcmp(fstype, "dosfs") == 0) {
                 if ((error = upath_lookup(AT_FDCWD, args[0], FOLLOW,
                     &vp)) != 0)
                         return error;
@@ -771,7 +774,10 @@ sys_mount(const uint64_t *args, uint64_t *rv __unused)
                         return ENOTBLK;
                 ea.ea_dev = bd->bd_name;
                 ea.ea_rdonly = (mflag & MS_RDONLY) != 0;
-                data = &ea;
+                da.da_dev = ea.ea_dev;
+                da.da_rdonly = ea.ea_rdonly;
+                data = fstype[0] == 'e' ? (const void *)&ea :
+                    (const void *)&da;
         } else if (strcmp(fstype, "tmpfs") == 0) {
                 /* Any name; the mount table records it ("swap"). */
                 if ((mflag & MS_RDONLY) != 0)

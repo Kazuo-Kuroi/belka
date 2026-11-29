@@ -7,8 +7,9 @@
 # Build a root file system image (ext2) that boots to init and logins:
 #
 #   laid out as doc/design/hierarchy.md says:
-#   /sbin: init, reboot and halt, mount and umount, rcorder, netcfg, and
-#     copies of sh and ed, all static, to start and recover the system
+#   /sbin: init, reboot and halt, mount and umount, rcorder, netcfg,
+#     newfs_msdos and fsck_msdos, and copies of sh and ed, all static, to
+#     start and recover the system
 #   /usr/bin/sh (mksh), mksh, tcsh, ls, cat, cp ... (ksenon-utils), ps
 #     (Belka's), and the rest; /bin a link to usr/bin
 #   /usr/libexec/getty, /usr/bin/login, /usr/sbin/nologin
@@ -84,6 +85,8 @@ ln "$src/sbin/reboot" "$src/sbin/poweroff"
 install_prog mount sbin/mount
 install_prog rcorder sbin/rcorder
 install_prog netcfg sbin/netcfg
+install_prog newfs_msdos sbin/newfs_msdos
+install_prog fsck_msdos sbin/fsck_msdos
 ln "$src/sbin/mount" "$src/sbin/umount"
 install_prog getty usr/libexec/getty
 install_prog login usr/bin/login
@@ -235,6 +238,8 @@ cp contrib/netbsd/external/bsd/flex/dist/doc/flex.1 "$src/usr/share/man/man1/lex
 ln "$src/usr/share/man/man1/lex.1" "$src/usr/share/man/man1/flex.1"
 cp contrib/netbsd/usr.bin/make/make.1 "$src/usr/share/man/man1/bmake.1"
 cp contrib/samurai/samu.1 "$src/usr/share/man/man1/samu.1"
+cp contrib/netbsd/sbin/newfs_msdos/newfs_msdos.8 \
+    contrib/netbsd/sbin/fsck_msdos/fsck_msdos.8 "$src/usr/share/man/man8/"
 ln "$src/usr/share/man/man1/samu.1" "$src/usr/share/man/man1/ninja.1"
 cp contrib/gmake/doc/make.1 "$src/usr/share/man/man1/gmake.1"
 # NetBSD's pages say /libexec; Belka's is /usr/libexec.
@@ -345,7 +350,8 @@ if [ $test -eq 1 ]; then
         install_prog boottest usr/tests/boottest
         install_prog exectest usr/tests/exectest
         cp usr/tests/exectest.c "$src/usr/tests/"
-        cp usr/tests/utiltest.sh usr/tests/compiler.sh usr/tests/buildtools.sh "$src/usr/tests/"
+        cp usr/tests/utiltest.sh usr/tests/compiler.sh usr/tests/buildtools.sh \
+            usr/tests/fattest.sh "$src/usr/tests/"
         # ksenon-utils' own suite, over a directory of just its 45
         # utilities and their links, as its tests/run.sh expects (../cmd).
         mkdir -p "$src/usr/tests/xn/cmd" "$src/usr/tests/xn/tests"

@@ -70,6 +70,12 @@ MI_SRCS         := sys/kern/init_main.c \
                    sys/kern/vfs_syscalls.c \
                    sys/kern/vfs_vnode.c \
                    sys/kern/vfs_vnops.c \
+                   sys/fs/dosfs/dosfs_fat.c \
+                   sys/fs/dosfs/dosfs_lookup.c \
+                   sys/fs/dosfs/dosfs_pages.c \
+                   sys/fs/dosfs/dosfs_subr.c \
+                   sys/fs/dosfs/dosfs_vfsops.c \
+                   sys/fs/dosfs/dosfs_vnops.c \
                    sys/fs/ext2fs/ext2fs_alloc.c \
                    sys/fs/ext2fs/ext2fs_balloc.c \
                    sys/fs/ext2fs/ext2fs_lookup.c \
@@ -87,6 +93,7 @@ MI_SRCS         := sys/kern/init_main.c \
                    sys/kern/subr_selftest_sched.c \
                    sys/kern/subr_selftest_dev.c \
                    sys/kern/subr_selftest_vfs.c \
+                   sys/kern/subr_selftest_dosfs.c \
                    sys/kern/subr_selftest_ext2.c \
                    sys/kern/subr_selftest_proc.c \
                    sys/kern/subr_selftest_str.c \

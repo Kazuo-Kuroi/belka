@@ -864,6 +864,34 @@ $(SYS_OBJ)/hostname.o: $(NB)/bin/hostname/hostname.c $(COMPAT_HDRS) $(MLIBC)
 	$(LIBC_CC) $(IMPORT_CFLAGS) -c -o $@ $<
 $(SYS_DIR)/hostname: $(SYS_OBJ)/hostname.o $(SYS_DYNDEPS)
 	$(call SYS_DYNLINK,$(SYS_OBJ)/hostname.o)
+# newfs_msdos and fsck_msdos: NetBSD's, in /sbin, on a disk's node.
+# newfs_msdos is built as makefs(8) builds its code (MAKEFS): no
+# disklabel; the disk's size and sector size come from fstat.
+NEWFS_MSDOS_OBJS := $(addprefix $(SYS_OBJ)/newfs_msdos/,newfs_msdos.o mkfs_msdos.o)
+FSCK_MSDOS_OBJS := $(addprefix $(SYS_OBJ)/fsck_msdos/,main.o check.o boot.o \
+                   fat.o dir.o) $(SYS_OBJ)/fsck_msdos/fsutil.o
+$(SYS_OBJ)/newfs_msdos/%.o: $(NB)/sbin/newfs_msdos/%.c \
+                $(NB)/sbin/newfs_msdos/mkfs_msdos.h $(COMPAT_HDRS) $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(IMPORT_CFLAGS) -DMAKEFS -DBELKA_ONE_DISK_NODE \
+	    -I$(NB)/sbin/newfs_msdos \
+	    -I$(NB)/sbin/fsck -c -o $@ $<
+$(SYS_OBJ)/fsck_msdos/%.o: $(NB)/sbin/fsck_msdos/%.c \
+                $(wildcard $(NB)/sbin/fsck_msdos/*.h) $(COMPAT_HDRS) $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(IMPORT_CFLAGS) -DBELKA_ONE_DISK_NODE \
+	    -I$(NB)/sbin/fsck_msdos -I$(NB)/sbin/fsck \
+	    -c -o $@ $<
+$(SYS_OBJ)/fsck_msdos/fsutil.o: $(NB)/sbin/fsck/fsutil.c \
+                $(NB)/sbin/fsck/fsutil.h $(COMPAT_HDRS) $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(IMPORT_CFLAGS) -DBELKA_ONE_DISK_NODE -I$(NB)/sbin/fsck \
+	    -c -o $@ $<
+$(SYS_DIR)/newfs_msdos: $(NEWFS_MSDOS_OBJS) $(SYS_DEPS)
+	$(call SYS_LINK,$(NEWFS_MSDOS_OBJS))
+$(SYS_DIR)/fsck_msdos: $(FSCK_MSDOS_OBJS) $(SYS_DEPS)
+	$(call SYS_LINK,$(FSCK_MSDOS_OBJS))
+
 # stat as NetBSD builds it for the host: no st_flags, st_gen or birth time.
 TOOL_XFLAGS     :=
 $(SYS_OBJ)/stat/stat.o: TOOL_XFLAGS := -DHAVE_NBTOOL_CONFIG_H=1
@@ -877,7 +905,7 @@ TERM_PROGS      := $(addprefix $(SYS_DIR)/,tic infocmp tput ed) \
                    $(SYS_DIR)/passwd $(SYS_DIR)/su $(TEXT_PROGS)
 
 SYS_PROGS       := $(addprefix $(SYS_DIR)/,init login getty reboot mount rcorder \
-                   netcfg mksh tcsh accounts nologin)
+                   netcfg newfs_msdos fsck_msdos mksh tcsh accounts nologin)
 
 sys-progs: $(SYS_PROGS)
 
@@ -1251,6 +1279,9 @@ MKROOT_TEST     = sh tools/mkroot.sh -t $(ROOT_TEST_IMG) $(SYS_DIR) $(LIBC_SODIR
 DATA_TEST_IMG   := build/data-test-$(TOOLCHAIN)$(LDSUFFIX).img
 MKDATA_TEST     = rm -f $(DATA_TEST_IMG) && $(MKE2FS) -q -F -t ext2 -b 1024 \
                   -L belkadata $(DATA_TEST_IMG) 8M
+# And its third (vd2), all zeroes, for newfs_msdos (usr/tests/fattest.sh).
+FAT_TEST_IMG    := build/fat-test-$(TOOLCHAIN)$(LDSUFFIX).img
+MKFAT_TEST      = rm -f $(FAT_TEST_IMG) && truncate -s 40M $(FAT_TEST_IMG)
 
 root-image: $(ROOT_IMG)
 
