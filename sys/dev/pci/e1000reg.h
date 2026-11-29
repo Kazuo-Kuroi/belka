@@ -67,6 +67,13 @@
 /* PCH (I219): ownership, firmware, and the 100 series' settings. */
 #define E1000_FEXTNVM7          0x00e4
 #define  E1000_FEXTNVM7_SIDE_CLK_UNGATE (1u << 2)
+#define E1000_FEXTNVM6          0x0010
+#define  E1000_FEXTNVM6_REQ_PLL_CLK (1u << 8)  /* the PLL clock kept on */
+#define E1000_KMRNCTRLSTA       0x0034          /* the MAC-PHY link's registers */
+#define  E1000_KMRN_OFFSET(r)   (((uint32_t)(r) << 16) & 0x1f0000u)
+#define  E1000_KMRN_REN         (1u << 21)      /* read */
+#define E1000_KMRN_K1_CONFIG    0x7
+#define  E1000_KMRN_K1_ENABLE   0x0002
 #define E1000_EXTCNF_CTRL       0x0f00
 #define  E1000_EXTCNF_SWFLAG    (1u << 5)       /* software owns MDIO */
 #define E1000_FWSM              0x5b54

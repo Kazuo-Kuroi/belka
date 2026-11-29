@@ -4309,3 +4309,38 @@ serial line, and nothing showed which half of the device had failed.
 the DHCP exchange (6 sent, 2 received). The errata are only for the
 PCH, so QEMU does not exercise them. `make test` and `test-boot`
 pass, and the GCC and Clang `WERROR=yes` builds are clean.
+
+## The partition scan and a disk found during it (2026-11-29)
+
+**Context:** One live-stick boot still waited for `ud0p2` until the
+timeout, although `ud0` was there. `blkdev_scan_partitions` copied the
+list of disks, scanned them, and only then set `gpt_scanned`. A USB
+disk registered in that window was not in the copy, and
+`blkdev_disk_added` still saw no scan finished, so its partitions were
+never looked for.
+
+**Decision:**
+- `gpt_lock` makes the boot's scan and `blkdev_disk_added` take turns.
+- Each disk records whether it has been scanned (`bd_scanned`).
+- The boot's scan walks the registry to its end instead of working
+  from a copy.
+
+So a disk is scanned exactly once, by whichever comes second. The
+registry's lock and `gpt_lock` are now set up by `blkdev_init`, which
+`main` calls before `configure()`. The lazy set-up on first
+registration stays as a fallback.
+
+## The I219's K1 at 1000 Mb/s (2026-11-29)
+
+**Context:** The report from "The I219 on hardware: errata and a
+report" showed the failure on some boots: transmit fine (TDH keeping
+up with TDT, every frame good), and nothing received at all (TPR 0,
+nothing missed). Other boots worked.
+
+**Decision:** At each change of the link, `pch_k1` does what the
+Intel drivers do for these chips:
+- At 1000 Mb/s, K1 is turned off in the Kumeran K1_CONFIG register,
+  FEXTNVM6's REQ_PLL_CLK is set, and K1 is restored. This keeps the
+  PLL's clock running, so the low-power state cannot stop the
+  receive path.
+- At other speeds, or with the link down, REQ_PLL_CLK is cleared.

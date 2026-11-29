@@ -127,6 +127,7 @@ struct e1000g_softc {
 static unsigned int e1000g_nunits;
 
 static void e1k_report_due(void *);
+static void pch_k1(struct e1000g_softc *, int, uint32_t);
 
 static uint32_t
 e1k_read(struct e1000g_softc *sc, uint32_t reg)
@@ -302,6 +303,8 @@ e1k_linkcheck(struct e1000g_softc *sc)
         if (up == sc->e1k_link)
                 return;
         sc->e1k_link = up;
+        if ((sc->e1k_chip->ec_flags & E1K_PCH) != 0)
+                pch_k1(sc, up, st);
         if (up)
                 printf("%s: link up, %u Mb/s, %s duplex\n",
                     sc->e1k_dl.de_name, mbps[E1000_STATUS_SPEED(st)],
@@ -572,6 +575,46 @@ pch_clocks(struct e1000g_softc *sc)
             E1000_FEXTNVM9_IOSFSB_CLKREQ_DIS);
         e1k_write(sc, E1000_FEXTNVM11, e1k_read(sc, E1000_FEXTNVM11) |
             E1000_FEXTNVM11_DISABLE_MULR_FIX);
+}
+
+/*
+ * At 1000 Mb/s, the MAC's link to the PHY may go into its low-power
+ * state (K1) and stop the PLL's clock, and then nothing more arrives:
+ * frames go out, none come in. So at each change of the link, the
+ * clock is kept on at 1000 Mb/s (K1 off while it is set), and let go
+ * otherwise.
+ */
+static void
+pch_k1(struct e1000g_softc *sc, int up, uint32_t st)
+{
+        uint32_t fext = e1k_read(sc, E1000_FEXTNVM6), k1;
+
+        if (!up || E1000_STATUS_SPEED(st) < 2) {
+                e1k_write(sc, E1000_FEXTNVM6,
+                    fext & ~E1000_FEXTNVM6_REQ_PLL_CLK);
+                return;
+        }
+        if (pch_acquire(sc) != 0) {
+                printf("%s: the firmware keeps the PHY; K1 left as it is\n",
+                    sc->e1k_dl.de_name);
+                return;
+        }
+        e1k_write(sc, E1000_KMRNCTRLSTA,
+            E1000_KMRN_OFFSET(E1000_KMRN_K1_CONFIG) | E1000_KMRN_REN);
+        (void)e1k_read(sc, E1000_STATUS);
+        e1k_spin(2);
+        k1 = e1k_read(sc, E1000_KMRNCTRLSTA) & 0xffff;
+        e1k_write(sc, E1000_KMRNCTRLSTA,
+            E1000_KMRN_OFFSET(E1000_KMRN_K1_CONFIG) |
+            (k1 & ~E1000_KMRN_K1_ENABLE));
+        (void)e1k_read(sc, E1000_STATUS);
+        e1k_spin(10);
+        e1k_write(sc, E1000_FEXTNVM6, fext | E1000_FEXTNVM6_REQ_PLL_CLK);
+        e1k_write(sc, E1000_KMRNCTRLSTA,
+            E1000_KMRN_OFFSET(E1000_KMRN_K1_CONFIG) | k1);
+        (void)e1k_read(sc, E1000_STATUS);
+        e1k_spin(2);
+        pch_release(sc);
 }
 
 /*
