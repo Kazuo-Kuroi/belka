@@ -39,7 +39,8 @@
 # linker and libc.so.1 from libdir.
 #
 # With -r dev, /etc/vfstab names /dev/dev as the root (a live USB
-# stick's ud0p2, say), not vd0, and ROOT_SIZE, if set, is the image's
+# stick's ud0p2, say), not vd0, and /etc/rc.conf takes the address of
+# an Intel LAN (e1000g0) by DHCP too. ROOT_SIZE, if set, is the image's
 # size (mke2fs's form: 1G).
 #
 # usage: mkroot.sh [-t] [-r dev] image sysdir libdir
@@ -426,6 +427,14 @@ if [ -n "$rootdev" ]; then
         sed "s,^/dev/vd0$tab,/dev/$rootdev$tab," "$src/etc/vfstab" \
             > "$src/etc/vfstab.new"
         mv "$src/etc/vfstab.new" "$src/etc/vfstab"
+        # A live stick goes on real machines: their Intel LAN too.
+        cat >> "$src/etc/rc.conf" <<'EOF'
+
+# A live stick's: the interfaces of real machines too (those absent
+# are passed over).
+net_interfaces="vionet0 e1000g0"
+ifaddr_e1000g0="DHCP"
+EOF
 fi
 rm -f "$img"
 $FAKEROOT sh -c '

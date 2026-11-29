@@ -8,8 +8,8 @@
  * Intel's gigabit Ethernet controllers of the e1000 family, as far as
  * e1000g.c uses them: register offsets in BAR 0, their bits, and the
  * legacy receive and transmit descriptors. Written from Intel's 8254x
- * and 82574 family datasheets; the names follow their register
- * mnemonics.
+ * and 82574 family datasheets, and the I219's with its chipsets'; the
+ * names follow their register mnemonics.
  */
 
 #ifndef _DEV_PCI_E1000REG_H_
@@ -23,19 +23,70 @@
 #define E1000_DEV_82545EM       0x100f          /* VMware's */
 #define E1000_DEV_82574L        0x10d3
 #define E1000_DEV_82574LA       0x10f6
+/* The I219, the LAN of Intel's 100 and 200 series chipsets (the PHY apart). */
+#define E1000_DEV_I219_LM       0x156f
+#define E1000_DEV_I219_V        0x1570
+#define E1000_DEV_I219_LM2      0x15b7
+#define E1000_DEV_I219_V2       0x15b8
+#define E1000_DEV_I219_LM3      0x15d7
+#define E1000_DEV_I219_V3       0x15d8
 
 /* General. */
 #define E1000_CTRL              0x0000
 #define  E1000_CTRL_FD          (1u << 0)       /* full duplex */
 #define  E1000_CTRL_ASDE        (1u << 5)       /* speed from the link */
 #define  E1000_CTRL_SLU         (1u << 6)       /* set link up */
+#define  E1000_CTRL_FRCSPD      (1u << 11)      /* force speed */
+#define  E1000_CTRL_FRCDPLX     (1u << 12)      /* force duplex */
+#define  E1000_CTRL_LANPHYPC_OVERRIDE (1u << 16)  /* PCH: drive LANPHYPC */
+#define  E1000_CTRL_LANPHYPC_VALUE (1u << 17)
 #define  E1000_CTRL_RST         (1u << 26)      /* device reset */
+#define  E1000_CTRL_PHY_RST     (1u << 31)      /* PHY reset too */
 #define E1000_STATUS            0x0008
 #define  E1000_STATUS_FD        (1u << 0)
 #define  E1000_STATUS_LU        (1u << 1)       /* link up */
 #define  E1000_STATUS_SPEED(s)  (((s) >> 6) & 3)        /* 10, 100, 1000 */
+#define  E1000_STATUS_LAN_INIT_DONE (1u << 9)   /* PCH: after a reset */
 #define E1000_CTRL_EXT          0x0018
+#define  E1000_CTRL_EXT_LPCD    (1u << 2)       /* PCH: LANPHYPC cycle done */
+#define  E1000_CTRL_EXT_FORCE_SMBUS (1u << 11)  /* PCH: PHY over SMBus */
+#define  E1000_CTRL_EXT_DRV_LOAD (1u << 28)     /* a driver has it */
 #define  E1000_CTRL_EXT_PBA     (1u << 31)      /* MSI-X pending bits */
+
+/* The PHY, through the MAC (MII management). */
+#define E1000_MDIC              0x0020
+#define  E1000_MDIC_DATA(d)     ((uint32_t)(d) & 0xffff)
+#define  E1000_MDIC_REG(r)      ((uint32_t)(r) << 16)
+#define  E1000_MDIC_PHY(p)      ((uint32_t)(p) << 21)
+#define  E1000_MDIC_OP_WRITE    (1u << 26)
+#define  E1000_MDIC_OP_READ     (2u << 26)
+#define  E1000_MDIC_READY       (1u << 28)
+#define  E1000_MDIC_ERROR       (1u << 30)
+
+/* PCH (I219): ownership, firmware, and the 100 series' settings. */
+#define E1000_FEXTNVM7          0x00e4
+#define  E1000_FEXTNVM7_SIDE_CLK_UNGATE (1u << 2)
+#define E1000_EXTCNF_CTRL       0x0f00
+#define  E1000_EXTCNF_SWFLAG    (1u << 5)       /* software owns MDIO */
+#define E1000_FWSM              0x5b54
+#define  E1000_FWSM_RSPCIPHY    (1u << 6)       /* the PHY may be reset */
+#define  E1000_FWSM_FW_VALID    (1u << 15)      /* management firmware */
+#define E1000_FEXTNVM9          0x5bb4
+#define  E1000_FEXTNVM9_IOSFSB_CLKGATE_DIS (1u << 11)
+#define  E1000_FEXTNVM9_IOSFSB_CLKREQ_DIS (1u << 12)
+#define E1000_FEXTNVM11         0x5bbc
+#define  E1000_FEXTNVM11_DISABLE_MULR_FIX (1u << 13)
+#define E1000_PCI_DESC_STATUS   0xe4            /* PCI configuration space */
+#define  E1000_DESC_FLUSH_REQUIRED (1u << 8)
+
+/* MII registers (IEEE 802.3 clause 22). */
+#define MII_BMCR                0
+#define  MII_BMCR_ANRESTART     0x0200
+#define  MII_BMCR_ISOLATE       0x0400
+#define  MII_BMCR_PDOWN         0x0800
+#define  MII_BMCR_ANENABLE      0x1000
+#define MII_PHYID1              2
+#define MII_PHYID2              3
 
 /* Interrupts. */
 #define E1000_ICR               0x00c0          /* causes; write 1 to clear */
@@ -72,6 +123,7 @@
 #define E1000_RDT               0x2818
 #define E1000_RDTR              0x2820          /* receive delay, 1.024 us */
 #define E1000_RADV              0x282c          /* absolute delay */
+#define E1000_RXDCTL            0x2828
 
 /* Transmit. */
 #define E1000_TCTL              0x0400
@@ -94,6 +146,7 @@
 /* Addresses. */
 #define E1000_MTA               0x5200          /* multicast table, 128 */
 #define E1000_NMTA              128
+#define E1000_NMTA_PCH          32
 #define E1000_RAL0              0x5400
 #define E1000_RAH0              0x5404
 #define  E1000_RAH_AV           (1u << 31)      /* address valid */

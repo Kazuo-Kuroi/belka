@@ -137,7 +137,9 @@ self-test boot's two more virtio-net devices share a QEMU hub, on which
 `fwdtest` forwards through IP and plays the other hosts, and checks
 reassembly and the ICMP errors that reach the sockets. Intel's 82574
 (QEMU's `e1000e`, by MSI-X), Intel's 82540EM (`e1000`, by INTx), and
-Realtek's RTL8139 (`rtl8139`, by INTx) are on that hub too. The PCI
+Realtek's RTL8139 (`rtl8139`, by INTx) are on that hub too; the same
+driver takes the I219, the LAN of Intel's 100 and 200 series chipsets,
+by MSI (no QEMU device; tested on hardware only). The PCI
 drivers in `sys/dev/pci` expose `/dev/e1000g0`, `/dev/e1000g1`, and
 `/dev/rtl81390`. The ACPI `_PRT` routes their INTx interrupts through
 uACPI. `ethertest` checks short and full-size frames, broadcast and

@@ -7,7 +7,9 @@
 /*
  * Intel's gigabit Ethernet controllers of the e1000 family
  * (dev/pci/e1000reg.h): the PCI 82540EM (QEMU's "e1000") and 82545EM
- * (VMware's), and the PCIe 82574 (QEMU's "e1000e").
+ * (VMware's), the PCIe 82574 (QEMU's "e1000e"), and the I219, the LAN in
+ * Intel's 100 and 200 series chipsets, whose PHY is a chip of its own on
+ * MDIO shared with the chipset's management firmware (pch_reset).
  * Each device is /dev/e1000gN, whose streams are the shared Ethernet
  * DLPI provider's (net/dlether.c). Written from Intel's datasheets.
  *
@@ -18,11 +20,12 @@
  * back on the ring; a frame to send is copied into the next free
  * slot's buffer. The device strips the CRC and pads short frames.
  *
- * Interrupts are MSI-X on the 82574, all causes on vector 0 (IVAR), and
- * INTx on the 8254x, routed by the ACPI _PRT (pci_intx_establish), the
- * line perhaps shared. The handler (in the interrupt thread) takes the
- * causes from ICR (a read clears them on the 8254x; the 82574 under
- * MSI-X has them written back) and wakes the device's kernel thread,
+ * Interrupts are MSI-X on the 82574, all causes on vector 0 (IVAR), MSI
+ * on the I219, and INTx on the 8254x, routed by the ACPI _PRT
+ * (pci_intx_establish), the line perhaps shared. The handler (in the
+ * interrupt thread) takes the causes from ICR (a read clears them on the
+ * 8254x; the 82574 under MSI-X has them written back) and wakes the
+ * device's kernel thread,
  * which drains the receive ring into dlether_input and notes link
  * changes. Transmitted slots are reclaimed as the next frames go out.
  * Group frames all come (MPE); every unicast one too while a stream is
@@ -68,6 +71,7 @@ struct e1k_chip {
         int             ec_flags;
 };
 #define E1K_82574       0x1             /* MSI-X, IVAR, TXDCTL bit 22 */
+#define E1K_PCH         0x2             /* I219: MDIO ownership, MSI */
 
 static const struct e1k_chip e1k_chips[] = {
         { E1000_DEV_82540EM, "82540EM", 0 },
@@ -75,6 +79,12 @@ static const struct e1k_chip e1k_chips[] = {
         { E1000_DEV_82545EM, "82545EM", 0 },
         { E1000_DEV_82574L, "82574L", E1K_82574 },
         { E1000_DEV_82574LA, "82574LA", E1K_82574 },
+        { E1000_DEV_I219_LM, "I219-LM", E1K_PCH },
+        { E1000_DEV_I219_V, "I219-V", E1K_PCH },
+        { E1000_DEV_I219_LM2, "I219-LM", E1K_PCH },
+        { E1000_DEV_I219_V2, "I219-V", E1K_PCH },
+        { E1000_DEV_I219_LM3, "I219-LM", E1K_PCH },
+        { E1000_DEV_I219_V3, "I219-V", E1K_PCH },
 };
 
 struct e1000g_softc {
@@ -82,6 +92,8 @@ struct e1000g_softc {
         struct pci_dev  *e1k_pd;
         const struct e1k_chip *e1k_chip;
         int             e1k_msix;       /* else INTx */
+        int             e1k_msi;
+        int             e1k_phy;        /* PCH: the PHY's MDIO address */
         volatile uint8_t *e1k_regs;
         unsigned int    e1k_unit;
         int             e1k_link;       /* up, as last seen */
@@ -357,6 +369,266 @@ e1k_reset(struct e1000g_softc *sc)
         return -1;
 }
 
+/* --- The I219 (PCH): its PHY, and bringing it up. --- */
+
+/*
+ * MDIO ownership, which the chipset's management firmware shares: wait
+ * for it to be free, then claim it. 0, or -1 after a second.
+ */
+static int
+pch_acquire(struct e1000g_softc *sc)
+{
+        for (int i = 0; i < 1000; i++) {
+                uint32_t v = e1k_read(sc, E1000_EXTCNF_CTRL);
+
+                if ((v & E1000_EXTCNF_SWFLAG) == 0) {
+                        e1k_write(sc, E1000_EXTCNF_CTRL,
+                            v | E1000_EXTCNF_SWFLAG);
+                        for (int j = 0; j < 1000; j++) {
+                                if ((e1k_read(sc, E1000_EXTCNF_CTRL) &
+                                    E1000_EXTCNF_SWFLAG) != 0)
+                                        return 0;
+                                e1k_spin(1000);
+                        }
+                        return -1;
+                }
+                e1k_spin(1000);
+        }
+        return -1;
+}
+
+static void
+pch_release(struct e1000g_softc *sc)
+{
+        e1k_write(sc, E1000_EXTCNF_CTRL, e1k_read(sc, E1000_EXTCNF_CTRL) &
+            ~E1000_EXTCNF_SWFLAG);
+}
+
+/* PHY register reg of the PHY at phy: 0, or -1. MDIO is owned. */
+static int
+pch_mdic(struct e1000g_softc *sc, int phy, int reg, uint32_t op,
+    uint16_t *val)
+{
+        uint32_t v;
+
+        e1k_write(sc, E1000_MDIC, op | E1000_MDIC_PHY(phy) |
+            E1000_MDIC_REG(reg) | (op == E1000_MDIC_OP_WRITE ?
+            E1000_MDIC_DATA(*val) : 0));
+        for (int i = 0; i < 2000; i++) {
+                e1k_spin(50);
+                v = e1k_read(sc, E1000_MDIC);
+                if ((v & E1000_MDIC_READY) != 0) {
+                        if ((v & E1000_MDIC_ERROR) != 0)
+                                return -1;
+                        if (op == E1000_MDIC_OP_READ)
+                                *val = (uint16_t)v;
+                        e1k_spin(100);  /* the PHY's rest between accesses */
+                        return 0;
+                }
+        }
+        return -1;
+}
+
+static int
+pch_phy_read(struct e1000g_softc *sc, int reg, uint16_t *val)
+{
+        return pch_mdic(sc, sc->e1k_phy, reg, E1000_MDIC_OP_READ, val);
+}
+
+static int
+pch_phy_write(struct e1000g_softc *sc, int reg, uint16_t val)
+{
+        return pch_mdic(sc, sc->e1k_phy, reg, E1000_MDIC_OP_WRITE, &val);
+}
+
+/*
+ * Whether the PHY answers, at address 1 or 2 (boards differ); found,
+ * e1k_phy says where. Its identifier into *id. MDIO is owned.
+ */
+static int
+pch_phy_found(struct e1000g_softc *sc, uint32_t *id)
+{
+        for (int phy = 1; phy <= 2; phy++) {
+                uint16_t hi, lo;
+
+                if (pch_mdic(sc, phy, MII_PHYID1, E1000_MDIC_OP_READ,
+                    &hi) == 0 && pch_mdic(sc, phy, MII_PHYID2,
+                    E1000_MDIC_OP_READ, &lo) == 0 && hi != 0 &&
+                    hi != 0xffff) {
+                        sc->e1k_phy = phy;
+                        *id = (uint32_t)hi << 16 | lo;
+                        return 1;
+                }
+        }
+        return 0;
+}
+
+/*
+ * The PHY made to answer: the MAC's link to it taken off SMBus, and if
+ * that is not enough, its power cycled through the LANPHYPC pin, which
+ * also wakes it from its lowest power state. MDIO is owned.
+ */
+static int
+pch_phy_wake(struct e1000g_softc *sc, uint32_t *id)
+{
+        uint32_t ctrl;
+
+        if (pch_phy_found(sc, id))
+                return 0;
+        e1k_write(sc, E1000_CTRL_EXT, e1k_read(sc, E1000_CTRL_EXT) &
+            ~E1000_CTRL_EXT_FORCE_SMBUS);
+        e1k_spin(50000);
+        if (pch_phy_found(sc, id))
+                return 0;
+        ctrl = e1k_read(sc, E1000_CTRL);
+        e1k_write(sc, E1000_CTRL, (ctrl | E1000_CTRL_LANPHYPC_OVERRIDE) &
+            ~E1000_CTRL_LANPHYPC_VALUE);
+        (void)e1k_read(sc, E1000_STATUS);
+        e1k_spin(1000);
+        e1k_write(sc, E1000_CTRL, ctrl & ~(E1000_CTRL_LANPHYPC_OVERRIDE |
+            E1000_CTRL_LANPHYPC_VALUE));
+        for (int i = 0; i < 20; i++) {
+                if ((e1k_read(sc, E1000_CTRL_EXT) & E1000_CTRL_EXT_LPCD) != 0)
+                        break;
+                e1k_spin(1000);
+        }
+        e1k_spin(30000);
+        return pch_phy_found(sc, id) ? 0 : -1;
+}
+
+/* The 100 series chipset's clock gating settings for its LAN. */
+static void
+pch_clocks(struct e1000g_softc *sc)
+{
+        e1k_write(sc, E1000_FEXTNVM7, e1k_read(sc, E1000_FEXTNVM7) |
+            E1000_FEXTNVM7_SIDE_CLK_UNGATE);
+        e1k_write(sc, E1000_FEXTNVM9, e1k_read(sc, E1000_FEXTNVM9) |
+            E1000_FEXTNVM9_IOSFSB_CLKGATE_DIS |
+            E1000_FEXTNVM9_IOSFSB_CLKREQ_DIS);
+        e1k_write(sc, E1000_FEXTNVM11, e1k_read(sc, E1000_FEXTNVM11) |
+            E1000_FEXTNVM11_DISABLE_MULR_FIX);
+}
+
+/*
+ * Rings the firmware left in use must be emptied before the device is
+ * reset, or it can hang (the chipset says so in PCI configuration
+ * space). The transmit ring gets one dummy frame, sent from a ring of
+ * our own; the receive ring is enabled for a moment with its fetch
+ * thresholds lowered.
+ */
+static void
+pch_flush(struct e1000g_softc *sc)
+{
+        uint32_t st = pci_conf_read(sc->e1k_pd, E1000_PCI_DESC_STATUS, 4);
+        volatile struct e1000_txdesc *td;
+        uint8_t *buf;
+        paddr_t pa;
+
+        if ((st & E1000_DESC_FLUSH_REQUIRED) == 0)
+                return;
+        printf("%s: flushing the rings the firmware left\n",
+            sc->e1k_dl.de_name);
+        td = e1k_ring(&pa);
+        buf = page_to_kva(page_alloc(0, PA_ZERO | PA_DMA32));
+        td[0].td_addr = kva_to_phys(buf);
+        td[0].td_len = 512;
+        td[0].td_cmd = E1000_TXC_IFCS;
+        e1k_write(sc, E1000_TDBAL, (uint32_t)pa);
+        e1k_write(sc, E1000_TDBAH, (uint32_t)(pa >> 32));
+        e1k_write(sc, E1000_TDLEN, E1000_NDESC * sizeof(*td));
+        e1k_write(sc, E1000_TDH, 0);
+        e1k_write(sc, E1000_TDT, 0);
+        e1k_write(sc, E1000_TCTL, e1k_read(sc, E1000_TCTL) | E1000_TCTL_EN);
+        e1k_write(sc, E1000_TDT, 1);
+        e1k_spin(250);
+        st = pci_conf_read(sc->e1k_pd, E1000_PCI_DESC_STATUS, 4);
+        if ((st & E1000_DESC_FLUSH_REQUIRED) == 0)
+                return;
+        e1k_write(sc, E1000_RCTL, e1k_read(sc, E1000_RCTL) & ~E1000_RCTL_EN);
+        (void)e1k_read(sc, E1000_STATUS);
+        e1k_spin(150);
+        /* Prefetch 31, host 1, in descriptors, not cache lines. */
+        e1k_write(sc, E1000_RXDCTL, (e1k_read(sc, E1000_RXDCTL) &
+            0xffffc000u) | 0x1f | 1u << 8 | 1u << 24);
+        e1k_write(sc, E1000_RCTL, e1k_read(sc, E1000_RCTL) | E1000_RCTL_EN);
+        (void)e1k_read(sc, E1000_STATUS);
+        e1k_spin(150);
+        e1k_write(sc, E1000_RCTL, e1k_read(sc, E1000_RCTL) & ~E1000_RCTL_EN);
+}
+
+/*
+ * The I219 reset and brought up: its PHY woken, the MAC (and the PHY,
+ * if the firmware allows) reset, the PHY woken again and set to
+ * negotiate. Each step that fails is said, for whoever reads the
+ * console of a machine Belka has not run on before. 0, or -1.
+ */
+static int
+pch_reset(struct e1000g_softc *sc)
+{
+        const char *name = sc->e1k_dl.de_name;
+        uint32_t fwsm = e1k_read(sc, E1000_FWSM), id = 0, ctrl;
+        uint16_t bmcr;
+        int done = 0;
+
+        pch_clocks(sc);
+        pch_flush(sc);
+        if (pch_acquire(sc) != 0)
+                printf("%s: the firmware keeps the PHY (FWSM %#x)\n", name,
+                    fwsm);
+        if (pch_phy_wake(sc, &id) != 0)
+                printf("%s: the PHY does not answer before reset\n", name);
+        pch_release(sc);
+
+        e1k_write(sc, E1000_IMC, 0xffffffff);
+        e1k_write(sc, E1000_RCTL, 0);
+        e1k_write(sc, E1000_TCTL, E1000_TCTL_PSP);
+        (void)e1k_read(sc, E1000_STATUS);
+        e1k_spin(10000);
+        (void)pch_acquire(sc);
+        ctrl = e1k_read(sc, E1000_CTRL) | E1000_CTRL_RST;
+        if ((fwsm & E1000_FWSM_RSPCIPHY) != 0)
+                ctrl |= E1000_CTRL_PHY_RST;
+        e1k_write(sc, E1000_CTRL, ctrl);
+        e1k_spin(20000);
+        for (int i = 0; i < 150; i++) {
+                if ((e1k_read(sc, E1000_STATUS) &
+                    E1000_STATUS_LAN_INIT_DONE) != 0) {
+                        done = 1;
+                        break;
+                }
+                e1k_spin(1000);
+        }
+        if (!done)
+                printf("%s: no LAN_INIT_DONE after reset\n", name);
+        e1k_write(sc, E1000_STATUS, e1k_read(sc, E1000_STATUS) &
+            ~E1000_STATUS_LAN_INIT_DONE);
+        e1k_spin(10000);
+        e1k_write(sc, E1000_IMC, 0xffffffff);
+        (void)e1k_read(sc, E1000_ICR);
+        pch_clocks(sc);
+        e1k_write(sc, E1000_CTRL_EXT, (e1k_read(sc, E1000_CTRL_EXT) &
+            ~E1000_CTRL_EXT_FORCE_SMBUS) | E1000_CTRL_EXT_DRV_LOAD);
+
+        /* The reset cleared MDIO ownership; claim it again for the PHY. */
+        if (pch_acquire(sc) != 0)
+                printf("%s: the firmware keeps the PHY after reset\n", name);
+        if (pch_phy_wake(sc, &id) != 0) {
+                printf("%s: the PHY does not answer (FWSM %#x, CTRL_EXT "
+                    "%#x)\n", name, fwsm, e1k_read(sc, E1000_CTRL_EXT));
+                pch_release(sc);
+                return -1;
+        }
+        if (pch_phy_read(sc, MII_BMCR, &bmcr) == 0)
+                (void)pch_phy_write(sc, MII_BMCR, (uint16_t)((bmcr &
+                    ~(MII_BMCR_PDOWN | MII_BMCR_ISOLATE)) |
+                    MII_BMCR_ANENABLE | MII_BMCR_ANRESTART));
+        pch_release(sc);
+        printf("%s: PHY %08x at %d, management firmware %s\n", name, id,
+            sc->e1k_phy, (fwsm & E1000_FWSM_FW_VALID) != 0 ? "present" :
+            "absent");
+        return 0;
+}
+
 static void
 e1k_rxinit(struct e1000g_softc *sc)
 {
@@ -395,7 +667,7 @@ e1k_txinit(struct e1000g_softc *sc)
         e1k_write(sc, E1000_TDH, 0);
         e1k_write(sc, E1000_TDT, 0);
         e1k_write(sc, E1000_TIDV, 0);
-        if ((sc->e1k_chip->ec_flags & E1K_82574) != 0) {
+        if ((sc->e1k_chip->ec_flags & (E1K_82574 | E1K_PCH)) != 0) {
                 e1k_write(sc, E1000_TXDCTL,
                     e1k_read(sc, E1000_TXDCTL) | E1000_TXDCTL_COUNT);
                 e1k_write(sc, E1000_TIPG, E1000_TIPG_DEFAULT);
@@ -454,7 +726,8 @@ e1000g_attach(struct pci_dev *pd)
                 return -1;
         }
         pci_enable(pd, 0);
-        if (e1k_reset(sc) != 0) {
+        if ((sc->e1k_chip->ec_flags & E1K_PCH) != 0 ? pch_reset(sc) != 0 :
+            e1k_reset(sc) != 0) {
                 printf("%s: does not come out of reset\n", name);
                 kmem_free(sc, sizeof(*sc));
                 return -1;
@@ -463,6 +736,17 @@ e1000g_attach(struct pci_dev *pd)
         /* The station address, as the device loaded it from its NVM. */
         ral = e1k_read(sc, E1000_RAL0);
         rah = e1k_read(sc, E1000_RAH0);
+        /*
+         * The I219's comes from the chipset's flash at reset, but its valid
+         * bit may not; an address that is not all zeroes or a group's is
+         * taken, and marked valid.
+         */
+        if ((rah & E1000_RAH_AV) == 0 &&
+            (sc->e1k_chip->ec_flags & E1K_PCH) != 0 &&
+            (ral != 0 || (rah & 0xffff) != 0) && (ral & 1) == 0) {
+                rah |= E1000_RAH_AV;
+                e1k_write(sc, E1000_RAH0, rah);
+        }
         if ((rah & E1000_RAH_AV) == 0) {
                 printf("%s: no station address\n", name);
                 kmem_free(sc, sizeof(*sc));
@@ -475,15 +759,22 @@ e1000g_attach(struct pci_dev *pd)
         sc->e1k_dl.de_output = e1k_output;
         sc->e1k_dl.de_promisc = e1k_promisc;
         sc->e1k_dl.de_softc = sc;
-        for (int i = 0; i < E1000_NMTA; i++)
+        for (int i = 0; i < ((sc->e1k_chip->ec_flags & E1K_PCH) != 0 ?
+            E1000_NMTA_PCH : E1000_NMTA); i++)
                 e1k_write(sc, E1000_MTA + 4 * i, 0);
 
         spinlock_init(&sc->e1k_intrlock, "e1000g");
         sv_init(&sc->e1k_sv, "e1000g");
-        /* The 82574 by MSI-X, every cause on vector 0; the 8254x by INTx. */
+        /*
+         * The 82574 by MSI-X, every cause on vector 0; the I219 by MSI;
+         * the 8254x, or either without, by INTx.
+         */
         if (pci_msix_count(pd) > 0) {
                 sc->e1k_msix = 1;
                 ih = pci_msix_establish(pd, 0, 0, e1k_intr, sc, name);
+        } else if ((sc->e1k_chip->ec_flags & E1K_PCH) != 0 &&
+            (ih = pci_msi_establish(pd, 0, e1k_intr, sc, name)) != NULL) {
+                sc->e1k_msi = 1;
         } else {
                 ih = pci_intx_establish(pd, 0, e1k_intr, sc, name);
         }
@@ -503,7 +794,8 @@ e1000g_attach(struct pci_dev *pd)
         e1k_txinit(sc);
         e1k_rxinit(sc);
         e1k_write(sc, E1000_CTRL, (e1k_read(sc, E1000_CTRL) |
-            E1000_CTRL_SLU | E1000_CTRL_ASDE));
+            E1000_CTRL_SLU | E1000_CTRL_ASDE) &
+            ~(E1000_CTRL_FRCSPD | E1000_CTRL_FRCDPLX));
 
         if (dlether_register(&sc->e1k_dl, DEV_E1000G_MAJOR,
             sc->e1k_unit) != 0)
@@ -516,7 +808,8 @@ e1000g_attach(struct pci_dev *pd)
             ((sc->e1k_chip->ec_flags & E1K_82574) != 0 ?
             E1000_INT_RXQ0 | E1000_INT_TXQ0 | E1000_INT_OTHER : 0));
         printf("%s: Intel %s, %s, address %02x:%02x:%02x:%02x:%02x:%02x\n",
-            name, sc->e1k_chip->ec_name, sc->e1k_msix ? "MSI-X" : "INTx",
+            name, sc->e1k_chip->ec_name, sc->e1k_msix ? "MSI-X" :
+            sc->e1k_msi ? "MSI" : "INTx",
             sc->e1k_dl.de_addr[0], sc->e1k_dl.de_addr[1],
             sc->e1k_dl.de_addr[2], sc->e1k_dl.de_addr[3],
             sc->e1k_dl.de_addr[4], sc->e1k_dl.de_addr[5]);

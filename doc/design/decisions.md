@@ -4119,3 +4119,47 @@ as on the other disks. By hand, through the QEMU monitor, a stick with
 a GUID partition table was plugged in after boot, its partitions
 registered, and unplugged. The live image, the only disk attached,
 booted through OVMF from USB to a login prompt, with `ud0p2` as root.
+
+## The I219 (2026-11-29)
+
+The I219 is the LAN of Intel's 100 and 200 series chipsets (Skylake
+and Kaby Lake machines): the MAC in the chipset, of the e1000 family,
+and the PHY a chip of its own. It is a case of `e1000g`, flagged
+`E1K_PCH`, written from Intel's datasheets for the I219 and its
+chipsets. What differs from the 82574 is at attach (`pch_reset`):
+
+- **The PHY** is reached through MDIC, at MDIO address 1 or 2, whichever
+  answers, only while the driver holds MDIO ownership (EXTCNF_CTRL's
+  software flag). The chipset's management firmware shares it.
+- **Waking the PHY.** It may not answer: the MAC's link to it may be
+  on SMBus (a sleep left it so), or it may be in its lowest power
+  state. The driver first clears CTRL_EXT's FORCE_SMBUS, then, if need
+  be, cycles its power through the LANPHYPC pin.
+- **The reset** is the MAC's, with the PHY's too if the firmware allows
+  it (FWSM). Then the driver waits for LAN_INIT_DONE, wakes the PHY
+  again, and restarts autonegotiation.
+- **Before the reset,** rings the firmware left in use are flushed when
+  the chipset asks (PCI configuration space, 0xe4): a dummy frame from
+  a ring of the driver's own, then the receive ring briefly enabled. The
+  100 series' clock gating settings (FEXTNVM7, 9 and 11) are set before
+  and after.
+- **CTRL_EXT's DRV_LOAD** tells the firmware a driver has the device.
+  The multicast table has 32 entries, not 128. The interrupt is MSI.
+- **The station address** is loaded from the chipset's flash at reset.
+  If its valid bit is missing, an address that is neither all zeroes
+  nor a group's is taken anyway.
+- **The live stick's** `rc.conf` (`mkroot.sh -r`) takes an address for
+  `e1000g0` by DHCP as well as for `vionet0`, so the same stick serves
+  in QEMU and on such a machine.
+- **Not yet:** turning off the PHY's lowest power state through the
+  firmware (H2ME) or the PHY's own registers. Also missing are K1 (the
+  MAC-PHY link's power state) at gigabit speed, Wake on LAN, and the
+  chipsets after the 200 series, whose device numbers are not taken.
+
+**Testing:** QEMU has no I219. The 82574 and 82540EM still pass
+`ethertest`, and the live stick on an `e1000e` in QEMU leased an address
+for `e1000g0` from QEMU's DHCP server. The I219 itself (8086:1570) is
+to be tried on a Skylake machine from the live stick. Its attach says
+what fails at each step: MDIO ownership, the PHY not answering before
+or after reset, no LAN_INIT_DONE. It also prints the PHY's identifier
+and address, and whether management firmware is present.
