@@ -9,6 +9,7 @@
 #   /sbin/init          NetBSD's (contrib/netbsd/sbin/init)
 #   /sbin/reboot, halt  Belka's (usr/sbin/reboot), through uadmin
 #   /sbin/dmesg        Belka's (usr/sbin/dmesg), from /dev/msgbuf
+#   /usr/sbin/syslogd   Belka's (usr/sbin/syslogd), over the log driver
 #   /sbin/gpt          Belka's (usr/sbin/gpt), a disk's GUID partition table
 #   /sbin/mount, umount Belka's (usr/sbin/mount), System V's, over vfstab
 #   /sbin/rcorder       Belka's (usr/sbin/rcorder), for /etc/rc and rc.d
@@ -164,6 +165,12 @@ $(SYS_OBJ)/dmesg.o: usr/sbin/dmesg/dmesg.c $(MLIBC)
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
 $(SYS_DIR)/dmesg: $(SYS_OBJ)/dmesg.o $(SYS_DEPS)
 	$(call SYS_LINK,$(SYS_OBJ)/dmesg.o)
+
+$(SYS_OBJ)/syslogd.o: usr/sbin/syslogd/syslogd.c $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/syslogd: $(SYS_OBJ)/syslogd.o $(SYS_DEPS)
+	$(call SYS_LINK,$(SYS_OBJ)/syslogd.o)
 
 $(SYS_OBJ)/gpt.o: usr/sbin/gpt/gpt.c $(MLIBC)
 	@mkdir -p $(dir $@)
@@ -549,6 +556,43 @@ $(SYS_DIR)/$(1): $(patsubst %,$(SYS_OBJ)/$(1)/%.o,$(call tool_srcs,$(1))) \
 endef
 $(foreach t,$(FILE_TOOLS),$(eval $(call file_tool,$(t))))
 
+# The small utilities from NetBSD (contrib/netbsd/usr.bin and bin),
+# dynamic: name, its directory there, and its sources.
+SMALL_TOOLS     := logger cal nohup split fold kill sync rev yes nl join \
+                   expand unexpand renice script pr csplit
+small_dir       = $(if $(filter kill sync,$(1)),bin,usr.bin)/$(1)
+small_srcs      = $(if $(filter pr,$(1)),pr egetopt,$(1))
+
+define small_tool
+$(SYS_OBJ)/small/$(1)/%.o: $(NB)/$(call small_dir,$(1))/%.c \
+                $(wildcard $(NB)/$(call small_dir,$(1))/*.h) $(COMPAT_HDRS) $(MLIBC)
+	@mkdir -p $$(dir $$@)
+	$$(LIBC_CC) $$(if $(filter cal,$(1)),$$(TI_CFLAGS),$$(IMPORT_CFLAGS)) \
+	    -I$(NB)/$(call small_dir,$(1)) -c -o $$@ $$<
+$(SYS_DIR)/$(1): $(patsubst %,$(SYS_OBJ)/small/$(1)/%.o,$(call small_srcs,$(1))) \
+                $(if $(filter cal,$(1)),$(TI_LIB)) $(SYS_DYNDEPS)
+	$$(call SYS_DYNLINK,$$(filter $(SYS_OBJ)/%.o,$$^) $(if $(filter cal,$(1)),$(TI_LIB)))
+endef
+$(foreach t,$(SMALL_TOOLS),$(eval $(call small_tool,$(t))))
+
+# cron and crontab: ISC cron, as NetBSD has it (contrib/netbsd/external/
+# bsd/cron), without PAM or login classes; crontab set-user-ID root.
+CRON            := $(NB)/external/bsd/cron/dist
+CRON_SRCS       := cron database do_command entry env job misc popen pw_dup user
+CRONTAB_SRCS    := crontab misc entry env pw_dup closeall
+$(SYS_OBJ)/cron/%.o: $(CRON)/%.c $(wildcard $(CRON)/*.h) $(COMPAT_HDRS) $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(IMPORT_CFLAGS) -I$(CRON) -DDEBUGGING=1 -c -o $@ $<
+$(SYS_DIR)/cron: $(patsubst %,$(SYS_OBJ)/cron/%.o,$(CRON_SRCS)) $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$(filter $(SYS_OBJ)/%.o,$^))
+$(SYS_DIR)/crontab: $(patsubst %,$(SYS_OBJ)/cron/%.o,$(CRONTAB_SRCS)) $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$(filter $(SYS_OBJ)/%.o,$^))
+
+small-tools: $(addprefix $(SYS_DIR)/,$(SMALL_TOOLS)) \
+                $(SYS_DIR)/cron $(SYS_DIR)/crontab
+
+.PHONY: small-tools
+
 # Hosted cross builds link with the illumos link-editor, as userland does
 # by default, and so with Belka's own start files (usr/lib/crt), which
 # give the init and fini array bounds that link-editor does not: not
@@ -919,7 +963,7 @@ TERM_PROGS      := $(addprefix $(SYS_DIR)/,tic infocmp tput ed) \
                    $(SYS_DIR)/passwd $(SYS_DIR)/su $(TEXT_PROGS)
 
 SYS_PROGS       := $(addprefix $(SYS_DIR)/,init login getty reboot dmesg gpt mount rcorder \
-                   netcfg newfs_msdos fsck_msdos mksh tcsh accounts nologin)
+                   netcfg newfs_msdos fsck_msdos mksh tcsh accounts nologin syslogd)
 
 sys-progs: $(SYS_PROGS)
 
@@ -1240,7 +1284,7 @@ ROOT_DEPS       := $(wildcard build/native-compiler-sdk/*.stamp \
                    build/native-libc-sdk/*.stamp build/native-object-sdk/*.stamp \
                    build/native-gcc-source-sdk/*.stamp) $(SYS_PROGS) $(SYS_DIR)/ps $(DJB_PROGS) $(SYS_DIR)/dhcpcd \
                    $(SYS_DIR)/ping $(SYS_DIR)/traceroute $(SYS_DIR)/whois \
-                   $(SYS_DIR)/xdig \
+                   $(SYS_DIR)/xdig $(addprefix $(SYS_DIR)/,$(SMALL_TOOLS) cron crontab) \
                    $(UCSPI_PROGS) $(DB_PROGS) \
                    $(TERM_PROGS) $(XN_BINS) \
 	           $(SYS_DIR)/sdk.stamp usr/share/mk/sys.mk usr/bin/ranlib/ranlib.sh \

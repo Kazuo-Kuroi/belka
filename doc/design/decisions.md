@@ -4353,3 +4353,115 @@ banner says "Belka 0.1-CURRENT". `uname` gives release "0.1" and
 version "CURRENT", the System V split of the two. The I219 report
 ("The I219 on hardware: errata and a report") is now printed only
 with `e1000g_report` on the command line, for the next machine.
+
+## The log driver, syslog and syslogd (2026-11-29)
+
+**Context:** mlibc's `syslog()` sent datagrams to `/dev/log` over an
+AF_UNIX socket, which Belka's stream-only local sockets don't have, so
+nothing that programs logged went anywhere. There was no syslogd.
+
+**Decision:** Logging is System V's, through a STREAMS log driver.
+- **The driver** (`kern/str_log.c`, `<sys/strlog.h>`) serves two
+  clone devices, `/dev/log` (0666) and `/dev/conslog` (0222).
+  - **A message** is a `log_ctl` in the control part and its text in
+    the data part, or plain text, which gets the user's notice
+    priority.
+  - **Where it goes:** `SL_CONSOLE` sends it to the console logger,
+    `SL_ERROR` to the error logger, and `SL_TRACE` to the trace logger
+    whose `trace_ids` match. Anything written to `/dev/conslog` is a
+    console message.
+  - **Loggers** register with `I_STR` and `I_CONSLOG`, `I_ERRLOG` or
+    `I_TRCLOG`. Only the superuser may, and only one stream per kind.
+    Each message reaches its logger stamped with `lbolt`, the time,
+    and its kind's sequence number.
+  - The numbers and the `log_ctl` layout are System V's names, with
+    fixed-width fields. `abi.def` checks them against mlibc's copy.
+- **The kernel's messages:**
+  - `strlog()` works from any context. It formats into a ring of 32
+    entries under `log_lock`, which the loggers' service procedures
+    empty.
+  - What the kernel prints reaches the console logger as `kern.notice`
+    lines. The logger polls the message buffer ten times a second
+    (`qtimeout`, `msgbuf_read`). The first logger after boot starts at
+    the buffer's beginning, so the boot is logged; a later one carries
+    on where the last left off.
+  - A console message with no console logger is printed on the
+    console, so it is in the buffer for syslogd to read later.
+- **One syncq for the module:** the stream head now gives every
+  `SQLVL_MODULE` device entry with the same streamtab one syncq. That
+  makes `/dev/log` and `/dev/conslog` writers and the loggers take
+  turns.
+- **mlibc** (its belka branch) has its own `sysdeps/belka/generic/
+  syslog.cpp`: `openlog`, `syslog` and `vsyslog`, `setlogmask`, and
+  `closelog`. It puts each message to `/dev/conslog` as "ident[pid]:
+  text", with `LOG_CONS` and `LOG_PERROR`. mlibc's generic version is
+  not built for Belka. That version never set `LOG_PID`, because it
+  kept the options in a variable it never read.
+- **syslogd** (`usr/sbin/syslogd`, Belka's own) registers with
+  `I_CONSLOG` and reads messages with `getmsg`.
+  - Each message is written as "Mon dd hh:mm:ss host text" to the
+    actions of `/etc/syslog.conf`. Kernel messages get a "kernel: "
+    prefix.
+  - Selectors are facility.level, with `*` and `none`. Actions are
+    files, users (through utmpx) or `*`. There is no remote logging:
+    an `@host` line is reported and left out.
+  - "Last message repeated N times" replaces repeats. SIGHUP rereads
+    the configuration.
+  - It starts from `rc.d/syslogd`, after the file systems are
+    mounted and before `SERVERS`.
+  - The base system's logs are `/var/adm/messages`, `authlog` and
+    `cron`. The console gets errors but not the kernel's lines, which
+    the kernel prints there itself.
+- `logger` is NetBSD's. Its RFC 5424 `syslogp` is mapped to `syslog`
+  in the compat header, which drops the message id and structured
+  data.
+
+**Testing:** In `test-boot` (utiltest):
+- syslogd is running.
+- `logger` notices reach `/var/adm/messages` and debug messages don't.
+- The kernel's "vfs: root is" line is in `messages`.
+- `auth.info` reaches `authlog`.
+- `logger -s` also writes to standard error.
+- A second console logger is refused.
+
+`test-console` passes, and the console no longer shows the kernel's
+lines twice.
+
+## cron and the small utilities (2026-11-29)
+
+**Decision:**
+- **cron** is ISC cron 4.1, as NetBSD has it, without PAM or login
+  classes. Its spool is `/var/cron/tabs` (mode 0700), with an empty
+  `deny`. The system's table is `/etc/crontab`, with `/etc/cron.d`.
+  `crontab` is set-user-ID root. It starts from `rc.d/cron`, after
+  syslogd, and logs to `cron.info`.
+- **No mail:** Belka has no mail. `/etc/crontab` sets `MAILTO=""`. A
+  user table's output is lost unless the command sends it somewhere.
+- **The utilities**, from NetBSD and dynamic, in `/usr/bin`: `cal`
+  (over libterminfo), `nohup`, `split`, `csplit`, `fold`, `rev`,
+  `yes`, `nl`, `join`, `expand`, `unexpand`, `pr`, `script`,
+  `renice`, `kill` and `sync`. Each is built by `mk/userland.mk`'s
+  `small_tool` rule.
+- **Left out:**
+  - `cksum`: its licence has an advertising clause.
+  - `fmt`: it needs mail's header parser.
+  - `time`: it needs csh's sources, and the shells have it built in.
+  - `w` and `uptime`: they need a load average the kernel doesn't keep.
+- **The compat library** gained what these use:
+  - `signalname`, `signalnumber` and `signalnext`.
+  - `raise_default_signal` (pax's own copy was removed).
+  - `fgetwln` and `strvisx`.
+  - BSD's `st_*timensec`, `SIZE_T_MAX`, `MAXBSIZE` and `bswap*`.
+  - A `linux/limits.h`, because the host compiler defines `__linux__`.
+
+  None of the imported files is changed.
+
+**Testing:** In utiltest:
+- cron is running.
+- `crontab -` installs a table, and `crontab -l` and `crontab -r`
+  work.
+- Each utility gives its expected output.
+
+`kill -s TERM` is checked by the job ending early, not by its status:
+mksh's `wait` gives 0 instead of 143 for a job a signal ended. That
+is a separate problem, recorded here.

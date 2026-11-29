@@ -85,6 +85,13 @@ The paths are NetBSD's.
                                 without snapshots (-x), raw disk names
                                 or fstab, and the sector size from
                                 fstat (marked)
+    external/bsd/cron/dist/     ISC cron 4.1: cron(8), crontab(1); without
+                                PAM (pam_auth.c) or login classes
+    usr.bin/logger/, cal/, nohup/, split/, csplit/, fold/, rev/, yes/,
+    nl/, join/, expand/, unexpand/, pr/, script/, renice/, bin/kill/,
+    bin/sync/                   the small utilities, unchanged; what
+                                they need of BSD is in the compat
+                                library (cal uses libterminfo)
 
 They are built over mlibc with Belka's compat library (usr/lib/compat),
 which supplies the BSD interfaces mlibc lacks; see mk/userland.mk.
@@ -92,7 +99,7 @@ Belka's changes to these files are kept as separate commits, each
 marked in the file.
 
 Not imported: NetBSD's bcrypt and its helpers in libcrypt, and
-libcurses's inchstr.c and instr.c, and rcorder, which carry a
+libcurses's inchstr.c and instr.c, cksum, and rcorder, which carry a
 four-clause licence with an advertising clause. Nor traceroute,
 whose Lawrence Berkeley Laboratory licence has one too (Belka has its
 own, usr/bin/traceroute).

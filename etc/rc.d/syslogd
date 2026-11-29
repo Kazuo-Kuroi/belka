@@ -1,0 +1,26 @@
+#!/bin/sh
+#
+# Copyright (c) 2026 Setsuna Software L.C.
+# Created: 2026-11-29
+# SPDX-License-Identifier: MIT
+#
+# syslogd(8), the console logger on the STREAMS log driver: the
+# messages programs log with syslog(3), and the kernel's, to the files
+# and users /etc/syslog.conf names. It starts once the file systems are
+# mounted, before the daemons that log; until then, what is logged goes
+# to the console and the kernel's buffer, which syslogd reads first.
+
+# PROVIDE: syslogd
+# REQUIRE: mountcritremote
+# BEFORE: SERVERS
+
+$_rc_subr_loaded . /etc/rc.subr
+
+name="syslogd"
+rcvar=$name
+command="/usr/sbin/syslogd"
+pidfile="/var/run/syslogd.pid"
+required_files="/etc/syslog.conf"
+
+load_rc_config $name
+run_rc_command "$1"

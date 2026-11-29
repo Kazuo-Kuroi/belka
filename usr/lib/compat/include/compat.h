@@ -216,6 +216,43 @@ time_t parsedate(const char *, const time_t *, const int *);
 
 /* <signal.h>: signal names without "SIG" (signame.c). */
 extern const char *const sys_signame[];
+const char *signalname(int);
+int signalnumber(const char *);
+int signalnext(int);
+
+/* <util.h>: NetBSD's libutil (misc.c). */
+int raise_default_signal(int);
+
+/* <wchar.h>: a line of wide characters (misc.c). */
+#include <wchar.h>
+wchar_t *fgetwln(FILE *, size_t *);
+
+/* <limits.h>, <sys/param.h> and <sys/endian.h>: NetBSD's names. */
+/* <sys/stat.h>: BSD's names for the nanoseconds of the times. */
+#ifndef st_atimensec
+#define st_atimensec    st_atim.tv_nsec
+#define st_mtimensec    st_mtim.tv_nsec
+#define st_ctimensec    st_ctim.tv_nsec
+#endif
+
+#ifndef SIZE_T_MAX
+#define SIZE_T_MAX      SIZE_MAX
+#endif
+#ifndef MAXBSIZE
+#define MAXBSIZE        65536           /* the largest block they buffer */
+#endif
+#ifndef bswap16
+#define bswap16(x)      __builtin_bswap16(x)
+#define bswap32(x)      __builtin_bswap32(x)
+#define bswap64(x)      __builtin_bswap64(x)
+#endif
+
+/*
+ * <syslog.h>: NetBSD's syslogp, with RFC 5424's message id and
+ * structured data, which Belka's syslog (System V's) has not: they
+ * are dropped.
+ */
+#define syslogp(pri, msgid, sd, ...)    syslog((pri), __VA_ARGS__)
 
 /* <stdio.h> */
 int fpurge(FILE *);

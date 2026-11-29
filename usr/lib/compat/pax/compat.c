@@ -32,23 +32,6 @@ gid_from_group(const char *name, gid_t *gid)
         return 0;
 }
 
-int
-raise_default_signal(int signal_number)
-{
-        struct sigaction action;
-        sigset_t mask;
-
-        memset(&action, 0, sizeof(action));
-        action.sa_handler = SIG_DFL;
-        sigemptyset(&action.sa_mask);
-        sigemptyset(&mask);
-        sigaddset(&mask, signal_number);
-        if (sigaction(signal_number, &action, NULL) != 0 ||
-            sigprocmask(SIG_UNBLOCK, &mask, NULL) != 0)
-                return -1;
-        return raise(signal_number);
-}
-
 /* Symlink modes have no representation on Belka. Never follow the link. */
 int
 compat_pax_lchmod(const char *path, mode_t mode)

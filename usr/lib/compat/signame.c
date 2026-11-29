@@ -13,6 +13,7 @@
 
 #include <signal.h>
 #include <stddef.h>
+#include <strings.h>
 
 #define S(name) [SIG##name] = #name
 
@@ -30,3 +31,37 @@ const char *const sys_signame[NSIG] = {
         S(WINCH), S(URG), S(IO), S(STOP), S(TSTP), S(CONT), S(TTIN),
         S(TTOU), S(VTALRM), S(PROF), S(XCPU), S(XFSZ),
 };
+
+/* NetBSD's <signal.h> lookups, over the table above. */
+const char *
+signalname(int sig)
+{
+        if (sig <= 0 || sig >= NSIG)
+                return NULL;
+        return sys_signame[sig];
+}
+
+/* A name, with or without "SIG", in either case; 0 if none. */
+int
+signalnumber(const char *name)
+{
+        if (strncasecmp(name, "SIG", 3) == 0)
+                name += 3;
+        for (int sig = 1; sig < NSIG; sig++)
+                if (sys_signame[sig] != NULL &&
+                    strcasecmp(sys_signame[sig], name) == 0)
+                        return sig;
+        return 0;
+}
+
+/* The next signal with a name after sig (the first after 0); 0 at the end. */
+int
+signalnext(int sig)
+{
+        if (sig < 0)
+                return -1;
+        for (sig++; sig < NSIG; sig++)
+                if (sys_signame[sig] != NULL)
+                        return sig;
+        return 0;
+}

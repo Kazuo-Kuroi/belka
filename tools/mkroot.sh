@@ -90,6 +90,7 @@ done
 install_prog init sbin/init
 install_prog reboot sbin/reboot
 install_prog dmesg sbin/dmesg
+install_prog syslogd usr/sbin/syslogd
 install_prog gpt sbin/gpt
 ln "$src/sbin/reboot" "$src/sbin/halt"
 ln "$src/sbin/reboot" "$src/sbin/poweroff"
@@ -123,6 +124,18 @@ ln "$src/usr/bin/dig" "$src/usr/bin/drill"
 install_prog ping usr/bin/ping
 install_prog traceroute usr/bin/traceroute
 cp "$sys/whois" "$src/usr/bin/whois"
+# NetBSD's small utilities (mk/userland.mk's SMALL_TOOLS) and their pages.
+for prog in logger cal nohup split fold kill sync rev yes nl join expand \
+    unexpand renice script pr csplit; do
+        cp "$sys/$prog" "$src/usr/bin/$prog"
+done
+# cron and crontab (ISC cron, NetBSD's): the spool in /var/cron, the
+# system's table in /etc/crontab, crontab set-user-ID root below.
+cp "$sys/cron" "$src/usr/sbin/cron"
+cp "$sys/crontab" "$src/usr/bin/crontab"
+mkdir -p "$src/var/cron/tabs" "$src/etc/cron.d"
+cp etc/crontab "$src/etc/crontab"
+: > "$src/var/cron/deny"          # nobody denied: every user may have a table
 mkdir -p "$src/usr/share/licenses/djbdns"
 cp contrib/djbdns/README.belka "$src/usr/share/licenses/djbdns/"
 # dhcpcd, NetBSD's DHCP client (contrib/dhcpcd), its state and licence.
@@ -283,6 +296,18 @@ sed -e 's/@PACKAGE_VERSION@/6.24.16/g' \
 cp usr/sbin/accounts/accounts.8 "$src/usr/share/man/man8/useradd.8"
 cp usr/sbin/netcfg/netcfg.8 "$src/usr/share/man/man8/netcfg.8"
 cp contrib/netbsd/sbin/ping/ping.8 "$src/usr/share/man/man8/ping.8"
+for page in usr.bin/logger/logger.1 usr.bin/cal/cal.1 usr.bin/nohup/nohup.1 \
+    usr.bin/split/split.1 usr.bin/fold/fold.1 bin/kill/kill.1 \
+    usr.bin/rev/rev.1 usr.bin/yes/yes.1 usr.bin/nl/nl.1 usr.bin/join/join.1 \
+    usr.bin/expand/expand.1 usr.bin/script/script.1 usr.bin/pr/pr.1 \
+    usr.bin/csplit/csplit.1 external/bsd/cron/dist/crontab.1; do
+        cp "contrib/netbsd/$page" "$src/usr/share/man/man1/"
+done
+ln "$src/usr/share/man/man1/expand.1" "$src/usr/share/man/man1/unexpand.1"
+cp contrib/netbsd/bin/sync/sync.8 contrib/netbsd/usr.bin/renice/renice.8 \
+    contrib/netbsd/external/bsd/cron/dist/cron.8 "$src/usr/share/man/man8/"
+mkdir -p "$src/usr/share/man/man5"
+cp contrib/netbsd/external/bsd/cron/dist/crontab.5 "$src/usr/share/man/man5/"
 cp contrib/netbsd/usr.bin/whois/whois.1 usr/bin/traceroute/traceroute.1 \
     usr/bin/xdig/xdig.1 usr/bin/dnstools/host.1 usr/bin/dnstools/dig.1 \
     "$src/usr/share/man/man1/"
@@ -339,7 +364,8 @@ cp contrib/mlibc/LICENSE "$src/usr/share/licenses/mlibc/"
 cp -R contrib/compiler-runtime-licenses/. "$src/usr/share/licenses/compiler-runtime/"
 
 for f in rc rc.conf ttys passwd shadow group shells profile vfstab \
-    hosts resolv.conf services defaults/rc.conf dhcpcd.conf inetd.conf; do
+    hosts resolv.conf services defaults/rc.conf dhcpcd.conf inetd.conf \
+    syslog.conf; do
         cp "etc/$f" "$src/etc/$f"
 done
 # /bin is /usr/bin, and /var/log the shared prefix's logs.
@@ -449,10 +475,12 @@ $FAKEROOT sh -c '
             "$src"/usr/bin/* "$src"/usr/sbin/* "$src"/etc/rc.d/*
         chmod 4555 "$src/usr/bin/login" "$src/usr/bin/passwd" \
             "$src/usr/bin/su" "$src/usr/bin/chsh" \
-            "$src/usr/bin/ping" "$src/usr/bin/traceroute"
+            "$src/usr/bin/ping" "$src/usr/bin/traceroute" \
+            "$src/usr/bin/crontab"
         chmod 0400 "$src/etc/shadow"
         chmod 1777 "$src/tmp" "$src/var/tmp" "$src/var/tmp/vi.recover"
         chmod 0700 "$src/adm"
+        chmod 0700 "$src/var/cron" "$src/var/cron/tabs"
         chgrp 45 "$src/var/adm/utmpx" "$src/var/adm/wtmpx"
         chmod 0664 "$src/var/adm/utmpx" "$src/var/adm/wtmpx"
         if [ -d "$src/usr/people/test" ]; then

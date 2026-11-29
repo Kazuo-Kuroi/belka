@@ -14,6 +14,5 @@ int compat_pax_lchmod(const char *, mode_t);
 char *vis(char *, int, int, int);
 
 #define _PATH_DEFTAPE "/dev/rmt0"
-int raise_default_signal(int);
 int uid_from_user(const char *, uid_t *);
 int gid_from_group(const char *, gid_t *);

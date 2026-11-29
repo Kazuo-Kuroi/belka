@@ -29,6 +29,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <wchar.h>
 #include <sys/auxv.h>
 #include <sys/sysctl.h>
 #include <sys/utsname.h>
@@ -387,4 +388,61 @@ compat_shadow_age(const char *name, struct compat_age *a)
         a->inact = sp->sp_inact;
         a->expire = sp->sp_expire;
         return 0;
+}
+
+/*
+ * NetBSD's libutil raise_default_signal: sig delivered with its default
+ * action (unblocked), the handler and mask then as they were.
+ */
+int
+raise_default_signal(int sig)
+{
+        struct sigaction act, oact;
+        sigset_t mask, omask;
+        int error;
+
+        memset(&act, 0, sizeof(act));
+        act.sa_handler = SIG_DFL;
+        sigemptyset(&act.sa_mask);
+        sigemptyset(&mask);
+        sigaddset(&mask, sig);
+        if (sigaction(sig, &act, &oact) < 0)
+                return -1;
+        (void)sigprocmask(SIG_UNBLOCK, &mask, &omask);
+        error = raise(sig);
+        (void)sigprocmask(SIG_SETMASK, &omask, NULL);
+        (void)sigaction(sig, &oact, NULL);
+        return error;
+}
+
+/*
+ * fgetwln: a line of wide characters, its newline kept and no
+ * terminator; valid until the next call. NULL at the end of the file.
+ */
+wchar_t *
+fgetwln(FILE *fp, size_t *lenp)
+{
+        static wchar_t *buf;
+        static size_t size;
+        size_t len = 0;
+        wint_t c;
+
+        while ((c = fgetwc(fp)) != WEOF) {
+                if (len + 1 >= size) {
+                        size_t nsize = size == 0 ? 128 : size * 2;
+                        wchar_t *n = realloc(buf, nsize * sizeof(*n));
+
+                        if (n == NULL)
+                                return NULL;
+                        buf = n;
+                        size = nsize;
+                }
+                buf[len++] = (wchar_t)c;
+                if (c == L'\n')
+                        break;
+        }
+        if (len == 0)
+                return NULL;
+        *lenp = len;
+        return buf;
 }

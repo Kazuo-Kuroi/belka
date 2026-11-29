@@ -1,0 +1,22 @@
+#!/bin/sh
+#
+# Copyright (c) 2026 Setsuna Software L.C.
+# Created: 2026-11-29
+# SPDX-License-Identifier: MIT
+#
+# cron(8), ISC cron as NetBSD has it: /etc/crontab, /etc/cron.d and each
+# user's table in /var/cron/tabs (made with crontab(1)). It logs to
+# syslog, facility cron.
+
+# PROVIDE: cron
+# REQUIRE: syslogd DAEMON
+
+$_rc_subr_loaded . /etc/rc.subr
+
+name="cron"
+rcvar=$name
+command="/usr/sbin/cron"
+pidfile="/var/run/${name}.pid"
+
+load_rc_config $name
+run_rc_command "$1"

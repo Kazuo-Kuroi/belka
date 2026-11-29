@@ -54,6 +54,23 @@ strnvis(char *dst, size_t len, const char *src, int flags)
         return (int)n;
 }
 
+/* len bytes of src, NULs among them; dst has room for 4 * len + 1. */
+int
+strvisx(char *dst, const char *src, size_t len, int flags)
+{
+        size_t n = 0;
+        char buf[5];
+
+        for (size_t i = 0; i < len; i++) {
+                size_t k = vis1(buf, (unsigned char)src[i], flags);
+
+                memcpy(dst + n, buf, k);
+                n += k;
+        }
+        dst[n] = '\0';
+        return (int)n;
+}
+
 /* dst has room for 4 times src's length and a NUL. */
 int
 strvis(char *dst, const char *src, int flags)

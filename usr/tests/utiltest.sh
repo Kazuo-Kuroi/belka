@@ -559,6 +559,48 @@ status "mkdir existing dot and root" 0 mkdir -p . ./ /
 
 status "execvp scripts and PATH" 0 /usr/tests/exectest "$PWD"
 
+# The log: syslogd (rc.d/syslogd) on the log driver takes what logger,
+# syslog(3) and the kernel log, and files it as /etc/syslog.conf says.
+status "syslogd running" 0 sh -c 'kill -0 $(cat /var/run/syslogd.pid)'
+logger -t utiltest -p user.notice "mark $$"
+logger -t utiltest -p user.debug "debug $$"
+sleep 1
+check "logger to messages" "1" grep -c "utiltest: mark $$" /var/adm/messages
+check "debug not kept" "0" sh -c "grep -c 'utiltest: debug $$' /var/adm/messages || true"
+status "kernel in messages" 0 grep -q "kernel: vfs: root is" /var/adm/messages
+status "auth to authlog" 0 sh -c 'logger -p auth.info utiltest-auth && sleep 1 && grep -q utiltest-auth /var/adm/authlog'
+check "logger -s" "utiltest: both" sh -c 'logger -s -t utiltest both 2>&1 >/dev/null'
+status "a second console logger refused" 1 sh -c '/usr/sbin/syslogd -d -f /dev/null 2>/dev/null'
+
+# cron, and its tables.
+status "cron running" 0 sh -c 'kill -0 $(cat /var/run/cron.pid)'
+status "crontab installed" 0 sh -c 'echo "17 3 * * * true" | crontab -'
+check "crontab -l" "17 3 * * * true" sh -c 'crontab -l | grep -v "^#"'
+status "crontab -r" 0 crontab -r
+
+# NetBSD's small utilities.
+check "cal" "   February 2026" sh -c 'cal 2 2026 | sed -n "1s/ *$//p"'
+check "rev" "cba" sh -c 'echo abc | rev'
+check "yes" "y
+y" sh -c 'yes | sed 2q'
+check "nl" "     1	a
+     2	b" sh -c 'printf "a\nb\n" | nl'
+check "fold" "abc
+def" sh -c 'echo abcdef | fold -w 3'
+check "expand" "a       b" sh -c 'printf "a\tb\n" | expand'
+check "unexpand" "	b" sh -c 'printf "        b\n" | unexpand -a'
+check "join" "1 a x" sh -c 'echo "1 a" > j1 && echo "1 x" > j2 && join j1 j2'
+check "split" "xaa xab" sh -c 'seq 1 4 > s && split -l 2 s && echo xa*'
+check "csplit" "2" sh -c 'seq 1 6 | csplit -s -f cs - 4 && ls cs* | wc -l | tr -d " "'
+check "pr" "hello" sh -c 'echo hello | pr -t'
+check "kill -l" "TERM" /usr/bin/kill -l 15
+# mksh's wait gives 0, not 143, for a job a signal ended, so the kill
+# is seen by the time it saves.
+check "kill -s" "ok" sh -c 'sleep 30 & p=$!; sleep 1; /usr/bin/kill -s TERM $p; wait $p; [ $SECONDS -lt 10 ] && echo ok'
+check "nohup" "ok" sh -c 'nohup sh -c "echo ok" 2>/dev/null; cat nohup.out 2>/dev/null || true'
+status "renice" 0 sh -c 'sleep 5 & renice -n 5 -p $! >/dev/null; kill $!'
+status "sync" 0 sync
+
 . /usr/tests/buildtools.sh
 
 if command -v gcc >/dev/null 2>&1; then
