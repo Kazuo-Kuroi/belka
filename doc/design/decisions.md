@@ -3911,6 +3911,7 @@ keyboards.
 - **Not yet:** hubs (so not a keyboard behind one, as on many desktops
   and docks), other devices (mice, storage), several event ring
   segments, and anything faster than polling for a command's answer.
+  (Hubs superseded the same day: see [USB hubs](#usb-hubs-2026-11-29).)
 
 **Testing:** the self-test boot has a `qemu-xhci` with a `usb-kbd`.
 The self-tests check that the keyboard is found, and run
@@ -3921,3 +3922,54 @@ and without Num Lock, Shift-Tab, and which key repeats until it is
 released. By hand, with QEMU's 8042 taken away (`i8042=off`) so every
 key came through xHCI: a login, vi with the arrow keys, and a key held
 for 1.5 seconds giving 27 characters.
+
+## USB hubs (2026-11-29)
+
+Most desktop keyboards sit behind a hub: one in a monitor, a dock, or
+the keyboard itself. This adds hubs to the xHCI driver, written from
+USB 2.0 chapter 11, USB 3.2 chapter 10 and xHCI 1.2 section 4.
+
+- **Devices anywhere in the tree** (`xhci_new_device`). A device is
+  brought up the same way on a root port or a hub's port; what differs
+  is in its slot context:
+  - the route string: its parent's, with its own port number in the
+    next four bits (a port above 15 is given as 15, so a hub's ports
+    past 15 are not used);
+  - the root port it is under;
+  - for a low- or full-speed device behind a high-speed hub, that
+    hub's slot and port, whose transaction translator carries its
+    traffic. Behind a full-speed hub, the device takes the TT its hub
+    uses.
+  A hub is at most five deep, as USB allows.
+- **The hub driver** (`uhub_*` in `xhci.c`, since it needs the slot
+  contexts) takes an interface of class 9:
+  - a USB 3 hub is told its depth (SET_HUB_DEPTH), and its own
+    descriptor read (type 0x2A, else 0x29);
+  - its slot is marked a hub, with its number of ports and its TT's
+    think time, in the Configure Endpoint that opens its status change
+    pipe;
+  - each port is powered, and power given its time to settle (the
+    descriptor's, and at least 100 ms).
+- **Finding devices.** The controller's thread looks at the root ports,
+  then at each hub's ports, down the tree. On a hub port it reads the
+  status, clears every change bit set, and detaches the device if the
+  connection changed or went. A newly connected port is reset, waited
+  for up to 500 ms, and the device's speed taken from the status (USB 2
+  hubs: low, high, else full; USB 3 hubs: SuperSpeed). A hub gone takes
+  its devices with it, the deepest first.
+- **Waking the thread.** A hub's status change pipe and the root ports'
+  events both wake the thread, but only once until it runs: a flag
+  stands for the wakeups that come before it does. Counting each one
+  left the thread scanning for seconds after a boot, which was enough
+  to upset the scheduler self-test's timing.
+- **Not yet:** multiple-TT hubs are used as single-TT ones; a hub's
+  overcurrent is cleared, not acted on; nothing is suspended.
+
+**Testing:** the self-test boot has a keyboard on a root port, a
+`usb-hub` on another with a keyboard behind it, and a second hub on
+that hub with a third keyboard; the self-tests check that all three are
+found. QEMU's hubs are full speed, so the transaction translator path
+(a slow device behind a high-speed hub) is untested. By hand, through
+the QEMU monitor: a hub with a keyboard unplugged (both reported gone),
+then a keyboard and a hub with one more plugged in (both found, slots
+reused), and typing through the last at a shell.

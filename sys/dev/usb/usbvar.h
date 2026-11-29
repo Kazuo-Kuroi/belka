@@ -24,10 +24,42 @@
 #define UT_CLASS                0x20
 #define UT_DEVICE               0x00
 #define UT_INTERFACE            0x01
+#define UT_OTHER                0x03            /* a hub's port */
 
 /* Standard requests. */
+#define UR_GET_STATUS           0
+#define UR_CLEAR_FEATURE        1
+#define UR_SET_FEATURE          3
 #define UR_GET_DESCRIPTOR       6
 #define UR_SET_CONFIGURATION    9
+
+/* Hub class requests, and port features (USB 2.0 11.24; USB 3.2 10.16). */
+#define UR_SET_HUB_DEPTH        12
+#define UHF_PORT_RESET          4
+#define UHF_PORT_POWER          8
+#define UHF_C_PORT_CONNECTION   16
+#define UHF_C_PORT_ENABLE       17
+#define UHF_C_PORT_SUSPEND      18
+#define UHF_C_PORT_OVER_CURRENT 19
+#define UHF_C_PORT_RESET        20
+#define UHF_C_PORT_LINK_STATE   25      /* USB 3 */
+#define UHF_C_PORT_CONFIG_ERROR 26      /* USB 3 */
+#define UHF_C_BH_PORT_RESET     29      /* USB 3 */
+
+/* wPortStatus, and wPortChange. */
+#define UPS_CONNECT             0x0001
+#define UPS_ENABLE              0x0002
+#define UPS_RESET               0x0010
+#define UPS_LOW_SPEED           0x0200  /* USB 2 */
+#define UPS_HIGH_SPEED          0x0400  /* USB 2 */
+#define UPS_C_CONNECT           0x0001
+#define UPS_C_ENABLE            0x0002  /* USB 2 */
+#define UPS_C_SUSPEND           0x0004  /* USB 2 */
+#define UPS_C_OVERCURRENT       0x0008
+#define UPS_C_RESET             0x0010
+#define UPS_C_BH_RESET          0x0020  /* USB 3 */
+#define UPS_C_LINK_STATE        0x0040  /* USB 3 */
+#define UPS_C_CONFIG_ERROR      0x0080  /* USB 3 */
 
 /* HID class requests. */
 #define UR_HID_SET_REPORT       0x09
@@ -39,6 +71,13 @@
 #define UDESC_CONFIG            2
 #define UDESC_INTERFACE         4
 #define UDESC_ENDPOINT          5
+#define UDESC_HUB               0x29
+#define UDESC_SS_HUB            0x2a
+
+/* The hub descriptor. */
+#define UHD_NPORTS              2
+#define UHD_CHARACTERISTICS     3       /* bits 6-5: TT think time */
+#define UHD_PWRON2GOOD          5       /* in 2 ms units */
 
 /* The device descriptor (18 bytes), by byte offset. */
 #define UDD_MAXPACKET0          7
@@ -70,6 +109,7 @@
 
 /* HID: the class, the boot subclass, the keyboard protocol. */
 #define UICLASS_HID             3
+#define UICLASS_HUB             9
 #define UISUBCLASS_BOOT         1
 #define UIPROTO_KEYBOARD        1
 

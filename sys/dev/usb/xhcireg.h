@@ -153,6 +153,8 @@ struct xhci_erst {
 /* Contexts: dword offsets inside one (of 32 or 64 bytes). */
 #define XHCI_SLOT_ROUTE_SPEED   0       /* speed << 20, entries << 27 */
 #define XHCI_SLOT_PORT          1       /* root port << 16 */
+#define XHCI_SLOT_TT            2       /* TT slot, TT port << 8, TTT << 16 */
+#define XHCI_SLOT_HUB           (1u << 26)
 #define XHCI_EP_STATE_INTERVAL  0       /* interval << 16 */
 #define XHCI_EP_TYPE_MPS        1       /* CErr << 1, type << 3, MPS << 16 */
 #define XHCI_EP_DEQ_LO          2       /* the ring, its cycle in bit 0 */

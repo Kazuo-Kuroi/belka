@@ -40,6 +40,7 @@ make test-all           # every test above
 When Limine supplies a supported framebuffer, it mirrors kernel and
 `/dev/console` output after kernel memory setup, as a VT100. A PS/2
 keyboard, or a USB keyboard on an xHCI controller (`sys/dev/usb`),
+on a root port or behind hubs,
 provides local input, and the serial terminal also works.
 See the QEMU guide for local VNC. [Running under QEMU](doc/qemu-setup.md)
 

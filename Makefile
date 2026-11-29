@@ -243,7 +243,11 @@ QEMU_FLAGS      := $(QEMU_BASE) \
                    -device nvme,drive=nv1,serial=belka4k,logical_block_size=4096,physical_block_size=4096 \
                    -drive file=$(DISK_SATA),if=none,id=sd0,format=raw \
                    -device ide-hd,drive=sd0,bus=ide.0 \
-                   -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0 \
+                   -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0,port=1 \
+                   -device usb-hub,bus=xhci.0,port=2 \
+                   -device usb-kbd,bus=xhci.0,port=2.1 \
+                   -device usb-hub,bus=xhci.0,port=2.2 \
+                   -device usb-kbd,bus=xhci.0,port=2.2.3 \
                    -nic none -netdev user,id=n0 \
                    -device virtio-net-pci,netdev=n0,mac=$(TEST_MAC),disable-legacy=on \
                    -netdev hubport,id=h1,hubid=1 \

@@ -247,14 +247,15 @@ out:
 
 /*
  * USB: the self-test boot's xHCI controller has a keyboard on a root
- * port, which the controller's thread finds (a few seconds at most).
+ * port, one on a hub on another, and one on a hub on that hub. All are
+ * found as the controller attaches; the wait is in case they are not.
  */
 static void
 test_usb(void)
 {
-        for (int i = 0; i < 50 && ukbd_count() == 0; i++)
+        for (int i = 0; i < 50 && ukbd_count() < 3; i++)
                 delay(HZ / 10);
-        CHECK(ukbd_count() == 1);
+        CHECK(ukbd_count() == 3);
 }
 
 /* CRC-32 (libkern/crc32.c): the check value, and in two pieces. */

@@ -40,6 +40,7 @@
 
 #include <sys/errno.h>
 #include <sys/kmem.h>
+#include <sys/param.h>
 #include <sys/kthread.h>
 #include <sys/spinlock.h>
 #include <sys/synch.h>
@@ -66,6 +67,8 @@
 #define XHCI_CMD_MS     1000
 #define XHCI_XFER_MS    2000
 #define XHCI_MAXCONFIG  1024            /* bytes of a configuration read */
+#define XHCI_HUBPORTS   15              /* ports a hub's route can name */
+#define XHCI_MAXDEPTH   5               /* hubs below the root, at most */
 
 struct xhci_softc;
 
@@ -111,6 +114,16 @@ struct usb_dev {
         paddr_t         ud_xferpa;
         struct xhci_pipe ud_pipe[XHCI_MAXPIPES];
         unsigned int    ud_npipes;
+        struct usb_dev  *ud_parent;     /* its hub, or NULL: a root port */
+        unsigned int    ud_rootport;    /* the root port it is under */
+        unsigned int    ud_depth;       /* hubs between it and the root */
+        uint32_t        ud_route;       /* the route string */
+        unsigned int    ud_ttslot;      /* the high-speed hub with its TT */
+        unsigned int    ud_ttport;
+        unsigned int    ud_nports;      /* if a hub: its ports, else 0 */
+        int             ud_usb3hub;
+        unsigned int    ud_ttt;         /* its TT think time */
+        struct usb_dev  *ud_child[XHCI_HUBPORTS + 1];
 };
 
 struct xhci_softc {
@@ -136,6 +149,7 @@ struct xhci_softc {
         unsigned int    xh_evdeq;
         uint32_t        xh_evcycle;
         struct sema     xh_explore;     /* a port changed */
+        volatile uint32_t xh_wanted;    /* and the thread is to look */
         struct usb_dev  *xh_dev[XHCI_MAXSLOTS + 1];
         struct usb_dev  *xh_port[XHCI_MAXPORTS + 1];
 };
@@ -273,6 +287,17 @@ xhci_pipe_queue(struct xhci_pipe *p, unsigned int i)
             XHCI_TRB_ISP);
 }
 
+/*
+ * The thread asked to look at the ports: once, however many changes come
+ * before it does. A change during a scan brings one more.
+ */
+static void
+xhci_kick(struct xhci_softc *sc)
+{
+        if (atomic_swap_32(&sc->xh_wanted, 1) == 0)
+                vsema(&sc->xh_explore);
+}
+
 /* A transfer event: a control transfer's stage, or a pipe's data. */
 static void
 xhci_transfer_event(struct xhci_softc *sc, volatile struct xhci_trb *ev)
@@ -376,7 +401,7 @@ xhci_intr(void *arg)
                         xhci_transfer_event(sc, ev);
                         break;
                 case XHCI_TRB_PORT_EV:
-                        vsema(&sc->xh_explore);
+                        xhci_kick(sc);
                         break;
                 default:
                         break;
@@ -516,6 +541,14 @@ usb_intr_open(struct usb_dev *ud, uint8_t ep, uint16_t maxpacket,
                 slotctx[XHCI_SLOT_ROUTE_SPEED] =
                     (slotctx[XHCI_SLOT_ROUTE_SPEED] & ~(0x1fu << 27)) |
                     dci << 27;
+        /* A hub says so, with its ports and its TT's think time. */
+        if (ud->ud_nports != 0) {
+                slotctx[XHCI_SLOT_ROUTE_SPEED] |= XHCI_SLOT_HUB;
+                slotctx[XHCI_SLOT_PORT] = (slotctx[XHCI_SLOT_PORT] &
+                    0x00ffffffu) | ud->ud_nports << 24;
+                slotctx[XHCI_SLOT_TT] = (slotctx[XHCI_SLOT_TT] &
+                    ~(3u << 16)) | ud->ud_ttt << 16;
+        }
         slotctx[3] = 0;                         /* state: the controller's */
         epctx = xhci_inctx(ud, dci);
         epctx[XHCI_EP_STATE_INTERVAL] = xhci_interval(ud->ud_speed,
@@ -542,7 +575,7 @@ usb_intr_open(struct usb_dev *ud, uint8_t ep, uint16_t maxpacket,
         return 0;
 }
 
-/* --- Bringing up devices on the root ports. --- */
+/* --- Bringing up devices, on the root ports and on hubs. --- */
 
 static const char *
 xhci_speedname(unsigned int speed)
@@ -561,7 +594,7 @@ xhci_speedname(unsigned int speed)
         }
 }
 
-/* Reset port n (a USB 2 port; a USB 3 one is enabled already). 0, or -1. */
+/* Reset root port n (USB 2; a USB 3 one is enabled already). 0, or -1. */
 static int
 xhci_port_reset(struct xhci_softc *sc, unsigned int n)
 {
@@ -579,34 +612,55 @@ xhci_port_reset(struct xhci_softc *sc, unsigned int n)
         return (xr(sc->xh_op, XHCI_PORTSC(n)) & XHCI_PS_PED) != 0 ? 0 : -1;
 }
 
-/* The device on port n: addressed, configured, offered. */
+static void xhci_detach(struct xhci_softc *, struct usb_dev *);
+static int uhub_probe(struct usb_dev *, const uint8_t *, size_t);
+
+/*
+ * A device just reset on port port of hub (or of the root hub, if hub is
+ * NULL), at speed: addressed, configured, offered to the class drivers.
+ */
 static void
-xhci_attach_port(struct xhci_softc *sc, unsigned int n)
+xhci_new_device(struct xhci_softc *sc, struct usb_dev *hub, unsigned int port,
+    unsigned int speed)
 {
         struct usb_dev *ud;
         volatile uint32_t *icc, *slotctx, *ep0;
         uint8_t dd[UDD_SIZE], *cfg = NULL;
-        uint32_t speed, slot = 0, code;
+        uint32_t slot = 0, code;
         unsigned int total;
         int s, got;
 
-        if (xhci_port_reset(sc, n) != 0) {
-                printf("usb%u: port %u: does not reset\n", sc->xh_unit, n);
-                return;
-        }
-        speed = XHCI_PS_SPEED(xr(sc->xh_op, XHCI_PORTSC(n)));
         code = xhci_command(sc, 0, XHCI_TRB_TYPE(XHCI_TRB_ENABLE_SLOT), &slot);
         if (code != XHCI_CC_SUCCESS || slot == 0 || slot > XHCI_MAXSLOTS ||
             slot > sc->xh_maxslots) {
-                printf("usb%u: port %u: no slot (code %u)\n", sc->xh_unit, n,
+                printf("usb%u: no slot for a device (code %u)\n", sc->xh_unit,
                     code);
                 return;
         }
         ud = kmem_zalloc(sizeof(*ud), KM_SLEEP);
         ud->ud_sc = sc;
         ud->ud_slot = slot;
-        ud->ud_port = n;
+        ud->ud_port = port;
         ud->ud_speed = speed;
+        ud->ud_parent = hub;
+        if (hub == NULL) {
+                ud->ud_rootport = port;
+        } else {
+                ud->ud_rootport = hub->ud_rootport;
+                ud->ud_depth = hub->ud_depth + 1;
+                ud->ud_route = hub->ud_route |
+                    (port > 15 ? 15u : port) << (4 * hub->ud_depth);
+                /* Low and full speed behind a high-speed hub: its TT. */
+                if (speed == XHCI_SPEED_LOW || speed == XHCI_SPEED_FULL) {
+                        if (hub->ud_speed == XHCI_SPEED_HIGH) {
+                                ud->ud_ttslot = hub->ud_slot;
+                                ud->ud_ttport = port;
+                        } else {
+                                ud->ud_ttslot = hub->ud_ttslot;
+                                ud->ud_ttport = hub->ud_ttport;
+                        }
+                }
+        }
         snprintf(ud->ud_name, sizeof(ud->ud_name), "usb%u.%u", sc->xh_unit,
             slot);
         mutex_init(&ud->ud_lock, "usbdev");
@@ -620,7 +674,10 @@ xhci_attach_port(struct xhci_softc *sc, unsigned int n)
         sc->xh_dcbaa[slot] = ud->ud_outpa;
         s = spin_lock(&sc->xh_lock);
         sc->xh_dev[slot] = ud;
-        sc->xh_port[n] = ud;
+        if (hub == NULL)
+                sc->xh_port[port] = ud;
+        else
+                hub->ud_child[port] = ud;
         spin_unlock(&sc->xh_lock, s);
 
         /* Address Device: the slot context and endpoint 0. */
@@ -628,8 +685,9 @@ xhci_attach_port(struct xhci_softc *sc, unsigned int n)
         icc[1] = 1u << 0 | 1u << 1;
         slotctx = (volatile uint32_t *)(volatile void *)(ud->ud_in +
             sc->xh_ctxsize);
-        slotctx[XHCI_SLOT_ROUTE_SPEED] = speed << 20 | 1u << 27;
-        slotctx[XHCI_SLOT_PORT] = n << 16;
+        slotctx[XHCI_SLOT_ROUTE_SPEED] = ud->ud_route | speed << 20 | 1u << 27;
+        slotctx[XHCI_SLOT_PORT] = ud->ud_rootport << 16;
+        slotctx[XHCI_SLOT_TT] = ud->ud_ttslot | ud->ud_ttport << 8;
         ep0 = xhci_inctx(ud, 1);
         ep0[XHCI_EP_TYPE_MPS] = 3u << 1 | XHCI_EP_CONTROL << 3 |
             (uint32_t)ud->ud_mps0 << 16;
@@ -639,8 +697,8 @@ xhci_attach_port(struct xhci_softc *sc, unsigned int n)
         code = xhci_command(sc, ud->ud_inpa,
             XHCI_TRB_TYPE(XHCI_TRB_ADDRESS_DEV) | XHCI_TRB_SLOT(slot), NULL);
         if (code != XHCI_CC_SUCCESS) {
-                printf("%s: port %u: cannot be addressed (code %u)\n",
-                    ud->ud_name, n, code);
+                printf("%s: cannot be addressed (code %u)\n", ud->ud_name,
+                    code);
                 goto gone;
         }
 
@@ -667,9 +725,16 @@ xhci_attach_port(struct xhci_softc *sc, unsigned int n)
                 printf("%s: no device descriptor\n", ud->ud_name);
                 goto gone;
         }
-        printf("%s: port %u, %s, %04x:%04x\n", ud->ud_name, n,
-            xhci_speedname(speed), dd[UDD_VENDOR] | dd[UDD_VENDOR + 1] << 8,
-            dd[UDD_PRODUCT] | dd[UDD_PRODUCT + 1] << 8);
+        if (hub == NULL)
+                printf("%s: port %u, %s, %04x:%04x\n", ud->ud_name, port,
+                    xhci_speedname(speed),
+                    dd[UDD_VENDOR] | dd[UDD_VENDOR + 1] << 8,
+                    dd[UDD_PRODUCT] | dd[UDD_PRODUCT + 1] << 8);
+        else
+                printf("%s: %s port %u, %s, %04x:%04x\n", ud->ud_name,
+                    hub->ud_name, port, xhci_speedname(speed),
+                    dd[UDD_VENDOR] | dd[UDD_VENDOR + 1] << 8,
+                    dd[UDD_PRODUCT] | dd[UDD_PRODUCT + 1] << 8);
 
         /* The first configuration, whole, set; its interfaces offered. */
         cfg = kmem_alloc(XHCI_MAXCONFIG, KM_SLEEP);
@@ -687,10 +752,14 @@ xhci_attach_port(struct xhci_softc *sc, unsigned int n)
                 goto gone;
         }
         for (size_t off = 0; off + 2 <= (size_t)got && cfg[off] >= 2;
-            off += cfg[off])
-                if (cfg[off + 1] == UDESC_INTERFACE && cfg[off] >= 9 &&
-                    off + 9 <= (size_t)got)
-                        (void)ukbd_probe(ud, cfg + off, (size_t)got - off);
+            off += cfg[off]) {
+                if (cfg[off + 1] != UDESC_INTERFACE || cfg[off] < 9 ||
+                    off + 9 > (size_t)got)
+                        continue;
+                if (uhub_probe(ud, cfg + off, (size_t)got - off) == 0)
+                        continue;
+                (void)ukbd_probe(ud, cfg + off, (size_t)got - off);
+        }
         kmem_free(cfg, XHCI_MAXCONFIG);
         return;
 gone:
@@ -701,19 +770,25 @@ gone:
         spin_unlock(&sc->xh_lock, s);
 }
 
-/* The device on port n gone: its slot disabled, its events ignored. */
+/*
+ * ud gone, and what was behind it if it is a hub: slots disabled, events
+ * ignored. The memory is kept: a class driver may still hold a device.
+ */
 static void
-xhci_detach_port(struct xhci_softc *sc, unsigned int n)
+xhci_detach(struct xhci_softc *sc, struct usb_dev *ud)
 {
-        struct usb_dev *ud = sc->xh_port[n];
         int s;
 
-        if (ud == NULL)
-                return;
-        printf("%s: disconnected from port %u\n", ud->ud_name, n);
+        for (unsigned int p = 1; p <= ud->ud_nports && p <= XHCI_HUBPORTS; p++)
+                if (ud->ud_child[p] != NULL)
+                        xhci_detach(sc, ud->ud_child[p]);
+        printf("%s: disconnected\n", ud->ud_name);
         s = spin_lock(&sc->xh_lock);
         ud->ud_gone = 1;
-        sc->xh_port[n] = NULL;
+        if (ud->ud_parent == NULL)
+                sc->xh_port[ud->ud_port] = NULL;
+        else
+                ud->ud_parent->ud_child[ud->ud_port] = NULL;
         spin_unlock(&sc->xh_lock, s);
         (void)xhci_command(sc, 0, XHCI_TRB_TYPE(XHCI_TRB_DISABLE_SLOT) |
             XHCI_TRB_SLOT(ud->ud_slot), NULL);
@@ -721,10 +796,195 @@ xhci_detach_port(struct xhci_softc *sc, unsigned int n)
         sc->xh_dev[ud->ud_slot] = NULL;
         spin_unlock(&sc->xh_lock, s);
         sc->xh_dcbaa[ud->ud_slot] = 0;
-        /* The memory is kept: a class driver may still hold the device. */
 }
 
-/* Every root port looked at: devices gone taken away, new ones brought up. */
+/* --- Hubs (USB 2.0 chapter 11; USB 3 hubs, as far as they differ). --- */
+
+/* A hub's port feature set or cleared. */
+static int
+uhub_feature(struct usb_dev *hub, int set, uint16_t feature, unsigned int port)
+{
+        return usb_control(hub, UT_WRITE | UT_CLASS | UT_OTHER,
+            set ? UR_SET_FEATURE : UR_CLEAR_FEATURE, feature,
+            (uint16_t)port, NULL, 0) < 0 ? -1 : 0;
+}
+
+/* A hub's port status, and its change bits. 0, or -1. */
+static int
+uhub_status(struct usb_dev *hub, unsigned int port, uint16_t *status,
+    uint16_t *change)
+{
+        uint8_t st[4];
+
+        if (usb_control(hub, UT_READ | UT_CLASS | UT_OTHER, UR_GET_STATUS, 0,
+            (uint16_t)port, st, 4) < 4)
+                return -1;
+        *status = (uint16_t)(st[0] | st[1] << 8);
+        *change = (uint16_t)(st[2] | st[3] << 8);
+        return 0;
+}
+
+/* The status change pipe: a port changed, so the thread looks again. */
+static void
+uhub_intr(void *arg, const uint8_t *data, size_t len)
+{
+        struct usb_dev *hub = arg;
+
+        (void)data;
+        (void)len;
+        xhci_kick(hub->ud_sc);
+}
+
+/* A hub's port reset; the device's speed, or 0. */
+static unsigned int
+uhub_reset(struct usb_dev *hub, unsigned int port)
+{
+        uint16_t status = 0, change = 0;
+
+        if (uhub_feature(hub, 1, UHF_PORT_RESET, port) != 0)
+                return 0;
+        for (int i = 0; i < 50; i++) {
+                delay(1);
+                if (uhub_status(hub, port, &status, &change) != 0)
+                        return 0;
+                if ((change & UPS_C_RESET) != 0 ||
+                    (!hub->ud_usb3hub && (status & UPS_RESET) == 0 &&
+                    (status & UPS_ENABLE) != 0))
+                        break;
+        }
+        (void)uhub_feature(hub, 0, UHF_C_PORT_RESET, port);
+        delay(2);                               /* recovery: 10 ms */
+        if (uhub_status(hub, port, &status, &change) != 0 ||
+            (status & UPS_ENABLE) == 0 || (status & UPS_CONNECT) == 0)
+                return 0;
+        if (hub->ud_usb3hub)
+                return XHCI_SPEED_SUPER;
+        if ((status & UPS_LOW_SPEED) != 0)
+                return XHCI_SPEED_LOW;
+        if ((status & UPS_HIGH_SPEED) != 0)
+                return XHCI_SPEED_HIGH;
+        return XHCI_SPEED_FULL;
+}
+
+/*
+ * A hub's ports looked at, if it is one: changes cleared, devices gone and
+ * new; then the hubs on it.
+ */
+static void
+uhub_scan(struct xhci_softc *sc, struct usb_dev *hub)
+{
+        static const struct {
+                uint16_t        bit;
+                uint16_t        feature;
+        } changes[] = {
+                { UPS_C_CONNECT, UHF_C_PORT_CONNECTION },
+                { UPS_C_ENABLE, UHF_C_PORT_ENABLE },
+                { UPS_C_SUSPEND, UHF_C_PORT_SUSPEND },
+                { UPS_C_OVERCURRENT, UHF_C_PORT_OVER_CURRENT },
+                { UPS_C_RESET, UHF_C_PORT_RESET },
+                { UPS_C_BH_RESET, UHF_C_BH_PORT_RESET },
+                { UPS_C_LINK_STATE, UHF_C_PORT_LINK_STATE },
+                { UPS_C_CONFIG_ERROR, UHF_C_PORT_CONFIG_ERROR },
+        };
+
+        if (hub->ud_gone || hub->ud_nports == 0)
+                return;
+        for (unsigned int p = 1; p <= hub->ud_nports && !hub->ud_gone; p++) {
+                uint16_t status, change;
+                unsigned int speed;
+
+                if (uhub_status(hub, p, &status, &change) != 0)
+                        continue;
+                for (size_t i = 0; i < sizeof(changes) / sizeof(changes[0]);
+                    i++) {
+                        /* USB 2 hubs have no BH reset, link or config bits. */
+                        if (!hub->ud_usb3hub && changes[i].bit > UPS_C_RESET)
+                                continue;
+                        if ((change & changes[i].bit) != 0)
+                                (void)uhub_feature(hub, 0, changes[i].feature,
+                                    p);
+                }
+                if (hub->ud_child[p] != NULL &&
+                    ((change & UPS_C_CONNECT) != 0 ||
+                    (status & UPS_CONNECT) == 0))
+                        xhci_detach(sc, hub->ud_child[p]);
+                if ((status & UPS_CONNECT) != 0 && hub->ud_child[p] == NULL) {
+                        if ((speed = uhub_reset(hub, p)) == 0) {
+                                printf("%s: port %u: does not reset\n",
+                                    hub->ud_name, p);
+                                continue;
+                        }
+                        xhci_new_device(sc, hub, p, speed);
+                }
+        }
+        /* Then the hubs on it. */
+        for (unsigned int p = 1; p <= hub->ud_nports && !hub->ud_gone; p++)
+                if (hub->ud_child[p] != NULL)
+                        uhub_scan(sc, hub->ud_child[p]);
+}
+
+/*
+ * A hub interface: its descriptor read, its slot made a hub, its status
+ * change pipe opened, its ports powered. Its devices come with the next
+ * scan, which the attaching thread makes at once. 0 if taken.
+ */
+static int
+uhub_probe(struct usb_dev *ud, const uint8_t *id, size_t len)
+{
+        uint8_t hd[12];
+        unsigned int nports;
+        size_t off;
+        int usb3 = ud->ud_speed >= XHCI_SPEED_SUPER;
+
+        if (id[UID_CLASS] != UICLASS_HUB)
+                return -1;
+        if (ud->ud_depth >= XHCI_MAXDEPTH) {
+                printf("%s: a hub too deep: passed over\n", ud->ud_name);
+                return 0;
+        }
+        if (usb3 && usb_control(ud, UT_WRITE | UT_CLASS | UT_DEVICE,
+            UR_SET_HUB_DEPTH, (uint16_t)ud->ud_depth, 0, NULL, 0) < 0) {
+                printf("%s: cannot set the hub's depth\n", ud->ud_name);
+                return 0;
+        }
+        if (usb_control(ud, UT_READ | UT_CLASS | UT_DEVICE, UR_GET_DESCRIPTOR,
+            (usb3 ? UDESC_SS_HUB : UDESC_HUB) << 8, 0, hd, sizeof(hd)) < 7) {
+                printf("%s: no hub descriptor\n", ud->ud_name);
+                return 0;
+        }
+        nports = hd[UHD_NPORTS];
+        if (nports > XHCI_HUBPORTS)
+                nports = XHCI_HUBPORTS;
+        ud->ud_usb3hub = usb3;
+        ud->ud_nports = nports;
+        ud->ud_ttt = usb3 ? 0 : (hd[UHD_CHARACTERISTICS] >> 5) & 3;
+        /* Its interrupt IN endpoint, before the next interface. */
+        for (off = id[0]; off + 7 <= len && id[off] >= 2; off += id[off]) {
+                if (id[off + 1] == UDESC_INTERFACE)
+                        break;
+                if (id[off + 1] == UDESC_ENDPOINT &&
+                    (id[off + UED_ADDRESS] & UE_DIR_IN) != 0 &&
+                    (id[off + UED_ATTRIBUTES] & 3) == UE_INTERRUPT)
+                        break;
+        }
+        if (off + 7 > len || id[off + 1] != UDESC_ENDPOINT ||
+            usb_intr_open(ud, id[off + UED_ADDRESS],
+            (uint16_t)(id[off + UED_MAXPACKET] |
+            (id[off + UED_MAXPACKET + 1] & 0x07) << 8),
+            id[off + UED_INTERVAL], uhub_intr, ud) != 0) {
+                printf("%s: no status change pipe\n", ud->ud_name);
+                ud->ud_nports = 0;
+                return 0;
+        }
+        for (unsigned int p = 1; p <= nports; p++)
+                (void)uhub_feature(ud, 1, UHF_PORT_POWER, p);
+        /* Power on to power good (2 ms units), and at least 100 ms. */
+        delay((long)(hd[UHD_PWRON2GOOD] * 2 * HZ / 1000) + HZ / 10);
+        printf("%s: hub, %u ports\n", ud->ud_name, nports);
+        return 0;
+}
+
+/* Every port looked at: the root ports', then each hub's. */
 static void
 xhci_scan(struct xhci_softc *sc)
 {
@@ -732,15 +992,28 @@ xhci_scan(struct xhci_softc *sc)
             n++) {
                 uint32_t v = xr(sc->xh_op, XHCI_PORTSC(n));
                 int connected = (v & XHCI_PS_CCS) != 0;
-
+                if ((v & XHCI_PS_CHANGES) != 0)
                 if ((v & XHCI_PS_CHANGES) != 0)
                         xw(sc->xh_op, XHCI_PORTSC(n),
                             (v & XHCI_PS_PRESERVE) | (v & XHCI_PS_CHANGES));
-                if ((v & XHCI_PS_CSC) != 0 && sc->xh_port[n] != NULL)
-                        xhci_detach_port(sc, n);
-                if (connected && sc->xh_port[n] == NULL)
-                        xhci_attach_port(sc, n);
+                if (((v & XHCI_PS_CSC) != 0 || !connected) &&
+                    sc->xh_port[n] != NULL)
+                        xhci_detach(sc, sc->xh_port[n]);
+                if (connected && sc->xh_port[n] == NULL) {
+                        if (xhci_port_reset(sc, n) != 0) {
+                                printf("usb%u: port %u: does not reset\n",
+                                    sc->xh_unit, n);
+                                continue;
+                        }
+                        xhci_new_device(sc, NULL, n,
+                            XHCI_PS_SPEED(xr(sc->xh_op, XHCI_PORTSC(n))));
+                }
         }
+        /* The hubs on them, down the tree, those just found among them. */
+        for (unsigned int n = 1; n <= sc->xh_maxports && n <= XHCI_MAXPORTS;
+            n++)
+                if (sc->xh_port[n] != NULL)
+                        uhub_scan(sc, sc->xh_port[n]);
 }
 
 /* The controller's thread: the ports again, at each change. */
@@ -751,6 +1024,7 @@ xhci_explore(void *arg)
 
         for (;;) {
                 psema(&sc->xh_explore);
+                atomic_store_32(&sc->xh_wanted, 0);
                 xhci_scan(sc);
         }
 }
