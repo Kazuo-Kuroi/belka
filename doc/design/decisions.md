@@ -4344,3 +4344,12 @@ Intel drivers do for these chips:
   PLL's clock running, so the low-power state cannot stop the
   receive path.
 - At other speeds, or with the link down, REQ_PLL_CLK is cleared.
+
+## Belka 0.1-CURRENT (2026-11-29)
+
+The first release name, after the live stick booted and leased an
+address on a NUC6i5SY's I219-V on four boots in a row. The kernel's
+banner says "Belka 0.1-CURRENT". `uname` gives release "0.1" and
+version "CURRENT", the System V split of the two. The I219 report
+("The I219 on hardware: errata and a report") is now printed only
+with `e1000g_report` on the command line, for the next machine.

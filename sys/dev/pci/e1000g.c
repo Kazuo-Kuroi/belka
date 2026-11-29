@@ -52,6 +52,7 @@
 #include <sys/time.h>
 
 #include <machine/atomic.h>
+#include <machine/bootinfo.h>
 #include <machine/param.h>
 #include <machine/vmparam.h>
 
@@ -311,7 +312,7 @@ e1k_linkcheck(struct e1000g_softc *sc)
                     (st & E1000_STATUS_FD) != 0 ? "full" : "half");
         else
                 printf("%s: link down\n", sc->e1k_dl.de_name);
-        if (up && sc->e1k_reports == 0) {
+        if (up && sc->e1k_reports == 0 && boot_option("e1000g_report")) {
                 sc->e1k_reports = E1K_REPORTS;
                 (void)timeout(e1k_report_due, sc, E1K_REPORT_TICKS);
         }
@@ -354,7 +355,7 @@ e1k_report_due(void *arg)
  * for the first minute and a half after the link comes up, while a
  * lease is being asked for. Frames sent and none received, or received
  * and missed, say which half of the device to look at, on a machine
- * with no serial line.
+ * with no serial line. Only with "e1000g_report" on the command line.
  */
 static void
 e1k_report(struct e1000g_softc *sc)
