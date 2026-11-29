@@ -76,6 +76,15 @@ The paths are NetBSD's.
                                 Belka's sockaddr_in has no sin_len (two
                                 lines, marked)
     usr.bin/whois/              whois(1)
+    sbin/newfs_msdos/           newfs_msdos(8): makes FAT file systems;
+                                built as makefs(8) builds it (MAKEFS),
+                                taking a disk's size from fstat; the
+                                disk's node is a block device (marked)
+    sbin/fsck_msdos/, sbin/fsck/fsutil.c, fsutil.h, exitvalues.h
+                                fsck_msdos(8): checks and repairs them;
+                                without snapshots (-x), raw disk names
+                                or fstab, and the sector size from
+                                fstat (marked)
 
 They are built over mlibc with Belka's compat library (usr/lib/compat),
 which supplies the BSD interfaces mlibc lacks; see mk/userland.mk.
