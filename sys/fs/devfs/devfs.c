@@ -39,6 +39,7 @@
 #include <sys/random.h>
 #include <sys/specvn.h>
 #include <sys/strsubr.h>
+#include <sys/swap.h>
 #include <sys/systm.h>
 #include <sys/tty.h>
 #include <sys/uio.h>
@@ -546,7 +547,7 @@ blk_mounted(struct blkdev *bd)
                     vfs_mntpt_of(p->bd_name, path, MAXPATHLEN) == 0;
         }
         kmem_free(path, MAXPATHLEN);
-        return busy;
+        return busy || swap_busy(bd);
 }
 
 static int

@@ -9,6 +9,7 @@
  * system. fcn is AD_HALT, AD_BOOT, AD_IBOOT or AD_POWEROFF.
  *
  *   A_REBOOT    at once, with nothing written back
+ *   A_SWAPCTL   swapctl(fcn, mdep), the swap devices: <sys/swap.h>
  *   A_SHUTDOWN  every other process but init gets SIGKILL and a few
  *               seconds to go, the file systems are written back and
  *               left clean (vfs_shutdown), and then the same
@@ -29,6 +30,7 @@
 #include <sys/param.h>
 #include <sys/proc.h>
 #include <sys/signal.h>
+#include <sys/swap.h>
 #include <sys/sysent.h>
 #include <sys/systm.h>
 #include <sys/uadmin.h>
@@ -97,10 +99,13 @@ shutdown_kill(int sig)
 static void shutdown_now(int, int);
 
 int
-sys_uadmin(const uint64_t *args, uint64_t *rv __unused)
+sys_uadmin(const uint64_t *args, uint64_t *rv)
 {
         int cmd = (int)args[0], fcn = (int)args[1];
 
+        /* swapctl checks its own privilege: listing needs none. */
+        if (cmd == A_SWAPCTL)
+                return swapctl(fcn, (void *)(uintptr_t)args[2], rv);
         if (!CRED_ISROOT(CRED()))
                 return EPERM;
         if (cmd != A_REBOOT && cmd != A_SHUTDOWN)

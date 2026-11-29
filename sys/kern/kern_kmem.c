@@ -39,7 +39,10 @@
 #include <machine/param.h>
 #include <machine/vmparam.h>
 
+#include <vm/hat.h>
+#include <vm/kva.h>
 #include <vm/page.h>
+#include <vm/pageout.h>
 
 #define KMEM_FREE_BYTE  0xdb
 #define KMEM_MINOBJ     16
@@ -451,6 +454,55 @@ kmem_large_order(size_t size)
         return order;
 }
 
+/*
+ * A large block of separate pages mapped together in KVA, when no block
+ * of contiguous pages is free (memory full of anonymous pages, say). A
+ * sleeping caller waits for the pager for each page; the pager itself,
+ * whose writes may need memory, and a caller who cannot sleep, do not.
+ * Each page is tagged kmem_kva_tag, and kmem_free knows the block by
+ * its address.
+ */
+static char kmem_kva_tag;
+
+static void
+kmem_kva_free(vaddr_t va, size_t npages)
+{
+        for (size_t i = 0; i < npages; i++) {
+                paddr_t pa;
+
+                if (hat_kextract(va + ptob(i), &pa) == 0)
+                        page_free(pa_to_page(pa), 0);
+        }
+        hat_kremove(va, npages);
+        kva_free(va, npages);
+}
+
+static void *
+kmem_alloc_kva(size_t size, int flags)
+{
+        size_t npages = btopr(size);
+        vaddr_t va = kva_alloc(npages, flags);
+
+        if (va == 0)
+                return NULL;
+        for (size_t i = 0; i < npages; i++) {
+                struct page *pp;
+
+                while ((pp = page_alloc(0, 0)) == NULL) {
+                        if ((flags & KM_NOSLEEP) != 0 || pageout_self() ||
+                            page_wait() != 0) {
+                                kmem_kva_free(va, i);
+                                return NULL;
+                        }
+                }
+                pp->p_private = &kmem_kva_tag;
+                if (hat_kenter(va + ptob(i), page_to_pa(pp), HAT_WRITE) != 0)
+                        panic("kmem: cannot map a large block");
+        }
+        atomic_inc_64_nv(&kmem_large_count);
+        return (void *)va;
+}
+
 void *
 kmem_alloc(size_t size, int flags)
 {
@@ -469,9 +521,11 @@ kmem_alloc(size_t size, int flags)
         order = kmem_large_order(size);
         if (order >= PAGE_NORDERS ||
             (pp = page_alloc(order, 0)) == NULL) {
-                if ((flags & KM_NOSLEEP) == 0)
+                void *p = kmem_alloc_kva(size, flags);
+
+                if (p == NULL && (flags & KM_NOSLEEP) == 0)
                         panic("kmem_alloc: cannot allocate %zu bytes", size);
-                return NULL;
+                return p;
         }
         pp->p_private = &kmem_large_tag;
         atomic_inc_64_nv(&kmem_large_count);
@@ -499,6 +553,18 @@ kmem_free(void *p, size_t size)
         if (size <= KMEM_MAXZONE) {
                 kmem_zone_free(
                     kmem_size_zone[(size + KMEM_ALIGN - 1) / KMEM_ALIGN], p);
+                return;
+        }
+        if ((uintptr_t)p >= KVA_BASE && (uintptr_t)p < KVA_END) {
+                paddr_t pa;
+
+                if (((uintptr_t)p & PAGEOFFSET) != 0 ||
+                    hat_kextract((vaddr_t)p, &pa) != 0 ||
+                    pa_to_page(pa)->p_private != (void *)&kmem_kva_tag)
+                        panic("kmem_free: %p (%zu bytes) is not a large kmem "
+                            "block", p, size);
+                atomic_dec_64_nv(&kmem_large_count);
+                kmem_kva_free((vaddr_t)p, btopr(size));
                 return;
         }
 

@@ -91,6 +91,7 @@ install_prog init sbin/init
 install_prog reboot sbin/reboot
 install_prog dmesg sbin/dmesg
 install_prog syslogd usr/sbin/syslogd
+install_prog swap usr/sbin/swap
 install_prog gpt sbin/gpt
 ln "$src/sbin/reboot" "$src/sbin/halt"
 ln "$src/sbin/reboot" "$src/sbin/poweroff"
@@ -388,6 +389,7 @@ mkdir -p "$src/etc/dnscache/root/servers"
 if [ $test -eq 1 ]; then
         install_prog boottest usr/tests/boottest
         install_prog exectest usr/tests/exectest
+        install_prog swaptest usr/tests/swaptest
         cp usr/tests/exectest.c "$src/usr/tests/"
         cp usr/tests/utiltest.sh usr/tests/compiler.sh usr/tests/buildtools.sh \
             usr/tests/fattest.sh "$src/usr/tests/"

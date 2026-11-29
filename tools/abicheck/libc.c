@@ -21,6 +21,8 @@
 #include <sys/dlpi.h>
 #include <sys/ipconf.h>
 #include <sys/strlog.h>
+#include <sys/swap.h>
+#include <sys/uadmin.h>
 #include <sys/tihdr.h>
 #include <sys/auxv.h>
 #include <sys/file.h>

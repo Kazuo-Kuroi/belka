@@ -10,6 +10,7 @@
 #   /sbin/reboot, halt  Belka's (usr/sbin/reboot), through uadmin
 #   /sbin/dmesg        Belka's (usr/sbin/dmesg), from /dev/msgbuf
 #   /usr/sbin/syslogd   Belka's (usr/sbin/syslogd), over the log driver
+#   /usr/sbin/swap      Belka's (usr/sbin/swap), System V's, over swapctl
 #   /sbin/gpt          Belka's (usr/sbin/gpt), a disk's GUID partition table
 #   /sbin/mount, umount Belka's (usr/sbin/mount), System V's, over vfstab
 #   /sbin/rcorder       Belka's (usr/sbin/rcorder), for /etc/rc and rc.d
@@ -165,6 +166,12 @@ $(SYS_OBJ)/dmesg.o: usr/sbin/dmesg/dmesg.c $(MLIBC)
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
 $(SYS_DIR)/dmesg: $(SYS_OBJ)/dmesg.o $(SYS_DEPS)
 	$(call SYS_LINK,$(SYS_OBJ)/dmesg.o)
+
+$(SYS_OBJ)/swap.o: usr/sbin/swap/swap.c $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/swap: $(SYS_OBJ)/swap.o $(SYS_DEPS)
+	$(call SYS_LINK,$(SYS_OBJ)/swap.o)
 
 $(SYS_OBJ)/syslogd.o: usr/sbin/syslogd/syslogd.c $(MLIBC)
 	@mkdir -p $(dir $@)
@@ -963,7 +970,7 @@ TERM_PROGS      := $(addprefix $(SYS_DIR)/,tic infocmp tput ed) \
                    $(SYS_DIR)/passwd $(SYS_DIR)/su $(TEXT_PROGS)
 
 SYS_PROGS       := $(addprefix $(SYS_DIR)/,init login getty reboot dmesg gpt mount rcorder \
-                   netcfg newfs_msdos fsck_msdos mksh tcsh accounts nologin syslogd)
+                   netcfg newfs_msdos fsck_msdos mksh tcsh accounts nologin syslogd swap)
 
 sys-progs: $(SYS_PROGS)
 
@@ -1365,6 +1372,13 @@ $(LIVE_IMG): $(ROOT_LIVE_IMG) $(KERNEL) $(LIMINE_DIR)/.stamp $(MKESP) \
 live-image: $(LIVE_IMG)
 
 .PHONY: root-image live-image
+
+$(SYS_OBJ)/swaptest.o: usr/tests/swaptest.c $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+
+$(SYS_DIR)/swaptest: $(SYS_OBJ)/swaptest.o $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$<)
 
 $(SYS_OBJ)/exectest.o: usr/tests/exectest.c $(MLIBC)
 	@mkdir -p $(dir $@)

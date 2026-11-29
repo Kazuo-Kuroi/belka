@@ -19,6 +19,12 @@
  *   the mapping keeps the hold until it is unloaded.
  * - Neither: a zero-filled anon.
  *
+ * Paging: an anon's lock is held from finding its page (bringing it
+ * back from swap if it is out, anon_getpage) until the page is mapped,
+ * so the pager cannot take it in between; a new anon is published to
+ * the pager only once it is mapped. A fault that cannot get a page
+ * waits for the pager (page_wait) with no locks held, and tries again.
+ *
  * The slot array is protected by the map's lock, held across the whole
  * fault, so faults on a private or anonymous segment are serialised.
  * Faults on a shared file mapping (no map) can race between LWPs; the
@@ -46,6 +52,7 @@
 #include <vm/as.h>
 #include <vm/hat.h>
 #include <vm/page.h>
+#include <vm/pageout.h>
 #include <vm/pvn.h>
 #include <vm/seg.h>
 #include <vm/seg_vn.h>
@@ -322,23 +329,25 @@ segvn_load(struct seg *seg, vaddr_t va, struct page *pp, unsigned int attr)
         return r == 0 ? FC_OK : r == -1 ? SEGVN_RACED : FC_NOMEM;
 }
 
+#define SEGVN_RETRIES   8       /* waits for the pager before giving up */
+
+/*
+ * One try at the fault; FC_NOMEM if a page could not be had, which the
+ * caller answers by waiting for the pager with no locks held.
+ */
 static int
-segvn_fault(struct seg *seg, vaddr_t va, enum seg_rw rw)
+segvn_fault1(struct seg *seg, vaddr_t va, enum seg_rw rw)
 {
         struct segvn_data *svd = seg->s_data;
         struct anon_map *amp = svd->svd_amp;
         size_t idx = btop(va - seg->s_base);
-        unsigned int need = rw == S_WRITE ? PROT_WRITE :
-            rw == S_EXEC ? PROT_EXEC : PROT_READ;
         unsigned int attr = prot_attr(svd->svd_prot);
         int private = svd->svd_type == MAP_PRIVATE;
         struct anon **slot = NULL;
         struct anon *ap;
         struct page *pp;
-        int fc;
+        int fc, error;
 
-        if ((svd->svd_prot & need) == 0)
-                return FC_PROT;
         if (amp != NULL) {
                 mutex_lock(&amp->am_lock);
                 if (svd->svd_anon_index + idx >= amp->am_npages)
@@ -347,34 +356,46 @@ segvn_fault(struct seg *seg, vaddr_t va, enum seg_rw rw)
         }
 
         if (slot != NULL && (ap = *slot) != NULL) {
-                if (private && ap->an_ref > 1) {
-                        if (rw == S_WRITE) {
-                                struct anon *nap = anon_copy(ap->an_page);
-
-                                if (nap == NULL) {
-                                        fc = FC_NOMEM;
-                                        goto out;
-                                }
-                                /*
-                                 * Drop our mapping of the shared anon
-                                 * before our reference: once released, it
-                                 * may be freed and its page reused at once
-                                 * by the other process's copy.
-                                 */
-                                segvn_unload(seg, va, 1);
-                                *slot = nap;
-                                anon_rele(ap);
-                                ap = nap;
-                        } else {
-                                attr &= ~(unsigned int)HAT_WRITE;
-                        }
+                /* Held until the page is mapped: the pager is kept off. */
+                anon_lock(ap);
+                if ((error = anon_getpage(ap)) != 0) {
+                        anon_unlock(ap);
+                        fc = error == ENOMEM ? FC_NOMEM : FC_OBJERR;
+                        goto out;
                 }
-                fc = segvn_load(seg, va, ap->an_page, attr);
+                if (private && ap->an_ref > 1 && rw == S_WRITE) {
+                        struct anon *nap = anon_copy(ap->an_page);
+
+                        if (nap == NULL) {
+                                anon_unlock(ap);
+                                fc = FC_NOMEM;
+                                goto out;
+                        }
+                        /*
+                         * Drop our mapping of the shared anon before our
+                         * reference: once released, it may be freed and
+                         * its page reused at once by the other process's
+                         * copy.
+                         */
+                        segvn_unload(seg, va, 1);
+                        anon_unlock(ap);
+                        *slot = nap;
+                        anon_rele(ap);
+                        if ((fc = segvn_load(seg, va, nap->an_page,
+                            attr)) == FC_OK)
+                                anon_publish(nap);
+                } else {
+                        if (private && ap->an_ref > 1)
+                                attr &= ~(unsigned int)HAT_WRITE;
+                        fc = segvn_load(seg, va, ap->an_page, attr);
+                        /* One whose first mapping failed is published here. */
+                        anon_publish(ap);
+                        anon_unlock(ap);
+                }
         } else if (svd->svd_vp != NULL) {
                 off_t off = svd->svd_offset + (off_t)ptob(idx);
-                int error = VOP_GETPAGE(svd->svd_vp, off, &pp, kcred);
 
-                if (error != 0) {
+                if ((error = VOP_GETPAGE(svd->svd_vp, off, &pp, kcred)) != 0) {
                         fc = error == ENOMEM ? FC_NOMEM : FC_OBJERR;
                         goto out;
                 }
@@ -387,7 +408,9 @@ segvn_fault(struct seg *seg, vaddr_t va, enum seg_rw rw)
                                 goto out;
                         }
                         *slot = nap;
-                        fc = segvn_load(seg, va, nap->an_page, attr);
+                        if ((fc = segvn_load(seg, va, nap->an_page,
+                            attr)) == FC_OK)
+                                anon_publish(nap);
                 } else {
                         if (private)
                                 attr &= ~(unsigned int)HAT_WRITE;
@@ -407,10 +430,29 @@ segvn_fault(struct seg *seg, vaddr_t va, enum seg_rw rw)
                 if (slot == NULL)
                         panic("segvn_fault: anonymous segment without a map");
                 *slot = nap;
-                fc = segvn_load(seg, va, nap->an_page, attr);
+                if ((fc = segvn_load(seg, va, nap->an_page, attr)) == FC_OK)
+                        anon_publish(nap);
         }
 out:
         if (amp != NULL)
                 mutex_unlock(&amp->am_lock);
         return fc == SEGVN_RACED ? FC_OK : fc;
+}
+
+static int
+segvn_fault(struct seg *seg, vaddr_t va, enum seg_rw rw)
+{
+        struct segvn_data *svd = seg->s_data;
+        unsigned int need = rw == S_WRITE ? PROT_WRITE :
+            rw == S_EXEC ? PROT_EXEC : PROT_READ;
+        int fc;
+
+        if ((svd->svd_prot & need) == 0)
+                return FC_PROT;
+        for (int tries = 0;; tries++) {
+                fc = segvn_fault1(seg, va, rw);
+                if (fc != FC_NOMEM || tries == SEGVN_RETRIES ||
+                    page_wait() != 0)
+                        return fc;
+        }
 }

@@ -20,6 +20,7 @@
 #include <sys/random.h>
 #include <sys/smp.h>
 #include <sys/strsubr.h>
+#include <sys/swap.h>
 #include <sys/systm.h>
 #include <sys/uadmin.h>
 #include <sys/vfs.h>
@@ -36,6 +37,7 @@
 #include <vm/hat.h>
 #include <vm/kva.h>
 #include <vm/page.h>
+#include <vm/pageout.h>
 #include <vm/pvn.h>
 
 static const char version[] = "Belka 0.1-CURRENT";
@@ -152,6 +154,8 @@ main(void)
         binit();
         vfs_init();
         anon_init();
+        swap_init();
+        pageout_init();
         as_init();
         cred_init();
         proc_init();

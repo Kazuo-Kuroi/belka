@@ -531,6 +531,8 @@ Recorded 2026-11-07.
     the first write copies.
   - Without swap an anon simply owns its page; page identity apart from
     swap (anonfs) comes with paging.
+    Superseded (2026-11-29): an anon's page may be out on swap; see
+    [Swap and paging](#swap-and-paging-2026-11-29).
 - **An anon page is never freed while mapped:** every path unloads a
   translation before releasing the anon behind it, the copy-on-write
   fault included. Unloading then tells a page-cache page (whose hold
@@ -538,9 +540,13 @@ Recorded 2026-11-07.
 - **read and write fault their user buffer in** before calling the file
   system, so the copy inside cannot fault into `VOP_GETPAGE` while the
   file system holds its own locks.
+  Since paging, they also soft-lock the address space for the transfer;
+  see [Swap and paging](#swap-and-paging-2026-11-29).
 - **Mapped page-cache pages** are held by their mappings. A file with
   mappings cannot be truncated (ETXTBSY), so truncation never meets a
   mapped page. A reverse map comes with the pager.
+  The reverse map came with the pager, for anonymous pages; see
+  [Swap and paging](#swap-and-paging-2026-11-29).
 - **User page tables:** each address space has a PML4 sharing the
   kernel half. Its translations are non-global, so a %cr3 load flushes
   them. Each hat records which processors have it loaded, and
@@ -4465,3 +4471,98 @@ lines twice.
 `kill -s TERM` is checked by the job ending early, not by its status:
 mksh's `wait` gives 0 instead of 143 for a job a signal ended. That
 is a separate problem, recorded here.
+
+## Swap and paging (2026-11-29)
+
+**Context:** An anon owned its page for good, and nothing gave memory
+back when it ran short. Mapped file pages were already reclaimed: a
+mapping holds its page, and a page nobody holds goes on the cache
+list, where the allocator recycles it.
+
+**Decision:** Anonymous memory is paged, in the System V way, with
+IRIX's reverse map and clock.
+- **The reverse map** (amd64 HAT):
+  - Each managed page keeps a list of its user translations
+    (`p_pv`), one `(hat, va)` entry each, under one of 256 hashed
+    spin locks taken after `h_lock`.
+  - `hat_pagesync` tests and clears the accessed bits.
+  - `hat_pageunload` removes every translation. From the page it takes
+    each `h_lock` only with `spin_trylock`, and it holds each hat (a
+    new reference count) while flushing, since its process may be
+    ending.
+  - `hat_softlock` keeps the pager off an address space.
+- **Swap devices** (`vm/vm_swap.c`, `<sys/swap.h>`):
+  - `swapctl(cmd, arg)` is System V's `uadmin(A_SWAPCTL, cmd, arg)`,
+    with `SC_ADD`, `SC_REMOVE`, `SC_LIST`, `SC_GETNSWP` and
+    `SC_GETUSAGE`, and System V's `swapres`, `swapent`, `swaptable`
+    and `swapusage`. Starts and lengths are in 512-byte blocks.
+  - A device is a disk or a partition, never a file. It can't be
+    mounted or written through its node while it's in use.
+  - A slot is a page on a device: the device's index in the top four
+    bits, the page in the low 28. Each page has a bit in a bitmap and
+    an owner (its anon).
+  - `SC_REMOVE` marks the device `ST_INDEL` and brings every page on
+    it back in (`anon_swapin`) before letting it go. It returns EBUSY
+    if they won't all fit.
+  - Up to 8 devices; pages are spread over them in turn.
+- **Anons** gain a slot and a lock.
+  - The lock is one of 64 hashed mutexes, taken after `am_lock`. It
+    covers the anon's page and slot.
+  - A resident page names its anon (`PM_ANON` and `p_private`) from
+    when it is published, which is once it is first mapped.
+  - A fault holds the anon's lock from finding the page (reading it
+    back if it is out, which frees the slot) until the page is mapped.
+  - The pager tries the lock (`mutex_trylock`) and trusts the anon
+    only once it holds it.
+  - A page that is in has no copy on swap, so clean pages are written
+    again. There is no dirty tracking yet.
+- **The pager** (`vm/vm_pageout.c`) is a thread with a one-handed
+  clock over the managed pages. An anon's page whose translations
+  haven't been used since the last pass is written out and freed.
+  - It runs ten times a second while free memory is below
+    `lotsfree`, and when a fault waits.
+  - `lotsfree` is a sixty-fourth of memory, between 1 MB and 256 MB.
+    `minfree` is a quarter of that.
+- **Waiting instead of failing:** with swap configured, user page
+  allocations (`page_alloc_user`) stop at `minfree`, which is kept
+  for the kernel and the pager's own I/O.
+  - A fault that can't get a page waits for a pass (`page_wait`) and
+    tries again, up to 8 times, then fails with `FC_NOMEM`.
+  - `kmem_alloc` falls back, for a large block with no contiguous
+    pages free, to separate pages mapped together in KVA. A sleeping
+    caller (other than the pager) waits for the pager for each page.
+- **read and write** soft-lock the address space from faulting the
+  buffer in until the transfer ends. The copy, made under the file
+  system's locks, then never faults.
+- **The `swap` command** (`usr/sbin/swap`) is System V's: `-a name
+  [low [length]]`, `-d name [low]`, `-l` and `-s`. mlibc gains
+  `uadmin()`, `swapctl()`, `<sys/uadmin.h>` and `<sys/swap.h>`.
+  `rc.d/swap` adds `/etc/vfstab`'s swap lines before `mountall`.
+
+**Not yet:**
+- Swap files.
+- Dirty tracking, so clean pages aren't written again.
+- Paging out file pages that are mapped.
+- Shared writable file mappings, which need write-back through the
+  mapping.
+
+**Testing:**
+- **The self-test** (`subr_selftest_swap.c`, on a 16 MB scratch disk,
+  vd8):
+  - Pages go out and come back with their data.
+  - Pages shared by `fork` go out from both address spaces and are
+    read back from either, then copied on write.
+  - A soft-locked address space keeps its pages.
+  - Freed anons give their slots back.
+  - Removing the device brings its pages in first, and with no swap
+    nothing goes out.
+- **`test-boot`** (512 MB of memory, a 512 MB swap disk, vd3):
+  - `swap -a`, `-l` and `-s` work, and a second `-a` and a mount of
+    the disk are refused.
+  - `swaptest` fills 640 MB, checks every page twice, and forks a child
+    that checks half and writes a quarter, while the parent checks its
+    own.
+  - `swap -d` then brings back what the pager took from the other
+    processes, and nothing is left on swap.
+- `make test` (GCC, and `SMP=1`), the Clang `WERROR` build and
+  `test-console` pass.

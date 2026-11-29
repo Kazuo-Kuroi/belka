@@ -601,6 +601,22 @@ check "nohup" "ok" sh -c 'nohup sh -c "echo ok" 2>/dev/null; cat nohup.out 2>/de
 status "renice" 0 sh -c 'sleep 5 & renice -n 5 -p $! >/dev/null; kill $!'
 status "sync" 0 sync
 
+# Swap, on the boot test's scratch disk vd3: added, listed, refused a
+# second time and to mount, filled past the 512 MB of memory by
+# swaptest (and its fork), its pages back, and removed: swap -s adds
+# up to the device.
+status "swap -a" 0 swap -a /dev/vd3
+check "swap -l" "/dev/vd3 0 1048576" sh -c 'swap -l | awk "NR == 2 { print \$1, \$3, \$4 }"'
+status "swap -a twice" 1 swap -a /dev/vd3
+status "mounting swap refused" 0 sh -c '! mount -F ext2fs /dev/vd3 /mnt 2>/dev/null'
+check "swaptest" "swaptest: ok, 640 MB" /usr/tests/swaptest 640
+check "swap -s" "524288" sh -c 'swap -s | sed "s/.* = \([0-9]*\)k used, \([0-9]*\)k available/\1 \2/" | awk "{ print \$1 + \$2 }"'
+# The pager took idle pages of other processes too: swap -d brings
+# them back in before it lets the device go.
+status "swap -d" 0 swap -d /dev/vd3
+check "swap -s, none" "total: 0k bytes allocated + 0k reserved = 0k used, 0k available" swap -s
+check "swap -l, none" "swap: no swap devices configured" swap -l
+
 . /usr/tests/buildtools.sh
 
 if command -v gcc >/dev/null 2>&1; then

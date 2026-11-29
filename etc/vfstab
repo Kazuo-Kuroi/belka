@@ -8,6 +8,9 @@
 #
 #   special  fsckdev  mount_point  type  fsckpass  at_boot  options
 #
+# A swap device is a line of type swap with no mount point
+# (/dev/nvd0p3 - - swap - yes -), which rc.d/swap adds (swap -a).
+#
 # /etc/rc mounts those whose at_boot is "yes" (mount -a). The root is
 # mounted by the kernel, and so are devfs on /dev and /proc, which are
 # not listed.

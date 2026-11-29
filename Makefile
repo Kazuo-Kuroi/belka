@@ -63,6 +63,7 @@ OVMF_CODE       ?= /usr/share/OVMF/OVMF_CODE_4M.fd
 HOSTCC          ?= cc
 DISK            := build/test-disk.img
 DISK_NVME       := build/test-disk-nvme.img
+DISK_SWAP       := build/test-disk-swap.img
 DISK_SATA       := build/test-disk-sata.img
 DISK_USB        := build/test-disk-usb.img
 DISK_GPT        := build/test-disk-gpt.img
@@ -168,7 +169,7 @@ iso: $(ISO)
 
 # mkiso.sh kernel limine-dir timeout cmdline output
 ISO_DEPS        := $(KERNEL) $(LIMINE_DIR)/.stamp tools/mkiso.sh $(DISK) \
-                   $(DISK_NVME) $(DISK_SATA) $(DISK_GPT) $(DISK_USB)
+                   $(DISK_NVME) $(DISK_SATA) $(DISK_GPT) $(DISK_USB) $(DISK_SWAP)
 
 $(ISO): $(ISO_DEPS)
 	sh tools/mkiso.sh $(KERNEL) $(LIMINE_DIR) 3 "" $@
@@ -204,6 +205,17 @@ $(MKDISK): tools/mkdisk.c
 # written.
 $(DISK) $(DISK_NVME) $(DISK_SATA) $(DISK_USB): $(MKDISK)
 	$(MKDISK) $@
+
+# The self-tests' swap (vd8): 16 MB of nothing, written over each time.
+$(DISK_SWAP):
+	@mkdir -p $(dir $@)
+	truncate -s 16M $@
+
+# The boot test's swap (vd3): 512 MB, for swaptest to fill.
+SWAP_TEST_IMG   := build/test-boot-swap.img
+$(SWAP_TEST_IMG):
+	@mkdir -p $(dir $@)
+	truncate -s 512M $@
 
 $(MKGPT): tools/mkgpt.c
 	@mkdir -p $(dir $@)
@@ -256,6 +268,8 @@ QEMU_FLAGS      := $(QEMU_BASE) \
                    -device virtio-blk-pci,drive=vd6,disable-legacy=on \
                    -drive file=$(FAT_LIMINE),if=none,id=vd7,format=raw,readonly=on \
                    -device virtio-blk-pci,drive=vd7,disable-legacy=on \
+                   -drive file=$(DISK_SWAP),if=none,id=vd8,format=raw \
+                   -device virtio-blk-pci,drive=vd8,disable-legacy=on \
                    -drive file=$(DISK_NVME),if=none,id=nv0,format=raw \
                    -device nvme,drive=nv0,serial=belka0 \
                    -drive file=$(EXT2_4KN),if=none,id=nv1,format=raw \
@@ -603,7 +617,8 @@ test-reboot: $(REBOOT_ISO) $(LIBC_BINS)
 # usr/tests/boottest run from /etc/rc.local on the test root image. It
 # halts through uadmin, which must leave the image clean; the console
 # must have shown init's getty.
-test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest usr/tests/utiltest.sh \
+test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
+                $(SYS_DIR)/swaptest $(SWAP_TEST_IMG) usr/tests/utiltest.sh \
                 usr/tests/fattest.sh \
                 usr/tests/compiler.sh usr/tests/buildtools.sh \
                 contrib/ksenon-utils/tests/run.sh
@@ -617,7 +632,9 @@ test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest usr/
 	    -drive file=$(DATA_TEST_IMG),if=none,id=vd1,format=raw \
 	    -device virtio-blk-pci,drive=vd1,disable-legacy=on \
 	    -drive file=$(FAT_TEST_IMG),if=none,id=vd2,format=raw \
-	    -device virtio-blk-pci,drive=vd2,disable-legacy=on
+	    -device virtio-blk-pci,drive=vd2,disable-legacy=on \
+	    -drive file=$(SWAP_TEST_IMG),if=none,id=vd3,format=raw \
+	    -device virtio-blk-pci,drive=vd3,disable-legacy=on
 	$(FSCK_FAT) -n $(FAT_TEST_IMG)
 	$(E2FSCK) -fn $(ROOT_TEST_IMG)
 	$(E2FSCK) -fn $(DATA_TEST_IMG)

@@ -97,6 +97,7 @@ MI_SRCS         := sys/kern/init_main.c \
                    sys/kern/subr_selftest_dosfs.c \
                    sys/kern/subr_selftest_ext2.c \
                    sys/kern/subr_selftest_proc.c \
+                   sys/kern/subr_selftest_swap.c \
                    sys/kern/subr_selftest_str.c \
                    sys/libkern/string.c \
                    sys/libkern/crc32.c \
@@ -106,6 +107,8 @@ MI_SRCS         := sys/kern/init_main.c \
                    sys/vm/vm_anon.c \
                    sys/vm/vm_as.c \
                    sys/vm/vm_segvn.c \
+                   sys/vm/vm_pageout.c \
+                   sys/vm/vm_swap.c \
                    sys/vm/vm_mman.c \
                    sys/dev/acpi/acpi.c \
                    sys/dev/acpi/acpi_namespace.c \

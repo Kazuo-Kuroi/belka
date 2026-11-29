@@ -1,0 +1,33 @@
+#!/bin/sh
+#
+# Copyright (c) 2026 Setsuna Software L.C.
+# Created: 2026-11-29
+# SPDX-License-Identifier: MIT
+#
+# The swap devices: each /etc/vfstab line of type swap whose at_boot is
+# "yes", as System V writes them,
+#
+#   /dev/nvd0p3  -  -  swap  -  yes  -
+#
+# added with swap -a before the file systems are mounted.
+
+# PROVIDE: swap
+# REQUIRE: DISKS
+# BEFORE: mountall
+
+$_rc_subr_loaded . /etc/rc.subr
+
+name="swap"
+start_cmd="swap_start"
+stop_cmd=":"
+
+swap_start()
+{
+        awk '!/^#/ && $4 == "swap" && $6 == "yes" { print $1 }' \
+            /etc/vfstab | while read _dev; do
+                /usr/sbin/swap -a "$_dev"
+        done
+}
+
+load_rc_config $name
+run_rc_command "$1"

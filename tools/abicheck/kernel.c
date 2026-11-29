@@ -27,6 +27,8 @@
 #include <sys/ipconf.h>
 #include <sys/stropts.h>
 #include <sys/strlog.h>
+#include <sys/swap.h>
+#include <sys/uadmin.h>
 #include <sys/tihdr.h>
 #include <sys/termios.h>
 #include <sys/time.h>

@@ -49,6 +49,7 @@
 #include <machine/vmparam.h>
 
 #include <vm/as.h>
+#include <vm/hat.h>
 #include <vm/seg.h>
 
 /* Fault in a user buffer; errors are left for the copy to report. */
@@ -98,6 +99,7 @@ rdwrv(int fd, struct iovec *iov, int iovcnt, off_t off, int positioned,
         struct file *fp = fd_get(p, fd);
         struct vnode *vp;
         struct uio uio;
+        struct hat *slhat;
         uint64_t len = 0;
         int ioflag = 0, error, use_offset;
 
@@ -145,6 +147,13 @@ rdwrv(int fd, struct iovec *iov, int iovcnt, off_t off, int positioned,
                         uio.uio_limit = (off_t)fsize;
         }
         uio.uio_rw = rw;
+        /*
+         * The buffer is faulted in, and the pager kept off this address
+         * space until the transfer is over, so the copy, under the file
+         * system's locks, never faults (into a file, or swap).
+         */
+        if ((slhat = p->p_as != NULL ? p->p_as->a_hat : NULL) != NULL)
+                hat_softlock(slhat, 1);
         for (int i = 0; i < iovcnt; i++)
                 uio_prefault(iov[i].iov_base, iov[i].iov_len, rw);
         if (use_offset)
@@ -161,6 +170,8 @@ rdwrv(int fd, struct iovec *iov, int iovcnt, off_t off, int positioned,
                 fp->f_offset = uio.uio_offset;
                 mutex_unlock(&fp->f_offlock);
         }
+        if (slhat != NULL)
+                hat_softlock(slhat, -1);
         rv[0] = len - (uint64_t)uio.uio_resid;
         if (rv[0] != 0)
                 error = 0;

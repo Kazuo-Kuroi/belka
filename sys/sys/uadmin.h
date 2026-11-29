@@ -16,6 +16,7 @@
 #define A_REBOOT        1
 #define A_SHUTDOWN      2
 #define A_REMOUNT       4
+#define A_SWAPCTL       16      /* swapctl(fcn, mdep): <sys/swap.h> */
 
 /* Functions for A_REBOOT and A_SHUTDOWN. */
 #define AD_HALT         0       /* halt the processors */
