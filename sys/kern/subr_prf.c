@@ -496,3 +496,31 @@ msgbuf_copy(char *buf, size_t len)
         spin_unlock(&prf_lock, s);
         return n;
 }
+
+/*
+ * What has been printed since *pos (a count of bytes ever printed),
+ * at most len bytes of it, into buf; *pos moves past what was copied.
+ * If *pos has been overwritten, the copy starts at the oldest kept.
+ * For the log driver, which passes the kernel's messages to syslogd.
+ */
+size_t
+msgbuf_read(uint64_t *pos, char *buf, size_t len)
+{
+        uint64_t start = *pos;
+        size_t n;
+        int s;
+
+        s = spin_lock(&prf_lock);
+        if (msgbuf_total > MSGBUF_SIZE && start < msgbuf_total - MSGBUF_SIZE)
+                start = msgbuf_total - MSGBUF_SIZE;
+        if (start > msgbuf_total)
+                start = msgbuf_total;
+        n = (size_t)(msgbuf_total - start);
+        if (n > len)
+                n = len;
+        for (size_t i = 0; i < n; i++)
+                buf[i] = msgbuf[(start + i) % MSGBUF_SIZE];
+        spin_unlock(&prf_lock, s);
+        *pos = start + n;
+        return n;
+}

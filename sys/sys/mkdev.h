@@ -34,5 +34,7 @@
 #define DEV_TCP_MAJOR           12      /* TCP (/dev/tcp) clone */
 #define DEV_E1000G_MAJOR        13      /* Intel e1000 DLPI; unit in the minor */
 #define DEV_RTL8139_MAJOR       14      /* Realtek RTL8139 DLPI */
+#define DEV_LOG_MAJOR           15      /* the STREAMS log driver (/dev/log) */
+#define DEV_CONSLOG_MAJOR       16      /* and its console side (/dev/conslog) */
 
 #endif /* _SYS_MKDEV_H_ */

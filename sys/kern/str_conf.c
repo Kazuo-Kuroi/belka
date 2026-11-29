@@ -17,7 +17,7 @@
 #include <sys/strsubr.h>
 #include <sys/systm.h>
 
-extern struct streamtab ipinfo, strloopinfo, strmuxinfo, strpassinfo,
+extern struct streamtab ipinfo, loginfo, strloopinfo, strmuxinfo, strpassinfo,
     strupinfo, tcpinfo, udpinfo;
 
 static struct fmodsw fmodsw[] = {
@@ -35,8 +35,12 @@ struct strdev strdevsw[STRDEV_MAX] = {
             NULL },
         { "tcp", &tcpinfo, SQLVL_MODULE, DEV_TCP_MAJOR, 0666, NULL, 0, 0,
             NULL },
+        { "log", &loginfo, SQLVL_MODULE, DEV_LOG_MAJOR, 0666, NULL, 0, 0,
+            NULL },
+        { "conslog", &loginfo, SQLVL_MODULE, DEV_CONSLOG_MAJOR, 0222, NULL,
+            0, 0, NULL },
 };
-int nstrdev = 5;
+int nstrdev = 7;
 
 struct fmodsw *
 fmod_find(const char *name)

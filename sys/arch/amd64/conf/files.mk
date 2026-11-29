@@ -54,6 +54,7 @@ MI_SRCS         := sys/kern/init_main.c \
                    sys/kern/tty_pty.c \
                    sys/kern/strhead.c \
                    sys/kern/str_conf.c \
+                   sys/kern/str_log.c \
                    sys/kern/str_loop.c \
                    sys/kern/str_mods.c \
                    sys/kern/str_mux.c \

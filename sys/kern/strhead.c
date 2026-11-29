@@ -492,6 +492,16 @@ strdev_syncq(struct strdev *dev)
         if (dev->d_sqlvl != SQLVL_MODULE)
                 return sq_alloc();
         mutex_lock(&strdev_lock);
+        /*
+         * One syncq for the module: devices with the same streamtab (the
+         * log driver's /dev/log and /dev/conslog) share it.
+         */
+        for (int i = 0; dev->d_syncq == NULL && i < nstrdev; i++)
+                if (strdevsw[i].d_str == dev->d_str &&
+                    strdevsw[i].d_syncq != NULL) {
+                        dev->d_syncq = strdevsw[i].d_syncq;
+                        sq_hold(dev->d_syncq);  /* this entry's reference */
+                }
         if (dev->d_syncq == NULL)
                 dev->d_syncq = sq_alloc();      /* the table's reference */
         sq = dev->d_syncq;
