@@ -50,6 +50,7 @@
 #define E1000_CTRL_EXT          0x0018
 #define  E1000_CTRL_EXT_LPCD    (1u << 2)       /* PCH: LANPHYPC cycle done */
 #define  E1000_CTRL_EXT_FORCE_SMBUS (1u << 11)  /* PCH: PHY over SMBus */
+#define  E1000_CTRL_EXT_PCH_22  (1u << 22)      /* PCH: set by drivers */
 #define  E1000_CTRL_EXT_DRV_LOAD (1u << 28)     /* a driver has it */
 #define  E1000_CTRL_EXT_PBA     (1u << 31)      /* MSI-X pending bits */
 
@@ -142,6 +143,23 @@
 #define E1000_TIDV              0x3820
 #define E1000_TXDCTL            0x3828
 #define  E1000_TXDCTL_COUNT     (1u << 22)      /* must be 1 on the 82574 */
+#define E1000_TXDCTL1           0x3928
+#define E1000_TARC0             0x3840          /* transmit arbitration */
+#define E1000_TARC1             0x3940
+#define  E1000_TARC0_PCH        (1u << 23 | 1u << 24 | 1u << 26 | 1u << 27)
+#define  E1000_TARC0_MULTIQ_3   (3u << 28)      /* 100 series erratum */
+#define  E1000_TARC1_PCH        (1u << 24 | 1u << 26 | 1u << 28 | 1u << 30)
+#define E1000_IOSFPC            0x0f28          /* PCH: the IOSF bridge */
+#define  E1000_IOSFPC_RDMTS_HEX (1u << 16)      /* 100 series erratum */
+
+/* Statistics, cleared when read. */
+#define E1000_CRCERRS           0x4000
+#define E1000_RXERRC            0x400c
+#define E1000_MPC               0x4010          /* missed, the FIFO full */
+#define E1000_GPRC              0x4074          /* good received */
+#define E1000_GPTC              0x4080          /* good sent */
+#define E1000_TPR               0x40d0          /* all received */
+#define E1000_TPT               0x40d4          /* all sent */
 
 /* Addresses. */
 #define E1000_MTA               0x5200          /* multicast table, 128 */

@@ -4275,3 +4275,37 @@ wrong.
 stick behind a hub. With `root=ud9p2` it waits, prints "the disks
 are: ud0 ud0p1 ud0p2", and panics as before. `make test` and
 `test-boot` pass.
+
+## The I219 on hardware: errata and a report (2026-11-29)
+
+**Context:** On a NUC6i5SY, the I219-V (8086:1570) attaches, its PHY
+answers at address 2, and the link comes up at 1000 Mb/s full
+duplex, but dhcpcd times out without an offer. The machine has no
+serial line, and nothing showed which half of the device had failed.
+
+**Decision:**
+- `e1k_txinit` now does on the PCH what the ICH and PCH drivers do,
+  and what "The I219" left out:
+  - The second queue's TXDCTL bit 22, as for the first.
+  - The TARC0 and TARC1 arbitration bits.
+  - The 100 series errata: TARC0's multiple-request bits (28 and 29)
+    and IOSFPC's RDMTS bit.
+  - CTRL_EXT bit 22.
+- For the first 90 seconds after the link first comes up, the driver
+  prints a report every 15 seconds:
+  - The device's counters: sent, good sent, received, good
+    received, missed, receive errors, CRC errors.
+  - The frames passed up to and down from the streams, and the
+    interrupts taken.
+  - The ring heads and tails, and STATUS, CTRL, RCTL and TCTL.
+
+  The reports go to the console and to `dmesg`. They tell apart
+  frames that never leave, frames that arrive but are missed or
+  dropped, and interrupts that never come. The report's own flag is
+  kept apart from the ICR causes, because ICR bit 31 is the device's
+  "interrupt asserted" bit.
+
+**Testing:** On QEMU's 82574 the reports print, and the counts match
+the DHCP exchange (6 sent, 2 received). The errata are only for the
+PCH, so QEMU does not exercise them. `make test` and `test-boot`
+pass, and the GCC and Clang `WERROR=yes` builds are clean.

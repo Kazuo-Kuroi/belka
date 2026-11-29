@@ -45,6 +45,7 @@
 #include <sys/kmem.h>
 #include <sys/kthread.h>
 #include <sys/mkdev.h>
+#include <sys/param.h>
 #include <sys/spinlock.h>
 #include <sys/synch.h>
 #include <sys/systm.h>
@@ -112,9 +113,20 @@ struct e1000g_softc {
         struct spinlock e1k_intrlock;
         struct sv       e1k_sv;
         uint32_t        e1k_causes;     /* from ICR, for the thread */
+
+        /* For a machine with no serial line: what the device has seen. */
+        volatile uint64_t e1k_nintr;
+        uint64_t        e1k_st[7];      /* E1000_TPT ... E1000_CRCERRS */
+        int             e1k_reports;    /* left to print */
+        int             e1k_report_now; /* one is due (e1k_intrlock) */
 };
 
+#define E1K_REPORTS     6
+#define E1K_REPORT_TICKS (15 * HZ)
+
 static unsigned int e1000g_nunits;
+
+static void e1k_report_due(void *);
 
 static uint32_t
 e1k_read(struct e1000g_softc *sc, uint32_t reg)
@@ -296,6 +308,10 @@ e1k_linkcheck(struct e1000g_softc *sc)
                     (st & E1000_STATUS_FD) != 0 ? "full" : "half");
         else
                 printf("%s: link down\n", sc->e1k_dl.de_name);
+        if (up && sc->e1k_reports == 0) {
+                sc->e1k_reports = E1K_REPORTS;
+                (void)timeout(e1k_report_due, sc, E1K_REPORT_TICKS);
+        }
 }
 
 /* MSI-X vector 0: the causes, to the thread. */
@@ -308,6 +324,7 @@ e1k_intr(void *arg)
 
         if (icr == 0)
                 return 0;
+        atomic_inc_64_nv(&sc->e1k_nintr);
         /* Read, ICR is cleared, but for MSI-X: write its bits back. */
         if (sc->e1k_msix)
                 e1k_write(sc, E1000_ICR, icr);
@@ -318,6 +335,50 @@ e1k_intr(void *arg)
         return 1;
 }
 
+static void
+e1k_report_due(void *arg)
+{
+        struct e1000g_softc *sc = arg;
+        int s = spin_lock(&sc->e1k_intrlock);
+
+        sc->e1k_report_now = 1;
+        sv_signal(&sc->e1k_sv);
+        spin_unlock(&sc->e1k_intrlock, s);
+}
+
+/*
+ * The device's counters and rings, on the console, every 15 seconds
+ * for the first minute and a half after the link comes up, while a
+ * lease is being asked for. Frames sent and none received, or received
+ * and missed, say which half of the device to look at, on a machine
+ * with no serial line.
+ */
+static void
+e1k_report(struct e1000g_softc *sc)
+{
+        static const uint32_t regs[7] = { E1000_TPT, E1000_GPTC, E1000_TPR,
+            E1000_GPRC, E1000_MPC, E1000_RXERRC, E1000_CRCERRS };
+        uint64_t *st = sc->e1k_st;
+
+        for (int i = 0; i < 7; i++)
+                st[i] += e1k_read(sc, regs[i]);
+        printf("%s: sent %ju (good %ju), received %ju (good %ju, missed "
+            "%ju, errors %ju, CRC %ju), up %ju, down %ju, interrupts %ju\n",
+            sc->e1k_dl.de_name, (uintmax_t)st[0], (uintmax_t)st[1],
+            (uintmax_t)st[2], (uintmax_t)st[3], (uintmax_t)st[4],
+            (uintmax_t)st[5], (uintmax_t)st[6],
+            (uintmax_t)sc->e1k_dl.de_ipackets,
+            (uintmax_t)sc->e1k_dl.de_opackets, (uintmax_t)sc->e1k_nintr);
+        printf("%s: TDH %u TDT %u RDH %u RDT %u, STATUS %#x CTRL %#x "
+            "RCTL %#x TCTL %#x\n", sc->e1k_dl.de_name,
+            e1k_read(sc, E1000_TDH), e1k_read(sc, E1000_TDT),
+            e1k_read(sc, E1000_RDH), e1k_read(sc, E1000_RDT),
+            e1k_read(sc, E1000_STATUS), e1k_read(sc, E1000_CTRL),
+            e1k_read(sc, E1000_RCTL), e1k_read(sc, E1000_TCTL));
+        if (--sc->e1k_reports > 0)
+                (void)timeout(e1k_report_due, sc, E1K_REPORT_TICKS);
+}
+
 /* The device's kernel thread. */
 static void
 e1k_thread(void *arg)
@@ -326,18 +387,22 @@ e1k_thread(void *arg)
 
         for (;;) {
                 uint32_t causes;
-                int s = spin_lock(&sc->e1k_intrlock);
+                int report, s = spin_lock(&sc->e1k_intrlock);
 
-                while (sc->e1k_causes == 0) {
+                while (sc->e1k_causes == 0 && !sc->e1k_report_now) {
                         sv_wait(&sc->e1k_sv, &sc->e1k_intrlock, s);
                         s = spin_lock(&sc->e1k_intrlock);
                 }
                 causes = sc->e1k_causes;
                 sc->e1k_causes = 0;
+                report = sc->e1k_report_now;
+                sc->e1k_report_now = 0;
                 spin_unlock(&sc->e1k_intrlock, s);
 
                 if ((causes & E1000_INT_LSC) != 0)
                         e1k_linkcheck(sc);
+                if (report)
+                        e1k_report(sc);
                 e1k_rxdrain(sc);
                 if ((causes & (E1000_INT_TXDW | E1000_INT_TXQ0)) != 0) {
                         s = spin_lock(&sc->e1k_txlock);
@@ -673,6 +738,24 @@ e1k_txinit(struct e1000g_softc *sc)
                 e1k_write(sc, E1000_TIPG, E1000_TIPG_DEFAULT);
         } else {
                 e1k_write(sc, E1000_TIPG, E1000_TIPG_8254X);
+        }
+        if ((sc->e1k_chip->ec_flags & E1K_PCH) != 0) {
+                /*
+                 * The settings the ICH and PCH want in their second
+                 * queue and transmit arbitration, and two errata of the
+                 * 100 series (Skylake), which can otherwise corrupt or
+                 * hold back what the device moves.
+                 */
+                e1k_write(sc, E1000_TXDCTL1,
+                    e1k_read(sc, E1000_TXDCTL1) | E1000_TXDCTL_COUNT);
+                e1k_write(sc, E1000_TARC0, e1k_read(sc, E1000_TARC0) |
+                    E1000_TARC0_PCH | E1000_TARC0_MULTIQ_3);
+                e1k_write(sc, E1000_TARC1, e1k_read(sc, E1000_TARC1) |
+                    E1000_TARC1_PCH);
+                e1k_write(sc, E1000_IOSFPC, e1k_read(sc, E1000_IOSFPC) |
+                    E1000_IOSFPC_RDMTS_HEX);
+                e1k_write(sc, E1000_CTRL_EXT, e1k_read(sc, E1000_CTRL_EXT) |
+                    E1000_CTRL_EXT_PCH_22);
         }
         e1k_write(sc, E1000_TCTL, E1000_TCTL_EN | E1000_TCTL_PSP |
             E1000_TCTL_CT(0x0f) | E1000_TCTL_COLD(0x3f));
