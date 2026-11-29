@@ -62,6 +62,8 @@
 #define XHCI_MAXSLOTS   32              /* devices taken */
 #define XHCI_MAXPORTS   32
 #define XHCI_MAXPIPES   4               /* interrupt pipes per device */
+#define XHCI_MAXBULK    4               /* bulk endpoints per device */
+#define XHCI_BULK_ORDER 4               /* a bulk buffer: 2^4 pages, 64 KB */
 #define XHCI_PIPEBUFS   4               /* transfers queued per pipe */
 #define XHCI_PIPECOPY   64              /* bytes of a report given on */
 #define XHCI_CMD_MS     1000
@@ -90,6 +92,26 @@ struct xhci_pipe {
         void            *p_arg;
 };
 
+/*
+ * A bulk endpoint: one transfer at a time, through a 64 KB buffer that
+ * is one aligned block, so a transfer is one TRB (none crosses 64 KB)
+ * and ends in exactly one event.
+ */
+struct usb_bulk {
+        struct usb_dev  *b_dev;
+        unsigned int    b_dci;
+        uint8_t         b_ep;
+        struct xhci_ring b_ring;
+        uint8_t         *b_buf;
+        paddr_t         b_bufpa;
+        struct mutex    b_lock;         /* one transfer */
+        struct sema     b_done;
+        int             b_waiting;
+        uint32_t        b_code;
+        uint32_t        b_residue;
+        paddr_t         b_trbpa;        /* the transfer's TRB */
+};
+
 struct usb_dev {
         struct xhci_softc *ud_sc;
         unsigned int    ud_slot;
@@ -114,6 +136,8 @@ struct usb_dev {
         paddr_t         ud_xferpa;
         struct xhci_pipe ud_pipe[XHCI_MAXPIPES];
         unsigned int    ud_npipes;
+        struct usb_bulk *ud_bulk[XHCI_MAXBULK];
+        unsigned int    ud_nbulk;
         struct usb_dev  *ud_parent;     /* its hub, or NULL: a root port */
         unsigned int    ud_rootport;    /* the root port it is under */
         unsigned int    ud_depth;       /* hubs between it and the root */
@@ -245,14 +269,49 @@ xhci_doorbell(struct xhci_softc *sc, unsigned int slot, unsigned int target)
         xw(sc->xh_db, 4 * slot, target);
 }
 
+/*
+ * A wait for sm, for ms milliseconds at most: 1 if it was given, 0 if
+ * the time ran out. The timer's own wakeup never outlives the call, so
+ * a 0 leaves at most the event's, if it came just too late, which the
+ * caller takes back once it sees the event came.
+ */
+struct xhci_timer {
+        struct sema     *t_sema;
+        volatile int    t_fired;
+};
+
+static void
+xhci_timer_fire(void *arg)
+{
+        struct xhci_timer *t = arg;
+
+        t->t_fired = 1;
+        vsema(t->t_sema);
+}
+
+static int
+xhci_psema(struct sema *sm, uint64_t ms)
+{
+        struct xhci_timer t = { sm, 0 };
+        toid_t id;
+
+        if (cpsema(sm))
+                return 1;
+        id = timeout(xhci_timer_fire, &t, (long)(ms * HZ / 1000) + 1);
+        psema(sm);
+        if (untimeout(id) || !t.t_fired)
+                return 1;               /* the event woke us */
+        /* The timer ran: one wakeup was its; another, if any, the event's. */
+        return cpsema(sm);
+}
+
 /* One command, waited for; its completion code (0: no answer). */
 static uint32_t
 xhci_command(struct xhci_softc *sc, uint64_t param, uint32_t control,
     uint32_t *slot)
 {
-        uint64_t end;
         uint32_t code = 0;
-        int s;
+        int s, got;
 
         mutex_lock(&sc->xh_cmdlock);
         s = spin_lock(&sc->xh_lock);
@@ -261,19 +320,15 @@ xhci_command(struct xhci_softc *sc, uint64_t param, uint32_t control,
         (void)xhci_ring_put(&sc->xh_cmd, param, 0, control);
         spin_unlock(&sc->xh_lock, s);
         xhci_doorbell(sc, 0, 0);
-        /* The event wakes us; a lost one is a second, polled. */
-        end = gethrtime() + XHCI_CMD_MS * 1000000ull;
-        while (!cpsema(&sc->xh_cmddone)) {
-                if (gethrtime() > end)
-                        break;
-                delay(1);
-        }
+        got = xhci_psema(&sc->xh_cmddone, XHCI_CMD_MS);
         s = spin_lock(&sc->xh_lock);
         code = sc->xh_cmdcode;
         if (slot != NULL)
                 *slot = sc->xh_cmdslot;
         sc->xh_cmdwaiting = 0;
         spin_unlock(&sc->xh_lock, s);
+        if (!got && code != 0)
+                (void)cpsema(&sc->xh_cmddone);  /* it came just too late */
         mutex_unlock(&sc->xh_cmdlock);
         return code;
 }
@@ -334,6 +389,20 @@ xhci_transfer_event(struct xhci_softc *sc, volatile struct xhci_trb *ev)
                         ud->ud_code = code;     /* the setup stage failed */
                         ud->ud_waiting = 0;
                         vsema(&ud->ud_done);
+                }
+                spin_unlock(&sc->xh_lock, s);
+                return;
+        }
+        for (unsigned int i = 0; i < ud->ud_nbulk; i++) {
+                struct usb_bulk *b = ud->ud_bulk[i];
+
+                if (b->b_dci != dci)
+                        continue;
+                if (trb == b->b_trbpa && b->b_waiting) {
+                        b->b_code = code;
+                        b->b_residue = residue;
+                        b->b_waiting = 0;
+                        vsema(&b->b_done);
                 }
                 spin_unlock(&sc->xh_lock, s);
                 return;
@@ -425,7 +494,8 @@ usb_control(struct usb_dev *ud, uint8_t type, uint8_t request,
 {
         struct xhci_softc *sc = ud->ud_sc;
         int in = (type & UT_READ) != 0, s, got;
-        uint64_t setup, end;
+        uint64_t setup;
+        int waited, was;
         uint32_t trt = len == 0 ? 0 : in ? XHCI_TRB_TRT_IN : XHCI_TRB_TRT_OUT;
         uint32_t code;
 
@@ -453,17 +523,15 @@ usb_control(struct usb_dev *ud, uint8_t type, uint8_t request,
         spin_unlock(&sc->xh_lock, s);
         xhci_doorbell(sc, ud->ud_slot, 1);
 
-        end = gethrtime() + XHCI_XFER_MS * 1000000ull;
-        while (!cpsema(&ud->ud_done)) {
-                if (gethrtime() > end)
-                        break;
-                delay(1);
-        }
+        waited = xhci_psema(&ud->ud_done, XHCI_XFER_MS);
         s = spin_lock(&sc->xh_lock);
         code = ud->ud_code;
         got = (int)(len - (ud->ud_residue <= len ? ud->ud_residue : len));
+        was = ud->ud_waiting;
         ud->ud_waiting = 0;
         spin_unlock(&sc->xh_lock, s);
+        if (!waited && !was)
+                (void)cpsema(&ud->ud_done);    /* it came just too late */
         if (code == XHCI_CC_SUCCESS || code == XHCI_CC_SHORT_PACKET) {
                 if (in && got > 0)
                         memcpy(buf, ud->ud_xfer, (size_t)got);
@@ -506,15 +574,16 @@ xhci_interval(unsigned int speed, uint8_t binterval)
         return n;
 }
 
+static int xhci_config_ep(struct usb_dev *, uint8_t, uint32_t, uint16_t,
+    uint8_t, uint32_t, paddr_t);
+
 int
 usb_intr_open(struct usb_dev *ud, uint8_t ep, uint16_t maxpacket,
     uint8_t interval, void (*fn)(void *, const uint8_t *, size_t), void *arg)
 {
         struct xhci_softc *sc = ud->ud_sc;
         unsigned int dci = (ep & 0x0f) * 2u + ((ep & UE_DIR_IN) != 0);
-        volatile uint32_t *icc, *slotctx, *epctx;
         struct xhci_pipe *p;
-        uint32_t code;
         int s;
 
         if (ud->ud_npipes == XHCI_MAXPIPES || (ep & UE_DIR_IN) == 0 ||
@@ -528,6 +597,30 @@ usb_intr_open(struct usb_dev *ud, uint8_t ep, uint16_t maxpacket,
         p->p_arg = arg;
         xhci_ring_init(&p->p_ring);
         p->p_buf = xhci_page(&p->p_bufpa);
+        if (xhci_config_ep(ud, ep, XHCI_EP_INTR_IN, maxpacket, 0,
+            xhci_interval(ud->ud_speed, interval), p->p_ring.r_pa) != 0)
+                return -1;
+        s = spin_lock(&sc->xh_lock);
+        for (unsigned int i = 0; i < XHCI_PIPEBUFS; i++)
+                xhci_pipe_queue(p, i);
+        ud->ud_npipes++;
+        spin_unlock(&sc->xh_lock, s);
+        xhci_doorbell(sc, ud->ud_slot, dci);
+        return 0;
+}
+
+/*
+ * Configure Endpoint for endpoint ep (its address): its type, packet
+ * size, burst, interval (the context's form) and ring. 0, or -1.
+ */
+static int
+xhci_config_ep(struct usb_dev *ud, uint8_t ep, uint32_t type,
+    uint16_t maxpacket, uint8_t maxburst, uint32_t interval, paddr_t ring)
+{
+        struct xhci_softc *sc = ud->ud_sc;
+        unsigned int dci = (ep & 0x0f) * 2u + ((ep & UE_DIR_IN) != 0);
+        volatile uint32_t *icc, *slotctx, *epctx;
+        uint32_t code;
 
         /* Configure Endpoint: the slot context, and this endpoint added. */
         memset(ud->ud_in, 0, PAGESIZE);
@@ -551,14 +644,14 @@ usb_intr_open(struct usb_dev *ud, uint8_t ep, uint16_t maxpacket,
         }
         slotctx[3] = 0;                         /* state: the controller's */
         epctx = xhci_inctx(ud, dci);
-        epctx[XHCI_EP_STATE_INTERVAL] = xhci_interval(ud->ud_speed,
-            interval) << 16;
-        epctx[XHCI_EP_TYPE_MPS] = 3u << 1 | XHCI_EP_INTR_IN << 3 |
-            (uint32_t)maxpacket << 16;
-        epctx[XHCI_EP_DEQ_LO] = (uint32_t)p->p_ring.r_pa | 1;
-        epctx[XHCI_EP_DEQ_HI] = (uint32_t)(p->p_ring.r_pa >> 32);
-        epctx[XHCI_EP_AVG_LEN] = (uint32_t)maxpacket |
-            (uint32_t)maxpacket << 16;
+        epctx[XHCI_EP_STATE_INTERVAL] = interval << 16;
+        epctx[XHCI_EP_TYPE_MPS] = 3u << 1 | type << 3 |
+            (uint32_t)maxburst << 8 | (uint32_t)maxpacket << 16;
+        epctx[XHCI_EP_DEQ_LO] = (uint32_t)ring | 1;
+        epctx[XHCI_EP_DEQ_HI] = (uint32_t)(ring >> 32);
+        /* Average TRB length; for an interrupt endpoint, its max ESIT. */
+        epctx[XHCI_EP_AVG_LEN] = type == XHCI_EP_INTR_IN ?
+            (uint32_t)maxpacket | (uint32_t)maxpacket << 16 : 3072;
         code = xhci_command(sc, ud->ud_inpa, XHCI_TRB_TYPE(XHCI_TRB_CONFIG_EP) |
             XHCI_TRB_SLOT(ud->ud_slot), NULL);
         if (code != XHCI_CC_SUCCESS) {
@@ -566,13 +659,150 @@ usb_intr_open(struct usb_dev *ud, uint8_t ep, uint16_t maxpacket,
                     ud->ud_name, ep, code);
                 return -1;
         }
-        s = spin_lock(&sc->xh_lock);
-        for (unsigned int i = 0; i < XHCI_PIPEBUFS; i++)
-                xhci_pipe_queue(p, i);
-        ud->ud_npipes++;
-        spin_unlock(&sc->xh_lock, s);
-        xhci_doorbell(sc, ud->ud_slot, dci);
         return 0;
+}
+
+struct usb_bulk *
+usb_bulk_open(struct usb_dev *ud, uint8_t ep, uint16_t maxpacket,
+    uint8_t maxburst)
+{
+        struct usb_bulk *b;
+        struct page *pg;
+        int s;
+
+        if (ud->ud_nbulk == XHCI_MAXBULK || maxpacket == 0)
+                return NULL;
+        if ((pg = page_alloc(XHCI_BULK_ORDER, PA_ZERO | PA_DMA32)) == NULL)
+                return NULL;
+        b = kmem_zalloc(sizeof(*b), KM_SLEEP);
+        b->b_dev = ud;
+        b->b_ep = ep;
+        b->b_dci = (ep & 0x0f) * 2u + ((ep & UE_DIR_IN) != 0);
+        b->b_buf = page_to_kva(pg);
+        b->b_bufpa = kva_to_phys(b->b_buf);
+        if ((b->b_bufpa & (USB_BULK_MAX - 1)) != 0)
+                panic("xhci: a bulk buffer is not aligned");
+        mutex_init(&b->b_lock, "usbbulk");
+        sema_init(&b->b_done, 0, "usbbulk");
+        xhci_ring_init(&b->b_ring);
+        if (xhci_config_ep(ud, ep, (ep & UE_DIR_IN) != 0 ? XHCI_EP_BULK_IN :
+            XHCI_EP_BULK_OUT, maxpacket, maxburst, 0, b->b_ring.r_pa) != 0) {
+                /* The ring and buffer are kept: the controller saw no more. */
+                return NULL;
+        }
+        s = spin_lock(&ud->ud_sc->xh_lock);
+        ud->ud_bulk[ud->ud_nbulk++] = b;
+        spin_unlock(&ud->ud_sc->xh_lock, s);
+        return b;
+}
+
+/*
+ * The endpoint's ring made to start again where the next TRB goes, so
+ * whatever was queued is passed over. It is stopped or halted.
+ */
+static uint32_t
+xhci_bulk_skip(struct usb_bulk *b)
+{
+        struct usb_dev *ud = b->b_dev;
+        paddr_t deq;
+        int s;
+
+        s = spin_lock(&ud->ud_sc->xh_lock);
+        deq = b->b_ring.r_pa + b->b_ring.r_enq * sizeof(struct xhci_trb);
+        deq |= b->b_ring.r_cycle;
+        spin_unlock(&ud->ud_sc->xh_lock, s);
+        return xhci_command(ud->ud_sc, deq,
+            XHCI_TRB_TYPE(XHCI_TRB_SET_TR_DEQ) | XHCI_TRB_SLOT(ud->ud_slot) |
+            XHCI_TRB_EP(b->b_dci), NULL);
+}
+
+int
+usb_bulk_xfer(struct usb_bulk *b, void *buf, size_t len, size_t *done,
+    unsigned int ms)
+{
+        struct usb_dev *ud = b->b_dev;
+        struct xhci_softc *sc = ud->ud_sc;
+        int in = (b->b_ep & UE_DIR_IN) != 0, s, r;
+        int got;
+        uint32_t code, residue;
+        int waiting;
+
+        *done = 0;
+        if (len > USB_BULK_MAX)
+                return USB_ERR_IO;
+        mutex_lock(&b->b_lock);
+        if (ud->ud_gone) {
+                mutex_unlock(&b->b_lock);
+                return USB_ERR_GONE;
+        }
+        if (!in && len > 0)
+                memcpy(b->b_buf, buf, len);
+        s = spin_lock(&sc->xh_lock);
+        b->b_waiting = 1;
+        b->b_code = 0;
+        b->b_residue = 0;
+        b->b_trbpa = xhci_ring_put(&b->b_ring, b->b_bufpa, (uint32_t)len,
+            XHCI_TRB_TYPE(XHCI_TRB_NORMAL) | XHCI_TRB_IOC |
+            (in ? XHCI_TRB_ISP : 0));
+        spin_unlock(&sc->xh_lock, s);
+        xhci_doorbell(sc, ud->ud_slot, b->b_dci);
+
+        got = xhci_psema(&b->b_done, ms);
+        s = spin_lock(&sc->xh_lock);
+        waiting = b->b_waiting;
+        b->b_waiting = 0;
+        code = b->b_code;
+        residue = b->b_residue;
+        spin_unlock(&sc->xh_lock, s);
+        if (!got && !waiting)
+                (void)cpsema(&b->b_done);      /* it came just too late */
+        if (ud->ud_gone) {
+                r = USB_ERR_GONE;
+        } else if (waiting) {
+                /* No answer: stop the endpoint, and pass the TRB over. */
+                (void)xhci_command(sc, 0, XHCI_TRB_TYPE(XHCI_TRB_STOP_EP) |
+                    XHCI_TRB_SLOT(ud->ud_slot) | XHCI_TRB_EP(b->b_dci), NULL);
+                (void)xhci_bulk_skip(b);
+                (void)cpsema(&b->b_done);       /* an event that came late */
+                r = USB_ERR_TIMEOUT;
+        } else if (code == XHCI_CC_SUCCESS || code == XHCI_CC_SHORT_PACKET) {
+                *done = len - (residue <= len ? residue : len);
+                if (in && *done > 0)
+                        memcpy(buf, b->b_buf, *done);
+                r = 0;
+        } else if (code == XHCI_CC_STALL) {
+                r = USB_ERR_STALL;
+        } else {
+                r = USB_ERR_IO;
+        }
+        mutex_unlock(&b->b_lock);
+        return r;
+}
+
+int
+usb_bulk_clear(struct usb_bulk *b)
+{
+        struct usb_dev *ud = b->b_dev;
+        uint32_t code;
+
+        if (ud->ud_gone)
+                return USB_ERR_GONE;
+        mutex_lock(&b->b_lock);
+        /* Halted: reset, then start the ring past what was queued. */
+        code = xhci_command(ud->ud_sc, 0, XHCI_TRB_TYPE(XHCI_TRB_RESET_EP) |
+            XHCI_TRB_SLOT(ud->ud_slot) | XHCI_TRB_EP(b->b_dci), NULL);
+        if (code == XHCI_CC_SUCCESS)
+                (void)xhci_bulk_skip(b);
+        mutex_unlock(&b->b_lock);
+        /* And the device's side: its data toggle back to the start. */
+        return usb_control(ud, UT_WRITE | UT_ENDPOINT, UR_CLEAR_FEATURE,
+            UF_ENDPOINT_HALT, b->b_ep, NULL, 0) < 0 ? USB_ERR_IO : 0;
+}
+
+int
+usb_gone(const struct usb_dev *ud)
+{
+        return ud->ud_gone;
 }
 
 /* --- Bringing up devices, on the root ports and on hubs. --- */
@@ -756,7 +986,8 @@ xhci_new_device(struct xhci_softc *sc, struct usb_dev *hub, unsigned int port,
                 if (cfg[off + 1] != UDESC_INTERFACE || cfg[off] < 9 ||
                     off + 9 > (size_t)got)
                         continue;
-                if (uhub_probe(ud, cfg + off, (size_t)got - off) == 0)
+                if (uhub_probe(ud, cfg + off, (size_t)got - off) == 0 ||
+                    umass_probe(ud, cfg + off, (size_t)got - off) == 0)
                         continue;
                 (void)ukbd_probe(ud, cfg + off, (size_t)got - off);
         }
@@ -785,6 +1016,17 @@ xhci_detach(struct xhci_softc *sc, struct usb_dev *ud)
         printf("%s: disconnected\n", ud->ud_name);
         s = spin_lock(&sc->xh_lock);
         ud->ud_gone = 1;
+        /* Whoever waits on it learns at once, not when its time is up. */
+        if (ud->ud_waiting) {
+                ud->ud_waiting = 0;
+                vsema(&ud->ud_done);
+        }
+        for (unsigned int i = 0; i < ud->ud_nbulk; i++) {
+                if (ud->ud_bulk[i]->b_waiting) {
+                        ud->ud_bulk[i]->b_waiting = 0;
+                        vsema(&ud->ud_bulk[i]->b_done);
+                }
+        }
         if (ud->ud_parent == NULL)
                 sc->xh_port[ud->ud_port] = NULL;
         else

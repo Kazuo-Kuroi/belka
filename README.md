@@ -35,6 +35,7 @@ make test-reboot        # reboot through the ACPI reset register
 make test-boot          # boot the test root image: init, rc, getty, login
 make test-console       # type a session at the serial console, as a person
 make test-all           # every test above
+make live-image         # a USB stick image: write it with dd, boot it
 ```
 
 When Limine supplies a supported framebuffer, it mirrors kernel and
@@ -64,6 +65,12 @@ laid out as [doc/design/hierarchy.md](doc/design/hierarchy.md) says:
 `/bin` is a link to `/usr/bin`, `/sbin` has static copies of what starts
 and recovers the system, and homes are in `/usr/people`, root's `/adm`.
 `make sys-progs` builds the programs and `make root-image` the image.
+`make live-image` builds `build/belka-live-$(TOOLCHAIN).img`, a disk to
+write to a USB stick: a GUID partition table, an EFI system partition
+with Limine and the kernel (made by `tools/mkesp.c`, without FAT tools),
+and a root image of its own as `ud0p2` (`ROOT_SIZE=1G` sets its size).
+It boots from the stick alone, with the root on it; nothing else on the
+stick survives `dd`.
 A normal boot (no `selftest` on the kernel command line) mounts that
 image as root and starts `/sbin/init`.
 
@@ -83,6 +90,8 @@ self-tests use as they do `vd2`. One more copy of the test disk,
 partitions (`vd3p1`, `vd3p2`, `vd3p4`: `sys/kern/subr_gpt.c`) are
 checked against the pattern, and against the backup table when the
 primary is broken. Only GPT is read, not MBR partitions or disklabels.
+Another copy is on QEMU's USB mass storage (`ud0`, `sys/dev/usb/umass.c`,
+over xHCI bulk transfers), where the block-device self-tests run too.
 Empty FAT12, FAT16 and FAT32 volumes made by the host's `mkfs.fat`
 (`tools/mkfat.sh`) are attached as `vd4` to `vd6`, and a copy of
 Limine's EFI image as `vd7`; the self-tests of `dosfs`

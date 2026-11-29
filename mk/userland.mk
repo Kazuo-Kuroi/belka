@@ -1285,7 +1285,28 @@ MKFAT_TEST      = rm -f $(FAT_TEST_IMG) && truncate -s 40M $(FAT_TEST_IMG)
 
 root-image: $(ROOT_IMG)
 
-.PHONY: root-image
+# A live USB stick (tools/mklive.sh): the ESP with Limine and the kernel,
+# then a root image of its own, whose vfstab names the stick's ud0p2.
+# ROOT_SIZE sets that root's size (mke2fs's form: 1G).
+ROOT_LIVE_IMG   := build/root-live-$(TOOLCHAIN)$(LDSUFFIX).img
+LIVE_IMG        := build/belka-live-$(TOOLCHAIN)$(LDSUFFIX).img
+MKESP           := build/tools/mkesp
+
+$(MKESP): tools/mkesp.c
+	@mkdir -p $(dir $@)
+	$(HOSTCC) -O2 -Wall -o $@ tools/mkesp.c
+
+$(ROOT_LIVE_IMG): $(ROOT_DEPS)
+	sh tools/mkroot.sh -r ud0p2 $@ $(SYS_DIR) $(LIBC_SODIR)
+
+$(LIVE_IMG): $(ROOT_LIVE_IMG) $(KERNEL) $(LIMINE_DIR)/.stamp $(MKESP) \
+                $(MKGPT) tools/mklive.sh
+	sh tools/mklive.sh $(MKESP) $(MKGPT) $(KERNEL) $(LIMINE_DIR) \
+	    $(ROOT_LIVE_IMG) "root=ud0p2" $@
+
+live-image: $(LIVE_IMG)
+
+.PHONY: root-image live-image
 
 $(SYS_OBJ)/exectest.o: usr/tests/exectest.c $(MLIBC)
 	@mkdir -p $(dir $@)

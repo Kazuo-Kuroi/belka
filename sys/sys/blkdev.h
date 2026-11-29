@@ -56,6 +56,8 @@ int blkdev_register_name(struct blkdev *);
  * every disk, once the drivers have attached.
  */
 void blkdev_scan_partitions(void);
+/* A disk registered after that scan: its partitions, registered too. */
+void blkdev_disk_added(struct blkdev *);
 
 /*
  * The partitions disk's table has, without registering them, or -1 if

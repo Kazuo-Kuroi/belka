@@ -3898,7 +3898,8 @@ keyboards.
     no timed semaphore, which costs up to a tick per command or control
     transfer at enumeration. A callback must not wait on the
     controller, since the interrupt thread it runs in is the one that
-    would deliver the answer.
+    would deliver the answer. (The polling superseded the same day: see
+    [USB mass storage](#usb-mass-storage-and-a-live-usb-stick-2026-11-29).)
 - **The keyboard** (`dev/usb/ukbd.c`): a HID boot keyboard (class 3,
   subclass 1, protocol 1), put in the boot protocol with SET_IDLE 0.
   - A key is pressed when it appears in a report; a report of
@@ -3912,7 +3913,9 @@ keyboards.
 - **Not yet:** hubs (so not a keyboard behind one, as on many desktops
   and docks), other devices (mice, storage), several event ring
   segments, and anything faster than polling for a command's answer.
-  (Hubs superseded the same day: see [USB hubs](#usb-hubs-2026-11-29).)
+  (Hubs superseded the same day: see [USB hubs](#usb-hubs-2026-11-29);
+  storage and the polling: see
+  [USB mass storage](#usb-mass-storage-and-a-live-usb-stick-2026-11-29).)
 
 **Testing:** the self-test boot has a `qemu-xhci` with a `usb-kbd`.
 The self-tests check that the keyboard is found, and run
@@ -4050,3 +4053,69 @@ written by mtools, is read as well, by long and short names.
 `/usr/tests/fattest.sh` makes FAT16 and then FAT32 with `newfs_msdos`,
 checks them with `fsck_msdos`, mounts and fills each, checks again,
 and reads back read-only. The host's `fsck.fat` checks the result.
+
+## USB mass storage, and a live USB stick (2026-11-29)
+
+A machine with nothing but USB to boot from, or one whose disks must
+not be touched, needs Belka on a stick: the boot loader and kernel on
+its EFI system partition, the root on the stick too. The driver was
+written from the USB Mass Storage Class Bulk-Only Transport
+specification (1.0) and T10's description of the SCSI block commands.
+
+- **Bulk endpoints** (`usb_bulk_open`, `usb_bulk_xfer`,
+  `usb_bulk_clear` in `dev/usb/usbvar.h`). Each has a 64 KB buffer
+  that is one aligned block below 4 GB, so a transfer is a single TRB
+  (none crosses 64 KB) and ends in exactly one event, short or not. A
+  SuperSpeed endpoint takes its burst from the companion descriptor.
+  - A transfer with no answer stops the endpoint and starts its ring
+    past the TRB (Stop Endpoint, Set TR Dequeue Pointer).
+  - A stall is cleared on both sides: Reset Endpoint and Set TR
+    Dequeue Pointer for the controller, CLEAR_FEATURE(ENDPOINT_HALT)
+    for the device.
+- **Waits now sleep.** Commands, control transfers and bulk transfers
+  had waited by polling the semaphore once a tick, as a timed semaphore
+  was missing. That cost a disk three ticks a command: 800 reads took 24
+  seconds. A wait now sleeps on the semaphore with a callout to wake
+  it at the deadline, and `untimeout` makes sure the callout is gone
+  before the wait returns. The same reads take 14 ticks. A device
+  unplugged wakes whoever waits on it at once.
+- **The disk** (`dev/usb/umass.c`): an interface of class 8, subclass
+  6 (SCSI), protocol 0x50 (bulk-only).
+  - Each command is a wrapper, its data and a status. A stall in the
+    data stage is cleared and the status read; a stall on the status
+    is cleared and the status read once more.
+  - Anything else wrong (a bad or mismatched status, a phase error, no
+    answer) is the specification's reset recovery: a mass storage reset,
+    then both endpoints cleared. A failed command is tried three times,
+    its sense asked for each time.
+  - At attach: INQUIRY, which must say a disk; TEST UNIT READY until
+    ready, for up to ten seconds; READ CAPACITY (10), or (16) for a
+    disk past 2 TB.
+  - Reads and writes are READ/WRITE (10), or (16) past 2^32 sectors,
+    64 KB at most. Flushing is SYNCHRONIZE CACHE, whose refusal by a
+    stick with no cache is not an error.
+  - Only LUN 0 is used. The disk is `ud` and a unit (`ud0`). Once
+    unplugged its requests fail, but its name stays, as Belka cannot
+    take a disk away.
+- **Partitions of a disk plugged in later:** the boot's GPT scan runs
+  once every driver has attached, so a disk registered after it has its
+  partitions scanned when it comes (`blkdev_disk_added`).
+- **The live stick** (`make live-image`, `tools/mklive.sh`): a GPT
+  with a 64 MB FAT32 system partition and a root image of its own,
+  whose `/etc/vfstab` names `ud0p2` (`mkroot.sh -r`). `ROOT_SIZE` sets
+  that root's size. Limine boots the kernel with `root=ud0p2`, so the
+  stick must be the only USB disk at boot.
+  - The system partition is made by `tools/mkesp.c`, a host program that
+    writes a FAT32 image holding the given files. Building a bootable
+    disk then needs no FAT tools: mkfs.fat cannot add files, and
+    mtools is not to be assumed. `limine.conf` needs a long name.
+- **Not yet:** other LUNs, UAS (the USB Attached SCSI protocol),
+  removable-medium changes (a card reader's), and more than one command
+  in flight.
+
+**Testing:** the self-test boot has a copy of the test disk on QEMU's
+`usb-storage`, at SuperSpeed, on which the block-device self-tests run
+as on the other disks. By hand, through the QEMU monitor, a stick with
+a GUID partition table was plugged in after boot, its partitions
+registered, and unplugged. The live image, the only disk attached,
+booted through OVMF from USB to a login prompt, with `ud0p2` as root.

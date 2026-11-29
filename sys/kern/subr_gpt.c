@@ -294,6 +294,8 @@ blkdev_gpt_probe(struct blkdev *disk, int *backup)
         return gpt_scan(disk, 0, backup);
 }
 
+static int gpt_scanned;
+
 void
 blkdev_scan_partitions(void)
 {
@@ -306,4 +308,16 @@ blkdev_scan_partitions(void)
         for (int i = 0; i < n; i++)
                 if (disks[i]->bd_parent == NULL)
                         (void)gpt_scan(disks[i], 1, NULL);
+        gpt_scanned = 1;
+}
+
+/*
+ * A disk that came after the boot's scan (plugged in): its partitions.
+ * One that comes before is left to that scan.
+ */
+void
+blkdev_disk_added(struct blkdev *disk)
+{
+        if (gpt_scanned && disk->bd_parent == NULL)
+                (void)gpt_scan(disk, 1, NULL);
 }

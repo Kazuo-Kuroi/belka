@@ -64,6 +64,7 @@ HOSTCC          ?= cc
 DISK            := build/test-disk.img
 DISK_NVME       := build/test-disk-nvme.img
 DISK_SATA       := build/test-disk-sata.img
+DISK_USB        := build/test-disk-usb.img
 DISK_GPT        := build/test-disk-gpt.img
 MKGPT           := build/tools/mkgpt
 MKDISK          := build/tools/mkdisk
@@ -167,7 +168,7 @@ iso: $(ISO)
 
 # mkiso.sh kernel limine-dir timeout cmdline output
 ISO_DEPS        := $(KERNEL) $(LIMINE_DIR)/.stamp tools/mkiso.sh $(DISK) \
-                   $(DISK_NVME) $(DISK_SATA) $(DISK_GPT)
+                   $(DISK_NVME) $(DISK_SATA) $(DISK_GPT) $(DISK_USB)
 
 $(ISO): $(ISO_DEPS)
 	sh tools/mkiso.sh $(KERNEL) $(LIMINE_DIR) 3 "" $@
@@ -199,8 +200,9 @@ $(MKDISK): tools/mkdisk.c
 	$(HOSTCC) -O2 -o $@ tools/mkdisk.c
 
 # The test disk, and copies of it for each kind of disk the self-tests
-# drives (NVMe, and SATA on q35's AHCI), as each gets written.
-$(DISK) $(DISK_NVME) $(DISK_SATA): $(MKDISK)
+# drives (NVMe, SATA on q35's AHCI, and USB mass storage), as each gets
+# written.
+$(DISK) $(DISK_NVME) $(DISK_SATA) $(DISK_USB): $(MKDISK)
 	$(MKDISK) $@
 
 $(MKGPT): tools/mkgpt.c
@@ -265,6 +267,8 @@ QEMU_FLAGS      := $(QEMU_BASE) \
                    -device usb-kbd,bus=xhci.0,port=2.1 \
                    -device usb-hub,bus=xhci.0,port=2.2 \
                    -device usb-kbd,bus=xhci.0,port=2.2.3 \
+                   -drive file=$(DISK_USB),if=none,id=ud0,format=raw \
+                   -device usb-storage,bus=xhci.0,port=3,drive=ud0 \
                    -nic none -netdev user,id=n0 \
                    -device virtio-net-pci,netdev=n0,mac=$(TEST_MAC),disable-legacy=on \
                    -netdev hubport,id=h1,hubid=1 \

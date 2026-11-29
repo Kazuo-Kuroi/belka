@@ -117,6 +117,7 @@ struct xhci_trb {
 #define XHCI_TRB_SLOT(s)        ((uint32_t)(s) << 24)
 #define XHCI_TRB_GETSLOT(c)     (((c) >> 24) & 0xff)
 #define XHCI_TRB_GETEP(c)       (((c) >> 16) & 0x1f)
+#define XHCI_TRB_EP(e)          ((uint32_t)(e) << 16)   /* commands */
 #define XHCI_TRB_GETCODE(s)     (((s) >> 24) & 0xff)
 #define XHCI_TRB_GETLEN(s)      ((s) & 0xffffff)
 
@@ -132,6 +133,7 @@ struct xhci_trb {
 #define XHCI_TRB_CONFIG_EP      12
 #define XHCI_TRB_EVAL_CTX       13
 #define XHCI_TRB_RESET_EP       14
+#define XHCI_TRB_STOP_EP        15
 #define XHCI_TRB_SET_TR_DEQ     16
 #define XHCI_TRB_NOOP_CMD       23
 #define XHCI_TRB_TRANSFER_EV    32
@@ -160,7 +162,9 @@ struct xhci_erst {
 #define XHCI_EP_DEQ_LO          2       /* the ring, its cycle in bit 0 */
 #define XHCI_EP_DEQ_HI          3
 #define XHCI_EP_AVG_LEN         4       /* average TRB length, max ESIT */
-#define XHCI_EP_CONTROL         4       /* endpoint types */
+#define XHCI_EP_BULK_OUT        2       /* endpoint types */
+#define XHCI_EP_CONTROL         4
+#define XHCI_EP_BULK_IN         6
 #define XHCI_EP_INTR_IN         7
 
 #endif /* _DEV_USB_XHCIREG_H_ */

@@ -38,7 +38,11 @@
 # The utilities but mv are dynamic, so /usr/lib64 gets the runtime
 # linker and libc.so.1 from libdir.
 #
-# usage: mkroot.sh [-t] image sysdir libdir
+# With -r dev, /etc/vfstab names /dev/dev as the root (a live USB
+# stick's ud0p2, say), not vd0, and ROOT_SIZE, if set, is the image's
+# size (mke2fs's form: 1G).
+#
+# usage: mkroot.sh [-t] [-r dev] image sysdir libdir
 #
 
 set -eu
@@ -46,12 +50,16 @@ set -eu
 umask 022
 
 test=0
-if [ "${1:-}" = -t ]; then
-        test=1
-        shift
-fi
+rootdev=
+while [ $# -gt 0 ]; do
+        case $1 in
+        -t)     test=1; shift ;;
+        -r)     rootdev=$2; shift 2 ;;
+        *)      break ;;
+        esac
+done
 if [ $# -ne 3 ]; then
-        echo "usage: $0 [-t] image sysdir libdir" >&2
+        echo "usage: $0 [-t] [-r dev] image sysdir libdir" >&2
         exit 1
 fi
 img=$1
@@ -411,6 +419,13 @@ if [ -f build/native-gcc-source-sdk/gcc-source.stamp ]; then
         cp -R build/native-gcc-source-sdk/usr/. "$src/usr/"
         image_size=8G
         image_inodes=262144
+fi
+image_size=${ROOT_SIZE:-$image_size}
+if [ -n "$rootdev" ]; then
+        tab=$(printf '\t')
+        sed "s,^/dev/vd0$tab,/dev/$rootdev$tab," "$src/etc/vfstab" \
+            > "$src/etc/vfstab.new"
+        mv "$src/etc/vfstab.new" "$src/etc/vfstab"
 fi
 rm -f "$img"
 $FAKEROOT sh -c '

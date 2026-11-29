@@ -105,13 +105,21 @@
 #define UED_MAXPACKET           4
 #define UED_INTERVAL            6
 #define UE_DIR_IN               0x80
+#define UE_BULK                 2
 #define UE_INTERRUPT            3
+#define UDESC_SS_COMPANION      0x30    /* SuperSpeed endpoint companion */
+#define USSC_MAXBURST           2
+#define UF_ENDPOINT_HALT        0
+#define UT_ENDPOINT             0x02
 
 /* HID: the class, the boot subclass, the keyboard protocol. */
 #define UICLASS_HID             3
 #define UICLASS_HUB             9
 #define UISUBCLASS_BOOT         1
 #define UIPROTO_KEYBOARD        1
+#define UICLASS_MASS            8
+#define UISUBCLASS_SCSI         6       /* transparent SCSI commands */
+#define UIPROTO_BBB             0x50    /* bulk-only transport */
 
 struct usb_dev;
 
@@ -133,6 +141,37 @@ int usb_intr_open(struct usb_dev *, uint8_t ep, uint16_t maxpacket,
     uint8_t interval, void (*fn)(void *, const uint8_t *, size_t),
     void *arg);
 
+/*
+ * A bulk endpoint, IN or OUT by its address ep, of maxpacket bytes, with
+ * maxburst more packets in a burst at SuperSpeed (the companion
+ * descriptor's; 0 otherwise). NULL if it cannot be configured.
+ */
+struct usb_bulk;
+struct usb_bulk *usb_bulk_open(struct usb_dev *, uint8_t ep,
+    uint16_t maxpacket, uint8_t maxburst);
+
+#define USB_BULK_MAX            65536   /* bytes in one transfer, at most */
+#define USB_ERR_IO              (-1)
+#define USB_ERR_STALL           (-2)    /* the endpoint halted */
+#define USB_ERR_TIMEOUT         (-3)
+#define USB_ERR_GONE            (-4)    /* the device was unplugged */
+
+/*
+ * One transfer of len bytes (USB_BULK_MAX at most) to or from buf,
+ * waited for up to ms milliseconds; *done is the bytes moved. Thread
+ * context. 0, or USB_ERR_*. After a stall, usb_bulk_clear before the
+ * next; after a timeout, the transfer is cancelled and the endpoint
+ * ready again.
+ */
+int usb_bulk_xfer(struct usb_bulk *, void *buf, size_t len, size_t *done,
+    unsigned int ms);
+
+/* A halted endpoint ready again: the controller's side and the device's. */
+int usb_bulk_clear(struct usb_bulk *);
+
+/* Whether the device has been unplugged. */
+int usb_gone(const struct usb_dev *);
+
 /* The device's name, for messages ("usb0.1": controller and slot). */
 const char *usb_name(const struct usb_dev *);
 
@@ -142,5 +181,6 @@ const char *usb_name(const struct usb_dev *);
  * bytes). 0 if taken.
  */
 int ukbd_probe(struct usb_dev *, const uint8_t *, size_t);
+int umass_probe(struct usb_dev *, const uint8_t *, size_t);
 
 #endif /* _DEV_USB_USBVAR_H_ */
