@@ -69,4 +69,10 @@ void hat_unload(struct hat *, vaddr_t, size_t,
 void hat_chgprot(struct hat *, vaddr_t, size_t, unsigned int);
 int hat_probe(struct hat *, vaddr_t, paddr_t *, unsigned int *);
 
+/* For the pager (vm_pageout.c), from the page: its translations. */
+void hat_softlock(struct hat *, int);
+int hat_page_mapped(const struct page *);
+int hat_pagesync(struct page *);
+int hat_pageunload(struct page *);
+
 #endif /* _VM_HAT_H_ */

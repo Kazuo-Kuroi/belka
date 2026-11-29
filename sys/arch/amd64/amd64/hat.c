@@ -72,6 +72,8 @@
 struct hat {
         paddr_t         h_pml4;
         struct spinlock h_lock;
+        volatile uint32_t h_ref;        /* hat_free's, and the pager's */
+        volatile uint32_t h_softlock;   /* hat_softlock: no page-out */
         volatile uint64_t h_cpus[HAT_NCPUWORDS]; /* processors using it */
 };
 
@@ -82,6 +84,27 @@ static struct spinlock hat_klock = SPINLOCK_INITIALIZER("hat_k");
 
 /* Counters for the boot report. */
 static size_t hat_dmap_pages[4];        /* mappings at levels 1 to 3 */
+
+/*
+ * The reverse map: each managed page's user translations (p_pv), one
+ * entry for each (hat, va), so that the pager can find and remove them
+ * all. A page's list is under one of HAT_NPVLOCKS spin locks, chosen by
+ * its frame number, taken after the hat's h_lock; the pager, which
+ * starts from the page, takes h_lock only with spin_trylock(). An entry
+ * exists exactly while the translation does, so a hat on a page's list
+ * has its tables: they are freed only once all its translations are.
+ */
+struct hat_pv {
+        struct hat_pv   *pv_next;
+        struct hat      *pv_hat;
+        vaddr_t         pv_va;
+};
+
+#define HAT_NPVLOCKS    256
+#define HAT_PAGEUNLOAD_BATCH 16
+
+static struct spinlock hat_pvlocks[HAT_NPVLOCKS];
+static struct kmem_zone *hat_pv_zone;
 
 static pt_entry_t *pt_page(paddr_t);
 static paddr_t pt_alloc(void);
@@ -456,6 +479,12 @@ hat_kremove(vaddr_t va, size_t npages)
 
 static struct kmem_zone *hat_zone;
 
+static struct spinlock *
+pv_lock(const struct page *pp)
+{
+        return &hat_pvlocks[pp->p_pfn % HAT_NPVLOCKS];
+}
+
 /* An empty user address space, sharing the kernel half. */
 struct hat *
 hat_alloc(void)
@@ -463,11 +492,16 @@ hat_alloc(void)
         struct hat *hat;
         pt_entry_t *pml4, *kpml4 = pt_page(kernel_pml4);
 
-        if (hat_zone == NULL)
+        if (hat_zone == NULL) {
                 hat_zone = kmem_zone_init(sizeof(struct hat), "hat");
+                hat_pv_zone = kmem_zone_init(sizeof(struct hat_pv), "hat_pv");
+                for (int i = 0; i < HAT_NPVLOCKS; i++)
+                        spinlock_init(&hat_pvlocks[i], "hat_pv");
+        }
         hat = kmem_zone_alloc(hat_zone, KM_SLEEP);
         memset(hat, 0, sizeof(*hat));
         spinlock_init(&hat->h_lock, "hat");
+        hat->h_ref = 1;
         if ((hat->h_pml4 = pt_alloc()) == 0)
                 panic("hat_alloc: out of memory");
         pml4 = pt_page(hat->h_pml4);
@@ -491,26 +525,42 @@ hat_free_table(paddr_t table, int level)
         page_free(pa_to_page(table), 0);
 }
 
-/*
- * Free a hat and its user tables. No processor may have it loaded, and
- * its translations must already be unloaded (the pages they named are
- * the caller's).
- */
-void
-hat_free(struct hat *hat)
+static void
+hat_hold(struct hat *hat)
+{
+        (void)atomic_inc_32_nv(&hat->h_ref);
+}
+
+/* The last reference: the tables and the hat. */
+static void
+hat_rele(struct hat *hat)
 {
         pt_entry_t *pml4 = pt_page(hat->h_pml4);
 
-        for (int w = 0; w < HAT_NCPUWORDS; w++) {
-                if (hat->h_cpus[w] != 0)
-                        panic("hat_free: hat %p still loaded", (void *)hat);
-        }
+        if (atomic_dec_32_nv(&hat->h_ref) != 0)
+                return;
         for (int i = 0; i < KERNEL_PML4_FIRST; i++) {
                 if ((pml4[i] & PTE_P) != 0)
                         hat_free_table(pml4[i] & PTE_FRAME, PT_LEVELS - 1);
         }
         page_free(pa_to_page(hat->h_pml4), 0);
         kmem_zone_free(hat_zone, hat);
+}
+
+/*
+ * Free a hat and its user tables. No processor may have it loaded, and
+ * its translations must already be unloaded (the pages they named are
+ * the caller's). The pager may still hold it for a moment, to flush a
+ * translation it took away; the last of the two frees it.
+ */
+void
+hat_free(struct hat *hat)
+{
+        for (int w = 0; w < HAT_NCPUWORDS; w++) {
+                if (hat->h_cpus[w] != 0)
+                        panic("hat_free: hat %p still loaded", (void *)hat);
+        }
+        hat_rele(hat);
 }
 
 /*
@@ -548,13 +598,36 @@ hat_user_bits(unsigned int attr)
         return bits;
 }
 
+/* Take hat's entry for va off pp's list; h_lock held. NULL if none. */
+static struct hat_pv *
+hat_pv_remove(struct hat *hat, vaddr_t va, struct page *pp)
+{
+        struct spinlock *lk = pv_lock(pp);
+        struct hat_pv **pvp, *pv;
+        int s = spin_lock(lk);
+
+        for (pvp = (struct hat_pv **)&pp->p_pv; (pv = *pvp) != NULL;
+            pvp = &pv->pv_next) {
+                if (pv->pv_hat == hat && pv->pv_va == va) {
+                        *pvp = pv->pv_next;
+                        break;
+                }
+        }
+        spin_unlock(lk, s);
+        return pv;
+}
+
 /*
  * Map the page at pa at user address va. Returns 0, -1 if va is
- * already mapped, or -2 if a table page cannot be allocated.
+ * already mapped, or -2 if a table page cannot be allocated. A managed
+ * page gets an entry in its reverse map, allocated first, since h_lock
+ * is a spin lock.
  */
 int
 hat_memload(struct hat *hat, vaddr_t va, paddr_t pa, unsigned int attr)
 {
+        struct page *pp = pa_to_page(pa);
+        struct hat_pv *pv = NULL;
         pt_entry_t *pte;
         int s, error = 0;
 
@@ -562,14 +635,31 @@ hat_memload(struct hat *hat, vaddr_t va, paddr_t pa, unsigned int attr)
             (pa & PAGEOFFSET) != 0)
                 panic("hat_memload: bad mapping %#jx -> %#jx",
                     (uintmax_t)va, (uintmax_t)pa);
+        if (pp != NULL) {
+                pv = kmem_zone_alloc(hat_pv_zone, KM_SLEEP);
+                pv->pv_hat = hat;
+                pv->pv_va = va;
+        }
         s = spin_lock(&hat->h_lock);
-        if ((pte = hat_pte(hat->h_pml4, va, 1)) == NULL)
+        if ((pte = hat_pte(hat->h_pml4, va, 1)) == NULL) {
                 error = -2;
-        else if ((*pte & PTE_P) != 0)
+        } else if ((*pte & PTE_P) != 0) {
                 error = -1;
-        else
+        } else {
+                if (pv != NULL) {
+                        struct spinlock *lk = pv_lock(pp);
+                        int ps = spin_lock(lk);
+
+                        pv->pv_next = pp->p_pv;
+                        pp->p_pv = pv;
+                        spin_unlock(lk, ps);
+                        pv = NULL;
+                }
                 *pte = pa | hat_user_bits(attr);
+        }
         spin_unlock(&hat->h_lock, s);
+        if (pv != NULL)
+                kmem_zone_free(hat_pv_zone, pv);
         return error;
 }
 
@@ -635,6 +725,7 @@ hat_unload(struct hat *hat, vaddr_t va, size_t npages,
         while (va < end) {
                 vaddr_t vas[HAT_UNLOAD_BATCH];
                 paddr_t pas[HAT_UNLOAD_BATCH];
+                struct hat_pv *dead = NULL;
                 size_t n = 0;
                 int s = spin_lock(&hat->h_lock);
 
@@ -650,15 +741,30 @@ hat_unload(struct hat *hat, vaddr_t va, size_t npages,
                                 continue;
                         }
                         if ((*pte & PTE_P) != 0) {
+                                struct page *pp;
+                                struct hat_pv *pv;
+
                                 vas[n] = va;
                                 pas[n] = *pte & PTE_FRAME;
                                 *pte = 0;
+                                if ((pp = pa_to_page(pas[n])) != NULL &&
+                                    (pv = hat_pv_remove(hat, va, pp)) !=
+                                    NULL) {
+                                        pv->pv_next = dead;
+                                        dead = pv;
+                                }
                                 n++;
                         }
                         va += PAGESIZE;
                 }
                 spin_unlock(&hat->h_lock, s);
                 hat_flush(hat, vas, n);
+                while (dead != NULL) {
+                        struct hat_pv *pv = dead;
+
+                        dead = pv->pv_next;
+                        kmem_zone_free(hat_pv_zone, pv);
+                }
                 if (fn != NULL) {
                         for (size_t i = 0; i < n; i++)
                                 fn(arg, vas[i], pas[i]);
@@ -725,4 +831,104 @@ hat_probe(struct hat *hat, vaddr_t va, paddr_t *pap, unsigned int *attrp)
                 *attrp = ((e & PTE_W) != 0 ? HAT_WRITE : 0) |
                     ((e & PTE_NX) == 0 ? HAT_EXEC : 0);
         return 1;
+}
+
+/* --- For the pager: a page's translations, from the page. --- */
+
+/*
+ * Keep (delta 1) or let (-1) the pager take hat's pages: read and write
+ * hold it across a transfer whose buffer they faulted in, so that the
+ * copy, under a file system's locks, never faults.
+ */
+void
+hat_softlock(struct hat *hat, int delta)
+{
+        (void)atomic_add_32_nv(&hat->h_softlock, delta);
+}
+
+/* Whether pp is mapped anywhere. */
+int
+hat_page_mapped(const struct page *pp)
+{
+        return pp->p_pv != NULL;
+}
+
+/*
+ * Whether any translation of pp has been used since the last call,
+ * which clears the accessed bits. The tables are there while the
+ * entries are (see the reverse map above), and the bits are changed
+ * atomically, so only the list's lock is needed. A processor may keep
+ * using a translation it cached, unseen: the page then looks unused,
+ * and its next use faults it back.
+ */
+int
+hat_pagesync(struct page *pp)
+{
+        struct spinlock *lk = pv_lock(pp);
+        int used = 0, s = spin_lock(lk);
+
+        for (struct hat_pv *pv = pp->p_pv; pv != NULL; pv = pv->pv_next) {
+                pt_entry_t *pte = hat_pte(pv->pv_hat->h_pml4, pv->pv_va, 0);
+
+                if (pte != NULL && (*pte & PTE_A) != 0) {
+                        used = 1;
+                        atomic_and_64(pte, ~PTE_A);
+                }
+        }
+        spin_unlock(lk, s);
+        return used;
+}
+
+/*
+ * Take away every translation of pp: 0 when it has none left, -1 if
+ * one belongs to a soft-locked hat or one's hat is busy (the page is
+ * then left with some, and the pager tries it again later). Each hat
+ * is held while its translation is flushed, since its process may be
+ * ending meanwhile.
+ */
+int
+hat_pageunload(struct page *pp)
+{
+        struct spinlock *lk = pv_lock(pp);
+        int result = 0;
+
+        for (;;) {
+                struct hat_pv *took[HAT_PAGEUNLOAD_BATCH];
+                size_t n = 0;
+                int s = spin_lock(lk);
+
+                for (struct hat_pv *pv = pp->p_pv; pv != NULL;
+                    pv = pv->pv_next)
+                        if (pv->pv_hat->h_softlock != 0)
+                                result = -1;
+                while (result == 0 && pp->p_pv != NULL &&
+                    n < HAT_PAGEUNLOAD_BATCH) {
+                        struct hat_pv *pv = pp->p_pv;
+                        struct hat *hat = pv->pv_hat;
+                        pt_entry_t *pte;
+                        int hs;
+
+                        if (!spin_trylock(&hat->h_lock, &hs)) {
+                                result = -1;
+                                break;
+                        }
+                        if ((pte = hat_pte(hat->h_pml4, pv->pv_va, 0)) !=
+                            NULL)
+                                (void)atomic_swap_64(pte, 0);
+                        pp->p_pv = pv->pv_next;
+                        hat_hold(hat);
+                        spin_unlock(&hat->h_lock, hs);
+                        took[n++] = pv;
+                }
+                spin_unlock(lk, s);
+                for (size_t i = 0; i < n; i++) {
+                        struct hat *hat = took[i]->pv_hat;
+
+                        hat_flush(hat, &took[i]->pv_va, 1);
+                        hat_rele(hat);
+                        kmem_zone_free(hat_pv_zone, took[i]);
+                }
+                if (result != 0 || n < HAT_PAGEUNLOAD_BATCH)
+                        return result;
+        }
 }

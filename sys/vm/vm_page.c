@@ -409,6 +409,9 @@ page_alloc_node(int node, unsigned int order, int flags)
         pp->p_vflags = 0;
         pp->p_use = 0;
         pp->p_hnext = NULL;
+        pp->p_mflags = 0;
+        if (pp->p_pv != NULL)
+                panic("page_alloc: page %p is still mapped", (void *)pp);
         if ((flags & PA_ZERO) != 0)
                 memset(page_to_kva(pp), 0, (size_t)PAGESIZE << order);
         return pp;
@@ -548,4 +551,58 @@ page_get_stats(struct page_stats *st)
                         st->ps_blocks[o] += pn->pn_nblocks[o];
                 spin_unlock(&pn->pn_lock, s);
         }
+}
+
+/* Pages free or on a cache list: what an allocation can have now. */
+size_t
+page_freemem(void)
+{
+        size_t n = 0;
+
+        for (int i = 0; i < MAXNODES; i++)
+                n += page_nodes[i].pn_free_pages + page_nodes[i].pn_ncache;
+        return n;
+}
+
+size_t
+page_managed(void)
+{
+        size_t n = 0;
+
+        for (int i = 0; i < MAXNODES; i++)
+                n += page_nodes[i].pn_managed;
+        return n;
+}
+
+/*
+ * The page at *cursor among the managed pages, the cursor moved past it
+ * (and round to the first after the last): the pager's clock hand.
+ */
+struct page *
+page_scan(size_t *cursor)
+{
+        size_t at = *cursor;
+
+        for (int pass = 0; pass < 2; pass++, at = 0) {
+                size_t base = 0;
+
+                for (int i = 0; i < page_nsegs; i++) {
+                        struct page_seg *ps = &page_segs[i];
+                        size_t n = ps->ps_end - ps->ps_start;
+
+                        if ((ps->ps_flags & PSEG_DEFER) != 0 ||
+                            ps->ps_pages == NULL) {
+                                base += n;
+                                continue;
+                        }
+                        if (at < base + n) {
+                                if (at < base)
+                                        at = base;
+                                *cursor = at + 1;
+                                return &ps->ps_pages[at - base];
+                        }
+                        base += n;
+                }
+        }
+        return NULL;
 }

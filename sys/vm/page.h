@@ -58,7 +58,8 @@ struct page {
         uint64_t        p_index;        /* page number in the vnode */
         struct page     *p_hnext;       /* vnode hash chain */
         uint32_t        p_use;          /* holds */
-        uint32_t        p_pad;
+        volatile uint32_t p_mflags;     /* PM_*; atomic */
+        void            *p_pv;          /* the HAT's mappings of it */
 };
 
 /* p_flags */
@@ -72,6 +73,13 @@ struct page {
 #define P_BUSY          0x0002  /* being filled or written */
 #define P_WANTED        0x0004  /* someone waits for P_BUSY to clear */
 #define P_DIRTY         0x0008  /* newer than its backing store */
+
+/*
+ * p_mflags. An anonymous page (PM_ANON) has its anon in p_private; both
+ * are set and cleared under that anon's lock (<vm/anon.h>), and the
+ * pager trusts them only once it has the lock.
+ */
+#define PM_ANON         0x0001
 
 /* Flags to page_alloc(). */
 #define PA_ZERO         0x0001  /* fill the block with zeroes */
@@ -111,5 +119,10 @@ struct page_stats {
 };
 
 void page_get_stats(struct page_stats *);
+
+/* For the pager (vm_pageout.c): pages free or cached, and each in turn. */
+size_t page_freemem(void);
+size_t page_managed(void);
+struct page *page_scan(size_t *);
 
 #endif /* _VM_PAGE_H_ */
