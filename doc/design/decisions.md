@@ -3696,7 +3696,8 @@ shutdown complete, and the partition's ext2 came back clean.
   MSI-X vectors targeted the bootstrap processor. The default placement
   now spreads vectors under
   [MSI and MSI-X interrupt affinity](#msi-and-msi-x-interrupt-affinity-2026-11-26).
-  The driver still uses one I/O queue per controller.
+  The driver still uses one I/O queue per controller. (Superseded: see
+  [GPT, Home and End, and NVMe queues](#gpt-home-and-end-and-nvme-queues-per-processor-2026-11-29).)
 
 **Testing:** the self-test boot's second NVMe controller has 4 KB
 logical blocks (`nvd1`) and a copy of the 4 KB-block ext2 test image.
@@ -3829,7 +3830,9 @@ be: `vt100` (`/etc/ttys`, getty, `/etc/profile`).
   F12 xterm's `ESC [ 15 ~` to `24 ~`. Shift-Tab sends `ESC [ Z`. Home
   and End send `ESC [ H` and `F` (`ESC O` in application mode), but the
   `vt100` entry has no `khome` or `kend`, so curses programs do not know
-  them. That is a choice of TERM, not of the keyboard.
+  them. That is a choice of TERM, not of the keyboard. (Superseded: the
+  console is TERM `belka`; see
+  [GPT, Home and End, and NVMe queues](#gpt-home-and-end-and-nvme-queues-per-processor-2026-11-29).)
 - **Detection:** the keyboard is probed if the FADT's IAPC_BOOT_ARCH
   says there is an 8042, or if the ACPI namespace has a keyboard
   (PNP0303, PNP030B) (`acpi_device_present`). Many machines clear the
@@ -4200,3 +4203,54 @@ that `dmesg` refuses an operand. `fattest.sh` mounts its FAT
 volumes read-only with no type given. The power button, pressed from
 QEMU's monitor at the login prompt, powered the machine off, and the
 root image was clean for e2fsck.
+
+## GPT, Home and End, and NVMe queues per processor (2026-11-29)
+
+- **gpt** (`usr/sbin/gpt`, static in `/sbin`): Belka's own, for
+  partitioning a disk to install on. NetBSD's `gpt(8)` is built around
+  disklabels, wedges and disk ioctls Belka does not have.
+  - `show`, `create [-f]`, `add -t type [-l label] [-b start]
+    [-s size] [-i index]` and `remove -i index`, on a disk's node or an
+    image file.
+  - Types are efi, linux (ext2), swap, basic (FAT data) and bios.
+  - A new partition starts on the first free megabyte, and takes the
+    free run from there unless given a size.
+  - The table is UEFI's: 128 entries, the protective MBR, and the
+    primary and backup copies, both written every time. It is read from
+    whichever copy checks, with a word when it is the backup.
+  - Sectors are the disk's (`st_blksize`), or 512 for a file. GUIDs come
+    from `/dev/urandom`.
+  - The kernel registers partitions at boot or when a disk is plugged
+    in, so a changed table is seen then. Writing a disk that is
+    mounted, or part of one, is refused by the disk's node.
+- **Home and End:** the console's TERM is now `belka`
+  (`etc/terminfo.belka`, appended to NetBSD's descriptions on the root
+  image). It is `vt100` with what the framebuffer does beyond one: the
+  8 ANSI colors, and erasing, inserting and deleting characters and
+  lines. It also has the keys the keyboards send: Home and End
+  (`ESC O H`, `F` in keypad mode), Insert, Delete, Page Up and Down,
+  Shift-Tab, and F5 to F12 as xterm sends them.
+- **NVMe queues per processor:**
+  - There is an I/O queue pair for each processor, as many as the
+    controller grants (Number of Queues) and its MSI-X vectors allow,
+    16 at most. Vector 0 is the admin queue's, polled.
+  - Each pair has its own locks, command identifiers, requests and PRP
+    lists, and its completions on a vector of its own.
+  - That vector is placed on the pair's processor
+    (`pci_msix_establish_on`, `intr_establish_msi_on`, new; `intr_cpu`
+    says where a vector went), so a request is submitted and completed
+    on the processor it started on.
+  - A processor without a pair of its own shares one by turns.
+  - A reset fails every pair's requests and makes them all again. It
+    fails if the controller then grants fewer than at attach.
+
+**Testing:**
+- `gpt`, in `test-boot` (`fattest.sh`): a table made, refused over
+  itself without `-f`, partitions added, shown, removed, and a
+  partition too large refused. On the host, its tables pass `sfdisk
+  --verify`, and with the primary header wiped it reads the backup.
+- `utiltest` checks `belka`'s Home, End and colors, and that the
+  console uses it.
+- NVMe: the self-test boot's controllers come up with 4 queues on 4
+  processors (and one with `SMP=1`). The block, concurrent-read,
+  ext2 and lost-completion recovery self-tests pass.

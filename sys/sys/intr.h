@@ -44,6 +44,13 @@ void intr_disestablish(void *);
 void *intr_establish_msi(int, int (*)(void *), void *, const char *,
     uint64_t *, uint32_t *);
 
+/* The same, on the given CPU if it can be (else -1: round robin). */
+void *intr_establish_msi_on(int, int, int (*)(void *), void *, const char *,
+    uint64_t *, uint32_t *);
+
+/* The CPU a message-signalled interrupt's handler is on. */
+unsigned int intr_cpu(const void *);
+
 /* Times the handler claimed an interrupt. */
 uint64_t intr_handler_count(const void *);
 

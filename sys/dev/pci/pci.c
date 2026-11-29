@@ -277,6 +277,13 @@ void *
 pci_msix_establish(struct pci_dev *pd, int entry, int flags,
     int (*fn)(void *), void *arg, const char *name)
 {
+        return pci_msix_establish_on(pd, entry, flags, -1, fn, arg, name);
+}
+
+void *
+pci_msix_establish_on(struct pci_dev *pd, int entry, int flags, int cpu,
+    int (*fn)(void *), void *arg, const char *name)
+{
         int cap = pci_find_cap(pd, PCI_CAP_MSIX, 0);
         volatile uint32_t *e;
         uint32_t ctl, table, data;
@@ -295,7 +302,7 @@ pci_msix_establish(struct pci_dev *pd, int entry, int flags,
                 if (pd->pd_msix_table == NULL)
                         return NULL;
         }
-        if ((cookie = intr_establish_msi(flags, fn, arg, name, &addr,
+        if ((cookie = intr_establish_msi_on(flags, cpu, fn, arg, name, &addr,
             &data)) == NULL)
                 return NULL;
 

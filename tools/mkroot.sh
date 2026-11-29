@@ -7,9 +7,9 @@
 # Build a root file system image (ext2) that boots to init and logins:
 #
 #   laid out as doc/design/hierarchy.md says:
-#   /sbin: init, reboot and halt, dmesg, mount and umount, rcorder, netcfg,
-#     newfs_msdos and fsck_msdos, and copies of sh and ed, all static, to
-#     start and recover the system
+#   /sbin: init, reboot and halt, dmesg, gpt, mount and umount, rcorder,
+#     netcfg, newfs_msdos and fsck_msdos, and copies of sh and ed, all
+#     static, to start and recover the system
 #   /usr/bin/sh (mksh), mksh, tcsh, ls, cat, cp ... (ksenon-utils), ps
 #     (Belka's), and the rest; /bin a link to usr/bin
 #   /usr/libexec/getty, /usr/bin/login, /usr/sbin/nologin
@@ -90,6 +90,7 @@ done
 install_prog init sbin/init
 install_prog reboot sbin/reboot
 install_prog dmesg sbin/dmesg
+install_prog gpt sbin/gpt
 ln "$src/sbin/reboot" "$src/sbin/halt"
 ln "$src/sbin/reboot" "$src/sbin/poweroff"
 install_prog mount sbin/mount
@@ -329,6 +330,8 @@ install_prog ed usr/bin/ed
 install_prog ed sbin/ed
 mkdir -p "$src/usr/share/misc"
 cp contrib/netbsd/share/terminfo/terminfo "$src/usr/share/misc/terminfo"
+# And Belka's console's own (TERM=belka, /etc/ttys).
+cat etc/terminfo.belka >> "$src/usr/share/misc/terminfo"
 cp "$libdir/ld.so.1" "$libdir/libc.so.1" "$src/usr/lib64/"
 cp -R "$sys/sdk/." "$src/"
 mkdir -p "$src/usr/share/licenses/mlibc" "$src/usr/share/licenses/compiler-runtime"

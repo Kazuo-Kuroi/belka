@@ -335,6 +335,17 @@ void *
 intr_establish_msi(int flags, int (*fn)(void *), void *arg,
     const char *name, uint64_t *addrp, uint32_t *datap)
 {
+        return intr_establish_msi_on(flags, -1, fn, arg, name, addrp, datap);
+}
+
+/*
+ * The same, on CPU cpu if it can take messages (a device's queue for that
+ * CPU), else by round robin.
+ */
+void *
+intr_establish_msi_on(int flags, int cpu, int (*fn)(void *), void *arg,
+    const char *name, uint64_t *addrp, uint32_t *datap)
+{
         struct intrsource *src;
         struct intrhand *ih;
         struct cpu_info *target = NULL;
@@ -345,11 +356,10 @@ intr_establish_msi(int flags, int (*fn)(void *), void *arg,
                 mutex_unlock(&intr_mutex);
                 return NULL;
         }
-        for (unsigned int i = 0; i < n; i++) {
+        if (cpu >= 0 && (unsigned int)cpu < n)
+                target = intr_msi_cpu((unsigned int)cpu);
+        for (unsigned int i = 0; i < n && target == NULL; i++)
                 target = intr_msi_cpu((intr_msi_next_cpu + i) % n);
-                if (target != NULL)
-                        break;
-        }
         if (target == NULL) {
                 mutex_unlock(&intr_mutex);
                 return NULL;
@@ -383,6 +393,15 @@ intr_establish_msi(int flags, int (*fn)(void *), void *arg,
             ((uint64_t)target->ci_lapic_id << MSI_ADDR_DEST_SHIFT);
         *datap = (uint32_t)src->is_vector;
         return ih;
+}
+
+/* The CPU a message's handler is on. */
+unsigned int
+intr_cpu(const void *cookie)
+{
+        const struct intrhand *ih = cookie;
+
+        return ih->ih_src->is_cpu;
 }
 
 uint64_t

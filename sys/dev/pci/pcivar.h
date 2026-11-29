@@ -93,6 +93,10 @@ void *pci_msix_establish(struct pci_dev *, int, int, int (*)(void *),
     void *, const char *);
 int pci_msix_count(const struct pci_dev *);
 
+/* The same as pci_msix_establish, on CPU cpu if it can be (intr_cpu). */
+void *pci_msix_establish_on(struct pci_dev *, int, int, int, int (*)(void *),
+    void *, const char *);
+
 /*
  * Attach handler fn(arg) to the device's one MSI vector, for a device
  * without MSI-X. Returns an interrupt cookie, or NULL (no MSI).

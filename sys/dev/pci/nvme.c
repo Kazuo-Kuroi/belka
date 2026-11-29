@@ -9,16 +9,21 @@
  * specification. Each namespace with blocks is a block device, nvdN.
  *
  * At attach the controller is reset and enabled with an admin queue
- * pair, through which (polled) it is identified, asked for one I/O
- * queue pair, and given it. Then the namespaces are identified and
+ * pair, through which (polled) it is identified, asked for I/O queue
+ * pairs, and given them. Then the namespaces are identified and
  * registered.
  *
- * The I/O queue pair is NVME_QD entries deep. A request takes a
- * command identifier (at most NVME_QD - 1 are out, so the submission
- * queue never overflows), fills the next submission entry, rings the
- * doorbell and sleeps on its semaphore; the completion queue's MSI-X
- * handler (in the vector's interrupt thread) records each completion's
- * status and wakes its request. Data is described by PRPs: the first
+ * There is an I/O queue pair for each processor, as many as the
+ * controller grants and its MSI-X vectors allow (NVME_MAXQ at most),
+ * each pair's completions on a vector of its own, on its processor
+ * (pci_msix_establish_on). A request goes to the queue of the processor
+ * it starts on, so that processors do not contend for one queue, and
+ * its completion is handled where it was sent. Each queue is NVME_QD
+ * entries deep. A request takes one of its command identifiers (at most
+ * NVME_QD - 1 are out, so the submission queue never overflows), fills
+ * the next submission entry, rings the doorbell and sleeps on its
+ * semaphore; the completion queue's handler (in its vector's interrupt
+ * thread) records each completion's status and wakes its request. Data is described by PRPs: the first
  * page by PRP1, a second by PRP2, or more by a list in PRP2, each
  * command identifier having room for one. Pages are 4 KB (CC.MPS 0).
  *
@@ -30,20 +35,22 @@
  *
  * Locks: nv_resetlock (an mrlock) is held shared while a request is
  * submitted, and exclusive by a reset, so that nothing is submitted to
- * queues being made again. nv_sqlock (a spin lock) covers the
- * submission queue's tail and the free command identifiers;
- * nv_cqlock (a spin lock) the completion queue's head and phase and
- * every request's state, which the handler, the timeout callout and a
- * reset change under it. Neither spin lock is held with the other.
+ * queues being made again. Each queue's q_sqlock (a spin lock) covers
+ * its submission queue's tail and free command identifiers; its
+ * q_cqlock (a spin lock) its completion queue's head and phase and its
+ * requests' states, which the handler, the timeout callout and a reset
+ * change under it. No spin lock is held with another.
  */
 
 #include <stddef.h>
 #include <stdint.h>
 
 #include <sys/blkdev.h>
+#include <sys/intr.h>
 #include <sys/errno.h>
 #include <sys/kmem.h>
 #include <sys/kthread.h>
+#include <sys/smp.h>
 #include <sys/spinlock.h>
 #include <sys/synch.h>
 #include <sys/systm.h>
@@ -64,6 +71,7 @@
 #define NVME_MAXIO      (64 * 1024)
 #define NVME_PRPMAX     32              /* list entries per command */
 #define NVME_MAXNS      4               /* namespaces taken */
+#define NVME_MAXQ       16              /* I/O queue pairs, at most */
 #define NVME_REGSIZE    0x2000
 
 /* A request's state, under nv_cqlock. */
@@ -74,9 +82,10 @@
 #define NR_FAILED       4               /* a reset took it away */
 
 struct nvme_softc;
+struct nvme_queue;
 
 struct nvme_req {
-        struct nvme_softc *nr_sc;
+        struct nvme_queue *nr_q;
         struct sema     nr_done;
         int             nr_state;
         uint16_t        nr_status;
@@ -90,12 +99,31 @@ struct nvme_ns {
         uint32_t        ns_id;
 };
 
+/* An I/O queue pair: its id (from 1), MSI-X entry and processor. */
+struct nvme_queue {
+        struct nvme_softc *q_sc;
+        unsigned int    q_id;
+        unsigned int    q_iv;
+        unsigned int    q_cpu;
+        struct spinlock q_sqlock;
+        volatile struct nvme_sqe *q_sq;
+        paddr_t         q_sqpa;
+        unsigned int    q_sqt;
+        uint16_t        q_free[NVME_QD];
+        unsigned int    q_nfree;
+        struct sema     q_slots;
+        struct spinlock q_cqlock;
+        volatile struct nvme_cqe *q_cq;
+        paddr_t         q_cqpa;
+        unsigned int    q_cqh, q_phase;
+        struct nvme_req q_req[NVME_QD];
+};
+
 struct nvme_softc {
         struct pci_dev  *nv_pd;
         volatile uint8_t *nv_regs;
         uint64_t        nv_cap;
         uint32_t        nv_dstrd;
-        uint32_t        nv_iv;          /* the I/O completions' vector */
         int             nv_vwc;         /* a volatile write cache */
         uint32_t        nv_rtd3e;       /* shutdown latency, us (0: ?) */
         size_t          nv_maxio;
@@ -108,22 +136,13 @@ struct nvme_softc {
         paddr_t         nv_asqpa, nv_acqpa;
         unsigned int    nv_asqt, nv_acqh, nv_aphase;
 
-        /* The I/O queue pair. */
+        /* The I/O queue pairs. */
         struct mrlock   nv_resetlock;
         unsigned int    nv_resets;      /* made so far; under the lock */
         int             nv_dead;
-        struct spinlock nv_sqlock;
-        volatile struct nvme_sqe *nv_sq;
-        paddr_t         nv_sqpa;
-        unsigned int    nv_sqt;
-        uint16_t        nv_free[NVME_QD];
-        unsigned int    nv_nfree;
-        struct sema     nv_slots;
-        struct spinlock nv_cqlock;
-        volatile struct nvme_cqe *nv_cq;
-        paddr_t         nv_cqpa;
-        unsigned int    nv_cqh, nv_phase;
-        struct nvme_req nv_req[NVME_QD];
+        struct nvme_queue *nv_q[NVME_MAXQ];
+        unsigned int    nv_nq;
+        uint8_t         nv_cpuq[MAXCPUS];       /* each processor's queue */
 
         struct nvme_ns  nv_ns[NVME_MAXNS];
 };
@@ -239,65 +258,93 @@ nv_enable(struct nvme_softc *sc)
         return 0;
 }
 
-/* The I/O queue pair, empty, its completions on vector nv_iv; 0, or -1. */
+/*
+ * How many I/O queue pairs the controller gives, asked for nv_nq of
+ * each: nv_nq lowered to that. 0, or -1.
+ */
+static int
+nv_nqueues(struct nvme_softc *sc)
+{
+        struct nvme_sqe sqe;
+        uint32_t dw0 = 0, nsq, ncq;
+
+        memset(&sqe, 0, sizeof(sqe));
+        sqe.sqe_opc = NVME_ADM_SET_FEATURES;
+        sqe.sqe_cdw10 = NVME_FEAT_NQUEUES;
+        sqe.sqe_cdw11 = (sc->nv_nq - 1) << 16 | (sc->nv_nq - 1);
+        if (nv_admin(sc, &sqe, &dw0) != 0)
+                return -1;
+        nsq = (dw0 & 0xffff) + 1;
+        ncq = (dw0 >> 16) + 1;
+        if (nsq < sc->nv_nq)
+                sc->nv_nq = nsq;
+        if (ncq < sc->nv_nq)
+                sc->nv_nq = ncq;
+        return 0;
+}
+
+/* The I/O queue pairs, empty, each on its vector; 0, or -1. */
 static int
 nv_mkqueues(struct nvme_softc *sc)
 {
         struct nvme_sqe sqe;
+        unsigned int want = sc->nv_nq;
 
-        memset((void *)(uintptr_t)sc->nv_sq, 0, PAGESIZE);
-        memset((void *)(uintptr_t)sc->nv_cq, 0, PAGESIZE);
-        sc->nv_sqt = sc->nv_cqh = 0;
-        sc->nv_phase = 1;
-        memset(&sqe, 0, sizeof(sqe));
-        sqe.sqe_opc = NVME_ADM_SET_FEATURES;
-        sqe.sqe_cdw10 = NVME_FEAT_NQUEUES;
-        sqe.sqe_cdw11 = 0;                      /* one of each, less one */
-        if (nv_admin(sc, &sqe, NULL) != 0)
-                return -1;
-        memset(&sqe, 0, sizeof(sqe));
-        sqe.sqe_opc = NVME_ADM_CREATE_CQ;
-        sqe.sqe_prp1 = sc->nv_cqpa;
-        sqe.sqe_cdw10 = (uint32_t)(NVME_QD - 1) << 16 | 1;
-        sqe.sqe_cdw11 = sc->nv_iv << 16 | NVME_CQ_IEN | NVME_QUEUE_PC;
-        if (nv_admin(sc, &sqe, NULL) != 0)
-                return -1;
-        memset(&sqe, 0, sizeof(sqe));
-        sqe.sqe_opc = NVME_ADM_CREATE_SQ;
-        sqe.sqe_prp1 = sc->nv_sqpa;
-        sqe.sqe_cdw10 = (uint32_t)(NVME_QD - 1) << 16 | 1;
-        sqe.sqe_cdw11 = 1u << 16 | NVME_QUEUE_PC;       /* completions: 1 */
-        if (nv_admin(sc, &sqe, NULL) != 0)
-                return -1;
+        if (nv_nqueues(sc) != 0 || sc->nv_nq != want)
+                return -1;              /* fewer now than at attach */
+        for (unsigned int i = 0; i < sc->nv_nq; i++) {
+                struct nvme_queue *q = sc->nv_q[i];
+
+                memset((void *)(uintptr_t)q->q_sq, 0, PAGESIZE);
+                memset((void *)(uintptr_t)q->q_cq, 0, PAGESIZE);
+                q->q_sqt = q->q_cqh = 0;
+                q->q_phase = 1;
+                memset(&sqe, 0, sizeof(sqe));
+                sqe.sqe_opc = NVME_ADM_CREATE_CQ;
+                sqe.sqe_prp1 = q->q_cqpa;
+                sqe.sqe_cdw10 = (uint32_t)(NVME_QD - 1) << 16 | q->q_id;
+                sqe.sqe_cdw11 = q->q_iv << 16 | NVME_CQ_IEN | NVME_QUEUE_PC;
+                if (nv_admin(sc, &sqe, NULL) != 0)
+                        return -1;
+                memset(&sqe, 0, sizeof(sqe));
+                sqe.sqe_opc = NVME_ADM_CREATE_SQ;
+                sqe.sqe_prp1 = q->q_sqpa;
+                sqe.sqe_cdw10 = (uint32_t)(NVME_QD - 1) << 16 | q->q_id;
+                /* Its completions: the queue of the same number. */
+                sqe.sqe_cdw11 = q->q_id << 16 | NVME_QUEUE_PC;
+                if (nv_admin(sc, &sqe, NULL) != 0)
+                        return -1;
+        }
         nv_write(sc, NVME_INTMC, 0xffffffff);
         return 0;
 }
 
-/* The I/O completion queue's interrupt. */
+/* An I/O completion queue's interrupt. */
 static int
 nvme_intr(void *arg)
 {
-        struct nvme_softc *sc = arg;
-        int s = spin_lock(&sc->nv_cqlock), n = 0;
+        struct nvme_queue *q = arg;
+        struct nvme_softc *sc = q->q_sc;
+        int s = spin_lock(&q->q_cqlock), n = 0;
 
         for (;;) {
-                volatile struct nvme_cqe *cqe = &sc->nv_cq[sc->nv_cqh];
+                volatile struct nvme_cqe *cqe = &q->q_cq[q->q_cqh];
                 uint16_t status = cqe->cqe_status;
                 struct nvme_req *r;
                 uint16_t cid;
 
-                if (NVME_CQE_PHASE(status) != sc->nv_phase)
+                if (NVME_CQE_PHASE(status) != q->q_phase)
                         break;
                 membar_consumer();
                 cid = cqe->cqe_cid;
-                if (++sc->nv_cqh == NVME_QD) {
-                        sc->nv_cqh = 0;
-                        sc->nv_phase ^= 1;
+                if (++q->q_cqh == NVME_QD) {
+                        q->q_cqh = 0;
+                        q->q_phase ^= 1;
                 }
                 n++;
                 if (cid >= NVME_QD)
                         continue;
-                r = &sc->nv_req[cid];
+                r = &q->q_req[cid];
                 if (r->nr_state != NR_PENDING || blkdev_lose_one())
                         continue;
                 r->nr_status = NVME_CQE_STATUS(status);
@@ -305,8 +352,8 @@ nvme_intr(void *arg)
                 vsema(&r->nr_done);
         }
         if (n > 0)
-                nv_write(sc, NVME_CQHDBL(1, sc->nv_dstrd), sc->nv_cqh);
-        spin_unlock(&sc->nv_cqlock, s);
+                nv_write(sc, NVME_CQHDBL(q->q_id, sc->nv_dstrd), q->q_cqh);
+        spin_unlock(&q->q_cqlock, s);
         return n > 0;
 }
 
@@ -315,14 +362,14 @@ static void
 nvme_timeout(void *arg)
 {
         struct nvme_req *r = arg;
-        struct nvme_softc *sc = r->nr_sc;
-        int s = spin_lock(&sc->nv_cqlock);
+        struct nvme_queue *q = r->nr_q;
+        int s = spin_lock(&q->q_cqlock);
 
         if (r->nr_state == NR_PENDING) {
                 r->nr_state = NR_TIMEDOUT;
                 vsema(&r->nr_done);
         }
-        spin_unlock(&sc->nv_cqlock, s);
+        spin_unlock(&q->q_cqlock, s);
 }
 
 /*
@@ -346,16 +393,20 @@ nvme_reset(struct nvme_softc *sc, unsigned int resets)
         nv_write(sc, NVME_CC, 0);
         (void)nv_waitrdy(sc, 0);
         /* Nothing more comes from it now: fail what it had. */
-        s = spin_lock(&sc->nv_cqlock);
-        for (int i = 0; i < NVME_QD; i++) {
-                struct nvme_req *r = &sc->nv_req[i];
+        for (unsigned int k = 0; k < sc->nv_nq; k++) {
+                struct nvme_queue *q = sc->nv_q[k];
 
-                if (r->nr_state == NR_PENDING) {
-                        r->nr_state = NR_FAILED;
-                        vsema(&r->nr_done);
+                s = spin_lock(&q->q_cqlock);
+                for (int i = 0; i < NVME_QD; i++) {
+                        struct nvme_req *r = &q->q_req[i];
+
+                        if (r->nr_state == NR_PENDING) {
+                                r->nr_state = NR_FAILED;
+                                vsema(&r->nr_done);
+                        }
                 }
+                spin_unlock(&q->q_cqlock, s);
         }
-        spin_unlock(&sc->nv_cqlock, s);
         if (nv_enable(sc) != 0 || nv_mkqueues(sc) != 0) {
                 printf("nvme %u:%02u.%u: does not come back; given up\n",
                     sc->nv_pd->pd_bus, sc->nv_pd->pd_dev, sc->nv_pd->pd_fn);
@@ -407,6 +458,8 @@ nvme_io(struct nvme_ns *ns, uint8_t opc, uint64_t lba, const void *buf,
     size_t nblk)
 {
         struct nvme_softc *sc = ns->ns_sc;
+        /* This processor's queue (it may move on; the queue serves). */
+        struct nvme_queue *q = sc->nv_q[sc->nv_cpuq[cpu_number()]];
         struct nvme_sqe sqe;
         struct nvme_req *r;
         unsigned int resets;
@@ -417,11 +470,11 @@ nvme_io(struct nvme_ns *ns, uint8_t opc, uint64_t lba, const void *buf,
         memset(&sqe, 0, sizeof(sqe));
         sqe.sqe_opc = opc;
         sqe.sqe_nsid = ns->ns_id;
-        psema(&sc->nv_slots);
-        s = spin_lock(&sc->nv_sqlock);
-        cid = sc->nv_free[--sc->nv_nfree];
-        spin_unlock(&sc->nv_sqlock, s);
-        r = &sc->nv_req[cid];
+        psema(&q->q_slots);
+        s = spin_lock(&q->q_sqlock);
+        cid = q->q_free[--q->q_nfree];
+        spin_unlock(&q->q_sqlock, s);
+        r = &q->q_req[cid];
         if (buf != NULL) {
                 nvme_prp(r, buf, nblk * ns->ns_bd.bd_secsize, &sqe.sqe_prp1,
                     &sqe.sqe_prp2);
@@ -438,35 +491,35 @@ nvme_io(struct nvme_ns *ns, uint8_t opc, uint64_t lba, const void *buf,
                 error = EIO;
                 goto out;
         }
-        s = spin_lock(&sc->nv_cqlock);
+        s = spin_lock(&q->q_cqlock);
         r->nr_state = NR_PENDING;
         r->nr_status = 0xffff;
-        spin_unlock(&sc->nv_cqlock, s);
+        spin_unlock(&q->q_cqlock, s);
         toid = timeout(nvme_timeout, r, blkdev_timeout);
-        s = spin_lock(&sc->nv_sqlock);
-        memcpy((void *)(uintptr_t)&sc->nv_sq[sc->nv_sqt], &sqe, sizeof(sqe));
-        sc->nv_sqt = (sc->nv_sqt + 1) % NVME_QD;
+        s = spin_lock(&q->q_sqlock);
+        memcpy((void *)(uintptr_t)&q->q_sq[q->q_sqt], &sqe, sizeof(sqe));
+        q->q_sqt = (q->q_sqt + 1) % NVME_QD;
         membar_producer();
-        nv_write(sc, NVME_SQTDBL(1, sc->nv_dstrd), sc->nv_sqt);
-        spin_unlock(&sc->nv_sqlock, s);
+        nv_write(sc, NVME_SQTDBL(q->q_id, sc->nv_dstrd), q->q_sqt);
+        spin_unlock(&q->q_sqlock, s);
         mrunlock(&sc->nv_resetlock);
 
         psema(&r->nr_done);
         (void)untimeout(toid);
-        s = spin_lock(&sc->nv_cqlock);
+        s = spin_lock(&q->q_cqlock);
         state = r->nr_state;
         status = r->nr_status;
         r->nr_state = NR_IDLE;
-        spin_unlock(&sc->nv_cqlock, s);
+        spin_unlock(&q->q_cqlock, s);
         if (state == NR_TIMEDOUT)
                 nvme_reset(sc, resets);
         error = state == NR_DONE && status == 0 ? 0 :
             state == NR_TIMEDOUT ? ETIMEDOUT : EIO;
 out:
-        s = spin_lock(&sc->nv_sqlock);
-        sc->nv_free[sc->nv_nfree++] = cid;
-        spin_unlock(&sc->nv_sqlock, s);
-        vsema(&sc->nv_slots);
+        s = spin_lock(&q->q_sqlock);
+        q->q_free[q->q_nfree++] = cid;
+        spin_unlock(&q->q_sqlock, s);
+        vsema(&q->q_slots);
         return error;
 }
 
@@ -556,6 +609,49 @@ nv_string(char *out, const uint8_t *in, size_t len)
         out[len] = '\0';
 }
 
+/*
+ * I/O queue pair i (id i + 1): its memory, requests and PRP lists, and
+ * its completions on MSI-X entry iv, on processor i if it can be.
+ * NULL if the vector cannot be had.
+ */
+static struct nvme_queue *
+nv_queue(struct nvme_softc *sc, unsigned int i, unsigned int iv)
+{
+        struct nvme_queue *q = kmem_zalloc(sizeof(*q), KM_SLEEP);
+        uint8_t *lists = NULL;
+        paddr_t lpa = 0;
+        void *ih;
+
+        q->q_sc = sc;
+        q->q_id = i + 1;
+        q->q_iv = iv;
+        q->q_sq = nv_page(&q->q_sqpa);
+        q->q_cq = nv_page(&q->q_cqpa);
+        spinlock_init(&q->q_sqlock, "nvmesq");
+        spinlock_init(&q->q_cqlock, "nvmecq");
+        sema_init(&q->q_slots, NVME_QD - 1, "nvme");
+        for (int k = 0; k < NVME_QD; k++) {
+                struct nvme_req *r = &q->q_req[k];
+                size_t off = (size_t)k * NVME_PRPMAX * sizeof(uint64_t) %
+                    PAGESIZE;
+
+                if (off == 0)
+                        lists = nv_page(&lpa);
+                r->nr_q = q;
+                r->nr_prpl = (uint64_t *)(void *)(lists + off);
+                r->nr_prplpa = lpa + off;
+                sema_init(&r->nr_done, 0, "nvmeio");
+                if (k < NVME_QD - 1)
+                        q->q_free[q->q_nfree++] = (uint16_t)k;
+        }
+        /* Set up first: a queue may only be given a vector enabled. */
+        if ((ih = pci_msix_establish_on(sc->nv_pd, (int)iv, 0,
+            (int)(i % ncpus), nvme_intr, q, "nvme")) == NULL)
+                return NULL;            /* its memory kept; rare */
+        q->q_cpu = intr_cpu(ih);
+        return q;
+}
+
 static int
 nvme_match(const struct pci_dev *pd)
 {
@@ -569,8 +665,7 @@ nvme_attach(struct pci_dev *pd)
 {
         struct nvme_softc *sc;
         uint32_t nn;
-        uint8_t *idc, *lists = NULL;
-        paddr_t lpa = 0;
+        uint8_t *idc;
         char model[41], serial[21];
         int nns = 0;
 
@@ -597,30 +692,11 @@ nvme_attach(struct pci_dev *pd)
                 goto fail;
         }
 
-        /* The queues' and requests' memory, kept across resets. */
+        /* The admin queues' memory, kept across resets. */
         sc->nv_asq = nv_page(&sc->nv_asqpa);
         sc->nv_acq = nv_page(&sc->nv_acqpa);
-        sc->nv_sq = nv_page(&sc->nv_sqpa);
-        sc->nv_cq = nv_page(&sc->nv_cqpa);
         sc->nv_id = nv_page(&sc->nv_idpa);
         mrinit(&sc->nv_resetlock, "nvmereset");
-        spinlock_init(&sc->nv_sqlock, "nvmesq");
-        spinlock_init(&sc->nv_cqlock, "nvmecq");
-        sema_init(&sc->nv_slots, NVME_QD - 1, "nvme");
-        for (int i = 0; i < NVME_QD; i++) {
-                struct nvme_req *r = &sc->nv_req[i];
-                size_t off = (size_t)i * NVME_PRPMAX * sizeof(uint64_t) %
-                    PAGESIZE;
-
-                if (off == 0)
-                        lists = nv_page(&lpa);
-                r->nr_sc = sc;
-                r->nr_prpl = (uint64_t *)(void *)(lists + off);
-                r->nr_prplpa = lpa + off;
-                sema_init(&r->nr_done, 0, "nvmeio");
-                if (i < NVME_QD - 1)
-                        sc->nv_free[sc->nv_nfree++] = (uint16_t)i;
-        }
 
         if (nv_enable(sc) != 0)
                 goto fail;
@@ -639,18 +715,45 @@ nvme_attach(struct pci_dev *pd)
                 sc->nv_maxio = (size_t)PAGESIZE << idc[NVME_IDC_MDTS];
 
         /*
-         * Completions on a vector of their own, if there are two, set up
-         * first: a queue may only be given a vector that is enabled.
+         * A queue pair for each processor, as far as there are vectors:
+         * entry 0 is the admin queue's (polled), the rest one a queue;
+         * with one vector in all, one queue shares it. The controller
+         * may grant fewer; each processor then uses the queue on it, or
+         * one by turns.
          */
-        sc->nv_iv = pci_msix_count(pd) > 1 ? 1 : 0;
-        if (pci_msix_establish(pd, (int)sc->nv_iv, 0, nvme_intr, sc,
-            "nvme") == NULL || nv_mkqueues(sc) != 0) {
-                printf("nvme: cannot make its I/O queues\n");
-                goto fail;
+        {
+                int nvec = pci_msix_count(pd);
+                unsigned int avail = nvec > 1 ? (unsigned int)nvec - 1 : 1;
+
+                sc->nv_nq = ncpus < avail ? ncpus : avail;
+                if (sc->nv_nq > NVME_MAXQ)
+                        sc->nv_nq = NVME_MAXQ;
+                if (nv_nqueues(sc) != 0) {
+                        printf("nvme: cannot ask for I/O queues\n");
+                        goto fail;
+                }
+                for (unsigned int i = 0; i < sc->nv_nq; i++) {
+                        if ((sc->nv_q[i] = nv_queue(sc, i, nvec > 1 ?
+                            i + 1 : 0)) == NULL) {
+                                sc->nv_nq = i;
+                                break;
+                        }
+                }
+                if (sc->nv_nq == 0 || nv_mkqueues(sc) != 0) {
+                        printf("nvme: cannot make its I/O queues\n");
+                        goto fail;
+                }
+                for (unsigned int c = 0; c < ncpus && c < MAXCPUS; c++) {
+                        sc->nv_cpuq[c] = (uint8_t)(c % sc->nv_nq);
+                        for (unsigned int i = 0; i < sc->nv_nq; i++)
+                                if (sc->nv_q[i]->q_cpu == c)
+                                        sc->nv_cpuq[c] = (uint8_t)i;
+                }
         }
-        printf("nvme %u:%02u.%u: %s, serial %s, %u namespace%s%s\n",
-            pd->pd_bus, pd->pd_dev, pd->pd_fn, model, serial, nn,
-            nn == 1 ? "" : "s", sc->nv_vwc ? ", write cache" : "");
+        printf("nvme %u:%02u.%u: %s, serial %s, %u namespace%s, %u I/O "
+            "queue%s%s\n", pd->pd_bus, pd->pd_dev, pd->pd_fn, model, serial,
+            nn, nn == 1 ? "" : "s", sc->nv_nq, sc->nv_nq == 1 ? "" : "s",
+            sc->nv_vwc ? ", write cache" : "");
 
         for (uint32_t id = 1; id <= nn && nns < NVME_MAXNS; id++) {
                 struct nvme_ns *ns = &sc->nv_ns[nns];

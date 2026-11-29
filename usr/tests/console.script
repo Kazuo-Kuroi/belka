@@ -134,7 +134,7 @@ expect pager-line-40
 send q
 expect #\x20
 
-# vi on the console (a vt100, from /etc/ttys): insert three lines,
+# vi on the console (TERM belka, from /etc/ttys): insert three lines,
 # delete the first and put it after the next, substitute, and write and
 # quit; the file says what was done. (A pause after escape, so that vi
 # does not take what follows for the rest of a key.)

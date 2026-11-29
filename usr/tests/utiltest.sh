@@ -205,6 +205,11 @@ check "tput cols" "80" tput -T vt100 cols
 check "tput colors" "256" tput -T xterm-256color colors
 check "clear" " 033 [ H 033 [ 2 J" sh -c 'TERM=xterm clear | od -An -c | tr -s " "'
 check "infocmp" "vt100|vt100-am|dec vt100 (w/advanced video)," sh -c 'infocmp vt100 | head -n 2 | tail -n 1'
+# The console's own: the keys its keyboards send, and color.
+check "tput khome" " 033 O H" sh -c 'tput -T belka khome | od -An -c | tr -s " "'
+check "tput kend" " 033 O F" sh -c 'tput -T belka kend | od -An -c | tr -s " "'
+check "tput colors belka" "8" tput -T belka colors
+check "console TERM" "belka" awk '$1 == "console" { print $4 }' /etc/ttys
 
 # ed: write a file, change it, read it back.
 check "ed" "hello

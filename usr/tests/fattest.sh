@@ -4,7 +4,8 @@
 # Created: 2026-11-29
 # SPDX-License-Identifier: MIT
 #
-# FAT on the boot test's blank disk (vd2), with newfs_msdos and
+# The boot test's blank disk (vd2): a GUID partition table made and
+# changed with gpt, then FAT on the whole disk, with newfs_msdos and
 # fsck_msdos: made as FAT16 and then FAT32, checked, mounted, filled,
 # unmounted, checked again, and read back read-only (mount finding its
 # type). The disk's node is refused writes while it is mounted. Prints
@@ -56,6 +57,22 @@ one() {         # FAT type, newfs_msdos options
 }
 
 mkdir -p "$mnt"
+
+# First a partition table on it, with gpt: made, filled, shown, changed.
+gpt create vd2 >/dev/null || fail "gpt create"
+gpt create vd2 >/dev/null 2>&1 && fail "gpt create over a table"
+gpt add -t efi -l ESP -s 16M vd2 >/dev/null || fail "gpt add efi"
+gpt add -t linux -l root vd2 >/dev/null || fail "gpt add linux"
+gpt show vd2 | grep -q ' 2048  *34815  *16  efi  *ESP$' ||
+    fail "gpt show: the ESP"
+gpt show vd2 | grep -q ' linux  root$' || fail "gpt show: the root"
+gpt remove -i 2 vd2 >/dev/null || fail "gpt remove"
+[ "$(gpt show vd2 | grep -cE ' (efi|linux) ')" -eq 1 ] ||
+    fail "gpt show after remove"
+gpt add -t swap -s 99999M vd2 >/dev/null 2>&1 && fail "gpt add: too big"
+# The disk again whole, for newfs_msdos.
+dd if=/dev/zero of=$dev bs=512 count=34 2>/dev/null || fail "dd"
+
 one 16
 one 32 -c 1
 rmdir "$mnt"
