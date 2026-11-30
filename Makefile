@@ -658,8 +658,10 @@ test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
 	    -device virtio-blk-pci,drive=vd2,disable-legacy=on \
 	    -drive file=$(SWAP_TEST_IMG),if=none,id=vd3,format=raw \
 	    -device virtio-blk-pci,drive=vd3,disable-legacy=on \
-	    -device edu \
-	    -device virtio-rng-pci,disable-legacy=on
+	    -device pcie-root-port,id=rp1,chassis=1,slot=1 \
+	    -device edu,bus=rp1 \
+	    -device pcie-root-port,id=rp2,chassis=2,slot=2 \
+	    -device virtio-rng-pci,bus=rp2,disable-legacy=on
 	$(FSCK_FAT) -n $(FAT_TEST_IMG)
 	$(E2FSCK) -fn $(ROOT_TEST_IMG)
 	$(E2FSCK) -fn $(DATA_TEST_IMG)

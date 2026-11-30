@@ -49,10 +49,13 @@
 #include <sys/param.h>
 #include <sys/pciio.h>
 #include <sys/poll.h>
+#include <sys/proc.h>
+#include <sys/specvn.h>
 #include <sys/spinlock.h>
 #include <sys/synch.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
+#include <sys/vnode.h>
 
 #include <machine/atomic.h>
 #include <machine/param.h>
@@ -101,14 +104,23 @@ struct pciown {
         uint32_t        po_storms;
         uint32_t        po_faults;
         int             po_doomed;      /* for the watcher to revoke */
+        int             po_lastreset;   /* PCI_RESET_* at the last end */
+        uint64_t        po_wdticks;     /* the watchdog's period, or 0 */
+        uint64_t        po_lastpet;     /* lbolt at the last pet */
 };
 
 static struct mutex pciu_lock;          /* making the pciowns */
 static struct sema pciu_watchsema;      /* a claim doomed */
+static volatile uint32_t pciu_nwd;      /* claims with a watchdog */
+
+#define PCIU_DOOM_FAULTS        1
+#define PCIU_DOOM_WATCHDOG      2
 static int pciu_ready;
 
 static void pciu_teardown(struct pciown *);
 static void pciu_watch(void *);
+static void pciu_wdtick(void *);
+static int pciu_dmaexport(struct pciown *, struct pci_ioexport *);
 
 void
 pciu_init(void)
@@ -116,6 +128,7 @@ pciu_init(void)
         mutex_init(&pciu_lock, "pciuser");
         sema_init(&pciu_watchsema, 0, "pciwatch");
         (void)kthread_create(pciu_watch, NULL, PRI_KERNEL, "pciwatch");
+        (void)timeout(pciu_wdtick, NULL, HZ / 10);
         pciu_ready = 1;
 }
 
@@ -287,7 +300,7 @@ pciu_fault(unsigned int rid)
                         po->po_faults++;
                         if (po->po_faults >= PCI_FAULT_LIMIT &&
                             !po->po_doomed)
-                                doom = po->po_doomed = 1;
+                                doom = po->po_doomed = PCIU_DOOM_FAULTS;
                 }
                 spin_unlock(&po->po_irqlock, s);
                 if (doom)
@@ -296,7 +309,54 @@ pciu_fault(unsigned int rid)
         }
 }
 
-/* The watcher: claims doomed by their faults, revoked in thread context. */
+/*
+ * Arm the claim's watchdog for ms milliseconds (0: disarm), counting from
+ * now. po_lock held.
+ */
+static void
+pciu_wd_set(struct pciown *po, uint32_t ms)
+{
+        uint64_t ticks = ms == 0 ? 0 : ((uint64_t)ms * HZ + 999) / 1000;
+        int s = spin_lock(&po->po_irqlock);
+
+        if (po->po_wdticks == 0 && ticks != 0)
+                atomic_add_32(&pciu_nwd, 1);
+        else if (po->po_wdticks != 0 && ticks == 0)
+                atomic_add_32(&pciu_nwd, -1);
+        po->po_wdticks = ticks;
+        po->po_lastpet = lbolt;
+        spin_unlock(&po->po_irqlock, s);
+}
+
+/*
+ * The claimant's watchdog, ten times a second: a claim whose claimant
+ * has not petted it (PCIIOC_PET) within its period is doomed.
+ */
+static void
+pciu_wdtick(void *arg __unused)
+{
+        for (unsigned int i = 0; pciu_nwd != 0 && i < pci_ndevices(); i++) {
+                struct pciown *po = pci_device(i)->pd_user;
+                int s, doom = 0;
+
+                if (po == NULL || po->po_wdticks == 0)
+                        continue;
+                s = spin_lock(&po->po_irqlock);
+                if (po->po_wdticks != 0 && po->po_claimed &&
+                    !po->po_revoked && !po->po_doomed &&
+                    lbolt - po->po_lastpet > po->po_wdticks)
+                        doom = po->po_doomed = PCIU_DOOM_WATCHDOG;
+                spin_unlock(&po->po_irqlock, s);
+                if (doom)
+                        vsema(&pciu_watchsema);
+        }
+        (void)timeout(pciu_wdtick, NULL, HZ / 10);
+}
+
+/*
+ * The watcher: claims doomed by their faults or their watchdog, revoked
+ * in thread context.
+ */
 static void
 pciu_watch(void *arg __unused)
 {
@@ -311,9 +371,17 @@ pciu_watch(void *arg __unused)
                         mutex_lock(&po->po_lock);
                         if (po->po_doomed && po->po_claimed &&
                             !po->po_revoked) {
-                                printf("pci %u:%02u.%u: %u IOMMU faults: "
-                                    "its claim is revoked\n", pd->pd_bus,
-                                    pd->pd_dev, pd->pd_fn, po->po_faults);
+                                if (po->po_doomed == PCIU_DOOM_WATCHDOG)
+                                        printf("pci %u:%02u.%u: its "
+                                            "claimant's watchdog expired: "
+                                            "its claim is revoked\n",
+                                            pd->pd_bus, pd->pd_dev,
+                                            pd->pd_fn);
+                                else
+                                        printf("pci %u:%02u.%u: %u IOMMU "
+                                            "faults: its claim is revoked\n",
+                                            pd->pd_bus, pd->pd_dev,
+                                            pd->pd_fn, po->po_faults);
                                 pciu_teardown(po);
                         }
                         po->po_doomed = 0;
@@ -324,26 +392,116 @@ pciu_watch(void *arg __unused)
 
 /* --- Ending a claim. --- */
 
-/* A function-level reset, if it has one, its header kept. */
-static void
-pciu_flr(struct pci_dev *pd)
+#define PCI_CAP_PM              0x01
+#define PCI_PM_CSR              0x04    /* 16 bits */
+#define PCI_PM_STATE_MASK       0x0003
+#define PCI_PM_D3HOT            0x0003
+#define PCI_PM_NO_SOFT_RESET    0x0008
+#define PCIE_DEVCAP_FLR         (1u << 28)
+#define PCIE_DEVCTL_FLR         (1u << 15)
+#define PCI_BRIDGE_CTL          0x3e    /* 16 bits */
+#define PCI_BRIDGE_CTL_SBR      0x0040
+
+/*
+ * A secondary bus reset resets everything on pd's bus: allowed only if
+ * pd's parent is a bridge and nothing else on that bus has a kernel
+ * driver or another live claim.
+ */
+static const struct pci_dev *
+pciu_sbr_bridge(const struct pci_dev *pd)
 {
-        int cap = pci_find_cap(pd, PCI_CAP_PCIE, 0);
+        const struct pci_dev *b;
+
+        if (pd->pd_bus == 0 || (b = pci_bridge_to(pd->pd_bus)) == NULL)
+                return NULL;
+        for (unsigned int i = 0; i < pci_ndevices(); i++) {
+                const struct pci_dev *o = pci_device(i);
+                const struct pciown *oo = o->pd_user;
+
+                if (o == pd || o->pd_bus != pd->pd_bus)
+                        continue;
+                if (o->pd_driver != NULL ||
+                    (oo != NULL && oo->po_claimed && !oo->po_revoked))
+                        return NULL;
+        }
+        return b;
+}
+
+/* How pd can be reset: PCI_RESET_*, the best it has. */
+static int
+pciu_reset_method(const struct pci_dev *pd)
+{
+        int cap;
+
+        if ((cap = pci_find_cap(pd, PCI_CAP_PCIE, 0)) != 0 &&
+            (pci_conf_read(pd, cap + 4, 4) & PCIE_DEVCAP_FLR) != 0)
+                return PCI_RESET_FLR;
+        if ((cap = pci_find_cap(pd, PCI_CAP_PM, 0)) != 0 &&
+            (pci_conf_read(pd, cap + PCI_PM_CSR, 2) &
+            PCI_PM_NO_SOFT_RESET) == 0)
+                return PCI_RESET_PM;
+        if (pciu_sbr_bridge(pd) != NULL)
+                return PCI_RESET_BUS;
+        return PCI_RESET_NONE;
+}
+
+/*
+ * Reset pd by the best way it has, its header kept: a function-level
+ * reset; else a trip to D3hot and back, where that resets it; else a
+ * reset of its secondary bus, where it is alone there. The BARs and the
+ * interrupt line are put back, the command register left off. Returns
+ * the PCI_RESET_* used.
+ */
+static int
+pciu_reset(struct pci_dev *pd)
+{
+        int method = pciu_reset_method(pd), cap;
         uint32_t saved[16];
 
-        if (cap == 0 || (pci_conf_read(pd, cap + 4, 4) & (1u << 28)) == 0)
-                return;
+        if (method == PCI_RESET_NONE)
+                return method;
         for (int i = 0; i < 16; i++)
                 saved[i] = pci_conf_read(pd, i * 4, 4);
-        pci_conf_write(pd, cap + 8, 2,
-            pci_conf_read(pd, cap + 8, 2) | (1u << 15));
-        delay(HZ / 10);                 /* 100 ms, as PCI Express asks */
+        switch (method) {
+        case PCI_RESET_FLR:
+                cap = pci_find_cap(pd, PCI_CAP_PCIE, 0);
+                pci_conf_write(pd, cap + 8, 2,
+                    pci_conf_read(pd, cap + 8, 2) | PCIE_DEVCTL_FLR);
+                delay(HZ / 10);         /* 100 ms, as PCI Express asks */
+                break;
+        case PCI_RESET_PM: {
+                uint32_t csr;
+
+                cap = pci_find_cap(pd, PCI_CAP_PM, 0);
+                csr = pci_conf_read(pd, cap + PCI_PM_CSR, 2);
+                pci_conf_write(pd, cap + PCI_PM_CSR, 2,
+                    (csr & ~(uint32_t)PCI_PM_STATE_MASK) | PCI_PM_D3HOT);
+                delay(HZ / 50 + 1);     /* 10 ms each way */
+                pci_conf_write(pd, cap + PCI_PM_CSR, 2,
+                    csr & ~(uint32_t)PCI_PM_STATE_MASK);
+                delay(HZ / 50 + 1);
+                break;
+        }
+        case PCI_RESET_BUS: {
+                const struct pci_dev *b = pciu_sbr_bridge(pd);
+                uint32_t ctl = pci_conf_read(b, PCI_BRIDGE_CTL, 2);
+
+                pci_conf_write(b, PCI_BRIDGE_CTL, 2,
+                    ctl | PCI_BRIDGE_CTL_SBR);
+                delay(HZ / 50 + 1);     /* held at least 1 ms */
+                pci_conf_write(b, PCI_BRIDGE_CTL, 2,
+                    ctl & ~(uint32_t)PCI_BRIDGE_CTL_SBR);
+                delay(HZ / 5);          /* 100 ms and more to come back */
+                break;
+        }
+        }
         for (int i = 4; i < 10; i++)    /* the BARs */
                 pci_conf_write(pd, i * 4, 4, saved[i]);
         pci_conf_write(pd, 0x3c, 4, saved[15]);
         pci_conf_write(pd, PCI_COMMAND_STATUS_REG, 2,
             saved[1] & ~(uint32_t)(PCI_COMMAND_MEM | PCI_COMMAND_IO |
             PCI_COMMAND_MASTER));
+        return method;
 }
 
 static void
@@ -368,13 +526,14 @@ pciu_teardown(struct pciown *po)
             ~(uint32_t)(PCI_COMMAND_MASTER | PCI_COMMAND_MEM |
             PCI_COMMAND_IO));
         pci_dma_block(pd, 1);           /* whatever it still has mapped */
+        pciu_wd_set(po, 0);
         pciu_irq_free(po);
         if (po->po_dm != NULL) {
                 devmap_revoke(po->po_dm);
                 devmap_rele(po->po_dm);
                 po->po_dm = NULL;
         }
-        pciu_flr(pd);
+        po->po_lastreset = pciu_reset(pd);
         while (po->po_dma != NULL) {
                 struct pci_dmaobj *o = po->po_dma;
 
@@ -466,6 +625,7 @@ pciu_info(struct pci_dev *pd, struct pci_ioinfo *pi)
         if (po != NULL) {
                 pi->pi_faults = po->po_faults;
                 pi->pi_storms = po->po_storms;
+                pi->pi_lastreset = (uint32_t)po->po_lastreset;
         }
         if (pci_dma_remapped(pd))
                 pi->pi_flags |= PCI_INFO_REMAPPED;
@@ -474,6 +634,7 @@ pciu_info(struct pci_dev *pd, struct pci_ioinfo *pi)
         if (pci_find_cap(pd, PCI_CAP_MSI, 0) != 0)
                 pi->pi_flags |= PCI_INFO_MSI;
         pi->pi_msix = (uint32_t)pci_msix_count(pd);
+        pi->pi_reset = (uint32_t)pciu_reset_method(pd);
         for (int i = 0; i < PCI_NBARS && i < PCI_NBARS_IO; i++) {
                 pi->pi_bar[i].pb_addr = pd->pd_bar[i].pb_addr;
                 pi->pi_bar[i].pb_size = pd->pd_bar[i].pb_size;
@@ -599,6 +760,7 @@ pciu_ioctl(struct pci_dev *pd, unsigned long cmd, uint64_t arg, int fflag,
         struct pci_iocfg pc;
         struct pci_iodma io;
         struct pci_ioirq pq;
+        struct pci_ioexport pe;
         uint32_t id;
         int error;
 
@@ -692,6 +854,32 @@ pciu_ioctl(struct pci_dev *pd, unsigned long cmd, uint64_t arg, int fflag,
                         return copyout(&pq, uarg, sizeof(pq));
                 }
                 break;
+        case PCIIOC_DMAEXPORT:
+                mutex_unlock(&po->po_lock);
+                if ((error = copyin(uarg, &pe, sizeof(pe))) != 0)
+                        return error;
+                mutex_lock(&po->po_lock);
+                if ((error = pciu_live(po, fflag)) == 0 &&
+                    (error = pciu_dmaexport(po, &pe)) == 0) {
+                        mutex_unlock(&po->po_lock);
+                        return copyout(&pe, uarg, sizeof(pe));
+                }
+                break;
+        case PCIIOC_WATCHDOG:
+                mutex_unlock(&po->po_lock);
+                if ((error = copyin(uarg, &id, sizeof(id))) != 0)
+                        return error;
+                mutex_lock(&po->po_lock);
+                if ((error = pciu_live(po, fflag)) == 0)
+                        pciu_wd_set(po, id);
+                break;
+        case PCIIOC_PET: {
+                int s = spin_lock(&po->po_irqlock);
+
+                po->po_lastpet = lbolt;
+                spin_unlock(&po->po_irqlock, s);
+                break;
+        }
         case PCIIOC_CFGWRITE:
                 mutex_unlock(&po->po_lock);
                 if ((error = copyin(uarg, &pc, sizeof(pc))) != 0)
@@ -795,6 +983,118 @@ pciu_poll(struct pci_dev *pd, short events, short *reventsp,
         spin_unlock(&po->po_irqlock, s);
         *reventsp = rev;
         *phpp = &po->po_ph;
+        return 0;
+}
+
+/* --- DMA memory shared as a descriptor. --- */
+
+/*
+ * An exported DMA allocation: a vnode of its own that maps the
+ * allocation (from offset 0) and nothing else, holding the
+ * allocation's device map, so that the claim's end takes every mapping
+ * made through it too and refuses new ones.
+ */
+struct pci_dmabuf {
+        struct vnode    db_vnode;       /* first: the node is the buffer */
+        struct specattr db_attr;
+        struct devmap   *db_dm;
+        paddr_t         db_pa;
+        size_t          db_size;
+};
+
+static int
+dmab_open(struct vnode **vpp __unused, int flags __unused,
+    struct cred *cr __unused)
+{
+        return 0;
+}
+
+static int
+dmab_close(struct vnode *vp __unused, int flags __unused,
+    struct cred *cr __unused)
+{
+        return 0;
+}
+
+static int
+dmab_rw(struct vnode *vp __unused, struct uio *uio __unused,
+    int ioflag __unused, struct cred *cr __unused)
+{
+        return ENXIO;                   /* mapped, not read */
+}
+
+static int
+dmab_inactive(struct vnode *vp, struct cred *cr __unused)
+{
+        struct pci_dmabuf *db = (struct pci_dmabuf *)vp;
+
+        vn_destroy(vp);
+        devmap_rele(db->db_dm);
+        kmem_free(db, sizeof(*db));
+        return VN_INACTIVE_NOCACHE;
+}
+
+static int
+dmab_map(struct vnode *vp, off_t off, size_t len, unsigned int prot,
+    int fflag __unused, struct segdev_crargs *a)
+{
+        struct pci_dmabuf *db = (struct pci_dmabuf *)vp;
+
+        if (db->db_dm->dm_revoked)
+                return EIO;             /* the claim has ended */
+        if (off < 0 || (uint64_t)off >= db->db_size ||
+            len > db->db_size - (size_t)off)
+                return EINVAL;
+        a->dm = db->db_dm;
+        a->pa = db->db_pa + (paddr_t)off;
+        a->attr = 0;
+        a->prot = prot;
+        devmap_hold(a->dm);             /* the caller's, until it maps */
+        return 0;
+}
+
+static const struct vnodeops pci_dmabufops = {
+        dmab_open, dmab_close, dmab_rw, dmab_rw, spec_getattr,
+        spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
+        spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
+        spec_symlink, spec_readlink, spec_fsync, dmab_inactive,
+        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL,
+        dmab_map
+};
+
+/*
+ * Export allocation pe->pe_id as a new descriptor of the calling
+ * process, to pass on (by fork, or over a local socket). po_lock held.
+ */
+static int
+pciu_dmaexport(struct pciown *po, struct pci_ioexport *pe)
+{
+        struct pci_dmaobj *o;
+        struct pci_dmabuf *db;
+        struct file *fp;
+        int fd, error;
+
+        for (o = po->po_dma; o != NULL && o->dmo_id != pe->pe_id;
+            o = o->dmo_next)
+                continue;
+        if (o == NULL)
+                return ENOENT;
+        db = kmem_zalloc(sizeof(*db), KM_SLEEP);
+        db->db_dm = o->dmo_dm;
+        devmap_hold(db->db_dm);
+        db->db_pa = page_to_pa(o->dmo_page);
+        db->db_size = o->dmo_size;
+        specattr_init(&db->db_attr, 0600, CRED()->cr_uid, CRED()->cr_gid,
+            0);
+        vn_init(&db->db_vnode, NULL, VCHR, &pci_dmabufops, &db->db_attr);
+        VN_HOLD(&db->db_vnode);
+        fp = falloc(&db->db_vnode, FREAD | FWRITE);
+        if ((error = fd_alloc_flags(curproc, fp, 0, 0, &fd)) != 0) {
+                frele(fp);              /* and so the buffer */
+                return error;
+        }
+        pe->pe_fd = fd;
+        pe->pe_size = db->db_size;
         return 0;
 }
 

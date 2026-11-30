@@ -5319,3 +5319,58 @@ job of the default weight. A time-share thread yields alone for 20
 ticks, then a spinner of its job wakes. Before the fix the spinner ran
 0 ticks of the next 100; now it runs 90. The fair-share tests are
 unchanged.
+
+## A claim's resets, watchdog, and shared DMA buffers (2026-11-30)
+
+**Context:** three items left open by
+[A claim's interrupts, faults and configuration writes](#a-claims-interrupts-faults-and-configuration-writes-2026-11-30)
+(the resets and the watchdog), and by
+[PCI device handles](#pci-device-handles-a-function-driven-from-user-mode-2026-11-30)
+(DMA memory shared as a descriptor).
+
+**Decision:**
+- **Resets** (`pciu_reset`): a claim's end resets its function by the
+  best way it has.
+  - A function-level reset, as before.
+  - Else a trip to D3hot and back, where the function's power
+    management says that resets it (`No_Soft_Reset` clear).
+  - Else a reset of its secondary bus: only where its parent is a bridge
+    and nothing else on that bus has a kernel driver or another live
+    claim, since everything there is reset.
+  - The BARs and the interrupt line are put back and the command
+    register left off.
+  - `pi_reset` reports the way a function has; `pi_lastreset` the one
+    used when its last claim ended.
+- **The claimant's watchdog:** `PCIIOC_WATCHDOG` sets a period in
+  milliseconds (0 turns it off), and `PCIIOC_PET` within each period
+  keeps the claim. A callout ten times a second finds a claim left
+  longer, and the `pciwatch` thread revokes it, as it does one charged
+  too many IOMMU faults. A GPU process that hangs loses its device even
+  though it never exits.
+- **Shared DMA buffers:** `PCIIOC_DMAEXPORT` gives one DMA allocation
+  a descriptor of its own (`struct pci_ioexport`).
+  - It is passed on like any descriptor (fork, a local socket).
+    Whoever holds it maps the allocation, `MAP_SHARED`, from offset 0;
+    reading or writing it is `ENXIO`.
+  - It holds the allocation's device map, not the allocation. When the
+    claim ends, the map is revoked before the pages are freed, so every
+    mapping made through any descriptor goes, and a new `mmap` gets
+    `EIO`.
+  - This is how a GPU process will share buffers with its clients.
+
+**Not yet:**
+- Taking a function from a kernel driver, and handing it back.
+- A reset for a function that has none of these: one that shares its
+  bus, or a multi-function device whose other functions are busy.
+- A D3hot reset has not run here: none of QEMU's devices take that path.
+
+**Testing:** `test-boot`'s edu now sits alone behind a PCIe root port,
+and the virtio-rng function behind another. `pcitest` checks:
+- edu reports, and was given, a secondary bus reset; virtio-rng, a PCI
+  Express endpoint, a function-level reset.
+- A watchdog of 300 ms petted every 100 ms keeps the claim; left alone
+  for a second, the claim is revoked.
+- An exported allocation is mapped by a forked child, which sees the
+  claimant's data and replies through it. Reading it, an unknown
+  allocation, and a mapping past its end are refused. When the claim
+  ends, the child's mapping faults and a new `mmap` gets `EIO`.

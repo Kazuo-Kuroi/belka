@@ -16,7 +16,12 @@
  * function stays held until the revoked file is closed. Its interrupt
  * polled, a storm of them masked until read, its configuration writes
  * kept from the header and its MSI capability; a claim whose device
- * keeps faulting revoked; and MSI-X vectors on a virtio-rng function.
+ * keeps faulting revoked; the claimant's watchdog, petted and then let
+ * lapse; a DMA allocation shared as a descriptor with a child, and
+ * taken back with the claim; the reset each function had at its
+ * claim's end (edu, alone behind its root port, by its bus; virtio-rng,
+ * a PCI Express endpoint, by function-level reset); and MSI-X vectors
+ * on the virtio-rng function.
  * Without the IOMMU only the refusal to enable it is tested. Prints
  * "pcitest: N failures"; without an edu device "pcitest: no edu device".
  */
@@ -36,6 +41,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../../sys/sys/pciio.h"
@@ -207,6 +213,13 @@ msix_test(void)
         pfd.events = POLLIN;
         CHECK(poll(&pfd, 1, 0) == 0);           /* none raised */
         close(fd);
+        if ((fd = open(path, O_RDONLY)) >= 0) {   /* reset as it ended */
+                /* A PCI Express endpoint: function-level reset. */
+                CHECK(ioctl(fd, PCIIOC_INFO, &pi) == 0 &&
+                    pi.pi_reset == PCI_RESET_FLR &&
+                    pi.pi_lastreset == pi.pi_reset);
+                close(fd);
+        }
         fd = open(path, O_RDWR);                /* let go, and again */
         CHECK(fd >= 0);
         if (fd >= 0) {
@@ -216,6 +229,98 @@ msix_test(void)
                     PCI_IRQ_MAXVEC));
                 close(fd);
         }
+}
+
+/*
+ * The claimant's watchdog: petted within its period, the claim lives;
+ * left alone, it is revoked.
+ */
+static void
+watchdog_test(const char *path)
+{
+        uint32_t ms = 300;
+        int fd = open(path, O_RDWR);
+
+        CHECK(fd >= 0);
+        if (fd < 0)
+                return;
+        CHECK(ioctl(fd, PCIIOC_WATCHDOG, &ms) == 0);
+        for (int i = 0; i < 8; i++) {
+                struct timespec ts = { 0, 100000000 };
+
+                (void)nanosleep(&ts, NULL);
+                CHECK(ioctl(fd, PCIIOC_PET, 0) == 0);
+        }
+        CHECK(ioctl(fd, PCIIOC_ENABLE, 0) == 0);        /* still alive */
+        sleep(1);
+        CHECK(ioctl(fd, PCIIOC_PET, 0) < 0 && errno == EIO);
+        close(fd);
+}
+
+/*
+ * A DMA allocation shared as a descriptor: a forked child maps it and
+ * sees what the claimant wrote, and the claimant sees its reply; read
+ * is refused; once the claim ends, the child's mapping faults and the
+ * descriptor maps nothing more.
+ */
+static void
+export_test(const char *path)
+{
+        struct pci_iodma a;
+        struct pci_ioexport pe;
+        volatile uint8_t *p, *q;
+        int fd = open(path, O_RDWR), up[2], down[2], status;
+        char c;
+        pid_t pid;
+
+        CHECK(fd >= 0);
+        if (fd < 0)
+                return;
+        memset(&a, 0, sizeof(a));
+        a.pd_size = 8192;
+        CHECK(ioctl(fd, PCIIOC_DMAALLOC, &a) == 0);
+        p = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+            (off_t)PCI_MAP_DMA(a.pd_id));
+        CHECK(p != MAP_FAILED);
+        memset(&pe, 0, sizeof(pe));
+        pe.pe_id = a.pd_id + 100;
+        CHECK(ioctl(fd, PCIIOC_DMAEXPORT, &pe) < 0 && errno == ENOENT);
+        pe.pe_id = a.pd_id;
+        CHECK(ioctl(fd, PCIIOC_DMAEXPORT, &pe) == 0 && pe.pe_fd >= 0 &&
+            pe.pe_size == 8192);
+        if (p == MAP_FAILED || pe.pe_fd < 0) {
+                close(fd);
+                return;
+        }
+        p[4096] = 0x5c;
+        CHECK(read(pe.pe_fd, &c, 1) < 0 && errno == ENXIO);
+        CHECK(mmap(NULL, 4096, PROT_READ, MAP_SHARED, pe.pe_fd, 8192) ==
+            MAP_FAILED);                        /* beyond it */
+        CHECK(pipe(up) == 0 && pipe(down) == 0);
+        if ((pid = fork()) == 0) {
+                close(fd);              /* the claim is the parent's alone */
+                q = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED,
+                    pe.pe_fd, 0);
+                if (q == MAP_FAILED || q[4096] != 0x5c)
+                        _exit(1);
+                q[0] = 0xa7;                    /* the reply */
+                (void)write(up[1], "r", 1);
+                (void)read(down[0], &c, 1);     /* the claim has ended */
+                c = (char)q[0];                 /* faults */
+                _exit(2);
+        }
+        CHECK(read(up[0], &c, 1) == 1);
+        CHECK(p[0] == 0xa7);
+        close(fd);                              /* the claim ends */
+        CHECK(mmap(NULL, 4096, PROT_READ, MAP_SHARED, pe.pe_fd, 0) ==
+            MAP_FAILED && errno == EIO);
+        (void)write(down[1], "g", 1);
+        CHECK(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status));
+        close(pe.pe_fd);
+        close(up[0]);
+        close(up[1]);
+        close(down[0]);
+        close(down[1]);
 }
 
 /*
@@ -387,6 +492,13 @@ main(void)
 
         /* The claim ends: its mappings fault, and it is free again. */
         close(fd);
+        /* Reset as it ended: behind its own root port, by its bus. */
+        if ((fd2 = open(path, O_RDONLY)) >= 0) {
+                CHECK(ioctl(fd2, PCIIOC_INFO, &pi) == 0 &&
+                    pi.pi_reset == PCI_RESET_BUS &&
+                    pi.pi_lastreset == PCI_RESET_BUS);
+                close(fd2);
+        }
         if ((pid = fork()) == 0) {
                 volatile uint32_t v = r32(EDU_ID);
 
@@ -454,6 +566,8 @@ main(void)
                         close(fd2);
         }
 
+        watchdog_test(path);
+        export_test(path);
         fault_test(path);
         msix_test();
 

@@ -373,7 +373,7 @@ pci_msi_establish(struct pci_dev *pd, int flags, int (*fn)(void *),
 }
 
 /* The bridge whose secondary bus is bus, or NULL. */
-static const struct pci_dev *
+const struct pci_dev *
 pci_bridge_to(unsigned int bus)
 {
         for (unsigned int i = 0; i < pci_ndevs; i++) {

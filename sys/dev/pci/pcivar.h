@@ -100,6 +100,8 @@ extern struct pci_dev *pci_attaching;   /* during pci_init's attaches */
 extern int pci_attach_done;
 uint32_t pci_conf_read(const struct pci_dev *, int, int);
 void pci_conf_write(const struct pci_dev *, int, int, uint32_t);
+/* The bridge whose secondary bus is bus, or NULL. */
+const struct pci_dev *pci_bridge_to(unsigned int);
 uint32_t pci_conf_read_bdf(int, int, int, int, int);
 void pci_conf_write_bdf(int, int, int, int, int, uint32_t);
 

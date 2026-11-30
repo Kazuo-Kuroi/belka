@@ -25,7 +25,9 @@
  *   - allocates DMA memory (PCIIOC_DMAALLOC): physically contiguous,
  *     below a limit the device can address, given to the device at its
  *     physical address (pd_dva), and mapped by the claimant at
- *     PCI_MAP_DMA(id);
+ *     PCI_MAP_DMA(id); PCIIOC_DMAEXPORT gives an allocation a descriptor
+ *     of its own, to pass to other processes, which map it from offset
+ *     0 (MAP_SHARED) and lose the mapping when the claim ends;
  *   - takes its interrupts (PCIIOC_IRQ: up to pq_want MSI-X vectors,
  *     else its one MSI): read() then returns, for each vector, the
  *     interrupts since the last read (a uint64_t each, as many as fit),
@@ -35,13 +37,17 @@
  *
  * The claim ends when its file is closed, when the superuser revokes
  * it (PCIIOC_REVOKE, through any open of the node), or after
- * PCI_FAULT_LIMIT IOMMU faults by the function (pi_faults): bus
+ * PCI_FAULT_LIMIT IOMMU faults by the function (pi_faults), or when its
+ * claimant's watchdog expires (PCIIOC_WATCHDOG sets a period in
+ * milliseconds; PCIIOC_PET within each one keeps the claim): bus
  * mastering and decoding are turned off, its DMA blocked, its
  * interrupts let go, every mapping of the BARs and of the DMA memory
  * taken from every process that has one (a touch afterwards is a
- * fault), the function reset if it can be (function-level reset), and
- * the DMA memory taken from the device and freed. A revoked claim's
- * file answers EIO, and poll() POLLHUP.
+ * fault), the function reset if it can be (pi_reset: a function-level
+ * reset, else D3hot and back where that resets it, else a reset of its
+ * secondary bus where it is alone there), and the DMA memory taken
+ * from the device and freed. A revoked claim's file answers EIO, and
+ * poll() POLLHUP.
  *
  * This header is shared with user programs and uses no kernel types.
  */
@@ -72,6 +78,8 @@ struct pci_ioinfo {
         uint32_t        pi_msix;        /* MSI-X vectors, or 0 */
         uint32_t        pi_faults;      /* IOMMU faults during the claim */
         uint32_t        pi_storms;      /* vectors masked for storms */
+        uint32_t        pi_reset;       /* PCI_RESET_*: how it can be */
+        uint32_t        pi_lastreset;   /* PCI_RESET_*: at the last end */
         struct pci_iobar pi_bar[PCI_NBARS_IO];
         char            pi_driver[16];  /* the kernel's driver, or "" */
 };
@@ -79,6 +87,11 @@ struct pci_ioinfo {
 #define PCI_INFO_REMAPPED 0x02          /* its DMA goes through the IOMMU */
 #define PCI_INFO_MSI    0x04
 #define PCI_INFO_INTREMAP 0x08         /* its interrupts are remapped */
+
+#define PCI_RESET_NONE  0
+#define PCI_RESET_FLR   1               /* function-level reset */
+#define PCI_RESET_PM    2               /* D3hot and back */
+#define PCI_RESET_BUS   3               /* its secondary bus */
 
 struct pci_iocfg {
         uint32_t        pc_reg;         /* byte offset */
@@ -102,6 +115,12 @@ struct pci_ioirq {
         uint32_t        pq_flags;       /* out: PCI_IRQ_* */
         uint32_t        pq_pad;
 };
+struct pci_ioexport {
+        uint32_t        pe_id;          /* in: the DMA allocation */
+        int32_t         pe_fd;          /* out: a descriptor for it */
+        uint64_t        pe_size;        /* out: its size in bytes */
+};
+
 #define PCI_IRQ_MSIX    0x01            /* MSI-X (else MSI) */
 #define PCI_IRQ_MAXVEC  32
 #define PCI_IRQ_STORM   1024            /* unread, and a vector is masked */
@@ -116,6 +135,9 @@ struct pci_ioirq {
 #define PCIIOC_IRQ      (PCIIOC | 6)    /* struct pci_ioirq */
 #define PCIIOC_REVOKE   (PCIIOC | 7)    /* the superuser ends the claim */
 #define PCIIOC_CFGWRITE (PCIIOC | 8)    /* struct pci_iocfg */
+#define PCIIOC_WATCHDOG (PCIIOC | 9)    /* uint32_t: milliseconds, 0 off */
+#define PCIIOC_PET      (PCIIOC | 10)   /* the claimant is alive */
+#define PCIIOC_DMAEXPORT (PCIIOC | 11)  /* struct pci_ioexport */
 
 /* mmap offsets: a BAR, or a DMA allocation, from its start. */
 #define PCI_MAP_SHIFT   40
