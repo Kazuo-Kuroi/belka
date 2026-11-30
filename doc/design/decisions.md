@@ -4566,3 +4566,123 @@ IRIX's reverse map and clock.
     processes, and nothing is left on swap.
 - `make test` (GCC, and `SMP=1`), the Clang `WERROR` build and
   `test-console` pass.
+
+## Graphics: a privileged GPU process over a small kernel (decided 2026-11-29)
+
+**Direction (not built yet):** the GPU driver runs in user space, as one
+privileged process. The kernel's part is only what keeps the rest of
+the system safe from that process and its device. A crash is a
+process's death, which the kernel cleans up after.
+
+**The kernel's part:**
+- **PCI, MMIO and interrupt primitives:**
+  - Claiming a function, and mapping its BARs into the owner.
+  - MSI and MSI-X vectors delivered to the owner as events on a
+    descriptor (`poll`).
+  - Interrupt storms masked and counted against the owner.
+- **Physical memory and DMA protection, through the IOMMU** (Intel
+  VT-d first; the NUC's firmware has a DMAR table). Without it, a
+  device a user process drives can DMA anywhere, so it is the base of
+  everything else.
+  - Each claimed device has its own DMA domain, reaching only memory
+    given to its owner.
+  - An unowned device's domain blocks all DMA.
+  - Interrupt remapping, so a device cannot raise others' vectors.
+  - IOMMU faults are logged and charged to the owner; repeated ones
+    revoke the device.
+- **Protected GPU page tables where necessary:**
+  - With the IOMMU, a GPU's own page tables hold addresses inside its
+    domain, so a bad entry reaches only its owner's memory.
+  - The kernel manages GPU page tables only where the IOMMU cannot
+    separate what must be kept apart: a GPU with no IOMMU in front, or
+    contexts within one GPU.
+- **Resource ownership and lifetime:**
+  - A device handle (a descriptor from claiming the function), not
+    root and `/dev/mem`.
+  - Claiming detaches any kernel driver; one owner at a time.
+  - BARs are mapped through a device-memory segment that keeps its own
+    list of mappings, so all of them can be taken away. The pager's
+    reverse map covers only managed pages.
+  - DMA memory is a pinned memory object, wired against the pager. It
+    is shared with clients as a descriptor.
+  - Memory is freed only once it is unmapped from the domain and the
+    IOMMU's translation cache is flushed.
+- **Forced revocation and containment,** the same path whether forced
+  (a watchdog, the superuser) or because the owner died:
+  1. Mask the interrupts.
+  2. Turn bus mastering off.
+  3. Switch the domain to blocking.
+  4. Unmap the BARs from every process.
+  5. Reset the function (function-level reset, or a secondary bus
+     reset).
+  6. Free the memory.
+- **The console:** the framebuffer console leaves the boot framebuffer
+  alone once a GPU process owns the device. Messages and panics keep
+  the serial line and the message buffer; a revoked display is not
+  assumed to come back.
+
+**Order, each piece testable in QEMU (which emulates an Intel IOMMU):**
+1. VT-d remapping for the kernel's own drivers, one domain each.
+2. Device handles and revocable BAR mappings.
+3. Pinned DMA memory objects through the IOMMU.
+4. Interrupts delivered to user processes.
+5. Revocation, reset and the watchdog.
+6. A user-space driver for a simple device (virtio-net or the e1000),
+   before any GPU.
+
+## Audio: dmedia's ports and sndio's server (decided 2026-11-29)
+
+**Direction (not built yet):** after IRIX's digital media library and
+sndio, and away from ALSA's mistakes:
+- ALSA's big kernel interface.
+- Its hardware-parameter negotiation and plug-in layers.
+- Its sprawling mixer controls.
+- Blocking reads and writes per device.
+
+**Shape:**
+- **The kernel driver is small.** It exposes a device's DMA ring and
+  its position, with a timestamp (the frame count and the time it was
+  reached, as dmedia pairs them), to one owner. It does no mixing,
+  resampling or format conversion.
+- **A sound server** (in the way of sndiod) owns the devices. It mixes
+  and converts, and serves many clients from one thread driven by
+  `poll`. One input never blocks another: every descriptor is
+  non-blocking, and the server is woken by readiness, not by sleeping
+  in a read.
+- **Clients use ports** (dmedia's idea): a ring buffer per stream with
+  a fill point. `poll` wakes the client when the port can take or give
+  that much. A client can ask how many frames are fillable or filled,
+  and when a frame was or will be played or recorded, so it can
+  synchronise audio with video or other streams.
+- **A dropout** is reported to the client, with the frames lost and
+  when, and the stream goes on. Recovery is never a client's chore.
+- **Small, fixed formats:** the server's few, and devices' native
+  ones, converted only in the server.
+
+## /proc stays small, after IRIX (decided 2026-11-29)
+
+**Direction:** `/proc` remains what
+[/proc and ps](#proc-and-ps-2026-11-14) made it, IRIX's and System V
+Release 4.0's:
+- **Files:** `/proc/NNNNN` for each process, plus `/proc/pinfo` for
+  `ps`.
+- **Asked with `ioctl()`, and nothing else:** no text files to parse,
+  no per-process directories, and no files of system-wide
+  information. That information has calls of its own (`sysinfo`, and
+  others as needed).
+
+**Tracing comes as System V's `PIOC` ioctls on a process's file:**
+- Stopping and running it.
+- Waiting for it to stop.
+- Sets of system calls (entry and exit), signals and faults to stop
+  on.
+- Reading and writing its registers.
+- Reading and writing its address space through the file.
+
+That is enough for a `truss`-like tool, and later a debugger and core
+files.
+
+**Clean room:** the user may study what IRIX's `par` does to inform
+this. What enters Belka is a description of its behaviour, in our own
+words: its options, what it reports and how it uses `/proc`. Never its
+code, disassembly, or text from IRIX's documents.
