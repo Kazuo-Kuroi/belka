@@ -272,3 +272,26 @@ md_sendsig(struct lwp *l, int sig, const siginfo_t *info, uint64_t handler,
         splx(s);
         return 0;
 }
+
+/* /proc's PIOCGREG: a stopped LWP's registers, as gregs. */
+void
+md_get_gregs(const struct lwp *l, int64_t *g)
+{
+        fill_gregs(l, (greg_t *)g);
+}
+
+/*
+ * /proc's PIOCSREG: a stopped LWP's registers from gregs, as setcontext
+ * allows them (user addresses, the flags user mode may change). 0, or
+ * EINVAL.
+ */
+int
+md_set_gregs(struct lwp *l, const int64_t *g)
+{
+        if ((uint64_t)g[REG_RIP] >= VM_USER_MAX ||
+            (uint64_t)g[REG_FSBASE] >= VM_USER_MAX)
+                return EINVAL;
+        load_gregs(l->l_tf, (const greg_t *)g);
+        l->l_fsbase = (uint64_t)g[REG_FSBASE];
+        return 0;
+}

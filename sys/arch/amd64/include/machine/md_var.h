@@ -50,6 +50,8 @@ void md_lwp_fork(struct lwp *, struct lwp *);
 void md_lwp_sproc(struct lwp *, struct lwp *, uint64_t, uint64_t,
     uint64_t, size_t, uint64_t);
 void md_set_return(struct lwp *, uint64_t, uint64_t);
+void md_get_gregs(const struct lwp *, int64_t *);
+int md_set_gregs(struct lwp *, const int64_t *);
 int md_set_private(struct lwp *, uint64_t);
 
 /* The nanosecond clock, if the TSC is invariant (lapic.c). */

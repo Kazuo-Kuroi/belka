@@ -49,6 +49,7 @@
 #include <sys/mman.h>
 #include <sys/pathname.h>
 #include <sys/proc.h>
+#include <sys/prtrace.h>
 #include <sys/signal.h>
 #include <sys/stat.h>
 #include <sys/sysent.h>
@@ -454,6 +455,13 @@ exec_setid(struct proc *p, const struct vattr *va)
                 crfree(ncr);
         mutex_unlock(&p->p_lock);
         cred_refresh(curlwp);
+        /*
+         * A tracer who is not the superuser cannot follow it into another
+         * identity: the tracing is let go, and its files see it gone.
+         */
+        if (secure && PRTRACE(p) != NULL &&
+            (PRTRACE(p)->pt_flags & PT_UNPRIV) != 0)
+                prtrace_detach(p);
         return secure;
 }
 

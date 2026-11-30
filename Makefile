@@ -622,7 +622,8 @@ test-reboot: $(REBOOT_ISO) $(LIBC_BINS)
 # halts through uadmin, which must leave the image clean; the console
 # must have shown init's getty.
 test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
-                $(SYS_DIR)/swaptest $(SYS_DIR)/waittest $(SWAP_TEST_IMG) \
+                $(SYS_DIR)/swaptest $(SYS_DIR)/waittest $(SYS_DIR)/proctest \
+                $(SWAP_TEST_IMG) \
                 usr/tests/utiltest.sh \
                 usr/tests/fattest.sh \
                 usr/tests/compiler.sh usr/tests/buildtools.sh \

@@ -41,6 +41,7 @@
 #include <sys/kthread.h>
 #include <sys/param.h>
 #include <sys/proc.h>
+#include <sys/prtrace.h>
 #include <sys/signal.h>
 #include <sys/socket.h>
 #include <sys/spinlock.h>
@@ -168,6 +169,7 @@ sig_recalc_lwp(struct proc *p, struct lwp *l)
                 return;
         l->l_kthread->kt_sigpend = avail != 0 || l->l_timedout ||
             (l->l_flags & (LW_DESTROY | LW_SUSPREQ)) != 0 || p->p_stopped ||
+            prtrace_parks(p) ||
             ((p->p_lwpflags & PL_RENDEZ) != 0 && p->p_rendez != l);
 }
 
@@ -539,6 +541,9 @@ sig_userret(void)
                         spin_unlock(&p->p_siglock, s);
                         lwp_exit();
                 }
+                /* A stop /proc asked for is taken by the first LWP here. */
+                if (p->p_prtrace != NULL)
+                        s = prtrace_userret(p, l, s);
                 if (lwp_park_pending(p, l)) {
                         s = lwp_park(p, l, s);
                         if ((p->p_lwpflags & PL_CONTNOTIFY) != 0) {
@@ -565,6 +570,22 @@ sig_userret(void)
                 sig = sig_pick(cand);
                 bit = sigbit(sig);
                 sig_take(p, l, sig, &info);
+                /* A traced signal stops it first; the tracer may change it. */
+                if (p->p_prtrace != NULL) {
+                        int nsig = prtrace_signal(p, l, sig, &s);
+
+                        if (nsig == 0) {
+                                spin_unlock(&p->p_siglock, s);
+                                continue;
+                        }
+                        if (nsig != sig) {
+                                sig = nsig;
+                                bit = sigbit(sig);
+                                memset(&info, 0, sizeof(info));
+                                info.si_signo = sig;
+                                info.si_code = SI_USER;
+                        }
+                }
                 act = p->p_sigact[sig];
                 if (act.ksa_handler == H_IGN || (act.ksa_handler == H_DFL &&
                     (IGNDEFAULT & bit) != 0)) {

@@ -28,6 +28,7 @@
 #include <sys/kthread.h>
 #include <sys/pathname.h>
 #include <sys/proc.h>
+#include <sys/prtrace.h>
 #include <sys/schedclass.h>
 #include <sys/signal.h>
 #include <sys/socket.h>
@@ -438,6 +439,8 @@ proc_exit(int code, int data)
         /* The other LWPs go first; if another LWP is ending us, just go. */
         if (proc_single(1) != 0)
                 lwp_exit();
+        /* /proc lets go: waiters for a stop find it gone. */
+        prtrace_detach(p);
         itimer_exit(p);
         sproc_notify_exit(p);
         sproc_unblock_on_exec(p);

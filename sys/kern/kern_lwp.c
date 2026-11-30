@@ -39,6 +39,7 @@
 #include <sys/lwp.h>
 #include <sys/param.h>
 #include <sys/proc.h>
+#include <sys/prtrace.h>
 #include <sys/schedclass.h>
 #include <sys/signal.h>
 #include <sys/spinlock.h>
@@ -172,6 +173,7 @@ lwp_must_park(const struct proc *p, const struct lwp *l)
             ((p->p_sigpend | l->l_sigpend) & sigbit(SIGKILL)) != 0)
                 return 0;
         return (l->l_flags & LW_SUSPREQ) != 0 || p->p_stopped ||
+            prtrace_parks(p) ||
             ((p->p_lwpflags & PL_RENDEZ) != 0 && p->p_rendez != l);
 }
 

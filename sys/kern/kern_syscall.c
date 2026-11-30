@@ -21,6 +21,7 @@
 #include <sys/cred.h>
 #include <sys/errno.h>
 #include <sys/proc.h>
+#include <sys/prtrace.h>
 #include <sys/prctl.h>
 #include <sys/signal.h>
 #include <sys/syscall.h>
@@ -348,7 +349,16 @@ syscall_dispatch(uint64_t code, const uint64_t *args, uint64_t *rv)
                         psignal(curproc, SIGSYS);
                 return EINVAL;
         }
-        error = sysent[code](args, rv);
+        /* /proc: a stop at the entry (which may abort it) and the exit. */
+        if (curproc->p_prtrace != NULL && prtrace_sysentry((unsigned int)code,
+            args))
+                error = EINTR;
+        else
+                error = sysent[code](args, rv);
+        /* (A call to be restarted has not ended: it stops at its exit later.) */
+        if (curproc->p_prtrace != NULL && error != ERESTART)
+                prtrace_sysexit((unsigned int)code, error == EJUSTRETURN ? 0 :
+                    error, rv);
         if (error == 0) {
                 switch (code) {
                 case SYS_chdir:

@@ -4858,3 +4858,89 @@ reach.
   rightly sends the child SIGHUP and SIGCONT, as POSIX requires. The
   child now has a process group of its own, tied to the session by
   boottest, so its group cannot be orphaned during the test.
+
+## /proc control and truss (2026-11-29)
+
+**Decision:** The stop-and-inspect half of
+[/proc stays small, after IRIX](#proc-stays-small-after-irix-decided-2026-11-29),
+with System V's ioctl numbers and names (`<sys/procfs.h>`).
+- **Control:**
+  - Opening a process's file for writing controls it. That needs the
+    superuser, or the owner while the process runs as itself (real,
+    effective and saved IDs the same).
+  - `O_EXCL` makes an open the only control open. A process 0 thread
+    cannot be controlled.
+  - The tracing is its own reference-counted object (`<sys/prtrace.h>`),
+    held by the process and by each control open. A waiter for a stop
+    therefore outlives the process, and finds it gone (ENOENT) when exit
+    detaches the object.
+- **Stops:** a stop is the whole process's. The LWP that meets an event
+  records why and what, wakes the waiters and parks. The other LWPs
+  park the way a job-control stop parks them. SIGKILL is never traced,
+  and ends any stop. The events are:
+  - A requested stop (`PIOCSTOP`), taken at the next return to user
+    mode. A sleeping call it interrupts is restarted afterwards
+    (ERESTART), not failed.
+  - Entry to and exit from the calls in two `sysset_t`s (`PIOCSENTRY`,
+    `PIOCSEXIT`). A call to be restarted has not ended, so it stops at
+    its exit later. `PRSABORT` fails a call at its entry with EINTR.
+  - A traced signal about to be delivered (`PIOCSTRACE`). `PRCSIG`
+    clears it, and `PIOCSSIG` replaces it.
+- **The ioctls:**
+  - `PIOCSTATUS`, `PIOCWSTOP` and `PIOCSTOP` answer a `prstatus`: the
+    flags, why and what, the current signal, the pending, held and
+    traced signals, the IDs, a call's number, arguments, results and
+    error, and the stopped LWP's registers (`gregset_t`).
+  - `PIOCRUN` with a `prrun`.
+  - `PIOCKILL` and `PIOCUNKILL`.
+  - `PIOCSFORK` and `PIOCRFORK`: children inherit the tracing.
+  - `PIOCSRLC` and `PIOCRRLC`: the last control close clears the
+    tracing and sets the process running.
+  - `PIOCGREG` and `PIOCSREG`, checked as `setcontext` checks a
+    context.
+- **Memory:** read and write through the file at the address. Pages are
+  faulted in, and written ones copied if private. The address space is
+  soft-locked against the pager while they are copied. A page that
+  can't be written (read-only text) ends the transfer.
+- **Set-ID exec:** an exec that changes identity, under a tracer who is
+  not the superuser, detaches the tracing.
+- **`truss`** (`usr/bin/truss`, Belka's own) shows each call as
+  `name(arguments) = result`, or `Err#n` and the error.
+  - Path arguments are read from the process and shown as strings, and
+    signals as "Received signal".
+  - A command is held on a pipe until its tracing is set up, and shown
+    from its first exec. It exits with the command's status.
+  - `-p` takes a running process, which the last close lets go. `-f`
+    follows children (fork, fork1, vfork, forkall), each traced by a
+    truss process of its own.
+  - Its table of call names is made from mlibc's numbers.
+
+**Not yet:**
+- A process asleep in a long call counts as stopped only when the call
+  returns (System V counts it at once).
+- Faults (`PIOCSFAULT`).
+- Writing read-only text, for breakpoints.
+- Core files, and a debugger.
+- Following a fork that truss does not recognise leaves the child
+  stopped.
+
+**Testing:** `usr/tests/proctest`, in `test-boot`, drives a forked child
+through every ioctl above:
+- requested stops, with their status and registers
+- its memory read and written
+- entry and exit stops, with the call's result
+- an aborted call
+- a traced signal cleared
+- a second exclusive open refused
+- the last close letting it go
+
+utiltest runs `truss` on a write, an error, a command's status, `-f`
+across a shell's children, and `-p`.
+
+## Two findings while testing truss (2026-11-29)
+
+- mlibc's `fork()` is Belka's `fork1`. `truss -f` missed it at first,
+  and the inherited tracing then left the child stopped with nobody to
+  run it.
+- mlibc's `getpid` never sets `errno`, so an aborted call is seen by its
+  `-1`, not by `errno`.

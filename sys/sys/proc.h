@@ -162,6 +162,7 @@ struct proc {
         struct lwp      *p_lwpzombies;  /* exited, waiting for _lwp_wait */
         uint32_t        p_lwpnext;      /* next id */
         int             p_lwpflags;     /* PL_* */
+        void            *p_prtrace;     /* /proc tracing (<sys/prtrace.h>) */
         struct lwp      *p_single;      /* making the process single */
         struct lwp      *p_rendez;      /* asking for a rendezvous */
         int             p_nquiesced;    /* LWPs parked (LW_QUIESCED) */

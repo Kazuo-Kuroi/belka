@@ -20,6 +20,7 @@
 
 #include <sys/errno.h>
 #include <sys/proc.h>
+#include <sys/prtrace.h>
 #include <sys/spinlock.h>
 #include <sys/sysent.h>
 #include <sys/systm.h>
@@ -79,6 +80,7 @@ fork_common(int all, uint64_t *rv)
                 return EAGAIN;
         }
         cp->p_as = cas;
+        prtrace_fork(p, cp);            /* PR_FORK: traced as the parent */
         fd_dup_table(p, cp);
         mutex_lock(&p->p_lock);
         cp->p_cdir = p->p_cdir;

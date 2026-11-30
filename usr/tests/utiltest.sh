@@ -600,6 +600,16 @@ check "kill -l" "TERM" /usr/bin/kill -l 15
 # status a shell reaps, from the kernel and the C library.
 check "kill -s" "ok" sh -c 'sleep 30 & p=$!; sleep 1; /usr/bin/kill -s TERM $p; wait $p; [ $SECONDS -lt 10 ] && echo ok'
 status "a killed child's status" 0 /usr/tests/waittest
+
+# /proc control (proctest), and truss over it: calls with their
+# arguments and results, errors, the command's status, children (-f),
+# and a running process taken and let go (-p).
+check "proctest" "proctest: 0 failures" /usr/tests/proctest
+status "truss: a write" 0 sh -c 'truss -o tr1 /bin/echo hi >/dev/null && grep -q "^write(1, " tr1'
+status "truss: an error" 0 sh -c 'truss -o tr2 /bin/ls /nonexistent 2>/dev/null; grep -q " Err#2 " tr2'
+check "truss: the status" "3" sh -c 'truss -o /dev/null /bin/sh -c "exit 3"; echo $?'
+status "truss -f" 0 sh -c 'truss -f -o tr3 /bin/sh -c "/bin/true; /bin/true" && [ "$(grep -c "execve(" tr3)" -ge 3 ]'
+status "truss -p" 0 sh -c '/bin/sleep 2 & p=$!; truss -o tr4 -p $p; grep -q "^exit(" tr4'
 check "nohup" "ok" sh -c 'nohup sh -c "echo ok" 2>/dev/null; cat nohup.out 2>/dev/null || true'
 status "renice" 0 sh -c 'sleep 5 & renice -n 5 -p $! >/dev/null; kill $!'
 status "sync" 0 sync

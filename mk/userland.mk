@@ -1291,7 +1291,7 @@ ROOT_DEPS       := $(wildcard build/native-compiler-sdk/*.stamp \
                    build/native-libc-sdk/*.stamp build/native-object-sdk/*.stamp \
                    build/native-gcc-source-sdk/*.stamp) $(SYS_PROGS) $(SYS_DIR)/ps $(DJB_PROGS) $(SYS_DIR)/dhcpcd \
                    $(SYS_DIR)/ping $(SYS_DIR)/traceroute $(SYS_DIR)/whois \
-                   $(SYS_DIR)/xdig $(addprefix $(SYS_DIR)/,$(SMALL_TOOLS) cron crontab) \
+                   $(SYS_DIR)/xdig $(addprefix $(SYS_DIR)/,$(SMALL_TOOLS) cron crontab truss) \
                    $(UCSPI_PROGS) $(DB_PROGS) \
                    $(TERM_PROGS) $(XN_BINS) \
 	           $(SYS_DIR)/sdk.stamp usr/share/mk/sys.mk usr/bin/ranlib/ranlib.sh \
@@ -1372,6 +1372,27 @@ $(LIVE_IMG): $(ROOT_LIVE_IMG) $(KERNEL) $(LIMINE_DIR)/.stamp $(MKESP) \
 live-image: $(LIVE_IMG)
 
 .PHONY: root-image live-image
+
+# truss (usr/bin/truss), Belka's, over /proc; its table of call names
+# from mlibc's numbers for them.
+TRUSS_HDR       := $(SYS_OBJ)/truss/sysnames.h
+$(TRUSS_HDR): contrib/mlibc/sysdeps/belka/include/belka/syscall.hpp
+	@mkdir -p $(dir $@)
+	awk 'BEGIN { print "static const char *const sysname[] = {" } \
+	    /^\tSYS_[a-z0-9_]+ = [0-9]+,/ { n = $$1; sub(/^SYS_/, "", n); \
+	    v = $$3; sub(/,/, "", v); printf "\t[%s] = \"%s\",\n", v, n } \
+	    END { print "};" }' $< > $@.tmp && mv $@.tmp $@
+$(SYS_OBJ)/truss.o: usr/bin/truss/truss.c $(TRUSS_HDR) sys/sys/procfs.h $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -I$(SYS_OBJ)/truss -c -o $@ $<
+$(SYS_DIR)/truss: $(SYS_OBJ)/truss.o $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$<)
+
+$(SYS_OBJ)/proctest.o: usr/tests/proctest.c sys/sys/procfs.h $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/proctest: $(SYS_OBJ)/proctest.o $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$<)
 
 $(SYS_OBJ)/waittest.o: usr/tests/waittest.c $(MLIBC)
 	@mkdir -p $(dir $@)

@@ -28,6 +28,7 @@
 #include <sys/dirent.h>
 #include <sys/dnlc.h>
 #include <sys/errno.h>
+#include <sys/file.h>
 #include <sys/kmem.h>
 #include <sys/kthread.h>
 #include <sys/param.h>
@@ -43,6 +44,8 @@
 #include <sys/vfs.h>
 #include <sys/vnode.h>
 
+#include "fs/procfs/prctl.h"
+
 #include <vm/as.h>
 
 enum { PR_ROOT, PR_PINFODIR, PR_NDIRS };
@@ -51,6 +54,8 @@ struct prnode {
         struct vnode    pn_vn;          /* first: the vnode is the node */
         pid_t           pn_pid;
         int             pn_pinfo;       /* under /proc/pinfo */
+        struct prtrace  *pn_trace;      /* while opened for control */
+        unsigned int    pn_nctl;        /* those opens */
 };
 
 #define VTOPN(vp)       ((struct prnode *)(void *)(vp))
@@ -460,23 +465,61 @@ pr_access(struct vnode *vp, int mode, struct cred *cr)
         return vaccess(VREG, 0600, uid, gid, mode, cr);
 }
 
+/* Opened for writing: control (prctl.c); pinfo files only look. */
 static int
-pr_read(struct vnode *vp __unused, struct uio *uio __unused,
-    int ioflag __unused, struct cred *cr __unused)
+pr_fopen(struct vnode **vpp, int flags, struct cred *cr)
 {
-        return EIO;             /* no address-space reads yet */
+        struct prnode *pn = VTOPN(*vpp);
+        struct prtrace *pt;
+        int error;
+
+        if ((flags & FWRITE) == 0)
+                return 0;
+        if (pn->pn_pinfo)
+                return EACCES;
+        if ((error = prctl_open(pn->pn_pid, flags, cr, &pt)) != 0)
+                return error;
+        if (pn->pn_trace == NULL)
+                pn->pn_trace = pt;
+        pn->pn_nctl++;
+        return 0;
 }
 
 static int
-pr_write(struct vnode *vp __unused, struct uio *uio __unused,
-    int ioflag __unused, struct cred *cr __unused)
+pr_fclose(struct vnode *vp, int flags, struct cred *cr __unused)
 {
-        return EIO;
+        struct prnode *pn = VTOPN(vp);
+
+        if ((flags & FWRITE) == 0 || pn->pn_trace == NULL)
+                return 0;
+        prctl_close(pn->pn_pid, pn->pn_trace);
+        if (--pn->pn_nctl == 0)
+                pn->pn_trace = NULL;
+        return 0;
+}
+
+/* The address space, at the offset of the address. */
+static int
+pr_read(struct vnode *vp, struct uio *uio, int ioflag __unused,
+    struct cred *cr __unused)
+{
+        struct prnode *pn = VTOPN(vp);
+
+        return pn->pn_pinfo ? EIO : prctl_rw(pn->pn_pid, pn->pn_trace, uio);
+}
+
+static int
+pr_write(struct vnode *vp, struct uio *uio, int ioflag __unused,
+    struct cred *cr __unused)
+{
+        struct prnode *pn = VTOPN(vp);
+
+        return pn->pn_pinfo ? EIO : prctl_rw(pn->pn_pid, pn->pn_trace, uio);
 }
 
 static int
 pr_ioctl(struct vnode *vp, unsigned long cmd, uint64_t arg,
-    int flags __unused, struct cred *cr __unused)
+    int flags, struct cred *cr __unused)
 {
         struct prnode *pn = VTOPN(vp);
         struct prpsinfo ps;
@@ -488,7 +531,11 @@ pr_ioctl(struct vnode *vp, unsigned long cmd, uint64_t arg,
                         return error;
                 return copyout(&ps, (void *)(uintptr_t)arg, sizeof(ps));
         default:
-                return EINVAL;
+                if (pn->pn_pinfo)
+                        return EINVAL;
+                /* Control only through a file opened for it. */
+                return prctl_ioctl(pn->pn_pid, (flags & FWRITE) != 0 ?
+                    pn->pn_trace : NULL, cmd, arg);
         }
 }
 
@@ -503,7 +550,7 @@ pr_finactive(struct vnode *vp, struct cred *cr __unused)
 }
 
 static const struct vnodeops procfs_fileops = {
-        pr_open, pr_close, pr_read, pr_write, pr_getattr,
+        pr_fopen, pr_fclose, pr_read, pr_write, pr_getattr,
         pr_setattr, pr_access, spec_lookup, spec_create, spec_name1,
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, pr_finactive,

@@ -130,6 +130,8 @@ for prog in logger cal nohup split fold kill sync rev yes nl join expand \
     unexpand renice script pr csplit; do
         cp "$sys/$prog" "$src/usr/bin/$prog"
 done
+# truss, over /proc (usr/bin/truss).
+cp "$sys/truss" "$src/usr/bin/truss"
 # cron and crontab (ISC cron, NetBSD's): the spool in /var/cron, the
 # system's table in /etc/crontab, crontab set-user-ID root below.
 cp "$sys/cron" "$src/usr/sbin/cron"
@@ -391,6 +393,7 @@ if [ $test -eq 1 ]; then
         install_prog exectest usr/tests/exectest
         install_prog swaptest usr/tests/swaptest
         install_prog waittest usr/tests/waittest
+        install_prog proctest usr/tests/proctest
         cp usr/tests/exectest.c "$src/usr/tests/"
         cp usr/tests/utiltest.sh usr/tests/compiler.sh usr/tests/buildtools.sh \
             usr/tests/fattest.sh "$src/usr/tests/"
