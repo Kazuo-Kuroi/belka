@@ -4840,3 +4840,21 @@ reach.
   `test-console`, `SMP=1` and Clang.
 - The live image boots under it, over xHCI and e1000e.
 - Not yet tried on the NUC.
+
+## Two test findings: mksh's sleep, and orphaned groups (2026-11-29)
+
+- **mksh's builtin `sleep`** in a background subshell catches SIGTERM.
+  `select` returns EINTR, `c_sleep` returns 0, and the subshell exits
+  with 0, so `wait` gives 0 where 143 is expected. The same mksh R59c,
+  built for the host, does the same, and an external `/bin/sleep` gives
+  143 on Belka. So it is mksh's behaviour, not Belka's.
+  `usr/tests/waittest` now checks the path a shell uses: a child killed
+  by SIGTERM, reaped from a SIGCHLD handler with `waitpid(-1, WNOHANG |
+  WUNTRACED | WCONTINUED)`, is reported as killed by SIGTERM.
+- **boottest's stopped child** was sometimes not shown stopped. boottest
+  runs in the background in `rc`'s process group. When a daemon's
+  parent leaves that group (syslogd and cron each daemonize), the group
+  can become orphaned while the child is stopped. The kernel then
+  rightly sends the child SIGHUP and SIGCONT, as POSIX requires. The
+  child now has a process group of its own, tied to the session by
+  boottest, so its group cannot be orphaned during the test.

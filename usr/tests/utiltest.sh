@@ -594,9 +594,12 @@ check "split" "xaa xab" sh -c 'seq 1 4 > s && split -l 2 s && echo xa*'
 check "csplit" "2" sh -c 'seq 1 6 | csplit -s -f cs - 4 && ls cs* | wc -l | tr -d " "'
 check "pr" "hello" sh -c 'echo hello | pr -t'
 check "kill -l" "TERM" /usr/bin/kill -l 15
-# mksh's wait gives 0, not 143, for a job a signal ended, so the kill
-# is seen by the time it saves.
+# The kill is seen by the time it saves: mksh's builtin sleep, in the
+# background subshell, catches SIGTERM and returns 0, as it does on
+# other systems (an external sleep gives 143). waittest checks the
+# status a shell reaps, from the kernel and the C library.
 check "kill -s" "ok" sh -c 'sleep 30 & p=$!; sleep 1; /usr/bin/kill -s TERM $p; wait $p; [ $SECONDS -lt 10 ] && echo ok'
+status "a killed child's status" 0 /usr/tests/waittest
 check "nohup" "ok" sh -c 'nohup sh -c "echo ok" 2>/dev/null; cat nohup.out 2>/dev/null || true'
 status "renice" 0 sh -c 'sleep 5 & renice -n 5 -p $! >/dev/null; kill $!'
 status "sync" 0 sync

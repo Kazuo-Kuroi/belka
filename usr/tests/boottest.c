@@ -271,11 +271,18 @@ test_proc(void)
             strcmp(ps.pr_clname, "TS") == 0 && ps.pr_nice == 20 &&
             ps.pr_nlwp == 1 && ps.pr_start[0] > 0);
 
-        /* A stopped child, then a zombie. */
+        /*
+         * A stopped child, then a zombie. In a process group of its own,
+         * which this process ties to the session: boottest runs in rc's
+         * group, which a daemon leaving (syslogd, cron) can orphan, and a
+         * newly orphaned group's stopped members get SIGHUP and SIGCONT.
+         */
         if ((pid = fork()) == 0) {
+                (void)setpgid(0, 0);
                 pause();
                 _exit(0);
         }
+        (void)setpgid(pid, pid);
         CHECK(pid > 0 && kill(pid, SIGSTOP) == 0);
         CHECK(waitpid(pid, &status, WUNTRACED) == pid && WIFSTOPPED(status));
         CHECK(psinfo(pid, &ps) == 0 && ps.pr_sname == 'T' &&

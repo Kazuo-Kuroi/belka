@@ -1373,6 +1373,13 @@ live-image: $(LIVE_IMG)
 
 .PHONY: root-image live-image
 
+$(SYS_OBJ)/waittest.o: usr/tests/waittest.c $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+
+$(SYS_DIR)/waittest: $(SYS_OBJ)/waittest.o $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$<)
+
 $(SYS_OBJ)/swaptest.o: usr/tests/swaptest.c $(MLIBC)
 	@mkdir -p $(dir $@)
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<

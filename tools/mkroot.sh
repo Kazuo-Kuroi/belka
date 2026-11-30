@@ -390,6 +390,7 @@ if [ $test -eq 1 ]; then
         install_prog boottest usr/tests/boottest
         install_prog exectest usr/tests/exectest
         install_prog swaptest usr/tests/swaptest
+        install_prog waittest usr/tests/waittest
         cp usr/tests/exectest.c "$src/usr/tests/"
         cp usr/tests/utiltest.sh usr/tests/compiler.sh usr/tests/buildtools.sh \
             usr/tests/fattest.sh "$src/usr/tests/"
