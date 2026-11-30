@@ -573,8 +573,9 @@ run-selftest: $(TEST_ISO) $(DISK) $(LIBC_BINS)
 # expects a clean run; "test-fault" makes the kernel touch an unmapped
 # address and expects the resulting panic; "test-apfault" does the same
 # on a secondary processor; "test-stack" and "test-uaf" check that stack
-# overflow and use after free are caught. "test" may take 180 seconds
-# (QEMU_TIMEOUT): on one processor it takes about a minute and a half,
+# overflow and use after free are caught, and "test-reboot" a reset.
+# Each runs the self-tests first, so each may take 180 seconds
+# (QEMU_TIMEOUT): on one processor they take about a minute and a half,
 # half a minute of it fwdtest waiting out a reassembly.
 test: $(TEST_ISO) $(LIBC_BINS)
 	$(MKEXT2)
@@ -591,12 +592,14 @@ test: $(TEST_ISO) $(LIBC_BINS)
 
 test-fault: $(FAULT_ISO) $(LIBC_BINS)
 	$(MKEXT2)
+	QEMU_TIMEOUT="$(if $(QEMU_TIMEOUT),$(QEMU_TIMEOUT),180)" \
 	QEMU_EXPECT="panic: page fault" sh tools/qemu-test.sh panic \
 	    $(BUILD)/test-fault-serial.log \
 	    $(QEMU) $(QEMU_FLAGS) -cdrom $(FAULT_ISO)
 
 test-apfault: $(APFAULT_ISO) $(LIBC_BINS)
 	$(MKEXT2)
+	QEMU_TIMEOUT="$(if $(QEMU_TIMEOUT),$(QEMU_TIMEOUT),180)" \
 	QEMU_EXPECT="panic: page fault" sh tools/qemu-test.sh panic \
 	    $(BUILD)/test-apfault-serial.log \
 	    $(QEMU) $(QEMU_FLAGS) -cdrom $(APFAULT_ISO)
@@ -604,6 +607,7 @@ test-apfault: $(APFAULT_ISO) $(LIBC_BINS)
 # A kernel stack overflow must hit the guard page and double fault.
 test-stack: $(STACK_ISO) $(LIBC_BINS)
 	$(MKEXT2)
+	QEMU_TIMEOUT="$(if $(QEMU_TIMEOUT),$(QEMU_TIMEOUT),180)" \
 	QEMU_EXPECT="double fault" sh tools/qemu-test.sh panic \
 	    $(BUILD)/test-stack-serial.log \
 	    $(QEMU) $(QEMU_FLAGS) -cdrom $(STACK_ISO)
@@ -611,6 +615,7 @@ test-stack: $(STACK_ISO) $(LIBC_BINS)
 # A write to freed kmem must be caught when the object is reused.
 test-uaf: $(UAF_ISO) $(LIBC_BINS)
 	$(MKEXT2)
+	QEMU_TIMEOUT="$(if $(QEMU_TIMEOUT),$(QEMU_TIMEOUT),180)" \
 	QEMU_EXPECT="modified after free" sh tools/qemu-test.sh panic \
 	    $(BUILD)/test-uaf-serial.log \
 	    $(QEMU) $(QEMU_FLAGS) -cdrom $(UAF_ISO)
@@ -619,6 +624,7 @@ test-uaf: $(UAF_ISO) $(LIBC_BINS)
 # -no-reboot, exit with status 0.
 test-reboot: $(REBOOT_ISO) $(LIBC_BINS)
 	$(MKEXT2)
+	QEMU_TIMEOUT="$(if $(QEMU_TIMEOUT),$(QEMU_TIMEOUT),180)" \
 	QEMU_EXPECT="rebooting" sh tools/qemu-test.sh reset \
 	    $(BUILD)/test-reboot-serial.log \
 	    $(QEMU) $(QEMU_FLAGS) -cdrom $(REBOOT_ISO)
