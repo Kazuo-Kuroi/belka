@@ -175,6 +175,8 @@ pci_init(void)
 {
         (void)pci_md_init();
         pci_scan_bus(0, 0);
+        /* Every function in a DMA domain of its own before any driver. */
+        pci_md_iommu_init();
 
         for (unsigned int i = 0; i < pci_ndevs; i++) {
                 struct pci_dev *pd = &pci_devs[i];

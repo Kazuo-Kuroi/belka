@@ -233,7 +233,7 @@ ap_comreset(struct ahci_port *ap)
  * bytes at buf (none if NULL), toward the device if write; queued (NCQ,
  * the slot its tag) if ncq.
  */
-static void
+static int
 ap_build(struct ahci_port *ap, struct ahci_slot *sl, uint8_t cmd,
     uint64_t lba, uint16_t nsec, const void *buf, size_t len, int write,
     int ncq)
@@ -274,6 +274,15 @@ ap_build(struct ahci_port *ap, struct ahci_slot *sl, uint8_t cmd,
                         chunk = len;
                 if (hat_kextract(va, &pa) != 0)
                         panic("ahci: buffer %p is not mapped", (void *)va);
+                /* The device's until the command is over (ap_unbuild). */
+                if (pci_dma_load(ap->ap_sc->ah_pd, pa, chunk) != 0) {
+                        for (int k = 0; k < n; k++)
+                                pci_dma_unload(ap->ap_sc->ah_pd,
+                                    prd[k].prd_dba |
+                                    (paddr_t)prd[k].prd_dbau << 32,
+                                    prd[k].prd_dbc + 1u);
+                        return ENOMEM;
+                }
                 prd[n].prd_dba = (uint32_t)pa;
                 prd[n].prd_dbau = (uint32_t)(pa >> 32);
                 prd[n].prd_dbc = (uint32_t)(chunk - 1);
@@ -288,6 +297,22 @@ ap_build(struct ahci_port *ap, struct ahci_slot *sl, uint8_t cmd,
         ch->ch_ctba = (uint32_t)sl->sl_ctpa;
         ch->ch_ctbau = (uint32_t)(sl->sl_ctpa >> 32);
         membar_producer();
+        return 0;
+}
+
+/* The command's buffer taken back from the device, which is done with it. */
+static void
+ap_unbuild(struct ahci_port *ap, struct ahci_slot *sl)
+{
+        volatile struct ahci_cmdhdr *ch = (volatile struct ahci_cmdhdr *)
+            (volatile void *)(ap->ap_page + AHCI_CL_OFF) + sl->sl_tag;
+        const struct ahci_prd *prd = (const struct ahci_prd *)(const void *)
+            (sl->sl_ct + AHCI_CT_PRDT);
+
+        for (unsigned int k = 0; k < ch->ch_prdtl; k++)
+                pci_dma_unload(ap->ap_sc->ah_pd, prd[k].prd_dba |
+                    (paddr_t)prd[k].prd_dbau << 32, prd[k].prd_dbc + 1u);
+        ch->ch_prdtl = 0;
 }
 
 /* Run slot 0's command, polling (at attach); 0 or an errno value. */
@@ -459,7 +484,14 @@ ap_cmd(struct ahci_port *ap, uint8_t cmd, uint64_t lba, uint16_t nsec,
         sl = &ap->ap_slot[tag];
         spin_unlock(&ap->ap_intrlock, s);
 
-        ap_build(ap, sl, cmd, lba, nsec, buf, len, write, ncq);
+        if (ap_build(ap, sl, cmd, lba, nsec, buf, len, write, ncq) != 0) {
+                mrunlock(&ap->ap_qlock);        /* shared or not */
+                s = spin_lock(&ap->ap_intrlock);
+                ap->ap_freemask |= bit;
+                spin_unlock(&ap->ap_intrlock, s);
+                vsema(&ap->ap_free);
+                return ENOMEM;
+        }
         toid = timeout(ahci_timeout, sl, blkdev_timeout);
         /*
          * Issued under ap_intrlock, which the handler takes: it must not
@@ -483,6 +515,7 @@ ap_cmd(struct ahci_port *ap, uint8_t cmd, uint64_t lba, uint16_t nsec,
         /* Gone wrong: the port stopped before the buffer is given back. */
         if (state == SL_TIMEDOUT || state == SL_ERROR)
                 ap_recover(ap, resets, !ncq, state);
+        ap_unbuild(ap, sl);
         if (!ncq)
                 mrunlock(&ap->ap_qlock);
         s = spin_lock(&ap->ap_intrlock);
@@ -544,6 +577,11 @@ ap_slots(struct ahci_port *ap, unsigned int nslots)
                                 return -1;
                         va = page_to_kva(pg);
                         off = 0;
+                        if (pci_dma_load(ap->ap_sc->ah_pd,
+                            page_to_pa(pg), PAGESIZE) != 0) {
+                                page_free(pg, 0);
+                                return -1;
+                        }
                 }
                 sl->sl_ap = ap;
                 sl->sl_tag = i;
@@ -587,6 +625,8 @@ ahci_port_attach(struct ahci_softc *sc, unsigned int p)
                 goto fail;
         ap->ap_page = page_to_kva(pg);
         ap->ap_pagepa = kva_to_phys(ap->ap_page);
+        if (pci_dma_load(sc->ah_pd, ap->ap_pagepa, PAGESIZE) != 0)
+                goto freepage;
         ap_write(ap, AHCI_PxCLB, (uint32_t)(ap->ap_pagepa + AHCI_CL_OFF));
         ap_write(ap, AHCI_PxCLBU, (uint32_t)((ap->ap_pagepa + AHCI_CL_OFF) >>
             32));
@@ -620,9 +660,15 @@ ahci_port_attach(struct ahci_softc *sc, unsigned int p)
 
         /* IDENTIFY DEVICE, polled in slot 0. */
         id = (uint16_t *)(void *)(ap->ap_page + AHCI_ID_OFF);
-        ap_build(ap, &ap->ap_slot[0], ATA_IDENTIFY, 0, 0, id, 512, 0, 0);
+        if (ap_build(ap, &ap->ap_slot[0], ATA_IDENTIFY, 0, 0, id, 512, 0,
+            0) != 0) {
+                printf("ahci: port %u: no memory for the device\n", p);
+                goto stop;
+        }
         ap->ap_slot[0].sl_ct[AHCI_CT_CFIS + 7] = 0;     /* no LBA */
-        if (ap_poll(ap) != 0) {
+        i = ap_poll(ap);
+        ap_unbuild(ap, &ap->ap_slot[0]);
+        if (i != 0) {
                 printf("ahci: port %u: cannot identify its disk\n", p);
                 goto stop;
         }
@@ -681,6 +727,8 @@ ahci_port_attach(struct ahci_softc *sc, unsigned int p)
         return;
 stop:
         (void)ap_stop(ap);
+        pci_dma_unload(sc->ah_pd, ap->ap_pagepa, PAGESIZE);
+freepage:
         page_free(pg, 0);
 fail:
         kmem_free(ap, sizeof(*ap));

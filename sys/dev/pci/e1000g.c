@@ -156,7 +156,7 @@ e1k_spin(uint64_t us)
 
 /* E1000_NDESC buffers of E1000_BUFSZ, two to a page. */
 static void
-e1k_buffers(uint8_t **bufs)
+e1k_buffers(struct e1000g_softc *sc, uint8_t **bufs)
 {
         for (int i = 0; i < E1000_NDESC; i += E1000_PERPAGE) {
                 struct page *pg = page_alloc(0, PA_ZERO);
@@ -164,6 +164,8 @@ e1k_buffers(uint8_t **bufs)
 
                 if (pg == NULL)
                         panic("e1000g: out of memory");
+                if (pci_dma_load(sc->e1k_pd, page_to_pa(pg), PAGESIZE) != 0)
+                        panic("e1000g: cannot give buffers to the device");
                 va = page_to_kva(pg);
                 for (int j = 0; j < E1000_PERPAGE; j++)
                         bufs[i + j] = va + j * E1000_BUFSZ;
@@ -172,7 +174,7 @@ e1k_buffers(uint8_t **bufs)
 
 /* One page of descriptors, its physical address in *pa. */
 static void *
-e1k_ring(paddr_t *pa)
+e1k_ring(struct e1000g_softc *sc, paddr_t *pa)
 {
         struct page *pg = page_alloc(0, PA_ZERO);
         void *va;
@@ -181,6 +183,8 @@ e1k_ring(paddr_t *pa)
                 panic("e1000g: out of memory");
         va = page_to_kva(pg);
         *pa = kva_to_phys(va);
+        if (pci_dma_load(sc->e1k_pd, *pa, PAGESIZE) != 0)
+                panic("e1000g: cannot give a ring to the device");
         return va;
 }
 
@@ -637,8 +641,10 @@ pch_flush(struct e1000g_softc *sc)
                 return;
         printf("%s: flushing the rings the firmware left\n",
             sc->e1k_dl.de_name);
-        td = e1k_ring(&pa);
+        td = e1k_ring(sc, &pa);
         buf = page_to_kva(page_alloc(0, PA_ZERO | PA_DMA32));
+        if (pci_dma_load(sc->e1k_pd, kva_to_phys(buf), PAGESIZE) != 0)
+                panic("e1000g: cannot give the flush buffer to the device");
         td[0].td_addr = kva_to_phys(buf);
         td[0].td_len = 512;
         td[0].td_cmd = E1000_TXC_IFCS;
@@ -743,8 +749,8 @@ e1k_rxinit(struct e1000g_softc *sc)
 {
         paddr_t pa;
 
-        sc->e1k_rxd = e1k_ring(&pa);
-        e1k_buffers(sc->e1k_rxbuf);
+        sc->e1k_rxd = e1k_ring(sc, &pa);
+        e1k_buffers(sc, sc->e1k_rxbuf);
         for (int i = 0; i < E1000_NDESC; i++)
                 sc->e1k_rxd[i].rd_addr = kva_to_phys(sc->e1k_rxbuf[i]);
         e1k_write(sc, E1000_RDBAL, (uint32_t)pa);
@@ -766,8 +772,8 @@ e1k_txinit(struct e1000g_softc *sc)
         paddr_t pa;
 
         spinlock_init(&sc->e1k_txlock, "e1000gtx");
-        sc->e1k_txd = e1k_ring(&pa);
-        e1k_buffers(sc->e1k_txbuf);
+        sc->e1k_txd = e1k_ring(sc, &pa);
+        e1k_buffers(sc, sc->e1k_txbuf);
         sc->e1k_txfree = E1000_NDESC;
         e1k_write(sc, E1000_TDBAL, (uint32_t)pa);
         e1k_write(sc, E1000_TDBAH, (uint32_t)(pa >> 32));

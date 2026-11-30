@@ -236,9 +236,13 @@ $(DISK_GPT): $(MKDISK) $(MKGPT)
 # "max"); QEMU_CPU=qemu64 tests the clock-tick fallback.
 QEMU            ?= qemu-system-x86_64
 QEMU_CPU        ?= max,+invtsc
+# An Intel IOMMU (VT-d DMA remapping), first, before the devices it
+# remaps; QEMU_IOMMU= (empty) runs without one.
+QEMU_IOMMU      ?= -device intel-iommu,intremap=off
 QEMU_BASE       := -machine q35,accel=kvm:tcg -cpu $(QEMU_CPU) -smp $(SMP) -m $(MEM) \
                    -drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
-                   -device isa-debug-exit,iobase=0xf4,iosize=0x04
+                   -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+                   $(QEMU_IOMMU)
 # The self-test boots: the raw test disk and the two ext2 images, the
 # test disk again on an NVMe controller and on q35's AHCI (with the
 # CD-ROM the ISO is on), a virtio-net device on QEMU's user-mode network (no host privilege), at a

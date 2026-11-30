@@ -98,6 +98,7 @@ MI_SRCS         := sys/kern/init_main.c \
                    sys/kern/subr_selftest_ext2.c \
                    sys/kern/subr_selftest_proc.c \
                    sys/kern/subr_selftest_swap.c \
+                   sys/kern/subr_selftest_iommu.c \
                    sys/kern/subr_selftest_str.c \
                    sys/libkern/string.c \
                    sys/libkern/crc32.c \
@@ -153,6 +154,7 @@ MD_SRCS         := sys/arch/amd64/amd64/locore.S \
                    sys/arch/amd64/amd64/ioapic.c \
                    sys/arch/amd64/amd64/acpi_machdep.c \
                    sys/arch/amd64/amd64/pci_machdep.c \
+                   sys/arch/amd64/amd64/vtd.c \
                    sys/arch/amd64/amd64/lapic.c \
                    sys/arch/amd64/amd64/limine_boot.c \
                    sys/arch/amd64/amd64/machdep.c \

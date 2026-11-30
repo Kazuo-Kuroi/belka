@@ -35,9 +35,19 @@
 #include <vm/hat.h>
 #include <vm/page.h>
 
+#include "dev/pci/pcivar.h"
 #include "dev/virtio/virtiovar.h"
 
 static int vq_reap(struct virtqueue *);
+
+/* Unload the pages of the descriptors from first up to (not) stop. */
+static void
+vq_unload(struct virtqueue *vq, uint16_t first, uint16_t stop)
+{
+        for (uint16_t i = first; i != stop; i = vq->vq_desc[i].next)
+                pci_dma_unload(vq->vq_sc->vs_pci, vq->vq_desc[i].addr,
+                    vq->vq_desc[i].len);
+}
 
 int
 vq_init(struct virtqueue *vq, int size)
@@ -57,6 +67,10 @@ vq_init(struct virtqueue *vq, int size)
         vq->vq_avail = (volatile struct vring_avail *)(volatile void *)
             ((volatile char *)vq->vq_desc + 16 * size);
         vq->vq_used = page_to_kva(used);
+        /* The rings, the device's for as long as the queue is. */
+        if (pci_dma_load(vq->vq_sc->vs_pci, page_to_pa(ring), PAGESIZE) != 0 ||
+            pci_dma_load(vq->vq_sc->vs_pci, page_to_pa(used), PAGESIZE) != 0)
+                panic("vq_init: cannot give the rings to the device");
         vq->vq_cookie = kmem_zalloc((size_t)size * sizeof(void *), KM_SLEEP);
         for (int i = 0; i < size; i++)
                 vq->vq_desc[i].next = (uint16_t)(i + 1);
@@ -130,6 +144,12 @@ vq_submit1(struct virtqueue *vq, const struct vq_seg *segs, int nout,
                         if (hat_kextract(va, &pa) != 0)
                                 panic("vq_submit: buffer %p is not mapped",
                                     (void *)va);
+                        /* Each page the device's until it is done. */
+                        if (pci_dma_load(vq->vq_sc->vs_pci, pa, chunk) != 0) {
+                                vq_unload(vq, head, idx);
+                                spin_unlock(&vq->vq_lock, s);
+                                return -1;
+                        }
                         d->addr = pa;
                         d->len = (uint32_t)chunk;
                         d->flags = flags | VRING_DESC_F_NEXT;
@@ -192,9 +212,14 @@ vq_reap(struct virtqueue *vq)
                 cookie = vq->vq_cookie[id];
                 vq->vq_cookie[id] = NULL;
 
-                for (last = id; (vq->vq_desc[last].flags &
-                    VRING_DESC_F_NEXT) != 0; last = vq->vq_desc[last].next)
+                for (last = id;; last = vq->vq_desc[last].next) {
+                        pci_dma_unload(vq->vq_sc->vs_pci,
+                            vq->vq_desc[last].addr, vq->vq_desc[last].len);
+                        if ((vq->vq_desc[last].flags &
+                            VRING_DESC_F_NEXT) == 0)
+                                break;
                         n++;
+                }
                 vq->vq_desc[last].next = vq->vq_free_head;
                 vq->vq_free_head = id;
                 vq->vq_nfree = (uint16_t)(vq->vq_nfree + n);

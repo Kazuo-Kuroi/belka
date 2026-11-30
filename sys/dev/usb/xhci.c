@@ -199,9 +199,12 @@ xw64(volatile uint8_t *base, uint32_t reg, uint64_t v)
         xw(base, reg + 4, (uint32_t)(v >> 32));
 }
 
-/* A zeroed page below 4 GiB (any controller can reach it). */
+/*
+ * A zeroed page below 4 GiB (any controller can reach it), the
+ * controller's for good (nothing it was given is taken back).
+ */
 static void *
-xhci_page(paddr_t *pa)
+xhci_page(struct xhci_softc *sc, paddr_t *pa)
 {
         struct page *pg = page_alloc(0, PA_ZERO | PA_DMA32);
         void *va;
@@ -210,6 +213,8 @@ xhci_page(paddr_t *pa)
                 panic("xhci: out of memory");
         va = page_to_kva(pg);
         *pa = kva_to_phys(va);
+        if (pci_dma_load(sc->xh_pd, *pa, PAGESIZE) != 0)
+                panic("xhci: cannot give a page to the controller");
         return va;
 }
 
@@ -228,9 +233,9 @@ xhci_wait(volatile uint8_t *base, uint32_t reg, uint32_t mask, uint32_t want,
 
 /* A transfer or command ring: empty, its link back to the start. */
 static void
-xhci_ring_init(struct xhci_ring *r)
+xhci_ring_init(struct xhci_softc *sc, struct xhci_ring *r)
 {
-        r->r_trb = xhci_page(&r->r_pa);
+        r->r_trb = xhci_page(sc, &r->r_pa);
         r->r_enq = 0;
         r->r_cycle = 1;
         r->r_trb[XHCI_RING_TRBS - 1].trb_param = r->r_pa;
@@ -595,8 +600,8 @@ usb_intr_open(struct usb_dev *ud, uint8_t ep, uint16_t maxpacket,
         p->p_mps = maxpacket;
         p->p_fn = fn;
         p->p_arg = arg;
-        xhci_ring_init(&p->p_ring);
-        p->p_buf = xhci_page(&p->p_bufpa);
+        xhci_ring_init(sc, &p->p_ring);
+        p->p_buf = xhci_page(sc, &p->p_bufpa);
         if (xhci_config_ep(ud, ep, XHCI_EP_INTR_IN, maxpacket, 0,
             xhci_interval(ud->ud_speed, interval), p->p_ring.r_pa) != 0)
                 return -1;
@@ -666,6 +671,7 @@ struct usb_bulk *
 usb_bulk_open(struct usb_dev *ud, uint8_t ep, uint16_t maxpacket,
     uint8_t maxburst)
 {
+        struct xhci_softc *sc = ud->ud_sc;
         struct usb_bulk *b;
         struct page *pg;
         int s;
@@ -680,11 +686,17 @@ usb_bulk_open(struct usb_dev *ud, uint8_t ep, uint16_t maxpacket,
         b->b_dci = (ep & 0x0f) * 2u + ((ep & UE_DIR_IN) != 0);
         b->b_buf = page_to_kva(pg);
         b->b_bufpa = kva_to_phys(b->b_buf);
+        if (pci_dma_load(sc->xh_pd, b->b_bufpa,
+            (size_t)PAGESIZE << XHCI_BULK_ORDER) != 0) {
+                page_free(pg, XHCI_BULK_ORDER);
+                kmem_free(b, sizeof(*b));
+                return NULL;
+        }
         if ((b->b_bufpa & (USB_BULK_MAX - 1)) != 0)
                 panic("xhci: a bulk buffer is not aligned");
         mutex_init(&b->b_lock, "usbbulk");
         sema_init(&b->b_done, 0, "usbbulk");
-        xhci_ring_init(&b->b_ring);
+        xhci_ring_init(sc, &b->b_ring);
         if (xhci_config_ep(ud, ep, (ep & UE_DIR_IN) != 0 ? XHCI_EP_BULK_IN :
             XHCI_EP_BULK_OUT, maxpacket, maxburst, 0, b->b_ring.r_pa) != 0) {
                 /* The ring and buffer are kept: the controller saw no more. */
@@ -895,10 +907,10 @@ xhci_new_device(struct xhci_softc *sc, struct usb_dev *hub, unsigned int port,
             slot);
         mutex_init(&ud->ud_lock, "usbdev");
         sema_init(&ud->ud_done, 0, "usbxfer");
-        ud->ud_out = xhci_page(&ud->ud_outpa);
-        ud->ud_in = xhci_page(&ud->ud_inpa);
-        ud->ud_xfer = xhci_page(&ud->ud_xferpa);
-        xhci_ring_init(&ud->ud_ep0);
+        ud->ud_out = xhci_page(sc, &ud->ud_outpa);
+        ud->ud_in = xhci_page(sc, &ud->ud_inpa);
+        ud->ud_xfer = xhci_page(sc, &ud->ud_xferpa);
+        xhci_ring_init(sc, &ud->ud_ep0);
         ud->ud_mps0 = speed == XHCI_SPEED_LOW ? 8 : speed == XHCI_SPEED_FULL ?
             8 : speed == XHCI_SPEED_HIGH ? 64 : 512;
         sc->xh_dcbaa[slot] = ud->ud_outpa;
@@ -1362,18 +1374,18 @@ xhci_attach(struct pci_dev *pd)
         sema_init(&sc->xh_explore, 0, "xhciport");
 
         /* The device context array, with the scratchpad array in slot 0. */
-        sc->xh_dcbaa = xhci_page(&pa);
+        sc->xh_dcbaa = xhci_page(sc, &pa);
         if ((nspb = XHCI_HCS2_SPB(hcs2)) != 0) {
                 uint64_t *spa;
                 paddr_t spapa;
 
                 if (nspb > PAGESIZE / sizeof(uint64_t))
                         goto fail;
-                spa = xhci_page(&spapa);
+                spa = xhci_page(sc, &spapa);
                 for (uint32_t i = 0; i < nspb; i++) {
                         paddr_t bpa;
 
-                        (void)xhci_page(&bpa);
+                        (void)xhci_page(sc, &bpa);
                         spa[i] = bpa;
                 }
                 sc->xh_dcbaa[0] = spapa;
@@ -1385,11 +1397,11 @@ xhci_attach(struct pci_dev *pd)
         xw64(sc->xh_op, XHCI_DCBAAP, pa);
 
         /* The command ring, and the event ring of one segment. */
-        xhci_ring_init(&sc->xh_cmd);
+        xhci_ring_init(sc, &sc->xh_cmd);
         xw64(sc->xh_op, XHCI_CRCR, sc->xh_cmd.r_pa | XHCI_CRCR_RCS);
-        sc->xh_ev = xhci_page(&sc->xh_evpa);
+        sc->xh_ev = xhci_page(sc, &sc->xh_evpa);
         sc->xh_evcycle = 1;
-        erst = xhci_page(&erstpa);
+        erst = xhci_page(sc, &erstpa);
         erst->erst_base = sc->xh_evpa;
         erst->erst_size = XHCI_RING_TRBS;
         xw(sc->xh_rt, XHCI_ERSTSZ, 1);

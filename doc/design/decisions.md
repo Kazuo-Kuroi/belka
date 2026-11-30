@@ -4757,3 +4757,86 @@ marked missing rather than guessed.
 
 **Not imported:** a reader for IRIX's trace files, which would need
 IRIX's internal record layouts.
+
+## The IOMMU: VT-d DMA remapping (2026-11-29)
+
+**Context:** The first step of
+[Graphics: a privileged GPU process over a small kernel](#graphics-a-privileged-gpu-process-over-a-small-kernel-decided-2026-11-29),
+and of anything else that lets a device near memory it should not
+reach.
+
+**Decision:**
+- **The units** come from the ACPI DMAR table (`arch/amd64/amd64/vtd.c`).
+  - Each DRHD's scope says which devices it remaps: endpoints and
+    bridges, with their paths followed through the bridges' secondary
+    bus numbers. A unit marked for every other device on the segment
+    takes the rest.
+  - A unit whose scope is only display devices is left off. The GPU
+    scans the boot framebuffer out by DMA, and Belka has no driver
+    for it.
+  - Faults are polled ten times a second. A few are reported each
+    second: the device, read or write, the page and the reason. They
+    are counted in all.
+- **Domains:** `pci_md_iommu_init` runs after the bus scan, before any
+  driver attaches.
+  - Every function under an enabled unit gets a domain of its own: a
+    context entry naming a second-level page table that maps nothing.
+  - A function an RMRR names also gets that region mapped, as firmware
+    requires.
+  - Translation then goes on, so a device's DMA reaches nothing it
+    was not given, from before its driver touches it.
+  - Tables use 4 levels (48 bits) where the unit has them, else 3 (39
+    bits). They are flushed from the caches when the unit's page walks
+    are not coherent. Write buffers are flushed where the unit needs it,
+    and new entries are invalidated too under caching mode.
+- **The DMA interface** (`<dev/pci/pcivar.h>`):
+  - `pci_dma_load(pd, pa, len)` gives the device the pages of that
+    range, and `pci_dma_unload` takes them back. Both work from any
+    context and never sleep.
+  - **A page is mapped at its own physical address,** so the address a
+    driver gives its device is still the physical one, with an IOMMU or
+    without. No addresses are allocated, and what the IOMMU adds is that
+    nothing else is reachable.
+  - Each leaf entry counts its loads in bits the hardware ignores (52
+    to 61), so two buffers in one page are loaded and unloaded
+    separately.
+  - The last unload of a page invalidates its IOTLB entry (one page, or
+    the domain for several) before returning.
+  - Without an IOMMU, or for a device under none, loading does
+    nothing.
+- **Every driver loads what it gives:**
+  - virtio: the rings at queue set-up, and each buffer page as it is
+    queued, unloaded as the request completes.
+  - AHCI: the port page and command tables, and each command's pages,
+    unloaded after completion or recovery.
+  - NVMe: the queues, PRP lists and identify page, and each I/O's
+    pages, unloaded after completion or reset.
+  - xHCI: every ring, context, scratchpad and transfer buffer, kept for
+    good.
+  - e1000g and rtl8139: their rings and buffers, kept for good.
+  - A load that cannot get a table page fails: the command gives
+    ENOMEM, or the attach fails.
+- **`iommu=off`** on the command line (it can be typed in Limine's
+  editor at boot) leaves every unit off.
+
+**Not yet:**
+- Interrupt remapping.
+- Queued invalidation, and batching unloads.
+- Fault interrupts, in place of polling.
+- Requester-ID aliasing behind PCIe-to-PCI bridges.
+- Units on segments other than 0.
+- The device handles, pinned memory and revocation the GPU process
+  needs.
+
+**Testing:** The QEMU tests now run with QEMU's `intel-iommu`
+(`QEMU_IOMMU=` turns it off).
+- The self-tests pass with every device remapped (23 of them: virtio,
+  NVMe, AHCI, xHCI, e1000e, e1000 and rtl8139), and without an IOMMU.
+- A new self-test (`subr_selftest_iommu.c`) checks loading, unloading
+  and two loads of one page. It has an NVMe controller write IDENTIFY
+  data to a page it was not given: the page stays untouched and the
+  fault is recorded. The same write, loaded, lands.
+- `test-boot` passes under remapping, `swaptest` included, and so do
+  `test-console`, `SMP=1` and Clang.
+- The live image boots under it, over xHCI and e1000e.
+- Not yet tried on the NUC.

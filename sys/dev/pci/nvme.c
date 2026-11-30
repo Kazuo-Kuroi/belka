@@ -174,9 +174,9 @@ nv_write64(struct nvme_softc *sc, uint32_t reg, uint64_t v)
         nv_write(sc, reg + 4, (uint32_t)(v >> 32));
 }
 
-/* A zeroed page, its physical address in *pa. */
+/* A zeroed page, the device's for good, its physical address in *pa. */
 static void *
-nv_page(paddr_t *pa)
+nv_page(struct nvme_softc *sc, paddr_t *pa)
 {
         struct page *pg = page_alloc(0, PA_ZERO);
         void *va;
@@ -185,6 +185,8 @@ nv_page(paddr_t *pa)
                 panic("nvme: out of memory");
         va = page_to_kva(pg);
         *pa = kva_to_phys(va);
+        if (pci_dma_load(sc->nv_pd, *pa, PAGESIZE) != 0)
+                panic("nvme: cannot give a page to the device");
         return va;
 }
 
@@ -416,40 +418,99 @@ nvme_reset(struct nvme_softc *sc, unsigned int resets)
         mrunlock(&sc->nv_resetlock);
 }
 
-/* PRP1 and PRP2 for len bytes at buf, with r's list if need be. */
-static void
-nvme_prp(struct nvme_req *r, const void *buf, size_t len, uint64_t *prp1,
-    uint64_t *prp2)
+/*
+ * The pages of len bytes at buf, in turn: fn(sc, pa, bytes) for each,
+ * stopping at the first that fails (its error, or 0).
+ */
+static int
+nvme_pages(struct nvme_softc *sc, const void *buf, size_t len,
+    int (*fn)(struct nvme_softc *, paddr_t, size_t, void *), void *arg)
 {
         uintptr_t va = (uintptr_t)buf;
-        size_t first = PAGESIZE - (va & PAGEOFFSET);
-        paddr_t pa;
-        int n = 0;
 
-        if (hat_kextract(va, &pa) != 0)
-                panic("nvme: buffer %p is not mapped", buf);
-        *prp1 = pa;
-        *prp2 = 0;
-        if (len <= first)
-                return;
-        len -= first;
-        va += first;
-        if (len <= PAGESIZE) {
-                if (hat_kextract(va, &pa) != 0)
-                        panic("nvme: buffer %p is not mapped", (void *)va);
-                *prp2 = pa;
-                return;
-        }
         while (len > 0) {
-                size_t chunk = len < PAGESIZE ? len : PAGESIZE;
+                size_t chunk = PAGESIZE - (va & PAGEOFFSET);
+                paddr_t pa;
+                int error;
 
+                if (chunk > len)
+                        chunk = len;
                 if (hat_kextract(va, &pa) != 0)
                         panic("nvme: buffer %p is not mapped", (void *)va);
-                r->nr_prpl[n++] = pa;
+                if ((error = fn(sc, pa, chunk, arg)) != 0)
+                        return error;
                 va += chunk;
                 len -= chunk;
         }
-        *prp2 = r->nr_prplpa;
+        return 0;
+}
+
+struct nvme_prpstate {
+        struct nvme_req *ps_r;
+        uint64_t        *ps_prp1, *ps_prp2;
+        size_t          ps_n;           /* pages so far */
+        size_t          ps_total;       /* pages in all */
+};
+
+/* One page of a transfer: the device's, and in PRP1, PRP2 or the list. */
+static int
+nvme_prp1(struct nvme_softc *sc, paddr_t pa, size_t chunk, void *arg)
+{
+        struct nvme_prpstate *ps = arg;
+
+        if (pci_dma_load(sc->nv_pd, pa, chunk) != 0)
+                return ENOMEM;
+        if (ps->ps_n == 0)
+                *ps->ps_prp1 = pa;
+        else if (ps->ps_total == 2)
+                *ps->ps_prp2 = pa;
+        else
+                ps->ps_r->nr_prpl[ps->ps_n - 1] = pa;
+        ps->ps_n++;
+        return 0;
+}
+
+static int
+nvme_unload1(struct nvme_softc *sc, paddr_t pa, size_t chunk, void *arg)
+{
+        size_t *left = arg;
+
+        if (*left == 0)
+                return 1;               /* stop: no more were loaded */
+        pci_dma_unload(sc->nv_pd, pa, chunk);
+        (*left)--;
+        return 0;
+}
+
+/* The pages of a transfer taken back: the first n of them. */
+static void
+nvme_unprp(struct nvme_softc *sc, const void *buf, size_t len, size_t n)
+{
+        (void)nvme_pages(sc, buf, len, nvme_unload1, &n);
+}
+
+/*
+ * PRP1 and PRP2 for len bytes at buf, with r's list if need be, each
+ * page loaded for the device: 0, or ENOMEM with none left loaded.
+ */
+static int
+nvme_prp(struct nvme_softc *sc, struct nvme_req *r, const void *buf,
+    size_t len, uint64_t *prp1, uint64_t *prp2)
+{
+        uintptr_t va = (uintptr_t)buf;
+        size_t first = PAGESIZE - (va & PAGEOFFSET);
+        struct nvme_prpstate ps = { r, prp1, prp2, 0, 1 };
+
+        if (len > first)
+                ps.ps_total += (len - first + PAGESIZE - 1) / PAGESIZE;
+        *prp1 = *prp2 = 0;
+        if (nvme_pages(sc, buf, len, nvme_prp1, &ps) != 0) {
+                nvme_unprp(sc, buf, len, ps.ps_n);
+                return ENOMEM;
+        }
+        if (ps.ps_total > 2)
+                *prp2 = r->nr_prplpa;
+        return 0;
 }
 
 /* One I/O command on namespace ns, waited for; 0 or an errno value. */
@@ -476,8 +537,12 @@ nvme_io(struct nvme_ns *ns, uint8_t opc, uint64_t lba, const void *buf,
         spin_unlock(&q->q_sqlock, s);
         r = &q->q_req[cid];
         if (buf != NULL) {
-                nvme_prp(r, buf, nblk * ns->ns_bd.bd_secsize, &sqe.sqe_prp1,
-                    &sqe.sqe_prp2);
+                if (nvme_prp(sc, r, buf, nblk * ns->ns_bd.bd_secsize,
+                    &sqe.sqe_prp1, &sqe.sqe_prp2) != 0) {
+                        error = ENOMEM;
+                        buf = NULL;     /* nothing to take back */
+                        goto out;
+                }
                 sqe.sqe_cdw10 = (uint32_t)lba;
                 sqe.sqe_cdw11 = (uint32_t)(lba >> 32);
                 sqe.sqe_cdw12 = (uint32_t)(nblk - 1);
@@ -513,6 +578,9 @@ nvme_io(struct nvme_ns *ns, uint8_t opc, uint64_t lba, const void *buf,
         spin_unlock(&q->q_cqlock, s);
         if (state == NR_TIMEDOUT)
                 nvme_reset(sc, resets);
+        /* The controller is done with it, or was reset. */
+        if (buf != NULL)
+                nvme_unprp(sc, buf, nblk * ns->ns_bd.bd_secsize, SIZE_MAX);
         error = state == NR_DONE && status == 0 ? 0 :
             state == NR_TIMEDOUT ? ETIMEDOUT : EIO;
 out:
@@ -625,8 +693,8 @@ nv_queue(struct nvme_softc *sc, unsigned int i, unsigned int iv)
         q->q_sc = sc;
         q->q_id = i + 1;
         q->q_iv = iv;
-        q->q_sq = nv_page(&q->q_sqpa);
-        q->q_cq = nv_page(&q->q_cqpa);
+        q->q_sq = nv_page(sc, &q->q_sqpa);
+        q->q_cq = nv_page(sc, &q->q_cqpa);
         spinlock_init(&q->q_sqlock, "nvmesq");
         spinlock_init(&q->q_cqlock, "nvmecq");
         sema_init(&q->q_slots, NVME_QD - 1, "nvme");
@@ -636,7 +704,7 @@ nv_queue(struct nvme_softc *sc, unsigned int i, unsigned int iv)
                     PAGESIZE;
 
                 if (off == 0)
-                        lists = nv_page(&lpa);
+                        lists = nv_page(sc, &lpa);
                 r->nr_q = q;
                 r->nr_prpl = (uint64_t *)(void *)(lists + off);
                 r->nr_prplpa = lpa + off;
@@ -693,9 +761,9 @@ nvme_attach(struct pci_dev *pd)
         }
 
         /* The admin queues' memory, kept across resets. */
-        sc->nv_asq = nv_page(&sc->nv_asqpa);
-        sc->nv_acq = nv_page(&sc->nv_acqpa);
-        sc->nv_id = nv_page(&sc->nv_idpa);
+        sc->nv_asq = nv_page(sc, &sc->nv_asqpa);
+        sc->nv_acq = nv_page(sc, &sc->nv_acqpa);
+        sc->nv_id = nv_page(sc, &sc->nv_idpa);
         mrinit(&sc->nv_resetlock, "nvmereset");
 
         if (nv_enable(sc) != 0)
@@ -790,3 +858,23 @@ fail:
 const struct pci_driver nvme_pci_driver = {
         "nvme", nvme_match, nvme_attach
 };
+
+/*
+ * For the IOMMU's self-test: IDENTIFY CONTROLLER into pa, which the
+ * test may or may not have loaded for the device. The command's status
+ * (0 if the controller could write it), or -1 if it did not answer.
+ */
+int
+nvme_selftest_identify(struct pci_dev *pd, paddr_t pa)
+{
+        struct nvme_softc *sc = pd->pd_softc;
+        struct nvme_sqe sqe;
+
+        if (sc == NULL)
+                return -1;
+        memset(&sqe, 0, sizeof(sqe));
+        sqe.sqe_opc = NVME_ADM_IDENTIFY;
+        sqe.sqe_prp1 = pa;
+        sqe.sqe_cdw10 = 1;                      /* the controller */
+        return nv_admin(sc, &sqe, NULL);
+}

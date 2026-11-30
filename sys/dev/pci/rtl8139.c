@@ -272,6 +272,14 @@ rtl_attach(struct pci_dev *pd)
                 printf("%s: no 32-bit DMA buffers\n", sc->r_dl.de_name);
                 goto fail;
         }
+        /* The receive ring and the transmit buffers, the device's. */
+        if (pci_dma_load(pd, page_to_pa(rx), (size_t)PAGESIZE << RTL_RX_ORDER)
+            != 0 || pci_dma_load(pd, page_to_pa(tx),
+            (size_t)PAGESIZE << RTL_TX_ORDER) != 0) {
+                printf("%s: cannot give its buffers to the device\n",
+                    sc->r_dl.de_name);
+                goto fail;
+        }
         sc->r_rx = page_to_kva(rx);
         sc->r_tx = page_to_kva(tx);
         for (int i = 0; i < ETHER_ADDRLEN; i++)

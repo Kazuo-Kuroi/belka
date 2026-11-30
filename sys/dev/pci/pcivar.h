@@ -57,6 +57,7 @@ struct pci_dev {
         volatile uint32_t *pd_msix_table; /* mapped on first use */
         const char      *pd_driver;     /* attached driver, or NULL */
         void            *pd_softc;
+        void            *pd_iommu;      /* its DMA domain, or NULL */
 };
 
 struct pci_driver {
@@ -67,6 +68,21 @@ struct pci_driver {
 
 /* Machine-dependent configuration space access; width is 1, 2, or 4. */
 int pci_md_init(void);
+
+/*
+ * DMA through the IOMMU (machine-dependent: arch/amd64/amd64/vtd.c).
+ * pci_md_iommu_init runs after the bus scan, before the drivers. A
+ * driver loads every range it gives its device (rings, buffers, each
+ * transfer's pages), at its physical address, and unloads it after;
+ * the device reaches only what is loaded. Without an IOMMU, loading
+ * does nothing. Any context; never sleeps.
+ */
+void pci_md_iommu_init(void);
+int pci_dma_load(struct pci_dev *, paddr_t, size_t);
+void pci_dma_unload(struct pci_dev *, paddr_t, size_t);
+int pci_dma_loaded(struct pci_dev *, paddr_t);
+int pci_dma_remapped(const struct pci_dev *);
+uint64_t pci_dma_faults(void);
 uint32_t pci_conf_read(const struct pci_dev *, int, int);
 void pci_conf_write(const struct pci_dev *, int, int, uint32_t);
 uint32_t pci_conf_read_bdf(int, int, int, int, int);
