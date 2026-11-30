@@ -683,12 +683,22 @@ vtd_faults(struct vtd_unit *u)
                 u->vu_faults++;
                 if (u->vu_shown++ < VTD_FAULTS_PER_SEC) {
                         unsigned int sid = (unsigned int)(hi & 0xffff);
+                        const struct pci_dev *at = pci_attaching;
+                        char when[48];
 
-                        printf("iommu%u: DMA fault: %u:%02u.%u %s %#jx: %s\n",
+                        /* When it came: in whose attach, or before or after. */
+                        if (at != NULL)
+                                snprintf(when, sizeof(when), "while %u:%02u.%u "
+                                    "attached", at->pd_bus, at->pd_dev,
+                                    at->pd_fn);
+                        else
+                                snprintf(when, sizeof(when), "%s the drivers",
+                                    pci_attach_done ? "after" : "before");
+                        printf("iommu%u: DMA fault: %u:%02u.%u %s %#jx: %s (%s)\n",
                             u->vu_unit, sid >> 8, (sid >> 3) & 31, sid & 7,
                             (hi & FREC_T) != 0 ? "reading" : "writing",
                             (uintmax_t)(lo & ~(uint64_t)PAGEOFFSET),
-                            vtd_reason((unsigned int)(hi >> 32) & 0xff));
+                            vtd_reason((unsigned int)(hi >> 32) & 0xff), when);
                 }
                 vw64(u, r + 8, FREC_F);         /* cleared by writing 1 */
         }

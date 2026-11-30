@@ -83,6 +83,8 @@ void pci_dma_unload(struct pci_dev *, paddr_t, size_t);
 int pci_dma_loaded(struct pci_dev *, paddr_t);
 int pci_dma_remapped(const struct pci_dev *);
 uint64_t pci_dma_faults(void);
+extern struct pci_dev *pci_attaching;   /* during pci_init's attaches */
+extern int pci_attach_done;
 uint32_t pci_conf_read(const struct pci_dev *, int, int);
 void pci_conf_write(const struct pci_dev *, int, int, uint32_t);
 uint32_t pci_conf_read_bdf(int, int, int, int, int);

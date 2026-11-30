@@ -864,6 +864,8 @@ const struct pci_driver nvme_pci_driver = {
  * test may or may not have loaded for the device. The command's status
  * (0 if the controller could write it), or -1 if it did not answer.
  */
+int nvme_selftest_identify(struct pci_dev *, paddr_t);
+
 int
 nvme_selftest_identify(struct pci_dev *pd, paddr_t pa)
 {

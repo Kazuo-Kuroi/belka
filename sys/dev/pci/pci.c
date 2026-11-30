@@ -46,6 +46,10 @@ static struct pci_dev pci_devs[PCI_MAXDEVICES];
 static unsigned int pci_ndevs;
 
 static void pci_scan_bus(int, int);
+
+/* The function whose driver is attaching, for the IOMMU's fault reports. */
+struct pci_dev *pci_attaching;
+int pci_attach_done;                   /* every driver has had its turn */
 static void pci_probe_fn(int, int, int);
 static void pci_size_bars(struct pci_dev *);
 
@@ -186,9 +190,15 @@ pci_init(void)
                     pd->pd_device, pd->pd_class, pd->pd_subclass,
                     pd->pd_progif);
         }
+        /*
+         * Each driver attaches with the IOMMU's faults taken before and
+         * after it, so that a fault says whose attach it came in.
+         */
+        (void)pci_dma_faults();
         for (unsigned int i = 0; i < pci_ndevs; i++) {
                 struct pci_dev *pd = &pci_devs[i];
 
+                pci_attaching = pd;
                 for (size_t d = 0; d < PCI_NDRIVERS; d++) {
                         if (!pci_drivers[d]->pdr_match(pd))
                                 continue;
@@ -197,7 +207,10 @@ pci_init(void)
                                 break;
                         }
                 }
+                (void)pci_dma_faults();
+                pci_attaching = NULL;
         }
+        pci_attach_done = 1;
 }
 
 unsigned int
