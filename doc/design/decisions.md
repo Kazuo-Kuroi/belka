@@ -4686,3 +4686,74 @@ files.
 this. What enters Belka is a description of its behaviour, in our own
 words: its options, what it reports and how it uses `/proc`. Never its
 code, disassembly, or text from IRIX's documents.
+
+## Process activity tracing (decided 2026-11-29)
+
+**Direction (not built yet):** a `par`-like process activity reporter
+needs an event stream that runs while its targets run. That is a
+facility apart from the stop-and-inspect `/proc` interface of
+[/proc stays small, after IRIX](#proc-stays-small-after-irix-decided-2026-11-29),
+which serves `truss` and debuggers. The reporter is Belka's own,
+written from a description of the behaviour wanted. It reads Belka's
+own trace format, not IRIX's.
+
+**The kernel's part:**
+- **Per-CPU event rings,** stamped with one monotonic clock and
+  written without locks by the CPU that owns each ring.
+  - Each ring carries progress markers, so a quiet CPU does not hold
+    back the merge of the others.
+  - Each also carries loss records, counting events dropped when it
+    was full. Loss is reported, never hidden or made up.
+- **The events:**
+  - System call entry and return, with the arguments and the data
+    they point to. Results and errors are kept apart, and a restarted
+    call is kept apart from an error.
+  - Signals sent and delivered.
+  - A thread made runnable, switched in, switched out (with the
+    reason, when known) and idle.
+  - Fork, exec and exit, with stable thread identities, so a reused
+    process ID never confuses the reader.
+  - Disk requests queued, started and done.
+  - The session's configuration: the clock's rate, the CPUs, the
+    classes captured, and the system call ABI.
+- **Argument descriptors** in the system call table: for each
+  argument, whether it points at data, which way that data flows, and
+  how long it is (fixed, from another argument, or the call's result).
+  - Input is copied at entry; output is copied at return, bounded by
+    the result, and not on error. Both are within the session's limit.
+  - Unreadable or null pointers are left as plain values.
+- **Targets:**
+  - A per-process trace flag, inherited across fork when asked for,
+    covering all of a process's threads.
+  - A whole-system mode that leaves out the collector itself.
+  - Permission is checked when a target is set up (the superuser, or
+    matching real and saved ids), and a privilege-raising exec drops
+    an unprivileged tracer. One session's data never reaches another
+    session.
+- **A trace device:** a collector opens it, chooses classes, CPUs,
+  targets and limits, and reads records with `read` and `poll`.
+  Commands are started held, and released once tracing is set up,
+  through a handshake with no race.
+
+**The trace format** begins with a magic number, version, byte order
+and feature flags. Every record carries its length, CPU, timestamp and
+type. A reader validates lengths, CPU numbers and counts, and stops
+cleanly on short or malformed input. Missing data, such as a pointer
+that was not copied or a scheduler field Belka does not record, is
+marked missing rather than guessed.
+
+**In user space:**
+- `par` is a collector and reporter. It saves a trace to a file, reads
+  one from standard input, or reports live, through one decoder.
+- It merges the CPUs' records by timestamp below the progress marks,
+  keeping each CPU's order.
+- It reports system calls and signals, a summary of system calls,
+  scheduling (run, queue and sleep times per thread, and idle and
+  saturation per CPU), and disk I/O.
+- Its tests are fixtures written for Belka: interleaved calls across
+  CPUs, the split threshold, orphan returns, data direction and
+  errors, inheritance, queue accounting, merging with loss, and
+  malformed input.
+
+**Not imported:** a reader for IRIX's trace files, which would need
+IRIX's internal record layouts.
