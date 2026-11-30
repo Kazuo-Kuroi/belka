@@ -54,6 +54,7 @@
 #include <sys/stat.h>
 #include <sys/sysent.h>
 #include <sys/systm.h>
+#include <sys/trace.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
 #include <sys/wait.h>
@@ -563,6 +564,8 @@ exec_common(const char *path, struct execargs *ea)
         memset(p->p_comm, 0, PSCOMSIZ);
         for (size_t i = 0; i + 1 < PSCOMSIZ && base[i] != '\0'; i++)
                 p->p_comm[i] = base[i];
+        if (tr_active)
+                tr_exec(p);
         /* The arguments, joined by spaces, as /proc shows them. */
         memset(p->p_psargs, 0, PSARGSZ);
         {

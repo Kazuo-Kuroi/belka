@@ -22,6 +22,7 @@
 #include <sys/errno.h>
 #include <sys/proc.h>
 #include <sys/prtrace.h>
+#include <sys/trace.h>
 #include <sys/prctl.h>
 #include <sys/signal.h>
 #include <sys/syscall.h>
@@ -349,6 +350,9 @@ syscall_dispatch(uint64_t code, const uint64_t *args, uint64_t *rv)
                         psignal(curproc, SIGSYS);
                 return EINVAL;
         }
+        /* Activity tracing: the entry, and (below) the exit. */
+        if (tr_active)
+                tr_sysenter((unsigned int)code, args);
         /* /proc: a stop at the entry (which may abort it) and the exit. */
         if (curproc->p_prtrace != NULL && prtrace_sysentry((unsigned int)code,
             args))
@@ -359,6 +363,8 @@ syscall_dispatch(uint64_t code, const uint64_t *args, uint64_t *rv)
         if (curproc->p_prtrace != NULL && error != ERESTART)
                 prtrace_sysexit((unsigned int)code, error == EJUSTRETURN ? 0 :
                     error, rv);
+        if (tr_active)
+                tr_sysexit((unsigned int)code, error, args, rv);
         if (error == 0) {
                 switch (code) {
                 case SYS_chdir:

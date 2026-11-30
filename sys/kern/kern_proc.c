@@ -35,6 +35,7 @@
 #include <sys/synch.h>
 #include <sys/time.h>
 #include <sys/systm.h>
+#include <sys/trace.h>
 #include <sys/tty.h>
 #include <sys/vnode.h>
 #include <sys/wait.h>
@@ -441,6 +442,9 @@ proc_exit(int code, int data)
                 lwp_exit();
         /* /proc lets go: waiters for a stop find it gone. */
         prtrace_detach(p);
+        if (tr_active)
+                tr_exit(p, code == CLD_EXITED ? (data & 0xff) << 8 :
+                    code == CLD_DUMPED ? (data & 0x7f) | 0x80 : data & 0x7f);
         itimer_exit(p);
         sproc_notify_exit(p);
         sproc_unblock_on_exec(p);

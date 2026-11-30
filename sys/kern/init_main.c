@@ -21,6 +21,7 @@
 #include <sys/smp.h>
 #include <sys/strsubr.h>
 #include <sys/swap.h>
+#include <sys/trace.h>
 #include <sys/systm.h>
 #include <sys/uadmin.h>
 #include <sys/vfs.h>
@@ -156,6 +157,7 @@ main(void)
         anon_init();
         swap_init();
         pageout_init();
+        trace_init();
         as_init();
         cred_init();
         proc_init();

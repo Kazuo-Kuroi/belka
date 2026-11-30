@@ -115,6 +115,10 @@ struct ksigaction {
 #define PL_SPROC        0x0008  /* share-group member: no pthread creation */
 #define PL_THREADED     0x0010  /* pthread model selected until exec */
 
+/* p_trflags (kern/kern_trace.c, <sys/trace.h>) */
+#define TRF_ON          0x01            /* a target of the session */
+#define TRF_INHERIT     0x02            /* and its children too */
+
 /* p_sigflags */
 #define PS_JCTL         0x0001  /* tell the parent of stops (SIGCHLD) */
 #define PS_NOCLDWAIT    0x0002  /* children leave no zombies */
@@ -163,6 +167,7 @@ struct proc {
         uint32_t        p_lwpnext;      /* next id */
         int             p_lwpflags;     /* PL_* */
         void            *p_prtrace;     /* /proc tracing (<sys/prtrace.h>) */
+        uint32_t        p_trflags;      /* activity tracing: TRF_* */
         struct lwp      *p_single;      /* making the process single */
         struct lwp      *p_rendez;      /* asking for a rendezvous */
         int             p_nquiesced;    /* LWPs parked (LW_QUIESCED) */

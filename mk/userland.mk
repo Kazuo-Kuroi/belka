@@ -1291,7 +1291,7 @@ ROOT_DEPS       := $(wildcard build/native-compiler-sdk/*.stamp \
                    build/native-libc-sdk/*.stamp build/native-object-sdk/*.stamp \
                    build/native-gcc-source-sdk/*.stamp) $(SYS_PROGS) $(SYS_DIR)/ps $(DJB_PROGS) $(SYS_DIR)/dhcpcd \
                    $(SYS_DIR)/ping $(SYS_DIR)/traceroute $(SYS_DIR)/whois \
-                   $(SYS_DIR)/xdig $(addprefix $(SYS_DIR)/,$(SMALL_TOOLS) cron crontab truss) \
+                   $(SYS_DIR)/xdig $(addprefix $(SYS_DIR)/,$(SMALL_TOOLS) cron crontab truss par) \
                    $(UCSPI_PROGS) $(DB_PROGS) \
                    $(TERM_PROGS) $(XN_BINS) \
 	           $(SYS_DIR)/sdk.stamp usr/share/mk/sys.mk usr/bin/ranlib/ranlib.sh \
@@ -1386,6 +1386,19 @@ $(SYS_OBJ)/truss.o: usr/bin/truss/truss.c $(TRUSS_HDR) sys/sys/procfs.h $(MLIBC)
 	@mkdir -p $(dir $@)
 	$(LIBC_CC) $(OWN_CFLAGS) -I$(SYS_OBJ)/truss -c -o $@ $<
 $(SYS_DIR)/truss: $(SYS_OBJ)/truss.o $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$<)
+
+# par (usr/bin/par), Belka's, over /dev/trace; truss's table of names.
+$(SYS_OBJ)/par.o: usr/bin/par/par.c $(TRUSS_HDR) sys/sys/trace.h $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -I$(SYS_OBJ)/truss -c -o $@ $<
+$(SYS_DIR)/par: $(SYS_OBJ)/par.o $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$<)
+
+$(SYS_OBJ)/parfix.o: usr/tests/parfix.c sys/sys/trace.h $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/parfix: $(SYS_OBJ)/parfix.o $(SYS_DYNDEPS)
 	$(call SYS_DYNLINK,$<)
 
 $(SYS_OBJ)/proctest.o: usr/tests/proctest.c sys/sys/procfs.h $(MLIBC)

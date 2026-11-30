@@ -132,6 +132,8 @@ for prog in logger cal nohup split fold kill sync rev yes nl join expand \
 done
 # truss, over /proc (usr/bin/truss).
 cp "$sys/truss" "$src/usr/bin/truss"
+# par, over /dev/trace (usr/bin/par).
+cp "$sys/par" "$src/usr/bin/par"
 # cron and crontab (ISC cron, NetBSD's): the spool in /var/cron, the
 # system's table in /etc/crontab, crontab set-user-ID root below.
 cp "$sys/cron" "$src/usr/sbin/cron"
@@ -394,9 +396,10 @@ if [ $test -eq 1 ]; then
         install_prog swaptest usr/tests/swaptest
         install_prog waittest usr/tests/waittest
         install_prog proctest usr/tests/proctest
+        install_prog parfix usr/tests/parfix
         cp usr/tests/exectest.c "$src/usr/tests/"
         cp usr/tests/utiltest.sh usr/tests/compiler.sh usr/tests/buildtools.sh \
-            usr/tests/fattest.sh "$src/usr/tests/"
+            usr/tests/fattest.sh usr/tests/partest.sh "$src/usr/tests/"
         # ksenon-utils' own suite, over a directory of just its 45
         # utilities and their links, as its tests/run.sh expects (../cmd).
         mkdir -p "$src/usr/tests/xn/cmd" "$src/usr/tests/xn/tests"

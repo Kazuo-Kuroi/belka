@@ -17,6 +17,7 @@
 #include <sys/param.h>
 #include <sys/synch.h>
 #include <sys/systm.h>
+#include <sys/trace.h>
 
 #include <machine/atomic.h>
 
@@ -138,7 +139,11 @@ blkdev_read(struct blkdev *bd, uint64_t sector, void *buf, size_t nsec)
         while (error == 0 && nsec > 0) {
                 size_t n = nsec < per ? nsec : per;
 
+                if (tr_active)
+                        tr_disk(0, bd, sector, n, 0);
                 error = bd->bd_ops->bo_read(bd, sector, buf, n);
+                if (tr_active)
+                        tr_disk(1, bd, sector, n, 0);
                 sector += n;
                 buf = (char *)buf + n * bd->bd_secsize;
                 nsec -= n;
@@ -157,7 +162,11 @@ blkdev_write(struct blkdev *bd, uint64_t sector, const void *buf, size_t nsec)
         while (error == 0 && nsec > 0) {
                 size_t n = nsec < per ? nsec : per;
 
+                if (tr_active)
+                        tr_disk(0, bd, sector, n, TRK_WRITE);
                 error = bd->bd_ops->bo_write(bd, sector, buf, n);
+                if (tr_active)
+                        tr_disk(1, bd, sector, n, TRK_WRITE);
                 sector += n;
                 buf = (const char *)buf + n * bd->bd_secsize;
                 nsec -= n;

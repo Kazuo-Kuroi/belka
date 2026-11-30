@@ -610,6 +610,18 @@ status "truss: an error" 0 sh -c 'truss -o tr2 /bin/ls /nonexistent 2>/dev/null;
 check "truss: the status" "3" sh -c 'truss -o /dev/null /bin/sh -c "exit 3"; echo $?'
 status "truss -f" 0 sh -c 'truss -f -o tr3 /bin/sh -c "/bin/true; /bin/true" && [ "$(grep -c "execve(" tr3)" -ge 3 ]'
 status "truss -p" 0 sh -c '/bin/sleep 2 & p=$!; truss -o tr4 -p $p; grep -q "^exit(" tr4'
+
+# par: the reports of made traces (partest), then live: a command's
+# calls with their data, a capture saved and replayed, the whole
+# system's scheduling for a second, a child followed (-i), a running
+# process taken (-p), and the whole system refused an ordinary user.
+check "partest" "partest: 0 failures" sh /usr/tests/partest.sh par /usr/tests/parfix
+status "par: a command" 0 sh -c 'par -o pr1 /bin/echo hi >/dev/null && grep -q "write(1, \"hi\\\\n\", 3) = 3" pr1 && grep -q "^System call summary" pr1'
+status "par: saved, replayed" 0 sh -c 'par -s -O cap1 /bin/ls / >/dev/null && par -SS < cap1 > pr2 && grep -q "execve(\"/bin/ls\"" pr2'
+status "par: the system" 0 sh -c 'par -r -Q -t 1 -o pr3 && grep -q "^Processors" pr3 && grep -q "^Threads" pr3'
+status "par -i" 0 sh -c 'par -i -o pr4 /bin/sh -c "/bin/true; echo" >/dev/null && grep -q "fork: child" pr4 && grep -q "execve(\"/bin/true\"" pr4'
+status "par -p" 0 sh -c '/bin/sleep 2 & p=$!; par -s -SS -o pr5 -p $p && grep -q "exit, status" pr5'
+status "par: the system refused" 1 su test -c 'par -s -S -t 1 -o /dev/null' </dev/null
 check "nohup" "ok" sh -c 'nohup sh -c "echo ok" 2>/dev/null; cat nohup.out 2>/dev/null || true'
 status "renice" 0 sh -c 'sleep 5 & renice -n 5 -p $! >/dev/null; kill $!'
 status "sync" 0 sync

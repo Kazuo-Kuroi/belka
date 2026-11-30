@@ -41,13 +41,14 @@
 #include <sys/strsubr.h>
 #include <sys/swap.h>
 #include <sys/systm.h>
+#include <sys/trace.h>
 #include <sys/tty.h>
 #include <sys/uio.h>
 #include <sys/vfs.h>
 #include <sys/vnode.h>
 
 enum { DV_ROOT, DV_PTS, DV_NULL, DV_ZERO, DV_TTY, DV_PTMX, DV_MNTTAB,
-    DV_RANDOM, DV_URANDOM, DV_MSGBUF, DV_N };
+    DV_RANDOM, DV_URANDOM, DV_MSGBUF, DV_TRACE, DV_N };
 
 static struct specattr dv_attr[DV_N];
 static struct vnode dv_vn[DV_N];
@@ -61,9 +62,11 @@ static struct specattr dv_strattr[STRDEV_MAX];
 static struct vnode dv_strvn[STRDEV_MAX];
 static int dv_nstr;
 static struct vfs *devfs_vfs;
+static struct mutex dv_tracelock;       /* dv_traceopens */
+static unsigned int dv_traceopens;      /* /dev/trace's opens */
 
 static const struct vnodeops devfs_dirops, devfs_memops, devfs_cloneops,
-    devfs_mntops, devfs_blkops, devfs_msgops;
+    devfs_mntops, devfs_blkops, devfs_msgops, devfs_traceops;
 
 /* The root's names, in order; NULL: the console's own vnode. */
 static const struct {
@@ -79,6 +82,7 @@ static const struct {
         { "ptmx", DV_PTMX },
         { "mnttab", DV_MNTTAB },
         { "msgbuf", DV_MSGBUF },
+        { "trace", DV_TRACE },
         { "pts", DV_PTS },
 };
 #define NNAMES  (sizeof(devfs_names) / sizeof(devfs_names[0]))
@@ -109,11 +113,13 @@ devfs_mount(struct vfs *vfsp, const void *data __unused,
                     &devfs_cloneops },
                 [DV_MNTTAB] = { VREG, 0444, 0, &devfs_mntops },
                 [DV_MSGBUF] = { VREG, 0444, 0, &devfs_msgops },
+                [DV_TRACE] = { VREG, 0666, 0, &devfs_traceops },
         };
 
         if (devfs_vfs != NULL)
                 return EBUSY;
         devfs_vfs = vfsp;
+        mutex_init(&dv_tracelock, "devtrace");
         for (int i = 0; i < DV_N; i++) {
                 specattr_init(&dv_attr[i], setup[i].mode, 0, 0,
                     setup[i].rdev);
@@ -512,6 +518,56 @@ static const struct vnodeops devfs_msgops = {
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
         spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL
+};
+
+/* --- trace: process activity tracing (kern/kern_trace.c). --- */
+
+
+static int
+trace_open(struct vnode **vpp __unused, int flags __unused,
+    struct cred *cr __unused)
+{
+        mutex_lock(&dv_tracelock);
+        dv_traceopens++;
+        mutex_unlock(&dv_tracelock);
+        return 0;
+}
+
+/* The last close ends the session. */
+static int
+trace_close(struct vnode *vp __unused, int flags __unused,
+    struct cred *cr __unused)
+{
+        int last;
+
+        mutex_lock(&dv_tracelock);
+        last = --dv_traceopens == 0;
+        mutex_unlock(&dv_tracelock);
+        if (last)
+                trace_dev_close();
+        return 0;
+}
+
+static int
+trace_read(struct vnode *vp __unused, struct uio *uio, int ioflag __unused,
+    struct cred *cr __unused)
+{
+        return trace_dev_read(uio);
+}
+
+static int
+trace_ioctl(struct vnode *vp __unused, unsigned long cmd, uint64_t arg,
+    int flags __unused, struct cred *cr)
+{
+        return trace_dev_ioctl(cmd, arg, cr);
+}
+
+static const struct vnodeops devfs_traceops = {
+        trace_open, trace_close, trace_read, mnt_write, spec_getattr,
+        spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
+        spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
+        spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
+        spec_putpage, spec_reclaim, spec_getpage, fs_poll, trace_ioctl
 };
 
 /* --- the disks. --- */

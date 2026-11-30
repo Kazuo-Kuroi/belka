@@ -24,6 +24,7 @@
 #include <sys/spinlock.h>
 #include <sys/sysent.h>
 #include <sys/systm.h>
+#include <sys/trace.h>
 #include <sys/vnode.h>
 
 #include <machine/md_var.h>
@@ -97,6 +98,7 @@ fork_common(int all, uint64_t *rv)
                 cl->l_lwpid = l->l_lwpid;
         fork_copy_lwp(p, l, cl);
         lwp_newthread(cl, lwp_user_start, NULL);
+        tr_fork(p, cp);                 /* a target's child: one too */
         md_lwp_fork(l, cl);
         md_set_return(cl, (uint64_t)p->p_pid, 1);
         lwp_join_ts(cl, NULL);

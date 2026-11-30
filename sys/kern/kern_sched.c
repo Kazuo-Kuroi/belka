@@ -51,6 +51,7 @@
 #include <sys/smp.h>
 #include <sys/spinlock.h>
 #include <sys/systm.h>
+#include <sys/trace.h>
 
 #include <machine/atomic.h>
 #include <machine/cpu.h>
@@ -224,6 +225,11 @@ swtch(int s)
         int runnable = old->kt_state == KT_RUN;
         int idle = (old->kt_flags & KTF_IDLE) != 0;
         int minpri;
+        /* For activity tracing: why it leaves, if it does. */
+        int why = old->kt_state == KT_SLEEP ? TRW_SLEEP :
+            old->kt_state == KT_ZOMB ? TRW_EXIT :
+            (old->kt_flags & KTF_PREEMPTED) != 0 ? TRW_PREEMPT :
+            (old->kt_flags & KTF_YIELD) != 0 ? TRW_YIELD : TRW_UNKNOWN;
 
         sc->sc_want_resched = 0;
 
@@ -312,6 +318,8 @@ swtch(int s)
         sc->sc_prev = old;
         sc->sc_nswitch++;
         ci->ci_curthread = new;
+        if (tr_active)
+                tr_switch(old, new, why);
 
         cpu_switch_md(old, new);
         cpu_switch(&old->kt_rsp, new->kt_rsp);
@@ -392,6 +400,8 @@ setrun(struct kthread *kt)
         (void)spin_lock(&rq->rq_lock);
         runq_insert(rq, kt, 0);
         spin_unlock(&rq->rq_lock, 0);
+        if (tr_active)
+                tr_runnable(kt, ci->ci_cpuid);
 
         running = ci->ci_curthread;
         if ((running->kt_flags & KTF_IDLE) != 0 ||

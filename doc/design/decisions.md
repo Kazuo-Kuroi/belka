@@ -4944,3 +4944,116 @@ across a shell's children, and `-p`.
   run it.
 - mlibc's `getpid` never sets `errno`, so an aborted call is seen by its
   `-1`, not by `errno`.
+
+## The trace stream and par (2026-11-29)
+
+**Decision:** The design of
+[Process activity tracing](#process-activity-tracing-decided-2026-11-29),
+built.
+- **The kernel** (`kern/kern_trace.c`, `<sys/trace.h>`) keeps a
+  256 KB ring for each CPU.
+  - A CPU writes its own ring, with interrupts off and the ring's lock
+    held, and stamps each record with `gethrtime()` under that lock.
+  - A record that does not fit is counted, and a `TR_LOST` record
+    reports the count when there is room.
+  - A read waits up to a tenth of a second for records. It takes every
+    ring's whole records, then one `TR_PROGRESS` record for each CPU,
+    stamped under its lock after the drain, so no earlier record of that
+    CPU can still come. The first read begins with `TR_CONFIG`.
+  - A read must have room for 64 KB (`TR_READMIN`), so that nothing
+    drained is lost.
+- **The events:**
+  - System calls at entry and exit, from the dispatcher, with all six
+    arguments. At exit come the results and error, and whether the call
+    is to be restarted.
+  - The data a call's pointers name, from a table of descriptors:
+    - path strings in
+    - write buffers in, up to their length argument
+    - read buffers out, up to the result
+    - `stat` structures out
+
+    Each is cut to the session's limit, its whole size noted. Nothing is
+    copied out on error, and unreadable pointers stay numbers.
+  - Signals sent (`sigtoproc`) and delivered, with the handler.
+  - Threads made runnable (`setrun`), and switched out (with the
+    reason: sleep, preemption, yield or exit) and in (`swtch`), and
+    idle.
+  - Fork, exec, exit (with the wait status), and a target's name when
+    it is added.
+  - Disk transfers, started and done, in `blkdev_read` and
+    `blkdev_write`.
+
+  Threads are known by `kt_id`, which is never reused.
+- **The device:** `/dev/trace` (mode 0666) serves one session at a
+  time, ended by the last close or `TRIOC_STOP`.
+  - `TRIOC_START` sets the classes (`TRC_PROC` always), the data limit
+    (at most 1024) and `TRS_ALL` (the whole system but the reader, for
+    the superuser only).
+  - `TRIOC_TARGET` and `TRIOC_UNTARGET` add and drop a process: the
+    superuser, or its owner while it runs as itself. With
+    `TRT_INHERIT`, its children become targets as they are forked.
+  - Ending a session clears every target, then calls every CPU, so
+    that none can still be writing, before freeing the rings.
+- **The trace format:** a saved trace is a `tr_filehdr` (magic
+  `BELKATRC`, version, byte-order mark, header length, classes, clock
+  rate, CPUs, ABI name), then the records as they were read. Every
+  record is a `tr_rec` (type, length, CPU, time) and its payload.
+- **`par`** (`usr/bin/par`, Belka's own) collects, saves (`-O`),
+  reports live, or reports a saved trace read from standard input,
+  through one decoder.
+  - A command is held on a pipe until it is a target. A command alone
+    means `-s -SS`. Collecting with no report needs `-O`. With no
+    command and no `-p`, it traces the whole system.
+  - It merges each CPU's records by time, below the lowest progress
+    mark. Equal times go in CPU order, then in the order read.
+  - System calls:
+    - a call that takes 2,000 µs or less (0 with `-d`) is one line
+    - a longer one is its entry, then `END-name() = result` at its
+      return
+    - a return with no entry is an orphan `END-`, counted in nothing
+    - another entry first ends the pending one as entry only
+  - Data: text quoted with control bytes escaped, binary in `<hex>`,
+    cut by `-a` (30) and `-b` (16).
+  - Errors show as `errno = n (description)`.
+  - `-S` sums the calls by name (count, total, average), sorted by total
+    time or with `-z` by name. `-n` and `-e` choose which calls are
+    shown in the detail; the summary counts them all.
+  - `-Q` reports each CPU's run and idle time, busy share and dispatches,
+    and each thread's slices, migrations, run, queue and sleep times, and
+    switch reasons. `-QQ` adds each event.
+  - `-P` reports only some processes, and `-i` follows children.
+  - Lost events are shown where they happened and noted at the end.
+  - A malformed or cut trace stops the report, saying so, with status 1.
+  - The table of call names is truss's, made from mlibc's numbers.
+
+**Not yet:**
+- A trace of the global and local run-queue state, or the lock that
+  made a thread wait: Belka's scheduler does not report those.
+- Argument descriptors for more calls.
+- Network flow events.
+- `-t` without a target, and anything else, ends at the next read
+  after the time.
+
+**Testing:**
+- `usr/tests/parfix` makes small traces and `usr/tests/partest.sh`
+  checks par's reports of them:
+  - a return read first from another CPU meeting its entry
+  - the 2,000 µs threshold, `-d`, and an orphan return
+  - read and write data, binary display, `-a`, and an error with no data
+  - `-e`, `-P`, `-c` and `-z`
+  - scheduling: 4 ms asleep, 2 ms queued, 6 ms run in 2 slices, a CPU
+    50% busy
+  - loss
+  - a malformed trace and a cut one
+
+  The same checks run on the host build.
+- utiltest runs par live:
+  - a command's write with its data
+  - a capture saved and replayed
+  - the whole system's scheduling for a second
+  - `-i` across a shell's child
+  - `-p` on a running process
+  - the whole system refused an ordinary user
+
+  `make test` (also `SMP=1`), the Clang `WERROR` build and
+  `test-console` pass.

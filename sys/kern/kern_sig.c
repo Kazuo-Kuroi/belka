@@ -42,6 +42,7 @@
 #include <sys/param.h>
 #include <sys/proc.h>
 #include <sys/prtrace.h>
+#include <sys/trace.h>
 #include <sys/signal.h>
 #include <sys/socket.h>
 #include <sys/spinlock.h>
@@ -288,6 +289,8 @@ sigtoproc(struct proc *p, int sig, const siginfo_t *info)
 
         if (sig <= 0 || sig > MAXSIG || (p->p_flags & P_SYSTEM) != 0)
                 return 0;
+        if (tr_active)
+                tr_sigsend(p, sig);
         bit = sigbit(sig);
         s = spin_lock(&p->p_siglock);
         if (p->p_lwps == NULL) {                /* exiting */
@@ -604,6 +607,8 @@ sig_userret(void)
                                 continue;
                         }
                         spin_unlock(&p->p_siglock, s);
+                        if (tr_active)
+                                tr_sigdeliver(sig, 0);
                         proc_exit(CLD_KILLED, sig);
                 }
 
@@ -624,6 +629,8 @@ sig_userret(void)
                 retaddr = p->p_sigreturn;
                 sig_recalc_lwp(p, l);
                 spin_unlock(&p->p_siglock, s);
+                if (tr_active)
+                        tr_sigdeliver(sig, (uint64_t)act.ksa_handler);
                 if (md_sendsig(l, sig, (act.ksa_flags & SA_SIGINFO) != 0 ?
                     &info : NULL, act.ksa_handler, restore, onstack,
                     insig, retaddr) != 0) {
