@@ -399,7 +399,13 @@ $(MLIBC_LDSO): $(MLIBC_SO) ;
 # muon installs every file again, so the sysroot is made afresh only
 # when libc.a was rebuilt; otherwise every program would be relinked.
 # The shared objects are installed over it.
-$(MLIBC): $(MLIBC_A)
+# The headers it installs, and the build files that list them: a change
+# to those alone leaves libc.a as it was, and must still be installed.
+MLIBC_HDRS      := $(shell find contrib/mlibc/sysdeps/belka contrib/mlibc/abis/belka \
+                   contrib/mlibc/options -name '*.h' -o -name meson.build \
+                   2>/dev/null) contrib/mlibc/meson.build
+
+$(MLIBC): $(MLIBC_A) $(MLIBC_HDRS)
 	rm -rf $(SYSROOT)
 	$(MUON) -C $(MLIBC_BUILD) install -d $(abspath $(SYSROOT))
 	@touch $@
