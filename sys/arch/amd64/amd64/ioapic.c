@@ -11,6 +11,11 @@
  * trigger mode, and polarity, delivered in physical mode to one local
  * APIC, and leaves it masked; ioapic_unmask() enables it. A spin lock
  * per I/O APIC keeps the select/window register pairs together.
+ *
+ * Under interrupt remapping (vtd.c) a pin's entry names its remapping
+ * entry instead of a destination. Each pin's route is kept, so that
+ * the pins routed before remapping came on are rewritten when it does
+ * (ioapic_reroute).
  */
 
 #include <stddef.h>
@@ -31,7 +36,15 @@ struct ioapic {
         uint32_t        io_id;
         uint32_t        io_gsi_base;
         unsigned int    io_npins;
+        struct ioapic_pin {
+                uint8_t         ip_routed, ip_level, ip_actlow, ip_vector;
+                uint32_t        ip_dest;
+        } io_pin[IOAPIC_MAXPINS];
 };
+
+#define IOAPIC_RTE_REMAP        (UINT32_C(1) << 16)     /* in the high word */
+#define IOAPIC_RTE_HANDLE_SHIFT 17                      /* in the high word */
+#define IOAPIC_RTE_HANDLE15     (UINT32_C(1) << 11)
 
 static struct ioapic ioapics[MADT_MAXIOAPIC];
 static unsigned int nioapics;
@@ -40,6 +53,7 @@ static uint32_t ioapic_read(struct ioapic *, unsigned int);
 static void ioapic_write(struct ioapic *, unsigned int, uint32_t);
 static struct ioapic *ioapic_for_gsi(uint32_t, unsigned int *);
 static void ioapic_set_mask(uint32_t, int);
+static void ioapic_program(struct ioapic *, unsigned int, int);
 
 /* Callers hold io_lock. */
 static uint32_t
@@ -87,6 +101,8 @@ ioapic_init(void)
                 s = spin_lock(&io->io_lock);
                 io->io_npins = ((ioapic_read(io, IOAPIC_REG_VER) >> 16) &
                     0xff) + 1;
+                if (io->io_npins > IOAPIC_MAXPINS)
+                        io->io_npins = IOAPIC_MAXPINS;
                 for (unsigned int pin = 0; pin < io->io_npins; pin++) {
                         ioapic_write(io, IOAPIC_REDTBL(pin) + 1, 0);
                         ioapic_write(io, IOAPIC_REDTBL(pin),
@@ -112,22 +128,76 @@ ioapic_route(uint32_t gsi, int vector, int level, int active_low,
 {
         unsigned int pin;
         struct ioapic *io = ioapic_for_gsi(gsi, &pin);
-        uint32_t low = (uint32_t)vector | IOAPIC_RTE_MASKED;
-        int s;
+        struct ioapic_pin *ip;
 
         if (io == NULL || dest > 0xff)
                 return -1;
-        if (level)
-                low |= IOAPIC_RTE_LEVEL;
-        if (active_low)
-                low |= IOAPIC_RTE_ACTLOW;
+        ip = &io->io_pin[pin];
+        ip->ip_vector = (uint8_t)vector;
+        ip->ip_level = level != 0;
+        ip->ip_actlow = active_low != 0;
+        ip->ip_dest = dest;
+        ip->ip_routed = 1;
+        ioapic_program(io, pin, 1);
+        return 0;
+}
 
+/*
+ * Write pin's entry from its route, masked or not: in the remappable
+ * format if remapping covers it, else to its destination.
+ */
+static void
+ioapic_program(struct ioapic *io, unsigned int pin, int masked)
+{
+        const struct ioapic_pin *ip = &io->io_pin[pin];
+        uint32_t low = ip->ip_vector, high;
+        unsigned int idx;
+        int s;
+
+        if (ip->ip_level)
+                low |= IOAPIC_RTE_LEVEL;
+        if (ip->ip_actlow)
+                low |= IOAPIC_RTE_ACTLOW;
+        if (vtd_ioapic_remap(io->io_id, io->io_gsi_base + pin, ip->ip_vector,
+            ip->ip_level, ip->ip_dest, &idx) == 0) {
+                high = IOAPIC_RTE_REMAP |
+                    ((idx & 0x7fff) << IOAPIC_RTE_HANDLE_SHIFT);
+                if ((idx & 0x8000) != 0)
+                        low |= IOAPIC_RTE_HANDLE15;
+        } else {
+                high = ip->ip_dest << IOAPIC_RTE_DEST_SHIFT;
+        }
         s = spin_lock(&io->io_lock);
         ioapic_write(io, IOAPIC_REDTBL(pin), IOAPIC_RTE_MASKED);
-        ioapic_write(io, IOAPIC_REDTBL(pin) + 1, dest << IOAPIC_RTE_DEST_SHIFT);
-        ioapic_write(io, IOAPIC_REDTBL(pin), low);
+        ioapic_write(io, IOAPIC_REDTBL(pin) + 1, high);
+        ioapic_write(io, IOAPIC_REDTBL(pin), masked ? low | IOAPIC_RTE_MASKED :
+            low);
         spin_unlock(&io->io_lock, s);
-        return 0;
+}
+
+/*
+ * Interrupt remapping has come on: every routed pin rewritten, masked
+ * or not as it was.
+ */
+void
+ioapic_reroute(void)
+{
+        for (unsigned int i = 0; i < nioapics; i++) {
+                struct ioapic *io = &ioapics[i];
+
+                for (unsigned int pin = 0; pin < io->io_npins; pin++) {
+                        uint32_t low;
+                        int s;
+
+                        if (!io->io_pin[pin].ip_routed)
+                                continue;
+                        s = spin_lock(&io->io_lock);
+                        low = ioapic_read(io, IOAPIC_REDTBL(pin));
+                        spin_unlock(&io->io_lock, s);
+                        ioapic_program(io, pin,
+                            (low & IOAPIC_RTE_MASKED) != 0);
+                }
+        }
 }
 
 static void

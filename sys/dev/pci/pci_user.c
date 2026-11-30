@@ -20,11 +20,13 @@
  *
  * The claim ends at its file's close, or the superuser's PCIIOC_REVOKE.
  * In order: bus mastering and decoding off (no DMA, no MSI, no register
- * access), the interrupt let go, the BARs unmapped everywhere, the
- * function reset (FLR, its header saved and restored), the DMA memory
- * unmapped everywhere, taken from the IOMMU and freed. After a revoke
- * the claim's file answers EIO, and the function cannot be claimed
- * again until that file is closed.
+ * access), its DMA blocked at the IOMMU whatever it has mapped (until a
+ * new claim enables it), the interrupt let go (its remapping entry with
+ * it), the BARs unmapped everywhere, the function reset (FLR, its
+ * header saved and restored), the DMA memory unmapped everywhere, taken
+ * from the IOMMU and freed. After a revoke the claim's file answers
+ * EIO, and the function cannot be claimed again until that file is
+ * closed.
  *
  * Locking: po_lock (a mutex) covers the claim and the DMA list;
  * po_irqlock (a spin lock) the interrupt count, which the handler takes.
@@ -166,6 +168,7 @@ pciu_teardown(struct pciown *po)
         pci_conf_write(pd, PCI_COMMAND_STATUS_REG, 2, cmd &
             ~(uint32_t)(PCI_COMMAND_MASTER | PCI_COMMAND_MEM |
             PCI_COMMAND_IO));
+        pci_dma_block(pd, 1);           /* whatever it still has mapped */
         if (po->po_ih != NULL) {
                 intr_disestablish(po->po_ih);
                 po->po_ih = NULL;
@@ -363,10 +366,12 @@ pciu_ioctl(struct pci_dev *pd, unsigned long cmd, uint64_t arg, int fflag,
         switch (cmd) {
         case PCIIOC_ENABLE:
                 /* Bus mastering only where the IOMMU keeps its DMA in. */
+                error = EPERM;
                 if (!pci_dma_remapped(pd))
-                        error = EPERM;
-                else
-                        pci_enable(pd, 0);
+                        break;
+                error = 0;
+                pci_dma_block(pd, 0);
+                pci_enable(pd, 0);
                 break;
         case PCIIOC_DMAALLOC:
                 mutex_unlock(&po->po_lock);

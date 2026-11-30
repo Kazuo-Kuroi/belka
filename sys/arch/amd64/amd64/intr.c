@@ -303,6 +303,8 @@ intr_disestablish(void *cookie)
         }
         if (src->is_handlers == NULL && src->is_gsi != INTR_NOGSI)
                 ioapic_mask(src->is_gsi);
+        else if (src->is_handlers == NULL)
+                vtd_msi_release(src->is_vector);  /* its remapping entry */
 
         /*
          * Hardware halves run with interrupts disabled, so once every
@@ -425,7 +427,8 @@ intr_selftest_msi(void)
         for (int v = DEVICE_VECTOR_FIRST; v < intr_next_vector; v++) {
                 const struct intrsource *src = intr_sources[v];
 
-                if (src == NULL || src->is_gsi != INTR_NOGSI)
+                if (src == NULL || src->is_gsi != INTR_NOGSI ||
+                    src->is_handlers == NULL)     /* let go */
                         continue;
                 assigned[src->is_cpu]++;
                 if (atomic_load_64(&src->is_count) != 0)

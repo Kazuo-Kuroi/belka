@@ -4820,8 +4820,10 @@ reach.
   editor at boot) leaves every unit off.
 
 **Not yet:**
-- Interrupt remapping.
-- Queued invalidation, and batching unloads.
+- Interrupt remapping (since done:
+  [Interrupt remapping, and a function's DMA blocked](#interrupt-remapping-and-a-functions-dma-blocked-2026-11-30)).
+- Queued invalidation (since done, the same entry), and batching
+  unloads.
 - Fault interrupts, in place of polling.
 - Requester-ID aliasing behind PCIe-to-PCI bridges.
 - Units on segments other than 0.
@@ -5124,7 +5126,8 @@ all of it taken back when the process is done or is made to be.
 **Not yet:**
 - A domain switched to blocking as its own step; until interrupt
   remapping, nothing keeps a device's MSI write from naming another
-  vector.
+  vector. Both done since:
+  [Interrupt remapping, and a function's DMA blocked](#interrupt-remapping-and-a-functions-dma-blocked-2026-11-30).
 - MSI-X, more than one vector, `poll` on the interrupt, and storm
   masking.
 - Taking a function from a kernel driver, and handing it back.
@@ -5152,3 +5155,65 @@ all of it taken back when the process is done or is made to be.
 - An ordinary user cannot claim it.
 - Without the IOMMU (`QEMU_IOMMU=`) only the refusal to enable it is
   checked.
+
+## Interrupt remapping, and a function's DMA blocked (2026-11-30)
+
+**Context:** two items left open by
+[PCI device handles](#pci-device-handles-a-function-driven-from-user-mode-2026-11-30).
+A function a user process drives could send an MSI write naming any
+vector on any CPU, and DMA remapping alone does not stop it: a write to
+the interrupt range is an interrupt, not memory. A revoked function's
+domain also still mapped its memory until each allocation was freed.
+
+**Decision:**
+- **Queued invalidation first** (`arch/amd64/amd64/vtd.c`): a unit that
+  has it gets a one-page queue at start-up, and every invalidation from
+  then on (context, IOTLB, interrupt entries) is a descriptor followed
+  by a wait descriptor whose status write the caller spins for, under
+  the unit's lock. Interrupt entries can only be invalidated this way.
+- **One remapping table for every unit,** 512 entries:
+  - **Entry v is message-signalled vector v.** Vectors are never
+    reused and each belongs to one source, so the vector is the index
+    and no allocator is needed. `pci_msi_establish` and
+    `pci_msix_establish` pass their message through
+    `pci_md_msi_remap`, which fills the entry (the vector, its CPU,
+    fixed delivery) with the function's requester ID to be checked, and
+    rewrites the message to name the entry. `intr_disestablish` clears
+    the entry when a message source's last handler goes.
+  - **Entry 256 + n is the I/O APIC pin of GSI n,** with the I/O APIC's
+    requester ID from the DMAR scope. The I/O APIC driver keeps each
+    pin's route, so the pins routed before remapping came on (the
+    serial line, the RTC, the keyboard) are rewritten when it does.
+  - Destinations are 32-bit under x2APIC (the unit's EIM), else xAPIC.
+    A unit without queued invalidation, without interrupt remapping, or
+    without x2APIC destinations while the CPUs use x2APIC, is left
+    without it.
+- **Old-format interrupts are let through** (`CFI`) only while the
+  pins are rewritten, then blocked. QEMU's unit does not implement that
+  bit and passes them regardless; the boot says so when the bit does not
+  latch.
+- **Interrupt faults** come in the same fault records as DMA faults and
+  are reported as refused interrupts: the source, the entry and why.
+- **`pci_dma_block`** marks a function's context entry not present
+  (and back): every DMA it tries faults, whatever its domain maps. A
+  claim's teardown blocks it just after turning bus mastering off, and
+  the next claim's `PCIIOC_ENABLE` lets it through again.
+
+**Not yet:**
+- Posted interrupts, and moving an interrupt to another CPU.
+- Requester-ID aliasing behind PCIe-to-PCI bridges (as for DMA).
+- MSI with more than one vector (MME); HPET's message interrupts.
+
+**Testing:** the QEMU machines now run `intel-iommu,intremap=on`, with
+the split irqchip KVM needs for it, and the self-test machine has an
+`edu` device. A new self-test drives it:
+- Its DMA blocked while the page is still loaded: the write is stopped
+  and faults ("no context entry"); let through, it lands.
+- Its MSI delivered through its entry.
+- Its MSI capability rewritten to name another source's entry: refused
+  ("not its entry"), its handler not run.
+- Its message in the old format, at its own vector: checked only where
+  the unit shows it blocks them (not QEMU's).
+
+`make -j1 test-all` passes, as do `test-boot` without an IOMMU, `SMP=1`
+and the Clang `WERROR` build.

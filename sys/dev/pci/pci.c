@@ -320,6 +320,7 @@ pci_msix_establish_on(struct pci_dev *pd, int entry, int flags, int cpu,
         if ((cookie = intr_establish_msi_on(flags, cpu, fn, arg, name, &addr,
             &data)) == NULL)
                 return NULL;
+        pci_md_msi_remap(pd, &addr, &data);
 
         e = pd->pd_msix_table + entry * (PCI_MSIX_ENTRY_SIZE / 4);
         e[PCI_MSIX_ENTRY_VCTL / 4] |= PCI_MSIX_VCTL_MASK;
@@ -351,6 +352,7 @@ pci_msi_establish(struct pci_dev *pd, int flags, int (*fn)(void *),
         if ((cookie = intr_establish_msi(flags, fn, arg, name, &addr,
             &data)) == NULL)
                 return NULL;
+        pci_md_msi_remap(pd, &addr, &data);
         ctl = pci_conf_read(pd, cap + PCI_MSI_CTL, 2);
         pci_conf_write(pd, cap + PCI_MSI_CTL, 2, ctl & ~(uint32_t)
             (PCI_MSI_CTL_ENABLE | PCI_MSI_CTL_MME_MASK));

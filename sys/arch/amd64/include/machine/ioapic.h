@@ -28,11 +28,16 @@
 #define IOAPIC_RTE_LEVEL        0x00008000
 #define IOAPIC_RTE_ACTLOW       0x00002000
 #define IOAPIC_RTE_DEST_SHIFT   24      /* in the high word */
+#define IOAPIC_MAXPINS          256
 
 void ioapic_init(void);
 int ioapic_route(uint32_t, int, int, int, uint32_t);
 void ioapic_mask(uint32_t);
 void ioapic_unmask(uint32_t);
 unsigned int ioapic_npins(void);
+void ioapic_reroute(void);
+
+/* VT-d interrupt remapping (vtd.c): a pin's remapping entry, if any. */
+int vtd_ioapic_remap(uint32_t, uint32_t, int, int, uint32_t, unsigned int *);
 
 #endif /* _MACHINE_IOAPIC_H_ */

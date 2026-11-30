@@ -236,9 +236,11 @@ $(DISK_GPT): $(MKDISK) $(MKGPT)
 # "max"); QEMU_CPU=qemu64 tests the clock-tick fallback.
 QEMU            ?= qemu-system-x86_64
 QEMU_CPU        ?= max,+invtsc
-# An Intel IOMMU (VT-d DMA remapping), first, before the devices it
-# remaps; QEMU_IOMMU= (empty) runs without one.
-QEMU_IOMMU      ?= -device intel-iommu,intremap=off
+# An Intel IOMMU (VT-d DMA and interrupt remapping), first, before the
+# devices it remaps; QEMU_IOMMU= (empty) runs without one. Interrupt
+# remapping under KVM needs the I/O APIC in QEMU (a split irqchip).
+QEMU_IOMMU      ?= -machine kernel-irqchip=split \
+                   -device intel-iommu,intremap=on
 QEMU_BASE       := -machine q35,accel=kvm:tcg -cpu $(QEMU_CPU) -smp $(SMP) -m $(MEM) \
                    -drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
                    -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
@@ -299,6 +301,7 @@ QEMU_FLAGS      := $(QEMU_BASE) \
                    -device e1000,netdev=h4,mac=$(TEST_MAC4) \
                    -netdev hubport,id=h5,hubid=1 \
                    -device rtl8139,netdev=h5,mac=$(TEST_MAC5) \
+                   -device edu \
                    -display none -no-reboot
 # A normal boot: the root image (tools/mkroot.sh) as vd0, and the
 # virtio-net device on QEMU's user-mode network, which /etc/rc.conf

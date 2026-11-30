@@ -22,6 +22,9 @@
 
 int intr_selftest_msi(void);
 
+/* VT-d interrupt remapping (vtd.c): a message-signalled vector let go. */
+void vtd_msi_release(int);
+
 static inline int
 splhi(void)
 {
