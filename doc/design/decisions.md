@@ -5129,7 +5129,9 @@ all of it taken back when the process is done or is made to be.
   vector. Both done since:
   [Interrupt remapping, and a function's DMA blocked](#interrupt-remapping-and-a-functions-dma-blocked-2026-11-30).
 - MSI-X, more than one vector, `poll` on the interrupt, and storm
-  masking.
+  masking. (Done since:
+  [A claim's interrupts, faults and configuration writes](#a-claims-interrupts-faults-and-configuration-writes-2026-11-30),
+  with charging IOMMU faults and `CFGWRITE`.)
 - Taking a function from a kernel driver, and handing it back.
 - Charging IOMMU faults to the claim, and revoking on repeated ones.
 - A watchdog, secondary bus resets, and resets for functions without
@@ -5217,3 +5219,65 @@ the split irqchip KVM needs for it, and the self-test machine has an
 
 `make -j1 test-all` passes, as do `test-boot` without an IOMMU, `SMP=1`
 and the Clang `WERROR` build.
+
+## A claim's interrupts, faults and configuration writes (2026-11-30)
+
+**Context:** more of what
+[PCI device handles](#pci-device-handles-a-function-driven-from-user-mode-2026-11-30)
+left open: one MSI with a blocking read was enough for the edu device,
+not for a GPU, and nothing stopped a device that kept faulting or let
+its driver set it up through configuration space.
+
+**Decision:**
+- **Bus mastering needs both remappings.** `PCIIOC_ENABLE` now needs
+  the function's interrupts remapped as well as its DMA
+  (`PCI_INFO_INTREMAP`). A write to the interrupt range is an
+  interrupt, which DMA remapping does not stop, so without interrupt
+  remapping the device could raise any vector.
+- **Interrupts** (`PCIIOC_IRQ`, `struct pci_ioirq`): up to `pq_want`
+  vectors (at most 32), MSI-X where the function has it, else its one
+  MSI. The call says how many it gave and which kind.
+  - `read` returns a `uint64_t` count for each vector since the last
+    read, as many vectors as the buffer holds, waiting until any has
+    one.
+  - `poll` reports `POLLIN` while counts are unread, and `POLLHUP` once
+    the claim is revoked. The node is per function, so poll answers
+    for the function, whichever open asks.
+  - **Storms:** a vector with `PCI_IRQ_STORM` (1024) unread is masked
+    (its MSI-X entry, or MSI turned off, with INTx off too) until the
+    claimant next reads, and `pi_storms` counts it. A device cannot
+    keep a CPU busy for a claimant that is not listening.
+- **IOMMU faults are charged to the claim:** the fault poller passes
+  each fault's requester ID on, and a claimed function with
+  `PCI_FAULT_LIMIT` (8) of them is revoked. The poller runs in the
+  clock interrupt, so a `pciwatch` thread does the revocation, by the
+  same teardown as a close. `pi_faults` counts them.
+- **Configuration writes** (`PCIIOC_CFGWRITE`): the claimant may write
+  anything but what the kernel keeps. That is the header (the BARs,
+  command, bus numbers), the MSI, MSI-X and PCI Express capabilities
+  (messages, resets, the link), and the extended capabilities that
+  would let a function reach past the IOMMU or make more functions
+  (ATS, PRI, PASID, SR-IOV, ACS).
+
+**Not yet:**
+- Taking a function from a kernel driver, and handing it back.
+- A watchdog for a claimant that stops answering, secondary bus resets,
+  and resets for functions without FLR.
+- DMA memory shared with clients as a descriptor.
+- Reading interrupts is not limited to the claim's own file (the
+  device's read has no file flags); only the superuser can open it.
+
+**Testing:** `test-boot` now also has a virtio-rng function, which has
+MSI-X and no Belka driver. `pcitest` adds these checks:
+- A read with no interrupt set up is refused.
+- On edu, four vectors asked for and one MSI given; poll empty, then
+  `POLLIN` after a raise; a two-slot read returns one count.
+- A storm of raises is masked at `PCI_IRQ_STORM`, the count read, and
+  the next raise delivered.
+- Configuration writes: the command register and the MSI capability
+  are refused, a free dword is accepted, and a misaligned write is
+  refused.
+- A revoked claim polls `POLLHUP`.
+- DMA aimed at memory the claim gave back: 8 faults, then the claim is
+  revoked (`EIO`, `pi_faults`).
+- On virtio-rng, two MSI-X vectors given, and the 32 cap applied.

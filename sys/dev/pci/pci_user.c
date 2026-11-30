@@ -28,8 +28,12 @@
  * EIO, and the function cannot be claimed again until that file is
  * closed.
  *
- * Locking: po_lock (a mutex) covers the claim and the DMA list;
- * po_irqlock (a spin lock) the interrupt count, which the handler takes.
+ * Locking: po_lock (a mutex) covers the claim, the DMA list and the
+ * vectors' setting up and letting go; po_irqlock (a spin lock) the
+ * interrupt counts, storm masks (masking and unmasking happen under it,
+ * the configuration lock inside), the number of live vectors, the
+ * fault count and the revoked mark, which the handler and the fault
+ * poller take.
  */
 
 #include <stddef.h>
@@ -44,11 +48,13 @@
 #include <sys/mman.h>
 #include <sys/param.h>
 #include <sys/pciio.h>
+#include <sys/poll.h>
 #include <sys/spinlock.h>
 #include <sys/synch.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
 
+#include <machine/atomic.h>
 #include <machine/param.h>
 
 #include <vm/hat.h>
@@ -69,6 +75,15 @@ struct pci_dmaobj {
         struct devmap   *dmo_dm;
 };
 
+/* One of the claim's interrupt vectors. */
+struct pciu_vec {
+        struct pciown   *pv_po;
+        unsigned int    pv_index;       /* its MSI-X entry, or 0 for MSI */
+        void            *pv_ih;
+        uint64_t        pv_count;       /* since the last read */
+        int             pv_masked;      /* for a storm, until read */
+};
+
 struct pciown {
         struct pci_dev  *po_pd;
         struct mutex    po_lock;
@@ -77,19 +92,30 @@ struct pciown {
         struct devmap   *po_dm;         /* the BARs' mappings */
         struct pci_dmaobj *po_dma;
         uint32_t        po_nextid;
-        void            *po_ih;
-        struct spinlock po_irqlock;
+        struct pciu_vec po_vec[PCI_IRQ_MAXVEC];
+        unsigned int    po_nvec;
+        int             po_msix;
+        struct spinlock po_irqlock;     /* the counts, masks, faults */
         struct sv       po_irqsv;
-        uint64_t        po_nirq;
+        struct pollhead po_ph;
+        uint32_t        po_storms;
+        uint32_t        po_faults;
+        int             po_doomed;      /* for the watcher to revoke */
 };
 
 static struct mutex pciu_lock;          /* making the pciowns */
+static struct sema pciu_watchsema;      /* a claim doomed */
 static int pciu_ready;
+
+static void pciu_teardown(struct pciown *);
+static void pciu_watch(void *);
 
 void
 pciu_init(void)
 {
         mutex_init(&pciu_lock, "pciuser");
+        sema_init(&pciu_watchsema, 0, "pciwatch");
+        (void)kthread_create(pciu_watch, NULL, PRI_KERNEL, "pciwatch");
         pciu_ready = 1;
 }
 
@@ -105,22 +131,195 @@ pciu_own(struct pci_dev *pd)
                 mutex_init(&po->po_lock, "pciown");
                 spinlock_init(&po->po_irqlock, "pciirq");
                 sv_init(&po->po_irqsv, "pciirq");
+                pollhead_init(&po->po_ph);
+                membar_producer();
                 pd->pd_user = po;
         }
         mutex_unlock(&pciu_lock);
         return po;
 }
 
+/* --- Interrupts. --- */
+
+/* Mask vector i (masked) or unmask it: its MSI-X entry, or MSI itself. */
+static void
+pciu_vec_mask(struct pciown *po, unsigned int i, int masked)
+{
+        struct pci_dev *pd = po->po_pd;
+        int cap;
+
+        if (po->po_msix) {
+                volatile uint32_t *e = pd->pd_msix_table +
+                    po->po_vec[i].pv_index * (PCI_MSIX_ENTRY_SIZE / 4);
+
+                if (masked)
+                        e[PCI_MSIX_ENTRY_VCTL / 4] |= PCI_MSIX_VCTL_MASK;
+                else
+                        e[PCI_MSIX_ENTRY_VCTL / 4] &=
+                            ~(uint32_t)PCI_MSIX_VCTL_MASK;
+        } else if ((cap = pci_find_cap(pd, PCI_CAP_MSI, 0)) != 0) {
+                /* Off and on: its message is kept, INTx stays off. */
+                uint32_t ctl = pci_conf_read(pd, cap + PCI_MSI_CTL, 2);
+
+                pci_conf_write(pd, cap + PCI_MSI_CTL, 2, masked ?
+                    ctl & ~(uint32_t)PCI_MSI_CTL_ENABLE :
+                    ctl | PCI_MSI_CTL_ENABLE);
+        }
+}
+
+/*
+ * A vector's interrupt: counted for read(). One with PCI_IRQ_STORM
+ * unread is masked until the next read, so a device cannot keep a CPU
+ * busy for a claimant that is not listening.
+ */
 static int
 pciu_intr(void *arg)
 {
-        struct pciown *po = arg;
+        struct pciu_vec *pv = arg;
+        struct pciown *po = pv->pv_po;
         int s = spin_lock(&po->po_irqlock);
 
-        po->po_nirq++;
+        pv->pv_count++;
+        if (pv->pv_count >= PCI_IRQ_STORM && !pv->pv_masked) {
+                pv->pv_masked = 1;
+                po->po_storms++;
+                pciu_vec_mask(po, (unsigned int)(pv - po->po_vec), 1);
+        }
         sv_broadcast(&po->po_irqsv);
         spin_unlock(&po->po_irqlock, s);
+        pollwakeup(&po->po_ph);
         return 1;
+}
+
+/* The claim's vectors let go, MSI and MSI-X turned off. po_lock held. */
+static void
+pciu_irq_free(struct pciown *po)
+{
+        struct pci_dev *pd = po->po_pd;
+        unsigned int nvec;
+        int cap, s;
+
+        /* No read unmasks one from here on. */
+        s = spin_lock(&po->po_irqlock);
+        nvec = po->po_nvec;
+        po->po_nvec = 0;
+        spin_unlock(&po->po_irqlock, s);
+        for (unsigned int i = 0; i < nvec; i++) {
+                intr_disestablish(po->po_vec[i].pv_ih);
+                po->po_vec[i].pv_ih = NULL;
+        }
+        if ((cap = pci_find_cap(pd, PCI_CAP_MSI, 0)) != 0)
+                pci_conf_write(pd, cap + PCI_MSI_CTL, 2,
+                    pci_conf_read(pd, cap + PCI_MSI_CTL, 2) &
+                    ~(uint32_t)PCI_MSI_CTL_ENABLE);
+        if ((cap = pci_find_cap(pd, PCI_CAP_MSIX, 0)) != 0)
+                pci_conf_write(pd, cap + PCI_MSIX_CTL, 2,
+                    pci_conf_read(pd, cap + PCI_MSIX_CTL, 2) &
+                    ~(uint32_t)PCI_MSIX_CTL_ENABLE);
+}
+
+/*
+ * Up to pq_want vectors: MSI-X where the function has it, else its one
+ * MSI. po_lock held.
+ */
+static int
+pciu_irq(struct pciown *po, struct pci_ioirq *pq)
+{
+        struct pci_dev *pd = po->po_pd;
+        unsigned int want = pq->pq_want, n;
+
+        if (po->po_nvec != 0)
+                return EBUSY;
+        if (want == 0)
+                return EINVAL;
+        if (want > PCI_IRQ_MAXVEC)
+                want = PCI_IRQ_MAXVEC;
+        po->po_msix = (n = (unsigned int)pci_msix_count(pd)) != 0;
+        if (!po->po_msix)
+                n = pci_find_cap(pd, PCI_CAP_MSI, 0) != 0 ? 1 : 0;
+        if (n == 0)
+                return ENXIO;
+        if (want < n)
+                n = want;
+        for (unsigned int i = 0; i < n; i++) {
+                struct pciu_vec *pv = &po->po_vec[i];
+
+                pv->pv_po = po;
+                pv->pv_index = i;
+                pv->pv_count = 0;
+                pv->pv_masked = 0;
+                pv->pv_ih = po->po_msix ? pci_msix_establish(pd, (int)i, 0,
+                    pciu_intr, pv, "pciuser") : pci_msi_establish(pd, 0,
+                    pciu_intr, pv, "pciuser");
+                if (pv->pv_ih == NULL) {
+                        pciu_irq_free(po);
+                        return ENXIO;
+                }
+                po->po_nvec = i + 1;
+        }
+        pq->pq_got = n;
+        pq->pq_flags = po->po_msix ? PCI_IRQ_MSIX : 0;
+        return 0;
+}
+
+/* --- IOMMU faults. --- */
+
+/*
+ * The IOMMU reported a fault by the function with this requester ID
+ * (from the fault poller, in the clock interrupt). A claim's function
+ * with PCI_FAULT_LIMIT of them is revoked by the watcher thread.
+ */
+void
+pciu_fault(unsigned int rid)
+{
+        if (!pciu_ready)
+                return;
+        for (unsigned int i = 0; i < pci_ndevices(); i++) {
+                struct pci_dev *pd = pci_device(i);
+                struct pciown *po = pd->pd_user;
+                int s, doom = 0;
+
+                if (((unsigned int)pd->pd_bus << 8 | pd->pd_dev << 3 |
+                    pd->pd_fn) != rid || po == NULL)
+                        continue;
+                s = spin_lock(&po->po_irqlock);
+                if (po->po_claimed && !po->po_revoked) {
+                        po->po_faults++;
+                        if (po->po_faults >= PCI_FAULT_LIMIT &&
+                            !po->po_doomed)
+                                doom = po->po_doomed = 1;
+                }
+                spin_unlock(&po->po_irqlock, s);
+                if (doom)
+                        vsema(&pciu_watchsema);
+                return;
+        }
+}
+
+/* The watcher: claims doomed by their faults, revoked in thread context. */
+static void
+pciu_watch(void *arg __unused)
+{
+        for (;;) {
+                psema(&pciu_watchsema);
+                for (unsigned int i = 0; i < pci_ndevices(); i++) {
+                        struct pci_dev *pd = pci_device(i);
+                        struct pciown *po = pd->pd_user;
+
+                        if (po == NULL || !po->po_doomed)
+                                continue;
+                        mutex_lock(&po->po_lock);
+                        if (po->po_doomed && po->po_claimed &&
+                            !po->po_revoked) {
+                                printf("pci %u:%02u.%u: %u IOMMU faults: "
+                                    "its claim is revoked\n", pd->pd_bus,
+                                    pd->pd_dev, pd->pd_fn, po->po_faults);
+                                pciu_teardown(po);
+                        }
+                        po->po_doomed = 0;
+                        mutex_unlock(&po->po_lock);
+                }
+        }
 }
 
 /* --- Ending a claim. --- */
@@ -169,10 +368,7 @@ pciu_teardown(struct pciown *po)
             ~(uint32_t)(PCI_COMMAND_MASTER | PCI_COMMAND_MEM |
             PCI_COMMAND_IO));
         pci_dma_block(pd, 1);           /* whatever it still has mapped */
-        if (po->po_ih != NULL) {
-                intr_disestablish(po->po_ih);
-                po->po_ih = NULL;
-        }
+        pciu_irq_free(po);
         if (po->po_dm != NULL) {
                 devmap_revoke(po->po_dm);
                 devmap_rele(po->po_dm);
@@ -185,10 +381,11 @@ pciu_teardown(struct pciown *po)
                 po->po_dma = o->dmo_next;
                 dmaobj_free(pd, o);
         }
-        po->po_revoked = 1;
         s = spin_lock(&po->po_irqlock);
+        po->po_revoked = 1;
         sv_broadcast(&po->po_irqsv);    /* readers: EIO */
         spin_unlock(&po->po_irqlock, s);
+        pollwakeup(&po->po_ph);         /* pollers: POLLHUP */
 }
 
 /* --- devfs's /dev/pci/B:DD.F (fs/devfs). --- */
@@ -210,10 +407,15 @@ pciu_open(struct pci_dev *pd, int fflag, struct cred *cr)
         if (po->po_claimed) {
                 error = EBUSY;
         } else {
+                int s = spin_lock(&po->po_irqlock);
+
                 po->po_claimed = 1;
                 po->po_revoked = 0;
+                po->po_faults = 0;
+                po->po_storms = 0;
+                po->po_doomed = 0;
+                spin_unlock(&po->po_irqlock, s);
                 po->po_dm = devmap_alloc();
-                po->po_nirq = 0;
         }
         mutex_unlock(&po->po_lock);
         return error;
@@ -261,8 +463,14 @@ pciu_info(struct pci_dev *pd, struct pci_ioinfo *pi)
         pi->pi_revision = pd->pd_revision;
         if (po != NULL && po->po_claimed)
                 pi->pi_flags |= PCI_INFO_CLAIMED;
+        if (po != NULL) {
+                pi->pi_faults = po->po_faults;
+                pi->pi_storms = po->po_storms;
+        }
         if (pci_dma_remapped(pd))
                 pi->pi_flags |= PCI_INFO_REMAPPED;
+        if (pci_intr_remapped(pd))
+                pi->pi_flags |= PCI_INFO_INTREMAP;
         if (pci_find_cap(pd, PCI_CAP_MSI, 0) != 0)
                 pi->pi_flags |= PCI_INFO_MSI;
         pi->pi_msix = (uint32_t)pci_msix_count(pd);
@@ -277,6 +485,72 @@ pciu_info(struct pci_dev *pd, struct pci_ioinfo *pi)
                 snprintf(pi->pi_driver, sizeof(pi->pi_driver), "%s",
                     pd->pd_driver);
 }
+
+/* --- Configuration space. --- */
+
+static int
+pciu_cfg_width_ok(const struct pci_iocfg *pc)
+{
+        return (pc->pc_width == 1 || pc->pc_width == 2 ||
+            pc->pc_width == 4) && pc->pc_reg <= 4096 - pc->pc_width &&
+            pc->pc_reg % pc->pc_width == 0;
+}
+
+#define PCI_ECAP_ACS    0x000d
+#define PCI_ECAP_ATS    0x000f
+#define PCI_ECAP_SRIOV  0x0010
+#define PCI_ECAP_PRI    0x0013
+#define PCI_ECAP_PASID  0x001b
+
+/*
+ * Whether [reg, reg + width) touches what the kernel keeps: the header
+ * (BARs, command, bus numbers), the capabilities it programs (MSI,
+ * MSI-X, PCI Express: messages, resets, link), and the extended ones
+ * that would let the function reach past the IOMMU or make more
+ * functions (ATS, PRI, PASID, SR-IOV, ACS).
+ */
+static int
+pciu_cfg_kept(const struct pci_dev *pd, uint32_t reg, uint32_t width)
+{
+        static const struct {
+                int     id;
+                uint32_t len;
+        } caps[] = {
+                { PCI_CAP_MSI, 24 }, { PCI_CAP_MSIX, 12 },
+                { PCI_CAP_PCIE, 60 },
+        };
+        uint32_t end = reg + width, off;
+        int guard = 0;
+
+        if (reg < 0x40)
+                return 1;
+        for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); i++) {
+                int cap = pci_find_cap(pd, caps[i].id, 0);
+
+                if (cap != 0 && end > (uint32_t)cap &&
+                    reg < (uint32_t)cap + caps[i].len)
+                        return 1;
+        }
+        if (reg < 0x100)
+                return 0;
+        /* The extended list: each kept one up to the next's start. */
+        for (off = 0x100; off != 0 && off < 4096 && guard++ < 64;) {
+                uint32_t h = pci_conf_read(pd, (int)off, 4);
+                uint32_t next = (h >> 20) & 0xffc, id = h & 0xffff;
+                uint32_t stop = next > off ? next : 4096;
+
+                if (h == 0 || h == 0xffffffff)
+                        break;
+                if ((id == PCI_ECAP_ACS || id == PCI_ECAP_ATS ||
+                    id == PCI_ECAP_SRIOV || id == PCI_ECAP_PRI ||
+                    id == PCI_ECAP_PASID) && end > off && reg < stop)
+                        return 1;
+                off = next;
+        }
+        return 0;
+}
+
+/* --- The claim's calls. --- */
 
 static int
 pciu_dmaalloc(struct pciown *po, struct pci_iodma *io)
@@ -324,6 +598,7 @@ pciu_ioctl(struct pci_dev *pd, unsigned long cmd, uint64_t arg, int fflag,
         struct pci_ioinfo pi;
         struct pci_iocfg pc;
         struct pci_iodma io;
+        struct pci_ioirq pq;
         uint32_t id;
         int error;
 
@@ -334,9 +609,7 @@ pciu_ioctl(struct pci_dev *pd, unsigned long cmd, uint64_t arg, int fflag,
         case PCIIOC_CFGREAD:
                 if ((error = copyin(uarg, &pc, sizeof(pc))) != 0)
                         return error;
-                if ((pc.pc_width != 1 && pc.pc_width != 2 &&
-                    pc.pc_width != 4) || pc.pc_reg > 4096 - pc.pc_width ||
-                    pc.pc_reg % pc.pc_width != 0)
+                if (!pciu_cfg_width_ok(&pc))
                         return EINVAL;
                 pc.pc_value = pci_conf_read(pd, (int)pc.pc_reg,
                     (int)pc.pc_width);
@@ -365,9 +638,13 @@ pciu_ioctl(struct pci_dev *pd, unsigned long cmd, uint64_t arg, int fflag,
         }
         switch (cmd) {
         case PCIIOC_ENABLE:
-                /* Bus mastering only where the IOMMU keeps its DMA in. */
+                /*
+                 * Bus mastering only where the IOMMU keeps both its DMA
+                 * and its interrupts in: a write to the interrupt range
+                 * is an interrupt, which DMA remapping does not stop.
+                 */
                 error = EPERM;
-                if (!pci_dma_remapped(pd))
+                if (!pci_dma_remapped(pd) || !pci_intr_remapped(pd))
                         break;
                 error = 0;
                 pci_dma_block(pd, 0);
@@ -405,11 +682,33 @@ pciu_ioctl(struct pci_dev *pd, unsigned long cmd, uint64_t arg, int fflag,
                 }
                 break;
         case PCIIOC_IRQ:
-                if (po->po_ih != NULL)
+                mutex_unlock(&po->po_lock);
+                if ((error = copyin(uarg, &pq, sizeof(pq))) != 0)
+                        return error;
+                mutex_lock(&po->po_lock);
+                if ((error = pciu_live(po, fflag)) == 0 &&
+                    (error = pciu_irq(po, &pq)) == 0) {
+                        mutex_unlock(&po->po_lock);
+                        return copyout(&pq, uarg, sizeof(pq));
+                }
+                break;
+        case PCIIOC_CFGWRITE:
+                mutex_unlock(&po->po_lock);
+                if ((error = copyin(uarg, &pc, sizeof(pc))) != 0)
+                        return error;
+                mutex_lock(&po->po_lock);
+                if ((error = pciu_live(po, fflag)) != 0)
                         break;
-                if ((po->po_ih = pci_msi_establish(pd, 0, pciu_intr, po,
-                    "pciuser")) == NULL)
-                        error = ENXIO;
+                if (!pciu_cfg_width_ok(&pc)) {
+                        error = EINVAL;
+                        break;
+                }
+                if (pciu_cfg_kept(pd, pc.pc_reg, pc.pc_width)) {
+                        error = EPERM;
+                        break;
+                }
+                pci_conf_write(pd, (int)pc.pc_reg, (int)pc.pc_width,
+                    pc.pc_value);
                 break;
         default:
                 error = EINVAL;
@@ -419,30 +718,84 @@ pciu_ioctl(struct pci_dev *pd, unsigned long cmd, uint64_t arg, int fflag,
         return error;
 }
 
-/* read: the interrupts since the last read, waiting for one. */
+/* Whether any vector has interrupts unread. po_irqlock held. */
+static int
+pciu_pending(const struct pciown *po)
+{
+        for (unsigned int i = 0; i < po->po_nvec; i++)
+                if (po->po_vec[i].pv_count != 0)
+                        return 1;
+        return 0;
+}
+
+/*
+ * read: each vector's interrupts since the last read, as many vectors
+ * as fit, waiting until there are some. A vector masked for a storm is
+ * unmasked once read.
+ */
 int
 pciu_read(struct pci_dev *pd, struct uio *uio, int fflag)
 {
         struct pciown *po = pd->pd_user;
-        uint64_t n;
+        uint64_t n[PCI_IRQ_MAXVEC];
+        unsigned int nvec;
         int error, s;
 
         if ((error = pciu_live(po, fflag)) != 0)
                 return error;
-        if (uio->uio_resid < (ssize_t)sizeof(n))
+        if (uio->uio_resid < (ssize_t)sizeof(n[0]))
                 return EINVAL;
+        mutex_lock(&po->po_lock);
+        nvec = po->po_nvec;
+        mutex_unlock(&po->po_lock);
+        if (nvec == 0)
+                return EINVAL;          /* no interrupt to wait for */
+        if ((size_t)uio->uio_resid / sizeof(n[0]) < nvec)
+                nvec = (unsigned int)((size_t)uio->uio_resid / sizeof(n[0]));
         s = spin_lock(&po->po_irqlock);
-        while (po->po_nirq == 0 && !po->po_revoked) {
+        while (!pciu_pending(po) && !po->po_revoked) {
                 if (sv_wait_sig(&po->po_irqsv, &po->po_irqlock, s) != 0)
                         return EINTR;
                 s = spin_lock(&po->po_irqlock);
         }
-        n = po->po_nirq;
-        po->po_nirq = 0;
+        if (po->po_revoked) {
+                spin_unlock(&po->po_irqlock, s);
+                return EIO;
+        }
+        for (unsigned int i = 0; i < nvec; i++) {
+                struct pciu_vec *pv = &po->po_vec[i];
+
+                n[i] = pv->pv_count;
+                pv->pv_count = 0;
+                if (pv->pv_masked && i < po->po_nvec) {
+                        pv->pv_masked = 0;
+                        pciu_vec_mask(po, i, 0);
+                }
+        }
         spin_unlock(&po->po_irqlock, s);
-        if (n == 0)
-                return EIO;             /* revoked while it waited */
-        return uiomove(&n, sizeof(n), UIO_READ, uio);
+        return uiomove(n, nvec * sizeof(n[0]), UIO_READ, uio);
+}
+
+/*
+ * poll: POLLIN while there are interrupts to read, POLLHUP once the
+ * claim is revoked. For the function, whichever open asks.
+ */
+int
+pciu_poll(struct pci_dev *pd, short events, short *reventsp,
+    struct pollhead **phpp)
+{
+        struct pciown *po = pciu_own(pd);
+        short rev = 0;
+        int s = spin_lock(&po->po_irqlock);
+
+        if (po->po_claimed && po->po_revoked)
+                rev |= POLLHUP;
+        else if (pciu_pending(po))
+                rev |= events & (POLLIN | POLLRDNORM);
+        spin_unlock(&po->po_irqlock, s);
+        *reventsp = rev;
+        *phpp = &po->po_ph;
+        return 0;
 }
 
 /* mmap: a BAR, or a DMA allocation (<sys/pciio.h>'s offsets). */

@@ -17,22 +17,31 @@
  *
  *   - maps a BAR (mmap at PCI_MAP_BAR(n)), uncached;
  *   - enables it (PCIIOC_ENABLE: memory decoding and bus mastering;
- *     bus mastering only if the IOMMU remaps it, so that its DMA can
- *     reach nothing it was not given);
+ *     only if the IOMMU remaps both its DMA and its interrupts, so that
+ *     it can reach no memory and raise no interrupt it was not given);
+ *   - writes its configuration space (PCIIOC_CFGWRITE), except what the
+ *     kernel keeps: the header, and the MSI, MSI-X and PCI Express
+ *     capabilities, and ATS, PRI, PASID, SR-IOV and ACS;
  *   - allocates DMA memory (PCIIOC_DMAALLOC): physically contiguous,
  *     below a limit the device can address, given to the device at its
  *     physical address (pd_dva), and mapped by the claimant at
  *     PCI_MAP_DMA(id);
- *   - takes its interrupt (PCIIOC_IRQ: MSI): read() then returns the
- *     interrupts since the last read, as a uint64_t, waiting for one.
+ *   - takes its interrupts (PCIIOC_IRQ: up to pq_want MSI-X vectors,
+ *     else its one MSI): read() then returns, for each vector, the
+ *     interrupts since the last read (a uint64_t each, as many as fit),
+ *     waiting for one; poll() reports POLLIN when there are some. A
+ *     vector with PCI_IRQ_STORM unread is masked until the next read,
+ *     and counted in pi_storms.
  *
- * The claim ends when its file is closed, or when the superuser revokes
- * it (PCIIOC_REVOKE, through any open of the node): bus mastering and
- * decoding are turned off, the interrupt is let go, every mapping of the
- * BARs and of the DMA memory is taken from every process that has one (a
- * touch afterwards is a fault), the function is reset if it can be
- * (function-level reset), and the DMA memory is taken from the device
- * and freed. A revoked claim's file answers EIO.
+ * The claim ends when its file is closed, when the superuser revokes
+ * it (PCIIOC_REVOKE, through any open of the node), or after
+ * PCI_FAULT_LIMIT IOMMU faults by the function (pi_faults): bus
+ * mastering and decoding are turned off, its DMA blocked, its
+ * interrupts let go, every mapping of the BARs and of the DMA memory
+ * taken from every process that has one (a touch afterwards is a
+ * fault), the function reset if it can be (function-level reset), and
+ * the DMA memory taken from the device and freed. A revoked claim's
+ * file answers EIO, and poll() POLLHUP.
  *
  * This header is shared with user programs and uses no kernel types.
  */
@@ -61,12 +70,15 @@ struct pci_ioinfo {
         uint8_t         pi_subclass, pi_progif, pi_revision, pi_pad;
         uint32_t        pi_flags;       /* PCI_INFO_* */
         uint32_t        pi_msix;        /* MSI-X vectors, or 0 */
+        uint32_t        pi_faults;      /* IOMMU faults during the claim */
+        uint32_t        pi_storms;      /* vectors masked for storms */
         struct pci_iobar pi_bar[PCI_NBARS_IO];
         char            pi_driver[16];  /* the kernel's driver, or "" */
 };
 #define PCI_INFO_CLAIMED 0x01
 #define PCI_INFO_REMAPPED 0x02          /* its DMA goes through the IOMMU */
 #define PCI_INFO_MSI    0x04
+#define PCI_INFO_INTREMAP 0x08         /* its interrupts are remapped */
 
 struct pci_iocfg {
         uint32_t        pc_reg;         /* byte offset */
@@ -84,14 +96,26 @@ struct pci_iodma {
         uint32_t        pd_pad;
 };
 
+struct pci_ioirq {
+        uint32_t        pq_want;        /* in: vectors wanted */
+        uint32_t        pq_got;         /* out: vectors given */
+        uint32_t        pq_flags;       /* out: PCI_IRQ_* */
+        uint32_t        pq_pad;
+};
+#define PCI_IRQ_MSIX    0x01            /* MSI-X (else MSI) */
+#define PCI_IRQ_MAXVEC  32
+#define PCI_IRQ_STORM   1024            /* unread, and a vector is masked */
+#define PCI_FAULT_LIMIT 8               /* IOMMU faults, and it is revoked */
+
 #define PCIIOC          ('P' << 8)
 #define PCIIOC_INFO     (PCIIOC | 1)    /* struct pci_ioinfo */
 #define PCIIOC_CFGREAD  (PCIIOC | 2)    /* struct pci_iocfg */
 #define PCIIOC_ENABLE   (PCIIOC | 3)
 #define PCIIOC_DMAALLOC (PCIIOC | 4)    /* struct pci_iodma */
 #define PCIIOC_DMAFREE  (PCIIOC | 5)    /* uint32_t: the id */
-#define PCIIOC_IRQ      (PCIIOC | 6)    /* MSI, read() for its count */
+#define PCIIOC_IRQ      (PCIIOC | 6)    /* struct pci_ioirq */
 #define PCIIOC_REVOKE   (PCIIOC | 7)    /* the superuser ends the claim */
+#define PCIIOC_CFGWRITE (PCIIOC | 8)    /* struct pci_iocfg */
 
 /* mmap offsets: a BAR, or a DMA allocation, from its start. */
 #define PCI_MAP_SHIFT   40

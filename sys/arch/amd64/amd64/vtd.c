@@ -180,6 +180,7 @@
 #define VTD_MAXRMRR     16
 #define VTD_WAIT_US     1000000
 #define VTD_FAULTS_PER_SEC 8
+#define VTD_CHARGE      16              /* faults charged per poll */
 
 struct vtd_unit {
         volatile uint8_t *vu_regs;
@@ -1193,6 +1194,7 @@ vtd_faults(struct vtd_unit *u)
         int fro = (int)CAP_FRO(u->vu_cap) * 16;
         unsigned int nfr = CAP_NFR(u->vu_cap);
         uint64_t second = gethrtime() / 1000000000;
+        unsigned int rids[VTD_CHARGE], nrid = 0;
         uint32_t fsts;
         int s = spin_lock(&u->vu_lock);
 
@@ -1213,6 +1215,8 @@ vtd_faults(struct vtd_unit *u)
                         continue;
                 lo = vr64(u, r);
                 u->vu_faults++;
+                if (nrid < VTD_CHARGE)
+                        rids[nrid++] = (unsigned int)(hi & 0xffff);
                 if (u->vu_shown++ < VTD_FAULTS_PER_SEC) {
                         unsigned int sid = (unsigned int)(hi & 0xffff);
                         unsigned int reason = (unsigned int)(hi >> 32) & 0xff;
@@ -1247,6 +1251,9 @@ vtd_faults(struct vtd_unit *u)
         }
         vw32(u, VTD_FSTS, FSTS_PFO);
         spin_unlock(&u->vu_lock, s);
+        /* Each charged to its function, in case a user claim has it. */
+        for (unsigned int i = 0; i < nrid; i++)
+                pciu_fault(rids[i]);
 }
 
 static void

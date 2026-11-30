@@ -13,9 +13,12 @@
  * read; then the claim closed: the mappings fault, and the function can
  * be claimed again; and a claim revoked through another open: a waiting
  * read and the claim's calls fail with EIO, its mapping faults, and the
- * function stays held until the revoked file is closed. Without the
- * IOMMU only the refusal to enable it is tested. Prints "pcitest: N
- * failures"; without an edu device prints "pcitest: no edu device".
+ * function stays held until the revoked file is closed. Its interrupt
+ * polled, a storm of them masked until read, its configuration writes
+ * kept from the header and its MSI capability; a claim whose device
+ * keeps faulting revoked; and MSI-X vectors on a virtio-rng function.
+ * Without the IOMMU only the refusal to enable it is tested. Prints
+ * "pcitest: N failures"; without an edu device "pcitest: no edu device".
  */
 
 #define _XOPEN_SOURCE 700
@@ -28,6 +31,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -87,9 +91,9 @@ r64(unsigned int off)
         return *(volatile uint64_t *)(volatile void *)(regs + off);
 }
 
-/* The edu function's node, in path; 0, or -1 if there is none. */
+/* The node of a function vendor:device, in path; 0, or -1 if none. */
 static int
-find_edu(char *path, size_t len)
+find_dev(unsigned int vendor, unsigned int device, char *path, size_t len)
 {
         DIR *d = opendir("/dev/pci");
         struct dirent *de;
@@ -107,7 +111,7 @@ find_edu(char *path, size_t len)
                 if ((fd = open(path, O_RDONLY)) < 0)
                         continue;
                 if (ioctl(fd, PCIIOC_INFO, &pi) == 0 &&
-                    pi.pi_vendor == 0x1234 && pi.pi_device == 0x11e8)
+                    pi.pi_vendor == vendor && pi.pi_device == device)
                         found = 0;
                 close(fd);
         }
@@ -127,18 +131,147 @@ dma(uint64_t src, uint64_t dst, uint64_t cmd)
         return (r64(EDU_DMACMD) & 1) == 0 ? 0 : -1;
 }
 
+/* A capability's offset, by its ID: or -1. */
+static int
+find_cap(int fd, unsigned int id)
+{
+        struct pci_iocfg c = { 0x34, 1, 0, 0 };
+        int guard = 0;
+
+        if (ioctl(fd, PCIIOC_CFGREAD, &c) != 0)
+                return -1;
+        for (unsigned int p = c.pc_value & 0xfc; p != 0 && guard++ < 48;) {
+                c.pc_reg = p;
+                c.pc_width = 2;
+                if (ioctl(fd, PCIIOC_CFGREAD, &c) != 0)
+                        return -1;
+                if ((c.pc_value & 0xff) == id)
+                        return (int)p;
+                p = (c.pc_value >> 8) & 0xfc;
+        }
+        return -1;
+}
+
+/* A dword past the header that no capability uses: or 0. */
+static uint32_t
+free_dword(int fd)
+{
+        for (uint32_t r = 0x40; r < 0x100; r += 4) {
+                struct pci_iocfg c = { 0x34, 1, 0, 0 };
+                int used = 0, guard = 0;
+
+                if (ioctl(fd, PCIIOC_CFGREAD, &c) != 0)
+                        return 0;
+                for (unsigned int p = c.pc_value & 0xfc; p != 0 &&
+                    guard++ < 48;) {
+                        /* 60 bytes covers the longest kept (PCIe). */
+                        if (r + 4 > p && r < p + 60)
+                                used = 1;
+                        c.pc_reg = p + 1;
+                        if (ioctl(fd, PCIIOC_CFGREAD, &c) != 0)
+                                return 0;
+                        p = c.pc_value & 0xfc;
+                }
+                if (!used)
+                        return r;
+        }
+        return 0;
+}
+
+/* MSI-X on a virtio function no driver has (virtio-rng): vectors given. */
+static void
+msix_test(void)
+{
+        struct pci_ioinfo pi;
+        struct pci_ioirq pq;
+        struct pollfd pfd;
+        char path[300];
+        int fd;
+
+        if (find_dev(0x1af4, 0x1044, path, sizeof(path)) != 0) {
+                printf("pcitest: no virtio-rng device\n");
+                failures++;
+                return;
+        }
+        if ((fd = open(path, O_RDWR)) < 0) {
+                CHECK(fd >= 0);
+                return;
+        }
+        CHECK(ioctl(fd, PCIIOC_INFO, &pi) == 0 && pi.pi_msix >= 2);
+        CHECK(ioctl(fd, PCIIOC_ENABLE, 0) == 0);
+        memset(&pq, 0, sizeof(pq));
+        pq.pq_want = 2;
+        CHECK(ioctl(fd, PCIIOC_IRQ, &pq) == 0 && pq.pq_got == 2 &&
+            (pq.pq_flags & PCI_IRQ_MSIX) != 0);
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        CHECK(poll(&pfd, 1, 0) == 0);           /* none raised */
+        close(fd);
+        fd = open(path, O_RDWR);                /* let go, and again */
+        CHECK(fd >= 0);
+        if (fd >= 0) {
+                pq.pq_want = PCI_IRQ_MAXVEC + 8;
+                CHECK(ioctl(fd, PCIIOC_IRQ, &pq) == 0 &&
+                    pq.pq_got == (pi.pi_msix < PCI_IRQ_MAXVEC ? pi.pi_msix :
+                    PCI_IRQ_MAXVEC));
+                close(fd);
+        }
+}
+
+/*
+ * A claim whose device keeps faulting is revoked: its DMA aimed at
+ * memory it was given and then gave back, PCI_FAULT_LIMIT times over,
+ * from a child (its mapping goes when the claim does).
+ */
+static void
+fault_test(const char *path)
+{
+        struct pci_ioinfo pi;
+        struct pci_iodma a;
+        pid_t pid;
+        int fd = open(path, O_RDWR), status;
+
+        CHECK(fd >= 0);
+        if (fd < 0)
+                return;
+        CHECK(ioctl(fd, PCIIOC_ENABLE, 0) == 0);
+        regs = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+            (off_t)PCI_MAP_BAR(0));
+        memset(&a, 0, sizeof(a));
+        a.pd_size = 4096;
+        a.pd_limit = (1u << 28) - 1;
+        CHECK(regs != MAP_FAILED && ioctl(fd, PCIIOC_DMAALLOC, &a) == 0 &&
+            ioctl(fd, PCIIOC_DMAFREE, &a.pd_id) == 0);
+        if (regs == MAP_FAILED)
+                return;
+        if ((pid = fork()) == 0) {
+                for (int i = 0; i < 4 * PCI_FAULT_LIMIT; i++)
+                        (void)dma(EDU_BUF, a.pd_dva, EDU_DMA_FROMDEV);
+                _exit(0);
+        }
+        CHECK(waitpid(pid, &status, 0) == pid);
+        sleep(1);
+        CHECK(ioctl(fd, PCIIOC_ENABLE, 0) < 0 && errno == EIO);
+        CHECK(ioctl(fd, PCIIOC_INFO, &pi) == 0 &&
+            pi.pi_faults >= PCI_FAULT_LIMIT);
+        close(fd);
+}
+
 int
 main(void)
 {
         struct pci_ioinfo pi;
         struct pci_iodma a, b;
+        struct pci_ioirq pq;
+        struct pci_iocfg cfg;
+        struct pollfd pfd;
         char path[300];
         uint8_t *pa, *pb;
-        uint64_t n;
+        uint64_t n, two[2];
         pid_t pid;
-        int fd, fd2, status;
+        int fd, fd2, status, msi;
 
-        if (find_edu(path, sizeof(path)) != 0) {
+        if (find_dev(0x1234, 0x11e8, path, sizeof(path)) != 0) {
                 printf("pcitest: no edu device\n");
                 return 0;
         }
@@ -152,8 +285,9 @@ main(void)
         CHECK(ioctl(fd, PCIIOC_INFO, &pi) == 0 &&
             (pi.pi_flags & PCI_INFO_CLAIMED) != 0 &&
             pi.pi_bar[0].pb_size >= 1024 * 1024 && pi.pi_driver[0] == '\0');
-        if ((pi.pi_flags & PCI_INFO_REMAPPED) == 0) {
-                /* No IOMMU: it may not be let master the bus. */
+        if ((pi.pi_flags & PCI_INFO_REMAPPED) == 0 ||
+            (pi.pi_flags & PCI_INFO_INTREMAP) == 0) {
+                /* Not remapped: it may not be let master the bus. */
                 CHECK(ioctl(fd, PCIIOC_ENABLE, 0) < 0 && errno == EPERM);
                 close(fd);
                 printf("pcitest: %d failures\n", failures);
@@ -205,11 +339,51 @@ main(void)
                     errno == ENOENT);
         }
 
-        /* Its interrupt (MSI), counted by read. */
-        CHECK(ioctl(fd, PCIIOC_IRQ, 0) == 0);
+        /* Its interrupt (one MSI, though four were asked), polled, read. */
+        CHECK(read(fd, &n, sizeof(n)) < 0 && errno == EINVAL);
+        memset(&pq, 0, sizeof(pq));
+        pq.pq_want = 4;
+        CHECK(ioctl(fd, PCIIOC_IRQ, &pq) == 0 && pq.pq_got == 1 &&
+            (pq.pq_flags & PCI_IRQ_MSIX) == 0);
+        CHECK(ioctl(fd, PCIIOC_IRQ, &pq) < 0 && errno == EBUSY);
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        CHECK(poll(&pfd, 1, 0) == 0);
         w32(EDU_IRQRAISE, 1);
+        CHECK(poll(&pfd, 1, 2000) == 1 && (pfd.revents & POLLIN) != 0);
+        CHECK(read(fd, two, sizeof(two)) == (ssize_t)sizeof(two[0]) &&
+            two[0] >= 1);                       /* one vector, one count */
+        w32(EDU_IRQACK, 1);
+
+        /* A storm: masked once PCI_IRQ_STORM are unread, then read. */
+        for (int i = 0; i < 200000; i++) {
+                w32(EDU_IRQRAISE, 1);
+                if (i % 256 == 255 && ioctl(fd, PCIIOC_INFO, &pi) == 0 &&
+                    pi.pi_storms != 0)
+                        break;
+        }
+        CHECK(ioctl(fd, PCIIOC_INFO, &pi) == 0 && pi.pi_storms == 1);
+        CHECK(read(fd, &n, sizeof(n)) == (ssize_t)sizeof(n) &&
+            n >= PCI_IRQ_STORM);
+        w32(EDU_IRQACK, 1);
+        w32(EDU_IRQRAISE, 1);                   /* unmasked by the read */
         CHECK(read(fd, &n, sizeof(n)) == (ssize_t)sizeof(n) && n >= 1);
         w32(EDU_IRQACK, 1);
+
+        /* Configuration writes: not the header, nor its MSI capability. */
+        cfg.pc_reg = 0x04;
+        cfg.pc_width = 2;
+        cfg.pc_value = 0;
+        CHECK(ioctl(fd, PCIIOC_CFGWRITE, &cfg) < 0 && errno == EPERM);
+        msi = find_cap(fd, 0x05);
+        CHECK(msi >= 0x40);
+        cfg.pc_reg = (uint32_t)msi + 4;
+        cfg.pc_width = 4;
+        CHECK(ioctl(fd, PCIIOC_CFGWRITE, &cfg) < 0 && errno == EPERM);
+        cfg.pc_reg = free_dword(fd);
+        CHECK(cfg.pc_reg != 0 && ioctl(fd, PCIIOC_CFGWRITE, &cfg) == 0);
+        cfg.pc_reg = 0x41;
+        CHECK(ioctl(fd, PCIIOC_CFGWRITE, &cfg) < 0 && errno == EINVAL);
 
         /* The claim ends: its mappings fault, and it is free again. */
         close(fd);
@@ -241,7 +415,8 @@ main(void)
                     fd2, (off_t)PCI_MAP_BAR(0));
                 CHECK(regs != MAP_FAILED &&
                     (r32(EDU_ID) & 0xff) == 0xed);
-                CHECK(ioctl(fd2, PCIIOC_IRQ, 0) == 0);
+                pq.pq_want = 1;
+                CHECK(ioctl(fd2, PCIIOC_IRQ, &pq) == 0);
                 if ((pid = fork()) == 0) {
                         /* Waiting for an interrupt when it is revoked. */
                         _exit(read(fd2, &n, sizeof(n)) < 0 &&
@@ -254,6 +429,9 @@ main(void)
                 CHECK(ioctl(fd2, PCIIOC_ENABLE, 0) < 0 && errno == EIO);
                 CHECK(ioctl(fd2, PCIIOC_DMAALLOC, &a) < 0 && errno == EIO);
                 CHECK(read(fd2, &n, sizeof(n)) < 0 && errno == EIO);
+                pfd.fd = fd2;
+                pfd.events = POLLIN;
+                CHECK(poll(&pfd, 1, 0) == 1 && (pfd.revents & POLLHUP) != 0);
                 CHECK(mmap(NULL, 4096, PROT_READ, MAP_SHARED, fd2,
                     (off_t)PCI_MAP_BAR(0)) == MAP_FAILED);
                 if (regs != MAP_FAILED && (pid = fork()) == 0) {
@@ -275,6 +453,9 @@ main(void)
                 if (fd2 >= 0)
                         close(fd2);
         }
+
+        fault_test(path);
+        msix_test();
 
         /* An ordinary user may not claim it. */
         if ((pid = fork()) == 0) {

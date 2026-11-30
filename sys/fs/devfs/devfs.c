@@ -664,6 +664,13 @@ pcin_ioctl(struct vnode *vp, unsigned long cmd, uint64_t arg, int flags,
 }
 
 static int
+pcin_poll(struct vnode *vp, short events, short *reventsp,
+    struct pollhead **phpp, struct cred *cr __unused)
+{
+        return pciu_poll(pci_of(vp), events, reventsp, phpp);
+}
+
+static int
 pcin_map(struct vnode *vp, off_t off, size_t len, unsigned int prot,
     int flags, struct segdev_crargs *a)
 {
@@ -675,7 +682,7 @@ static const struct vnodeops devfs_pciops = {
         spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
-        spec_putpage, spec_reclaim, spec_getpage, fs_poll, pcin_ioctl,
+        spec_putpage, spec_reclaim, spec_getpage, pcin_poll, pcin_ioctl,
         pcin_map
 };
 

@@ -658,7 +658,8 @@ test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
 	    -device virtio-blk-pci,drive=vd2,disable-legacy=on \
 	    -drive file=$(SWAP_TEST_IMG),if=none,id=vd3,format=raw \
 	    -device virtio-blk-pci,drive=vd3,disable-legacy=on \
-	    -device edu
+	    -device edu \
+	    -device virtio-rng-pci,disable-legacy=on
 	$(FSCK_FAT) -n $(FAT_TEST_IMG)
 	$(E2FSCK) -fn $(ROOT_TEST_IMG)
 	$(E2FSCK) -fn $(DATA_TEST_IMG)
