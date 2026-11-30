@@ -396,6 +396,7 @@ if [ $test -eq 1 ]; then
         install_prog swaptest usr/tests/swaptest
         install_prog waittest usr/tests/waittest
         install_prog proctest usr/tests/proctest
+        install_prog pcitest usr/tests/pcitest
         install_prog parfix usr/tests/parfix
         cp usr/tests/exectest.c "$src/usr/tests/"
         cp usr/tests/utiltest.sh usr/tests/compiler.sh usr/tests/buildtools.sh \

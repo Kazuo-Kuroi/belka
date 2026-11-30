@@ -824,5 +824,5 @@ const struct vnodeops tmpfs_vnodeops = {
         tmpfs_putpage,
         tmpfs_reclaim,
         tmpfs_getpage,
-        fs_poll, NULL
+        fs_poll, NULL, NULL
 };

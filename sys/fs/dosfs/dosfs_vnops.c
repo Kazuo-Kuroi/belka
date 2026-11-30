@@ -736,5 +736,5 @@ const struct vnodeops dosfs_vnodeops = {
         dosfs_putpage,
         dosfs_reclaim,
         dosfs_vop_getpage,
-        fs_poll, NULL
+        fs_poll, NULL, NULL
 };

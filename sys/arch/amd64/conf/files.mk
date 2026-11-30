@@ -109,6 +109,7 @@ MI_SRCS         := sys/kern/init_main.c \
                    sys/vm/vm_pvn.c \
                    sys/vm/vm_anon.c \
                    sys/vm/vm_as.c \
+                   sys/vm/vm_segdev.c \
                    sys/vm/vm_segvn.c \
                    sys/vm/vm_pageout.c \
                    sys/vm/vm_swap.c \
@@ -118,6 +119,7 @@ MI_SRCS         := sys/kern/init_main.c \
                    sys/dev/acpi/acpi_uacpi.c \
                    $(UACPI_SRCS) \
                    sys/dev/pci/pci.c \
+                   sys/dev/pci/pci_user.c \
                    sys/dev/pci/e1000g.c \
                    sys/dev/pci/rtl8139.c \
                    sys/dev/pci/nvme.c \

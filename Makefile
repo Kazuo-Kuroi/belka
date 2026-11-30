@@ -635,6 +635,7 @@ test-reboot: $(REBOOT_ISO) $(LIBC_BINS)
 # must have shown init's getty.
 test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
                 $(SYS_DIR)/swaptest $(SYS_DIR)/waittest $(SYS_DIR)/proctest \
+                $(SYS_DIR)/pcitest \
                 $(SYS_DIR)/parfix usr/tests/partest.sh \
                 $(SWAP_TEST_IMG) \
                 usr/tests/utiltest.sh \
@@ -653,7 +654,8 @@ test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
 	    -drive file=$(FAT_TEST_IMG),if=none,id=vd2,format=raw \
 	    -device virtio-blk-pci,drive=vd2,disable-legacy=on \
 	    -drive file=$(SWAP_TEST_IMG),if=none,id=vd3,format=raw \
-	    -device virtio-blk-pci,drive=vd3,disable-legacy=on
+	    -device virtio-blk-pci,drive=vd3,disable-legacy=on \
+	    -device edu
 	$(FSCK_FAT) -n $(FAT_TEST_IMG)
 	$(E2FSCK) -fn $(ROOT_TEST_IMG)
 	$(E2FSCK) -fn $(DATA_TEST_IMG)

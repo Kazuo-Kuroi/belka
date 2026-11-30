@@ -41,6 +41,8 @@
 #include <vm/pageout.h>
 #include <vm/pvn.h>
 
+#include "dev/pci/pcivar.h"
+
 static const char version[] = "Belka 0.1-CURRENT";
 static const char copyright[] =
     "Copyright (c) 2026 Setsuna Software L.C. All rights reserved.";
@@ -158,6 +160,7 @@ main(void)
         swap_init();
         pageout_init();
         trace_init();
+        pciu_init();
         as_init();
         cred_init();
         proc_init();

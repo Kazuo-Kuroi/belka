@@ -5057,3 +5057,98 @@ built.
 
   `make test` (also `SMP=1`), the Clang `WERROR` build and
   `test-console` pass.
+
+## PCI device handles: a function driven from user mode (2026-11-30)
+
+**Context:** steps 2 to 5 of
+[Graphics: a privileged GPU process over a small kernel](#graphics-a-privileged-gpu-process-over-a-small-kernel-decided-2026-11-29),
+on top of [the IOMMU](#the-iommu-vt-d-dma-remapping-2026-11-29): a
+process given a PCI function, the memory and interrupt it needs, and
+all of it taken back when the process is done or is made to be.
+
+**Decision:**
+- **The handle is a devfs node,** `/dev/pci/B:DD.F` (`<sys/pciio.h>`,
+  `dev/pci/pci_user.c`), one per function, mode 0600, major
+  `DEV_PCI_MAJOR`.
+  - Any open may look: `PCIIOC_INFO` (identity, BARs, whether it is
+    claimed, remapped, has MSI, how many MSI-X vectors, and the kernel
+    driver that has it) and `PCIIOC_CFGREAD`.
+  - **An open for writing is the claim:** the superuser's, of a
+    function no kernel driver has, one at a time (a second gets
+    `EBUSY`). The claim is the file, not the process, so it can be
+    passed on like any descriptor and ends with the file's last close.
+    Taking a function from a kernel driver is not done yet.
+- **`PCIIOC_ENABLE`** turns on memory decoding and bus mastering, only
+  where the IOMMU remaps the function; elsewhere it is refused (`EPERM`),
+  since its DMA could reach anything.
+- **BARs are mapped by `mmap`** at `PCI_MAP_BAR(n)`, shared mappings
+  only: uncached, or write-combining where the BAR is prefetchable.
+  I/O-space BARs are not mappable.
+- **Device segments** (`vm/vm_segdev.c`, `<vm/seg_dev.h>`) carry these
+  mappings. A new vnode operation, `vop_map`, lets a device file say
+  what an offset maps (a physical address, its attributes, and the
+  `devmap` it belongs to); `mmap` makes a device segment of it. The
+  `devmap` keeps the list of every segment mapping it, in every
+  process, through fork, splits and partial unmaps, so
+  `devmap_revoke` can unload them all. A segment of a revoked map
+  answers faults with `SIGSEGV`, and none can be made. Pages are
+  loaded at fault time; they are not managed pages, so the pager and
+  the reverse map never see them.
+- **DMA memory** (`PCIIOC_DMAALLOC`): physically contiguous pages,
+  zeroed, up to 4 MB, below a limit the caller gives for a device that
+  cannot address everything (`page_alloc_below`). Each is loaded into
+  the function's domain, mapped by the claimant at `PCI_MAP_DMA(id)`
+  through a `devmap` of its own, and given back by `PCIIOC_DMAFREE`:
+  unmapped from every process, unloaded from the domain (the IOTLB
+  flushed), then freed. They are never paged.
+  - The device's address is the physical one, as for the kernel's own
+    drivers.
+- **The interrupt** (`PCIIOC_IRQ`) is the function's first MSI vector.
+  The handler only counts; `read` returns the count since the last
+  read (a `uint64_t`), waiting for one. The device's own register
+  acknowledges it, from user mode.
+- **The claim ends** at the last close of its file, or by the
+  superuser's `PCIIOC_REVOKE` through any open of the node, by one
+  path:
+  1. Bus mastering, memory and I/O decoding off.
+  2. The interrupt let go.
+  3. The BAR mappings unloaded from every process.
+  4. A function-level reset where the function has one, its BARs and
+     interrupt line restored and its command register left off.
+  5. Each DMA allocation unmapped, unloaded from the domain, and freed.
+
+  A revoked claim's file answers `EIO` (a waiting `read` wakes with it)
+  and holds the function until it is closed, so a new claim cannot
+  start under a process that still believes it has the device.
+
+**Not yet:**
+- A domain switched to blocking as its own step; until interrupt
+  remapping, nothing keeps a device's MSI write from naming another
+  vector.
+- MSI-X, more than one vector, `poll` on the interrupt, and storm
+  masking.
+- Taking a function from a kernel driver, and handing it back.
+- Charging IOMMU faults to the claim, and revoking on repeated ones.
+- A watchdog, secondary bus resets, and resets for functions without
+  FLR.
+- DMA memory shared with clients as a descriptor.
+- `CFGWRITE`: the claimant cannot write configuration space at all.
+
+**Testing:** `make test-boot` now has QEMU's `edu` device, and
+`usr/tests/pcitest` (in utiltest) drives it from user mode:
+- It finds the device under `/dev/pci`, claims it, and is refused a
+  second claim and a private mapping.
+- Its BAR mapped, it reads the identity register, inverts through the
+  liveness register, and has the device compute 5!.
+- Two DMA allocations below its 28-bit reach. The device's DMA engine
+  copies one page into its own memory and back out into the other.
+  Freeing one twice is refused.
+- Its MSI is raised and read.
+- Closed, the BAR and DMA mappings kill a forked child that touches
+  them, and the function can be claimed again.
+- Revoked through a read-only open: a waiting `read` and the claim's
+  calls get `EIO`, its mapping faults, and the function stays held
+  until the claim's file is closed.
+- An ordinary user cannot claim it.
+- Without the IOMMU (`QEMU_IOMMU=`) only the refusal to enable it is
+  checked.

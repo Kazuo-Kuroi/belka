@@ -387,12 +387,36 @@ page_recycle_one(pfn_t limit)
  * struct page of the first page, or NULL if no block is available even
  * after recycling the page cache. Never sleeps.
  */
+static struct page *page_alloc_limit(int, unsigned int, int, pfn_t);
+
 struct page *
 page_alloc_node(int node, unsigned int order, int flags)
 {
+        return page_alloc_limit(node, order, flags, (flags & PA_DMA32) != 0 ?
+            btop(UINT64_C(1) << 32) : (pfn_t)-1);
+}
+
+/*
+ * A block of 2^order pages that ends at or below limit (a physical
+ * address): DMA memory for a device that cannot address more. NULL if
+ * there is none.
+ */
+struct page *
+page_alloc_below(unsigned int order, int flags, paddr_t limit)
+{
+        pfn_t pfn = btop(limit + 1);
+
+        if (order >= PAGE_NORDERS || pfn <= ((pfn_t)1 << order))
+                return NULL;
+        /* Its last page below too: its first is then below this. */
+        return page_alloc_limit(0, order, flags,
+            pfn - ((pfn_t)1 << order) + 1);
+}
+
+static struct page *
+page_alloc_limit(int node, unsigned int order, int flags, pfn_t limit)
+{
         struct page *pp;
-        pfn_t limit = (flags & PA_DMA32) != 0 ?
-            btop(UINT64_C(1) << 32) : (pfn_t)-1;
 
         if (!page_ready)
                 panic("page_alloc: called before page_init");

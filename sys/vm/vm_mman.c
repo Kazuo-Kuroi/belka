@@ -27,6 +27,7 @@
 #include <machine/vmparam.h>
 
 #include <vm/as.h>
+#include <vm/seg_dev.h>
 #include <vm/seg_vn.h>
 
 /*
@@ -68,6 +69,42 @@ sys_brk(const uint64_t *args, uint64_t *rv __unused)
         return error;
 }
 
+/*
+ * A device's memory (vop_map): shared only, at the device's offsets, in
+ * a segment that the device can take back (<vm/seg_dev.h>).
+ */
+static int
+mmap_device(struct proc *p, struct file *fp, vaddr_t addr, size_t len,
+    unsigned int prot, int flags, off_t off, uint64_t *rv)
+{
+        struct vnode *vp = fp->f_vnode;
+        struct segdev_crargs a;
+        int error;
+
+        if (vp->v_op->vop_map == NULL)
+                return ENODEV;
+        if ((flags & MAP_TYPE) != MAP_SHARED)
+                return EINVAL;
+        if ((error = vp->v_op->vop_map(vp, off, len, prot, fp->f_flag,
+            &a)) != 0)
+                return error;
+        if ((flags & MAP_FIXED) != 0) {
+                if ((addr & PAGEOFFSET) != 0) {
+                        devmap_rele(a.dm);
+                        return EINVAL;
+                }
+                (void)as_unmap(p->p_as, addr, len);
+                error = as_map(p->p_as, addr, len, segdev_create, &a);
+        } else {
+                error = as_map_anywhere(p->p_as, len, addr, segdev_create, &a,
+                    &addr);
+        }
+        devmap_rele(a.dm);              /* the segment holds its own */
+        if (error == 0)
+                rv[0] = addr;
+        return error;
+}
+
 /* mmap(addr, len, prot, flags, fd, off) */
 int
 sys_mmap(const uint64_t *args, uint64_t *rv)
@@ -102,8 +139,10 @@ sys_mmap(const uint64_t *args, uint64_t *rv)
                 if ((fp = fd_get(p, fd)) == NULL)
                         return EBADF;
                 if (fp->f_vnode->v_type != VREG) {
+                        error = mmap_device(p, fp, addr, len, prot, flags, off,
+                            rv);
                         frele(fp);
-                        return ENODEV;
+                        return error;
                 }
                 if ((fp->f_flag & FREAD) == 0) {
                         frele(fp);

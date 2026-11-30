@@ -36,5 +36,6 @@
 #define DEV_RTL8139_MAJOR       14      /* Realtek RTL8139 DLPI */
 #define DEV_LOG_MAJOR           15      /* the STREAMS log driver (/dev/log) */
 #define DEV_CONSLOG_MAJOR       16      /* and its console side (/dev/conslog) */
+#define DEV_PCI_MAJOR           17      /* PCI handles; minor: the function */
 
 #endif /* _SYS_MKDEV_H_ */

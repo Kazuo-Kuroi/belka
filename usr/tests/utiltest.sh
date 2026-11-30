@@ -611,6 +611,10 @@ check "truss: the status" "3" sh -c 'truss -o /dev/null /bin/sh -c "exit 3"; ech
 status "truss -f" 0 sh -c 'truss -f -o tr3 /bin/sh -c "/bin/true; /bin/true" && [ "$(grep -c "execve(" tr3)" -ge 3 ]'
 status "truss -p" 0 sh -c '/bin/sleep 2 & p=$!; truss -o tr4 -p $p; grep -q "^exit(" tr4'
 
+# A PCI function driven from user mode through its handle: QEMU's edu
+# device, claimed, mapped, its DMA and interrupt, then revoked.
+check "pcitest" "pcitest: 0 failures" /usr/tests/pcitest
+
 # par: the reports of made traces (partest), then live: a command's
 # calls with their data, a capture saved and replayed, the whole
 # system's scheduling for a second, a child followed (-i), a running

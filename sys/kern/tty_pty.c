@@ -464,7 +464,7 @@ static const struct vnodeops ptm_vnodeops = {
         spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, ptm_inactive,
-        spec_putpage, spec_reclaim, spec_getpage, ptm_poll, ptm_ioctl
+        spec_putpage, spec_reclaim, spec_getpage, ptm_poll, ptm_ioctl, NULL
 };
 
 static const struct vnodeops pts_vnodeops = {
@@ -472,5 +472,5 @@ static const struct vnodeops pts_vnodeops = {
         spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, pts_inactive,
-        spec_putpage, spec_reclaim, spec_getpage, pts_poll, pts_ioctl
+        spec_putpage, spec_reclaim, spec_getpage, pts_poll, pts_ioctl, NULL
 };

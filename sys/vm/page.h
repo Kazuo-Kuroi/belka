@@ -98,6 +98,7 @@ size_t page_release_deferred(void);
 
 struct page *page_alloc(unsigned int, int);
 struct page *page_alloc_node(int, unsigned int, int);
+struct page *page_alloc_below(unsigned int, int, paddr_t);
 void page_free(struct page *, unsigned int);
 
 struct page *pa_to_page(paddr_t);

@@ -59,6 +59,7 @@ struct reclock;
 struct page;
 struct pollhead;
 struct uio;
+struct segdev_crargs;
 struct vfs;
 struct vnode;
 
@@ -181,6 +182,13 @@ struct vnodeops {
         /* Device control; NULL (as for files) is ENOTTY. */
         int     (*vop_ioctl)(struct vnode *, unsigned long, uint64_t, int,
                     struct cred *);
+        /*
+         * Device memory for mmap: the segment's arguments for len bytes
+         * at off, with the devmap held for the caller; NULL (as for
+         * every other node) is ENODEV.
+         */
+        int     (*vop_map)(struct vnode *, off_t, size_t, unsigned int, int,
+                    struct segdev_crargs *);
 };
 
 #define VOP_OPEN(vpp, f, cr)            (*(vpp))->v_op->vop_open(vpp, f, cr)

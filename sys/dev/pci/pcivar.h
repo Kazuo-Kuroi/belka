@@ -25,6 +25,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <sys/types.h>
+
 #include <machine/types.h>
 
 #include "dev/pci/pcireg.h"
@@ -58,6 +60,7 @@ struct pci_dev {
         const char      *pd_driver;     /* attached driver, or NULL */
         void            *pd_softc;
         void            *pd_iommu;      /* its DMA domain, or NULL */
+        void            *pd_user;       /* its user claim (pci_user.c) */
 };
 
 struct pci_driver {
@@ -130,5 +133,17 @@ void *pci_msi_establish(struct pci_dev *, int, int (*)(void *), void *,
  */
 void *pci_intx_establish(struct pci_dev *, int, int (*)(void *), void *,
     const char *);
+
+/* User claims of functions (pci_user.c), for devfs's /dev/pci. */
+struct cred;
+struct uio;
+struct segdev_crargs;
+void pciu_init(void);
+int pciu_open(struct pci_dev *, int, struct cred *);
+void pciu_close(struct pci_dev *, int);
+int pciu_ioctl(struct pci_dev *, unsigned long, uint64_t, int, struct cred *);
+int pciu_read(struct pci_dev *, struct uio *, int);
+int pciu_map(struct pci_dev *, off_t, size_t, unsigned int, int,
+    struct segdev_crargs *);
 
 #endif /* _DEV_PCI_PCIVAR_H_ */

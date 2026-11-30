@@ -410,7 +410,7 @@ static const struct vnodeops procfs_dirops = {
         spec_setattr, spec_access, pr_lookup, spec_create, spec_name1,
         spec_link, spec_rename, spec_mkdir, spec_name1, pr_readdir,
         spec_symlink, spec_readlink, spec_fsync, pr_dinactive,
-        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL
+        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL, NULL
 };
 
 /* --- A process's file. --- */
@@ -554,5 +554,5 @@ static const struct vnodeops procfs_fileops = {
         pr_setattr, pr_access, spec_lookup, spec_create, spec_name1,
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, pr_finactive,
-        spec_putpage, spec_reclaim, spec_getpage, fs_poll, pr_ioctl
+        spec_putpage, spec_reclaim, spec_getpage, fs_poll, pr_ioctl, NULL
 };

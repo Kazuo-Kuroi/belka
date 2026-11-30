@@ -31,6 +31,7 @@
 #include <sys/cred.h>
 #include <sys/dirent.h>
 #include <sys/errno.h>
+#include <sys/file.h>
 #include <sys/kmem.h>
 #include <sys/mkdev.h>
 #include <sys/param.h>
@@ -47,8 +48,19 @@
 #include <sys/vfs.h>
 #include <sys/vnode.h>
 
+#include <vm/seg_dev.h>
+
+#include "dev/pci/pcivar.h"
+
 enum { DV_ROOT, DV_PTS, DV_NULL, DV_ZERO, DV_TTY, DV_PTMX, DV_MNTTAB,
-    DV_RANDOM, DV_URANDOM, DV_MSGBUF, DV_TRACE, DV_N };
+    DV_RANDOM, DV_URANDOM, DV_MSGBUF, DV_TRACE, DV_PCI, DV_N };
+
+/* /dev/pci's nodes: a PCI function each (dev/pci/pci_user.c). */
+#define DV_MAXPCI       256
+static struct specattr dv_pciattr[DV_MAXPCI];
+static struct vnode dv_pcivn[DV_MAXPCI];
+static unsigned int dv_npci;
+static void pci_node_name(unsigned int, char *, size_t);
 
 static struct specattr dv_attr[DV_N];
 static struct vnode dv_vn[DV_N];
@@ -66,7 +78,7 @@ static struct mutex dv_tracelock;       /* dv_traceopens */
 static unsigned int dv_traceopens;      /* /dev/trace's opens */
 
 static const struct vnodeops devfs_dirops, devfs_memops, devfs_cloneops,
-    devfs_mntops, devfs_blkops, devfs_msgops, devfs_traceops;
+    devfs_mntops, devfs_blkops, devfs_msgops, devfs_traceops, devfs_pciops;
 
 /* The root's names, in order; NULL: the console's own vnode. */
 static const struct {
@@ -84,6 +96,7 @@ static const struct {
         { "msgbuf", DV_MSGBUF },
         { "trace", DV_TRACE },
         { "pts", DV_PTS },
+        { "pci", DV_PCI },
 };
 #define NNAMES  (sizeof(devfs_names) / sizeof(devfs_names[0]))
 
@@ -99,6 +112,7 @@ devfs_mount(struct vfs *vfsp, const void *data __unused,
         } setup[DV_N] = {
                 [DV_ROOT] = { VDIR, 0755, 0, &devfs_dirops },
                 [DV_PTS] = { VDIR, 0755, 0, &devfs_dirops },
+                [DV_PCI] = { VDIR, 0755, 0, &devfs_dirops },
                 [DV_NULL] = { VCHR, 0666, makedev(DEV_MEM_MAJOR, 0),
                     &devfs_memops },
                 [DV_ZERO] = { VCHR, 0666, makedev(DEV_MEM_MAJOR, 1),
@@ -146,6 +160,14 @@ devfs_mount(struct vfs *vfsp, const void *data __unused,
                 vn_init(&dv_strvn[dv_nstr], vfsp, VCHR, &devfs_cloneops,
                     &dv_strattr[dv_nstr]);
                 VN_HOLD(&dv_strvn[dv_nstr]);   /* never released */
+        }
+        for (dv_npci = 0; dv_npci < pci_ndevices() && dv_npci < DV_MAXPCI;
+            dv_npci++) {
+                specattr_init(&dv_pciattr[dv_npci], 0600, 0, 0,
+                    makedev(DEV_PCI_MAJOR, dv_npci));
+                vn_init(&dv_pcivn[dv_npci], vfsp, VCHR, &devfs_pciops,
+                    &dv_pciattr[dv_npci]);
+                VN_HOLD(&dv_pcivn[dv_npci]);   /* never released */
         }
         dv_vn[DV_ROOT].v_flag |= VROOT;
         pty_setvfs(vfsp);
@@ -235,6 +257,24 @@ devfs_lookup(struct vnode *dvp, const char *nm, struct vnode **vpp,
                         n = n * 10 + (unsigned int)(*c - '0');
                 }
                 return pty_lookup(n, vpp);
+        }
+        if (dvp == &dv_vn[DV_PCI]) {
+                char name[16];
+
+                if (strcmp(nm, "..") == 0) {
+                        *vpp = &dv_vn[DV_ROOT];
+                        VN_HOLD(*vpp);
+                        return 0;
+                }
+                for (unsigned int i = 0; i < dv_npci; i++) {
+                        pci_node_name(i, name, sizeof(name));
+                        if (strcmp(nm, name) == 0) {
+                                *vpp = &dv_pcivn[i];
+                                VN_HOLD(*vpp);
+                                return 0;
+                        }
+                }
+                return ENOENT;
         }
         for (size_t i = 0; i < NNAMES; i++) {
                 if (strcmp(nm, devfs_names[i].name) != 0)
@@ -330,6 +370,14 @@ devfs_readdir(struct vnode *vp, struct uio *uio, int *eofp,
                                 ino = devfs_names[k].node < 0 ? 1 :
                                     dv_attr[devfs_names[k].node].sa_ino;
                         }
+                } else if (vp == &dv_vn[DV_PCI]) {
+                        if ((size_t)(idx - 2) >= dv_npci) {
+                                *eofp = 1;
+                                break;
+                        }
+                        pci_node_name((unsigned int)(idx - 2), name,
+                            sizeof(name));
+                        ino = dv_pciattr[idx - 2].sa_ino;
                 } else {
                         if (pty_next((unsigned int)(idx - 2), &n) != 0) {
                                 *eofp = 1;
@@ -357,7 +405,7 @@ static const struct vnodeops devfs_dirops = {
         spec_setattr, spec_access, devfs_lookup, spec_create, spec_name1,
         spec_link, spec_rename, spec_mkdir, spec_name1, devfs_readdir,
         spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
-        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL
+        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL, NULL
 };
 
 /* --- null, zero, random and urandom (kern/kern_random.c). --- */
@@ -405,7 +453,7 @@ static const struct vnodeops devfs_memops = {
         spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
-        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL
+        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL, NULL
 };
 
 /* --- tty and ptmx: an open makes the file another vnode's. --- */
@@ -440,7 +488,7 @@ static const struct vnodeops devfs_cloneops = {
         spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
-        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL
+        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL, NULL
 };
 
 /* --- mnttab: the mount table, made afresh for each read. --- */
@@ -483,7 +531,7 @@ static const struct vnodeops devfs_mntops = {
         spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
-        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL
+        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL, NULL
 };
 
 /* --- msgbuf: what the kernel has printed, for dmesg. --- */
@@ -517,7 +565,7 @@ static const struct vnodeops devfs_msgops = {
         spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
-        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL
+        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL, NULL
 };
 
 /* --- trace: process activity tracing (kern/kern_trace.c). --- */
@@ -567,7 +615,68 @@ static const struct vnodeops devfs_traceops = {
         spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
-        spec_putpage, spec_reclaim, spec_getpage, fs_poll, trace_ioctl
+        spec_putpage, spec_reclaim, spec_getpage, fs_poll, trace_ioctl, NULL
+};
+
+/* --- pci: PCI function handles (dev/pci/pci_user.c). --- */
+
+/* Node i's name: bus:device.function, as in "0:31.6". */
+static void
+pci_node_name(unsigned int i, char *buf, size_t len)
+{
+        const struct pci_dev *pd = pci_device(i);
+
+        snprintf(buf, len, "%u:%02u.%u", pd->pd_bus, pd->pd_dev, pd->pd_fn);
+}
+
+static struct pci_dev *
+pci_of(struct vnode *vp)
+{
+        return pci_device((unsigned int)(vp - dv_pcivn));
+}
+
+static int
+pcin_open(struct vnode **vpp, int flags, struct cred *cr)
+{
+        return pciu_open(pci_of(*vpp), flags, cr);
+}
+
+static int
+pcin_close(struct vnode *vp, int flags, struct cred *cr __unused)
+{
+        pciu_close(pci_of(vp), flags);
+        return 0;
+}
+
+static int
+pcin_read(struct vnode *vp, struct uio *uio, int ioflag __unused,
+    struct cred *cr __unused)
+{
+        /* The claim's file reads its interrupts; FWRITE marks it. */
+        return pciu_read(pci_of(vp), uio, FWRITE);
+}
+
+static int
+pcin_ioctl(struct vnode *vp, unsigned long cmd, uint64_t arg, int flags,
+    struct cred *cr)
+{
+        return pciu_ioctl(pci_of(vp), cmd, arg, flags, cr);
+}
+
+static int
+pcin_map(struct vnode *vp, off_t off, size_t len, unsigned int prot,
+    int flags, struct segdev_crargs *a)
+{
+        return pciu_map(pci_of(vp), off, len, prot, flags, a);
+}
+
+static const struct vnodeops devfs_pciops = {
+        pcin_open, pcin_close, pcin_read, mnt_write, spec_getattr,
+        spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
+        spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
+        spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
+        spec_putpage, spec_reclaim, spec_getpage, fs_poll, pcin_ioctl,
+        pcin_map
 };
 
 /* --- the disks. --- */
@@ -677,7 +786,7 @@ static const struct vnodeops devfs_blkops = {
         spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
-        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL
+        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL, NULL
 };
 
 /* The disk vp is devfs's node for, or NULL (mount(2), umount(2)). */
