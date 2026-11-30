@@ -16,7 +16,9 @@
  *   job's balance and puts the job on the active list.
  * - Redistribution: once per tick, on a processor chosen by rotation,
  *   the total debit of all active jobs is handed back to them in
- *   proportion to their weights, so the balances sum to about zero.
+ *   proportion to their weights, rounded so that the shares add up to
+ *   it exactly: the balances sum to zero (less what the credit cap
+ *   below takes off), and a job alone is never in debt.
  *   Each thread is then placed at PRI_TS_CREDIT if its job's balance is
  *   not negative, or at PRI_TS_OVER if it is. A job's credit is capped
  *   at two slices per thread, and a job in credit with nothing runnable
@@ -45,9 +47,6 @@
 #include <sys/systm.h>
 
 #include <machine/atomic.h>
-
-#define TS_SHIFT        24              /* fixed-point fraction bits */
-#define TS_ONE          ((int64_t)1 << TS_SHIFT)
 
 static int ts_enter(struct kthread *, int);
 static void ts_leave(struct kthread *);
@@ -231,7 +230,7 @@ ts_expire(struct kthread *kt)
 void
 ts_redistribute(void)
 {
-        int64_t twt = 0, bal = 0, mul;
+        int64_t twt = 0, bal = 0, cumw = 0, given = 0;
         struct tsjob **jl;
         int s;
 
@@ -246,15 +245,23 @@ ts_redistribute(void)
                 spin_unlock(&wt_lock, s);
                 return;
         }
-        mul = bal * TS_ONE / twt;
-
         for (jl = &ts_active; *jl != NULL; ) {
                 struct tsjob *job = *jl;
-                int64_t acc = job->j_acctime + job->j_weight * mul / TS_ONE;
+                /*
+                 * Its share of the debit, by weight, rounded so that the
+                 * shares add up to the debit exactly (each job gets the
+                 * rounded total up to and including it, less what went
+                 * before). Rounding each share alone, a job alone got
+                 * back a microsecond less than it was charged and stayed
+                 * in debt for good.
+                 */
+                int64_t upto = (cumw += job->j_weight) * bal / twt;
+                int64_t acc = job->j_acctime + (upto - given);
                 int64_t cap = 2 * (int64_t)job->j_nthreads * USEC_PER_TICK *
                     SCHED_SLICE;
                 int level, runnable = 0;
 
+                given = upto;
                 if (acc > cap)
                         acc = cap;
                 atomic_store_64((volatile uint64_t *)&job->j_acctime,

@@ -5281,3 +5281,41 @@ MSI-X and no Belka driver. `pcitest` adds these checks:
 - DMA aimed at memory the claim gave back: 8 faults, then the claim is
   revoked (`EIO`, `pi_faults`).
 - On virtio-rng, two MSI-X vectors given, and the 32 cap applied.
+
+## Time sharing: exact redistribution, and a yield ends no turn (2026-11-30)
+
+**Context:** amends
+[Scheduling classes](#scheduling-classes-2026-11-08). On one processor
+`sproctest` hung now and then in its blocking tests. A share-group
+child yielded in a loop, waiting to be killed; the parent, which was to
+kill it, never ran again. A gdb dump of the stuck kernel showed why.
+- **Rounding left the job in debt.** The two processes share a job,
+  and it was the only active one. Redistribution handed the debit back
+  through a fixed-point rate rounded twice, so a job of the default
+  weight (6105) got back 10000 µs of the 10001 µs it was charged.
+  Its balance ended every tick at −1.
+- **The waiting parent was lowered for that debt** to `PRI_TS_OVER`,
+  and never raised.
+- **The yielding child was never lowered.** Redistribution does not
+  lower a running thread, and the child never reached the end of a
+  slice, because every yield gave it a fresh one.
+- **Yield gives way only to equal or higher priority,** so the child
+  spun forever.
+
+**Decision:**
+- **Redistribution rounds the total, not each share:** each job gets
+  the rounded share of all the weight up to and including its own, less
+  what went before. The shares add up to the debit exactly, so the
+  balances sum to zero (less what the credit cap takes off) and a job
+  alone is never in debt.
+- **A turn ends only when the thread leaves the processor.** `swtch()`
+  now gives a fresh slice, and the turn-end time the run queue sorts
+  by, only to a thread that actually leaves, not to one that yielded
+  with nothing to yield to. A thread that yields in a loop uses up its
+  slice like any other, and its class can lower it.
+
+**Testing:** a self-test (`test_ts_yielder`) sets up the hang in one
+job of the default weight. A time-share thread yields alone for 20
+ticks, then a spinner of its job wakes. Before the fix the spinner ran
+0 ticks of the next 100; now it runs 90. The fair-share tests are
+unchanged.

@@ -737,6 +737,69 @@ test_fair_share(int join, int preempt)
             d[2] * 20 <= (d[0] + d[1]) * 26);
 }
 
+static void
+ts_yielder(void *arg __unused)
+{
+        if (kthread_setclass(curthread, SCHED_TS, TS_DEFWEIGHT) != 0)
+                failures++;
+        vsema(&ready);
+        while (!stop)
+                kthread_yield();
+        vsema(&done);
+}
+
+static struct sema yield_go;
+
+/* Time-shared, then waits for yield_go, then spins until stop. */
+static void
+late_spinner(void *arg __unused)
+{
+        if (kthread_setclass(curthread, SCHED_TS, TS_DEFWEIGHT) != 0)
+                failures++;
+        vsema(&ready);
+        psema(&yield_go);
+        while (!stop)
+                continue;
+        vsema(&done);
+}
+
+/*
+ * One job, alone, of the default weight: a thread that yields in a loop
+ * while another of its job waits, then a turn for that one. The job is
+ * the only active one, so it is never over its share; when redistribution
+ * rounded, it was left a microsecond in debt each tick, the waiting
+ * thread was lowered to the level below and never raised, and the
+ * yielder, holding the processor at the level above and never ending a
+ * slice (each yield began a new one), starved it for good.
+ */
+static void
+test_ts_yielder(void)
+{
+        struct kthread *y, *late;
+        uint64_t before, got;
+
+        stop = 0;
+        sema_init(&yield_go, 0, "yield_go");
+        late = kthread_create_bound(late_spinner, NULL, PRI_KERNEL, "late",
+            test_cpu());
+        psema(&ready);
+        y = kthread_create_bound(ts_yielder, NULL, PRI_KERNEL, "yielder",
+            test_cpu());
+        psema(&ready);
+        CHECK(ts_join(late, y) == 0);
+        delay(20);                      /* the yielder alone */
+        vsema(&yield_go);
+        delay(10);
+        before = late->kt_ticks;
+        delay(100);
+        got = late->kt_ticks - before;
+        stop = 1;
+        wait_done(2);
+        printf("selftest: a yielder, then a spinner of its job: the spinner "
+            "ran %ju ticks of 100\n", (uintmax_t)got);
+        CHECK(got >= 25);
+}
+
 /* A fixed-priority spinner starves time-share threads completely. */
 static void
 test_rr_over_ts(void)
@@ -924,6 +987,7 @@ selftest_sched(void)
         test_fair_share(1, 0);
         test_fair_share(0, 1);
         test_fair_share(1, 1);
+        test_ts_yielder();
         test_rr_over_ts();
         test_fifo();
         test_ts_mutex_rules(SCHED_TS, TS_DEFWEIGHT);

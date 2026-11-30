@@ -250,18 +250,6 @@ swtch(int s)
         else
                 minpri = old->kt_pri + 1;
 
-        /*
-         * Unless preempted, the thread's turn is over: it gets a whole
-         * slice next time, and goes behind time-share threads of its
-         * level that have waited since before now. A preempted thread
-         * is still in its turn, keeping its place and the rest of its
-         * slice.
-         */
-        if ((old->kt_flags & KTF_PREEMPTED) == 0) {
-                old->kt_slice = SCHED_SLICE;
-                old->kt_lastrun = lbolt;
-        }
-
         (void)spin_lock(&rq->rq_lock);
         new = runq_take(rq, minpri, ci, &busy);
         if (busy) {
@@ -279,6 +267,19 @@ swtch(int s)
                 old->kt_flags &= ~(KTF_YIELD | KTF_PREEMPTED);
                 thread_unlock(old, s);
                 return;
+        }
+        /*
+         * It leaves the processor. Unless preempted, its turn is over:
+         * it gets a whole slice next time, and goes behind time-share
+         * threads of its level that have waited since before now. A
+         * preempted thread is still in its turn, keeping its place and
+         * the rest of its slice; so is one that yielded and kept the
+         * processor (above), so that a thread yielding in a loop still
+         * reaches the end of a slice and its class can lower it.
+         */
+        if ((old->kt_flags & KTF_PREEMPTED) == 0) {
+                old->kt_slice = SCHED_SLICE;
+                old->kt_lastrun = lbolt;
         }
         if (runnable && !idle && bound == NULL) {
                 runq_insert(rq, old,
