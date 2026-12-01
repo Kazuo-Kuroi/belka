@@ -1297,7 +1297,7 @@ pci_md_iommu_init(void)
 
         if ((t = acpi_find_table("DMAR", 0, &len)) == NULL || len < 48)
                 return;
-        if (boot_option_value("iommu", opt, sizeof(opt)) == 0 &&
+        if (boot_option_value("iommu", opt, sizeof(opt)) &&
             strcmp(opt, "off") == 0) {
                 printf("iommu: DMAR present; off (iommu=off)\n");
                 return;
