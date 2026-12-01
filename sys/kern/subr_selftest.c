@@ -53,6 +53,7 @@ int selftest_dev(void);
 int selftest_vfs(void);
 int selftest_ext2(void);
 int selftest_dosfs(void);
+int selftest_detach(void);
 int selftest_proc(void);
 int selftest_swap(void);
 int selftest_iommu(void);
@@ -698,6 +699,7 @@ selftest_run(void)
         selftest_failures += selftest_ext2();
         selftest_failures += selftest_dosfs();
         selftest_failures += selftest_str();
+        selftest_failures += selftest_detach();
         selftest_failures += selftest_proc();
         selftest_failures += selftest_swap();
         selftest_failures += selftest_iommu();

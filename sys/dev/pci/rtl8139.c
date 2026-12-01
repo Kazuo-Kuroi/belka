@@ -13,6 +13,7 @@
 #include <stdint.h>
 
 #include <sys/dlether.h>
+#include <sys/errno.h>
 #include <sys/intr.h>
 #include <sys/kmem.h>
 #include <sys/kthread.h>
@@ -96,9 +97,16 @@ struct rtl8139_softc {
         struct spinlock r_intrlock;
         struct sv       r_sv;
         unsigned int    r_pending;
+        struct pci_dev  *r_pd;
+        struct page     *r_rxpg, *r_txpg;
+        void            *r_ih;
+        unsigned int    r_unit;
+        int             r_stopping;     /* detaching: the worker is to end */
+        struct sema     r_exited;       /* and has */
 };
 
-static unsigned int rtl8139_units;
+/* The units, by number: a unit's number is free again once it detaches. */
+static struct rtl8139_softc *rtl8139_units[RTL_MAXUNITS];
 
 static int
 rtl_output(struct dlether *de, const uint8_t *frame, size_t len)
@@ -213,9 +221,14 @@ rtl_worker(void *arg)
                 unsigned int causes;
                 int s = spin_lock(&sc->r_intrlock);
 
-                while (sc->r_pending == 0) {
+                while (sc->r_pending == 0 && !sc->r_stopping) {
                         sv_wait(&sc->r_sv, &sc->r_intrlock, s);
                         s = spin_lock(&sc->r_intrlock);
+                }
+                if (sc->r_stopping) {
+                        spin_unlock(&sc->r_intrlock, s);
+                        vsema(&sc->r_exited);
+                        kthread_exit();
                 }
                 causes = sc->r_pending;
                 sc->r_pending = 0;
@@ -244,14 +257,19 @@ rtl_attach(struct pci_dev *pd)
         struct rtl8139_softc *sc;
         struct page *rx = NULL, *tx = NULL;
         void *regs, *ih = NULL;
-        unsigned int unit = rtl8139_units;
+        unsigned int unit;
         int retry;
 
+        for (unit = 0; unit < RTL_MAXUNITS && rtl8139_units[unit] != NULL;
+            unit++)
+                continue;
         if (unit >= RTL_MAXUNITS || (regs = pci_map_bar(pd, 1, 0,
             RTL_REGSIZE)) == NULL)
                 return -1;
         sc = kmem_zalloc(sizeof(*sc), KM_SLEEP);
         sc->r_regs = regs;
+        sc->r_pd = pd;
+        sc->r_unit = unit;
         snprintf(sc->r_dl.de_name, sizeof(sc->r_dl.de_name), "rtl8139%u", unit);
         pci_enable(pd, 0);
         RTL_REG16(sc, RTL_IMR) = 0;
@@ -282,6 +300,8 @@ rtl_attach(struct pci_dev *pd)
         }
         sc->r_rx = page_to_kva(rx);
         sc->r_tx = page_to_kva(tx);
+        sc->r_rxpg = rx;
+        sc->r_txpg = tx;
         for (int i = 0; i < ETHER_ADDRLEN; i++)
                 sc->r_dl.de_addr[i] = RTL_REG8(sc, RTL_IDR + i);
         sc->r_dl.de_output = rtl_output;
@@ -289,6 +309,7 @@ rtl_attach(struct pci_dev *pd)
         spinlock_init(&sc->r_txlock, "rtl8139tx");
         spinlock_init(&sc->r_intrlock, "rtl8139intr");
         sv_init(&sc->r_sv, "rtl8139");
+        sema_init(&sc->r_exited, 0, "rtl8139exit");
 
         RTL_REG16(sc, RTL_ISR) = UINT16_MAX;
         ih = pci_intx_establish(pd, 0, rtl_intr, sc, sc->r_dl.de_name);
@@ -296,6 +317,7 @@ rtl_attach(struct pci_dev *pd)
                 printf("%s: cannot set up INTx\n", sc->r_dl.de_name);
                 goto fail;
         }
+        sc->r_ih = ih;
         if (dlether_register(&sc->r_dl, DEV_RTL8139_MAJOR, unit) != 0)
                 goto fail;
 
@@ -316,7 +338,7 @@ rtl_attach(struct pci_dev *pd)
         rtl_rxrestart(sc);
         RTL_REG32(sc, RTL_TCR) = RTL_TCR_CONFIG;
         pd->pd_softc = sc;
-        rtl8139_units++;
+        rtl8139_units[unit] = sc;
         (void)kthread_create(rtl_worker, sc, PRI_KERNEL + 5, sc->r_dl.de_name);
         RTL_REG16(sc, RTL_IMR) = RTL_INTERRUPTS;
         printf("%s: Realtek RTL8139, INTx, address %02x:%02x:%02x:%02x:%02x:%02x\n",
@@ -337,6 +359,49 @@ fail:
         return -1;
 }
 
+static int rtl_detach(struct pci_dev *);
+
 const struct pci_driver rtl8139_pci_driver = {
-        "rtl8139", rtl_match, rtl_attach, NULL
+        "rtl8139", rtl_match, rtl_attach, rtl_detach
 };
+
+/*
+ * Let the device go, for a user claim: EBUSY while a stream has its
+ * interface (a plumbed IP among them). Otherwise its interface is taken
+ * away, its interrupts masked, its interrupt let go, its worker stopped,
+ * the device reset (no more DMA), and its ring and buffers taken from it
+ * and freed; its unit number is free again.
+ */
+static int
+rtl_detach(struct pci_dev *pd)
+{
+        struct rtl8139_softc *sc = pd->pd_softc;
+        int error, s;
+
+        if (sc == NULL)
+                return EBUSY;
+        if ((error = dlether_unregister(&sc->r_dl)) != 0)
+                return error;
+        RTL_REG16(sc, RTL_IMR) = 0;
+        RTL_REG8(sc, RTL_CR) = 0;               /* receiver, transmitter off */
+        intr_disestablish(sc->r_ih);
+        s = spin_lock(&sc->r_intrlock);
+        sc->r_stopping = 1;
+        sv_signal(&sc->r_sv);
+        spin_unlock(&sc->r_intrlock, s);
+        psema(&sc->r_exited);
+        RTL_REG8(sc, RTL_CR) = RTL_CR_RESET;
+        for (int retry = 0; retry < 10 &&
+            (RTL_REG8(sc, RTL_CR) & RTL_CR_RESET) != 0; retry++)
+                delay(1);
+        pci_dma_unload(pd, page_to_pa(sc->r_rxpg),
+            (size_t)PAGESIZE << RTL_RX_ORDER);
+        pci_dma_unload(pd, page_to_pa(sc->r_txpg),
+            (size_t)PAGESIZE << RTL_TX_ORDER);
+        page_free(sc->r_rxpg, RTL_RX_ORDER);
+        page_free(sc->r_txpg, RTL_TX_ORDER);
+        kva_unmap_phys((void *)(uintptr_t)sc->r_regs, RTL_REGSIZE);
+        rtl8139_units[sc->r_unit] = NULL;
+        kmem_free(sc, sizeof(*sc));
+        return 0;
+}

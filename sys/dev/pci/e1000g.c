@@ -44,6 +44,8 @@
 #include <stdint.h>
 
 #include <sys/dlether.h>
+#include <sys/errno.h>
+#include <sys/intr.h>
 #include <sys/kmem.h>
 #include <sys/kthread.h>
 #include <sys/mkdev.h>
@@ -58,6 +60,7 @@
 #include <machine/param.h>
 #include <machine/vmparam.h>
 
+#include <vm/kva.h>
 #include <vm/page.h>
 
 #include "dev/pci/e1000reg.h"
@@ -122,12 +125,17 @@ struct e1000g_softc {
         uint64_t        e1k_st[7];      /* E1000_TPT ... E1000_CRCERRS */
         int             e1k_reports;    /* left to print */
         int             e1k_report_now; /* one is due (e1k_intrlock) */
+        toid_t          e1k_report_to;  /* the callout, while reports are left */
+        void            *e1k_ih;        /* its interrupt */
+        int             e1k_stopping;   /* detaching: the thread is to end */
+        struct sema     e1k_exited;     /* and has */
 };
 
 #define E1K_REPORTS     6
 #define E1K_REPORT_TICKS (15 * HZ)
 
-static unsigned int e1000g_nunits;
+/* The units, by number: a unit's number is free again once it detaches. */
+static struct e1000g_softc *e1000g_units[E1000_MAXUNITS];
 
 static void e1k_report_due(void *);
 static void pch_k1(struct e1000g_softc *, int, uint32_t);
@@ -360,7 +368,8 @@ e1k_linkcheck(struct e1000g_softc *sc)
                 printf("%s: link down\n", sc->e1k_dl.de_name);
         if (up && sc->e1k_reports == 0 && boot_option("e1000g_report")) {
                 sc->e1k_reports = E1K_REPORTS;
-                (void)timeout(e1k_report_due, sc, E1K_REPORT_TICKS);
+                sc->e1k_report_to = timeout(e1k_report_due, sc,
+                    E1K_REPORT_TICKS);
         }
 }
 
@@ -426,7 +435,8 @@ e1k_report(struct e1000g_softc *sc)
             e1k_read(sc, E1000_STATUS), e1k_read(sc, E1000_CTRL),
             e1k_read(sc, E1000_RCTL), e1k_read(sc, E1000_TCTL));
         if (--sc->e1k_reports > 0)
-                (void)timeout(e1k_report_due, sc, E1K_REPORT_TICKS);
+                sc->e1k_report_to = timeout(e1k_report_due, sc,
+                    E1K_REPORT_TICKS);
 }
 
 /* The device's kernel thread. */
@@ -439,9 +449,15 @@ e1k_thread(void *arg)
                 uint32_t causes;
                 int report, s = spin_lock(&sc->e1k_intrlock);
 
-                while (sc->e1k_causes == 0 && !sc->e1k_report_now) {
+                while (sc->e1k_causes == 0 && !sc->e1k_report_now &&
+                    !sc->e1k_stopping) {
                         sv_wait(&sc->e1k_sv, &sc->e1k_intrlock, s);
                         s = spin_lock(&sc->e1k_intrlock);
+                }
+                if (sc->e1k_stopping) {
+                        spin_unlock(&sc->e1k_intrlock, s);
+                        vsema(&sc->e1k_exited);
+                        kthread_exit();
                 }
                 causes = sc->e1k_causes;
                 sc->e1k_causes = 0;
@@ -879,7 +895,12 @@ e1000g_attach(struct pci_dev *pd)
         const char *name;
         void *ih;
 
-        if (e1000g_nunits >= E1000_MAXUNITS) {
+        unsigned int unit;
+
+        for (unit = 0; unit < E1000_MAXUNITS && e1000g_units[unit] != NULL;
+            unit++)
+                continue;
+        if (unit == E1000_MAXUNITS) {
                 printf("e1000g: too many devices\n");
                 return -1;
         }
@@ -891,7 +912,7 @@ e1000g_attach(struct pci_dev *pd)
         sc = kmem_zalloc(sizeof(*sc), KM_SLEEP);
         sc->e1k_pd = pd;
         sc->e1k_chip = e1k_chip(pd);
-        sc->e1k_unit = e1000g_nunits;
+        sc->e1k_unit = unit;
         snprintf(sc->e1k_dl.de_name, sizeof(sc->e1k_dl.de_name), "e1000g%u",
             sc->e1k_unit);
         name = sc->e1k_dl.de_name;
@@ -942,6 +963,7 @@ e1000g_attach(struct pci_dev *pd)
 
         spinlock_init(&sc->e1k_intrlock, "e1000g");
         sv_init(&sc->e1k_sv, "e1000g");
+        sema_init(&sc->e1k_exited, 0, "e1000gexit");
         /*
          * The 82574 by MSI-X, every cause on vector 0; the I219 by MSI;
          * the 8254x, or either without, by INTx.
@@ -960,6 +982,7 @@ e1000g_attach(struct pci_dev *pd)
                 kmem_free(sc, sizeof(*sc));
                 return -1;
         }
+        sc->e1k_ih = ih;
         if ((sc->e1k_chip->ec_flags & E1K_82574) != 0) {
                 e1k_write(sc, E1000_IVAR, E1000_IVAR_RXQ0(0) |
                     E1000_IVAR_TXQ0(0) | E1000_IVAR_OTHER(0) |
@@ -978,7 +1001,7 @@ e1000g_attach(struct pci_dev *pd)
             sc->e1k_unit) != 0)
                 return -1;
         pd->pd_softc = sc;
-        e1000g_nunits++;
+        e1000g_units[unit] = sc;
         (void)kthread_create(e1k_thread, sc, PRI_KERNEL + 5, name);
         e1k_write(sc, E1000_IMS, E1000_INT_TXDW | E1000_INT_LSC |
             E1000_INT_RXDMT0 | E1000_INT_RXO | E1000_INT_RXT0 |
@@ -994,6 +1017,66 @@ e1000g_attach(struct pci_dev *pd)
         return 0;
 }
 
+static int e1000g_detach(struct pci_dev *);
+
 const struct pci_driver e1000g_pci_driver = {
-        "e1000g", e1000g_match, e1000g_attach, NULL
+        "e1000g", e1000g_match, e1000g_attach, e1000g_detach
 };
+
+/* Free a ring or a set of buffers: unloaded from the IOMMU, then freed. */
+static void
+e1k_free_page(struct e1000g_softc *sc, const void *va)
+{
+        paddr_t pa = kva_to_phys(va);
+
+        pci_dma_unload(sc->e1k_pd, pa, PAGESIZE);
+        page_free(pa_to_page(pa), 0);
+}
+
+/*
+ * Let the device go, for a user claim: EBUSY while a stream has its
+ * interface (a plumbed IP among them). Otherwise its interface is taken
+ * away, its interrupts masked and its receiver and transmitter stopped,
+ * its interrupt let go, its thread stopped, the device reset (no more
+ * DMA), and its rings and buffers taken from it and freed; its unit
+ * number is free again.
+ */
+static int
+e1000g_detach(struct pci_dev *pd)
+{
+        struct e1000g_softc *sc = pd->pd_softc;
+        int error, s;
+
+        if (sc == NULL)
+                return EBUSY;
+        if ((error = dlether_unregister(&sc->e1k_dl)) != 0)
+                return error;
+        e1k_write(sc, E1000_IMC, 0xffffffff);
+        e1k_write(sc, E1000_RCTL, 0);
+        e1k_write(sc, E1000_TCTL, 0);
+        (void)e1k_read(sc, E1000_STATUS);
+        intr_disestablish(sc->e1k_ih);
+        if (sc->e1k_reports > 0) {
+                sc->e1k_reports = 0;
+                (void)untimeout(sc->e1k_report_to);
+        }
+        s = spin_lock(&sc->e1k_intrlock);
+        sc->e1k_stopping = 1;
+        sv_signal(&sc->e1k_sv);
+        spin_unlock(&sc->e1k_intrlock, s);
+        psema(&sc->e1k_exited);
+        if ((sc->e1k_chip->ec_flags & E1K_PCH) != 0)
+                (void)pch_reset(sc);
+        else
+                (void)e1k_reset(sc);
+        e1k_free_page(sc, (const void *)(uintptr_t)sc->e1k_rxd);
+        e1k_free_page(sc, (const void *)(uintptr_t)sc->e1k_txd);
+        for (int i = 0; i < E1000_NDESC; i += E1000_PERPAGE) {
+                e1k_free_page(sc, sc->e1k_rxbuf[i]);
+                e1k_free_page(sc, sc->e1k_txbuf[i]);
+        }
+        kva_unmap_phys((void *)(uintptr_t)sc->e1k_regs, E1000_REGSIZE);
+        e1000g_units[sc->e1k_unit] = NULL;
+        kmem_free(sc, sizeof(*sc));
+        return 0;
+}

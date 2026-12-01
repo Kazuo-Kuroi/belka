@@ -20,9 +20,11 @@
 #include <sys/fbcons.h>
 #include <sys/kmem.h>
 #include <sys/kthread.h>
+#include <sys/mkdev.h>
 #include <sys/param.h>
 #include <sys/random.h>
 #include <sys/siphash.h>
+#include <sys/strsubr.h>
 #include <sys/synch.h>
 #include <sys/systm.h>
 
@@ -408,5 +410,87 @@ selftest_dev(void)
         test_partitions();
         test_recovery("nvd0");
         test_recovery("sd0");
+        return failures;
+}
+
+/* Network devices registered (not gone) now: e1000g, rtl8139, vionet. */
+static int
+netdevs(char (*names)[16], int max)
+{
+        int n = 0;
+
+        for (int i = 0; i < nstrdev; i++) {
+                const struct strdev *d = &strdevsw[i];
+
+                if (d->d_gone || (d->d_major != DEV_VIONET_MAJOR &&
+                    d->d_major != DEV_E1000G_MAJOR &&
+                    d->d_major != DEV_RTL8139_MAJOR))
+                        continue;
+                if (names != NULL && n < max)
+                        memcpy(names[n], d->d_name, sizeof(names[n]));
+                n++;
+        }
+        return n;
+}
+
+/*
+ * Network drivers let go of their functions and take them again, as a
+ * user claim has them do (pci_detach, pci_reattach): each e1000g,
+ * rtl8139 and virtio-net function whose interface no stream has open.
+ * Its interface goes while it is let go, and every one is back under
+ * its name after. Run before the process tests, whose ethertest then
+ * drives the drivers attached anew.
+ */
+int selftest_detach(void);
+
+int
+selftest_detach(void)
+{
+        char names[16][16];
+        int cycled = 0, before = netdevs(names, 16);
+
+        failures = 0;
+        for (unsigned int i = 0; i < pci_ndevices(); i++) {
+                struct pci_dev *pd = pci_device(i);
+
+                if (pd->pd_driver == NULL ||
+                    (strcmp(pd->pd_driver, "e1000g") != 0 &&
+                    strcmp(pd->pd_driver, "rtl8139") != 0 &&
+                    !(strcmp(pd->pd_driver, "virtio") == 0 &&
+                    pd->pd_device == 0x1041)))
+                        continue;
+                if (pci_detach(pd) != 0)
+                        continue;               /* in use: plumbed */
+                if (pd->pd_driver != NULL || pd->pd_softc != NULL ||
+                    netdevs(NULL, 0) != before - 1) {
+                        printf("selftest: %s:%d: %u:%02u.%u is not let go\n",
+                            __FILE__, __LINE__, pd->pd_bus, pd->pd_dev,
+                            pd->pd_fn);
+                        failures++;
+                }
+                pci_reattach(pd);
+                if (pd->pd_driver == NULL || pd->pd_softc == NULL ||
+                    netdevs(NULL, 0) != before) {
+                        printf("selftest: %s:%d: %u:%02u.%u did not come "
+                            "back\n", __FILE__, __LINE__, pd->pd_bus,
+                            pd->pd_dev, pd->pd_fn);
+                        failures++;
+                }
+                cycled++;
+        }
+        for (int k = 0; k < before && k < 16; k++) {
+                if (strdev_find(names[k]) == NULL) {
+                        printf("selftest: %s:%d: %s is not back\n", __FILE__,
+                            __LINE__, names[k]);
+                        failures++;
+                }
+        }
+        if (cycled < 3) {
+                printf("selftest: %s:%d: only %d network functions let go\n",
+                    __FILE__, __LINE__, cycled);
+                failures++;
+        }
+        printf("selftest: %d network functions let go and taken again\n",
+            cycled);
         return failures;
 }

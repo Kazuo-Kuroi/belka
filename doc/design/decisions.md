@@ -5628,3 +5628,34 @@ second while uvnetd runs with `-v`. uvnetd reports 0 groups at the
 start, 1 while the stream has it, and 0 after it closes. The uvnetd
 checks now wait for the previous uvnetd to exit (and so to give up the
 function) before starting the next, rather than sleeping a second.
+
+## Every network driver can let its function go (2026-12-01)
+
+**Context:** follows
+[A function taken from its kernel driver for a claim, and given back](#a-function-taken-from-its-kernel-driver-for-a-claim-and-given-back-2026-11-30),
+where only virtio-net could detach.
+
+**Decision:**
+- **e1000g** (`e1000g_detach`):
+  1. Its interface is unregistered (`EBUSY` while a stream has it).
+  2. Its interrupts are masked and its receiver and transmitter
+     stopped.
+  3. Its interrupt is let go, and its report callout cancelled.
+  4. Its thread is stopped.
+  5. The device is reset (the PCH parts by their own sequence).
+  6. Both descriptor rings and their buffers are unloaded from the
+     IOMMU and freed, and its registers unmapped.
+- **rtl8139** (`rtl_detach`) does the same with its single INTx line,
+  its worker thread, and its receive ring and transmit buffers.
+- **Unit numbers:** both drivers, like vionet, now keep their units in
+  a table by number, so a driver that attaches again comes back under
+  its old name.
+- **Still `EBUSY`:** the disk and USB drivers (virtio's disk, NVMe,
+  AHCI, xHCI). Letting them go means taking their disks away from the
+  file systems and the block layer first.
+
+**Testing:** a kernel self-test (`selftest_detach`) runs before the
+process tests. It lets go of each e1000g, rtl8139 and virtio-net
+function no stream has open (six on the self-test machine) and takes
+it again, checking that the interface goes and comes back under the
+same name. ethertest and fwdtest then pass on the re-attached drivers.
