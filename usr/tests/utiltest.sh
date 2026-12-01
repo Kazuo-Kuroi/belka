@@ -647,6 +647,10 @@ check "detachtest" "detachtest: 0 failures" /usr/tests/detachtest
 # its display go, a mode set and the framebuffer drawn on.
 check "fbtest" "fbtest: 0 failures" /usr/tests/fbtest
 
+# libgfx: EDID, the DMT modes, I2C against a simulated EEPROM, and its
+# device calls on edu.
+check "gfxtest" "gfxtest: 0 failures" /usr/tests/gfxtest
+
 # par: the reports of made traces (partest), then live: a command's
 # calls with their data, a capture saved and replayed, the whole
 # system's scheduling for a second, a child followed (-i), a running

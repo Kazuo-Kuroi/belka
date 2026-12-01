@@ -403,6 +403,7 @@ if [ $test -eq 1 ]; then
         install_prog dlpromisc usr/tests/dlpromisc
         install_prog detachtest usr/tests/detachtest
         install_prog fbtest usr/tests/fbtest
+        install_prog gfxtest usr/tests/gfxtest
         install_prog parfix usr/tests/parfix
         cp usr/tests/exectest.c "$src/usr/tests/"
         cp usr/tests/utiltest.sh usr/tests/compiler.sh usr/tests/buildtools.sh \

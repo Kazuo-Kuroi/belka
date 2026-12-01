@@ -5791,3 +5791,51 @@ checks:
 - Unmasked with the cause still set, it interrupts again.
 - With the cause cleared first and then unmasked, it stays quiet until
   the next raise.
+
+## libgfx: what user-mode graphics drivers share (2026-12-01)
+
+**Context:** stage 2 of the RV100 reference driver. Every GPU driver
+will need the same things around its own device, and the RV100 driver
+is to show the shape the Skylake one and later ones will take. So those
+shared things are a library of their own, and each driver keeps only
+its device's own work.
+
+**Decision:** `usr/lib/libgfx` (`gfx.h`), a static library linked into
+each driver:
+- **The device** (`gfx_dev.c`): found by IDs or class, claimed (a
+  kernel driver and the console let it go, as the kernel arranges),
+  configuration reads, enabling, BARs mapped (uncached for registers),
+  and 8-, 16- and 32-bit register accessors, and the watchdog.
+- **DMA memory** (`gfx_dma.c`): contiguous or scattered, mapped, each
+  page's device address kept (`gdm_pages`), exported as a descriptor,
+  and the pinned-memory usage.
+- **Interrupts** (`gfx_irq.c`): MSI, MSI-X or the line. A wait with a
+  timeout returns each vector's count, a revoked claim is `EIO`, and
+  the line is unmasked once its cause is cleared.
+- **Timings** (`gfx_mode.c`): `struct gfx_mode`, its refresh rate, and
+  the VESA DMT modes from 640 by 480 to 1920 by 1080. They are looked
+  up by size and a nominal refresh within a hertz (the "72 Hz" mode is
+  72.81).
+- **EDID** (`gfx_edid.c`): a base block's header and checksum checked,
+  then the vendor, product, serial, version, size and monitor name.
+  The preferred mode is the first detailed timing. Every listed mode is
+  kept: detailed, established and standard, the last two from the DMT
+  table, with the standard timings' aspect ratios as version 1.3 and
+  later define them. Extension blocks are not read.
+- **I2C and DDC** (`gfx_i2c.c`): bit-banging over the driver's
+  open-drain line callbacks, waiting for a slave that stretches the
+  clock. It writes, then reads after a repeated start, with the last
+  byte not acknowledged. The EDID read is at DDC's address, 0x50.
+  Each GPU's DDC pins are its own, so the driver supplies them.
+
+**Testing:** `gfxtest` (in utiltest) checks libgfx without a GPU:
+- An EDID built in the test parses to its vendor, name, its preferred
+  1920 by 1080 timing, and exactly its five modes. A bad checksum or
+  header is refused.
+- DMT lookups, including a nominal 72 Hz.
+- I2C against a simulated EEPROM (a slave state machine driven by the
+  line callbacks): the DDC read returns the EDID byte for byte, a read
+  at an offset works, and an address no one answers is `EIO`.
+- The device calls on edu: registers, contiguous and scattered DMA
+  memory and their page lists, an export, the usage, MSI and the line
+  waited for, the line unmasked, and the watchdog.

@@ -1422,6 +1422,27 @@ $(SYS_OBJ)/pcitest.o: usr/tests/pcitest.c sys/sys/pciio.h $(MLIBC)
 $(SYS_DIR)/pcitest: $(SYS_OBJ)/pcitest.o $(SYS_DYNDEPS)
 	$(call SYS_DYNLINK,$<)
 
+# libgfx (usr/lib/libgfx): what user-mode graphics drivers share, a
+# static library linked into each.
+GFX_SRCS        := $(wildcard usr/lib/libgfx/*.c)
+GFX_OBJS        := $(patsubst usr/lib/libgfx/%.c,$(SYS_OBJ)/libgfx/%.o,$(GFX_SRCS))
+GFX_LIB         := $(SYS_DIR)/libgfx.a
+
+$(SYS_OBJ)/libgfx/%.o: usr/lib/libgfx/%.c usr/lib/libgfx/gfx.h sys/sys/pciio.h \
+                $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+
+$(GFX_LIB): $(GFX_OBJS)
+	rm -f $@
+	ar rcs $@ $^
+
+$(SYS_OBJ)/gfxtest.o: usr/tests/gfxtest.c usr/lib/libgfx/gfx.h $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/gfxtest: $(SYS_OBJ)/gfxtest.o $(GFX_LIB) $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$< $(GFX_LIB))
+
 $(SYS_OBJ)/fbtest.o: usr/tests/fbtest.c sys/sys/pciio.h $(MLIBC)
 	@mkdir -p $(dir $@)
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
