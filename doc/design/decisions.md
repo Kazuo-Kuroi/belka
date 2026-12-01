@@ -5959,6 +5959,17 @@ procedures, including link state and pending configuration requests.
    and discards the link's routes and neighbors. The QEMU peer exercises
    cold resolution, a lost solicitation, cache reuse and reply delivery
    through a distinct Ethernet gateway.
+
+   The node-local `::1` route works before any lower link is configured.
+   A privileged upper stream binds ICMPv6 with the private
+   `IP6_BINDPROTO` ioctl and writes complete IPv6 echo datagrams with both
+   endpoints set to `::1`. Local input checks the base header and checksum
+   and delivers the request and its reply as datagrams to the bound
+   upper streams. Loopback bypasses the Ethernet route, neighbor cache
+   and DLPI queue. The STREAMS single-message limit bounds writes.
+   The same echo builder handles loopback and Ethernet requests.
+   A physical interface cannot claim `::1`.
+   [RFC 4291](https://datatracker.ietf.org/doc/html/rfc4291#section-2.5.3).
 3. **Routed host traffic.** Add Router Solicitation and Advertisement,
    SLAAC, default-router selection and lifetimes, Packet Too Big and
    path MTU handling, extension header processing and bounded fragment

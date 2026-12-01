@@ -23,6 +23,7 @@
 #define ETHERTYPE_IPV6  0x86dd
 #define IP6_HLEN        40
 #define IP6_ETHERMTU    1500
+#define IP6_LOMTU       (IP6_HLEN + 65535)
 #define IP6_NH_ICMP     58
 #define IP6_ECHO_REQ    128
 #define IP6_ECHO_REPLY  129
@@ -85,8 +86,16 @@ struct ip6_link {
         mblk_t          *il_ioc;
 };
 
+struct ip6_upper {
+        struct ip6_upper *iu_next;
+        queue_t          *iu_rq;
+        int               iu_proto;
+};
+
 static struct ip6_link *ip6_links;
+static struct ip6_upper *ip6_uppers;
 static const uint8_t ip6_unspecified[16];
+static const uint8_t ip6_loopaddr[16] = { [15] = 1 };
 static const uint8_t ip6_allnodes[16] = { 0xff, 0x02, [15] = 1 };
 
 static void ip6_attach_done(struct ip6_link *, enum ip6_state, int);
@@ -94,12 +103,11 @@ static void ip6_attach_done(struct ip6_link *, enum ip6_state, int);
 static int
 ip6_unicast(const uint8_t *addr)
 {
-        static const uint8_t loopback[16] = { [15] = 1 };
         static const uint8_t mapped[12] = { [10] = 0xff, [11] = 0xff };
 
         return addr[0] != 0xff &&
             memcmp(addr, ip6_unspecified, 16) != 0 &&
-            memcmp(addr, loopback, sizeof(loopback)) != 0 &&
+            memcmp(addr, ip6_loopaddr, 16) != 0 &&
             memcmp(addr, mapped, sizeof(mapped)) != 0;
 }
 
@@ -141,7 +149,7 @@ ip6_dlsap(const mblk_t *mp, size_t off, size_t len, size_t minoff)
 
 static mblk_t *
 ip6_make_icmp(const uint8_t *src, const uint8_t *dst, unsigned int hops,
-    const uint8_t *icmp, size_t len)
+    uint8_t type, const uint8_t *icmp, size_t len)
 {
         uint16_t sum;
         mblk_t *dp = allocb(IP6_HLEN + len, BPRI_MED);
@@ -159,6 +167,7 @@ ip6_make_icmp(const uint8_t *src, const uint8_t *dst, unsigned int hops,
         memcpy(ip + 8, src, 16);
         memcpy(ip + 24, dst, 16);
         memcpy(ip + IP6_HLEN, icmp, len);
+        ip[IP6_HLEN] = type;
         ip[IP6_HLEN + 2] = ip[IP6_HLEN + 3] = 0;
         dp->b_wptr += IP6_HLEN + len;
         sum = ip6_icmp_cksum(dp, len);
@@ -202,7 +211,7 @@ static int
 ip6_send_icmp(struct ip6_link *il, const uint8_t *mac, const uint8_t *src,
     const uint8_t *dst, unsigned int hops, const uint8_t *icmp, size_t len)
 {
-        mblk_t *mp = ip6_make_icmp(src, dst, hops, icmp, len);
+        mblk_t *mp = ip6_make_icmp(src, dst, hops, icmp[0], icmp, len);
 
         return mp != NULL ? ip6_xmit(il, mac, mp) : ENOMEM;
 }
@@ -493,19 +502,24 @@ nd6_drop_pending(void)
                 }
 }
 
-static void
-ip6_echo_reply(struct ip6_link *in, mblk_t *request, size_t len)
+static mblk_t *
+ip6_make_echo_reply(const uint8_t *ip, size_t len)
 {
-        uint8_t *ip = request->b_rptr;
+        return ip6_make_icmp(ip + 24, ip + 8, 64, IP6_ECHO_REPLY,
+            ip + IP6_HLEN, len);
+}
+
+static void
+ip6_echo_reply(struct ip6_link *in, const mblk_t *request, size_t len)
+{
+        const uint8_t *ip = request->b_rptr;
         const uint8_t *hop;
         struct ip6_link *out = ip6_route_lookup(in, ip + 24, ip + 8, &hop);
         mblk_t *mp;
 
         if (out == NULL)
                 return;
-        /* pullupmsg made the request's data block private. */
-        ip[IP6_HLEN] = IP6_ECHO_REPLY;
-        mp = ip6_make_icmp(ip + 24, ip + 8, 64, ip + IP6_HLEN, len);
+        mp = ip6_make_echo_reply(ip, len);
         if (mp != NULL)
                 nd6_output(out, hop, mp);
 }
@@ -594,6 +608,78 @@ ip6_neighbor(struct ip6_link *il, const uint8_t *ip, size_t len,
             sizeof(reply));
 }
 
+/* Validate a base-header ICMPv6 datagram and return its payload length. */
+static size_t
+ip6_check_icmp(mblk_t *mp, size_t mtu)
+{
+        const uint8_t *ip;
+        size_t len;
+
+        if (mp == NULL || DB_TYPE(mp) != M_DATA ||
+            !pullupmsg(mp, IP6_HLEN + IP6_ECHO_HLEN))
+                return 0;
+        ip = mp->b_rptr;
+        len = (size_t)ip[4] << 8 | ip[5];
+        if ((ip[0] >> 4) != 6 || ip[6] != IP6_NH_ICMP || ip[7] == 0 ||
+            len < IP6_ECHO_HLEN || IP6_HLEN + len > mtu ||
+            ip[IP6_HLEN + 1] != 0 || !pullupmsg(mp, IP6_HLEN + len) ||
+            ip6_icmp_cksum(mp, len) != 0)
+                return 0;
+        return len;
+}
+
+/* Deliver a local datagram to each stream bound to its protocol. */
+static void
+ip6_local_deliver(mblk_t *mp)
+{
+        int proto = mp->b_rptr[6];
+
+        for (struct ip6_upper *iu = ip6_uppers; iu != NULL; iu = iu->iu_next) {
+                mblk_t *copy;
+
+                if (iu->iu_proto != proto || !canputnext(iu->iu_rq))
+                        continue;
+                copy = dupmsg(mp);
+                if (copy != NULL)
+                        (void)putnext(iu->iu_rq, copy);
+        }
+        freemsg(mp);
+}
+
+/* The node-local route. Loopback datagrams never enter the Ethernet path. */
+static void
+ip6_loopback(queue_t *q, mblk_t *mp)
+{
+        struct ip6_upper *iu = q->q_ptr;
+        const uint8_t *ip;
+        mblk_t *reply = NULL;
+        size_t len;
+
+        if (iu->iu_proto != IP6_NH_ICMP ||
+            (len = ip6_check_icmp(mp, IP6_LOMTU)) == 0 ||
+            msgdsize(mp) != IP6_HLEN + len)
+                goto drop;
+        ip = mp->b_rptr;
+        if (memcmp(ip + 8, ip6_loopaddr, 16) != 0 ||
+            memcmp(ip + 24, ip6_loopaddr, 16) != 0)
+                goto drop;
+        switch (ip[IP6_HLEN]) {
+        case IP6_ECHO_REQ:
+                reply = ip6_make_echo_reply(ip, len);
+                break;
+        case IP6_ECHO_REPLY:
+                break;
+        default:
+                goto drop;
+        }
+        ip6_local_deliver(mp);
+        if (reply != NULL)
+                ip6_local_deliver(reply);
+        return;
+drop:
+        freemsg(mp);
+}
+
 static void
 ip6_input(struct ip6_link *il, mblk_t *mp)
 {
@@ -610,8 +696,7 @@ ip6_input(struct ip6_link *il, mblk_t *mp)
         dest = ip6_dlsap(mp, ind->dl_dest_addr_offset, ind->dl_dest_addr_length,
             sizeof(*ind));
         if (mac == NULL || dest == NULL || !ip6_mac_unicast(mac) ||
-            dp == NULL || DB_TYPE(dp) != M_DATA ||
-            !pullupmsg(dp, IP6_HLEN + IP6_ECHO_HLEN))
+            (len = ip6_check_icmp(dp, IP6_ETHERMTU)) == 0)
                 return;
         ip = dp->b_rptr;
         dst = ip + 24;
@@ -629,13 +714,6 @@ ip6_input(struct ip6_link *il, mblk_t *mp)
                 if (memcmp(dest, group_mac, sizeof(group_mac)) != 0)
                         return;
         }
-        len = (size_t)ip[4] << 8 | ip[5];
-        if ((ip[0] >> 4) != 6 || ip[6] != IP6_NH_ICMP || ip[7] == 0 ||
-            len < IP6_ECHO_HLEN || len > IP6_ETHERMTU - IP6_HLEN ||
-            ip[IP6_HLEN + 1] != 0 || !pullupmsg(dp, IP6_HLEN + len) ||
-            ip6_icmp_cksum(dp, len) != 0)
-                return;
-        ip = dp->b_rptr;
         switch (ip[IP6_HLEN]) {
         case ND6_SOLICIT:
         case ND6_ADVERTISE:
@@ -747,7 +825,9 @@ ip6_route_ioctl(int cmd, const struct ip6_route *rt)
                 if ((rt->ir_prefix[bit / 8] & (0x80 >> (bit % 8))) != 0)
                         return EINVAL;
         if (rt->ir_prefix[0] == 0xff ||
-            (rt->ir_prefixlen >= 10 && ip6_linklocal(rt->ir_prefix)))
+            (rt->ir_prefixlen >= 10 && ip6_linklocal(rt->ir_prefix)) ||
+            (rt->ir_prefixlen == 128 &&
+            memcmp(rt->ir_prefix, ip6_loopaddr, 16) == 0))
                 return EINVAL;
         for (link = &il->il_routes; (re = *link) != NULL; link = &re->re_next)
                 if (rt->ir_prefixlen == re->re_route.ir_prefixlen &&
@@ -847,15 +927,45 @@ ip6_link_ioctl(int cmd, const struct linkblk *lb)
 }
 
 static int
-ip6_open(queue_t *q __unused, dev_t *devp __unused, int flag __unused,
+ip6_open(queue_t *q, dev_t *devp __unused, int flag __unused,
     int sflag, struct cred *cr __unused)
 {
-        return sflag == CLONEOPEN ? 0 : ENXIO;
+        struct ip6_upper *iu;
+        struct stroptions *opts;
+        mblk_t *so;
+
+        if (sflag != CLONEOPEN)
+                return ENXIO;
+        iu = kmem_zalloc(sizeof(*iu), KM_SLEEP);
+        iu->iu_rq = q;
+        iu->iu_proto = -1;
+        iu->iu_next = ip6_uppers;
+        ip6_uppers = iu;
+        q->q_ptr = WR(q)->q_ptr = iu;
+        if ((so = allocb(sizeof(*opts), BPRI_MED)) != NULL) {
+                DB_TYPE(so) = M_SETOPTS;
+                opts = (struct stroptions *)so->b_wptr;
+                memset(opts, 0, sizeof(*opts));
+                opts->so_flags = SO_READOPT;
+                opts->so_readopt = RMSGD;
+                so->b_wptr += sizeof(*opts);
+                (void)putnext(q, so);
+        }
+        return 0;
 }
 
 static int
 ip6_close(queue_t *q, int flag __unused, struct cred *cr __unused)
 {
+        struct ip6_upper *iu = q->q_ptr, **link;
+
+        for (link = &ip6_uppers; *link != NULL; link = &(*link)->iu_next)
+                if (*link == iu) {
+                        *link = iu->iu_next;
+                        break;
+                }
+        kmem_free(iu, sizeof(*iu));
+        q->q_ptr = WR(q)->q_ptr = NULL;
         for (struct ip6_link *il = ip6_links; il != NULL; il = il->il_next)
                 if (il->il_iocq == WR(q)) {
                         freemsg(il->il_ioc);
@@ -871,6 +981,10 @@ ip6_uwput(queue_t *q, mblk_t *mp)
         const struct iocblk *ioc = (const void *)mp->b_rptr;
         int error = EINVAL;
 
+        if (DB_TYPE(mp) == M_DATA) {
+                ip6_loopback(q, mp);
+                return 0;
+        }
         if (DB_TYPE(mp) == M_FLUSH && MBLKL(mp) >= 1 &&
             (*mp->b_rptr & FLUSHR) != 0) {
                 *mp->b_rptr &= ~FLUSHW;
@@ -910,6 +1024,23 @@ ip6_uwput(queue_t *q, mblk_t *mp)
                         else if (len >= sizeof(struct ip6_route))
                                 error = ip6_route_ioctl(ioc->ioc_cmd, data);
                         break;
+                case IP6_BINDPROTO: {
+                        struct ip6_upper *iu = q->q_ptr;
+                        int32_t proto;
+
+                        if (ioc->ioc_cr == NULL || !CRED_ISROOT(ioc->ioc_cr)) {
+                                error = EPERM;
+                        } else if (len >= sizeof(proto)) {
+                                memcpy(&proto, data, sizeof(proto));
+                                if (proto == IP6_NH_ICMP) {
+                                        iu->iu_proto = proto;
+                                        error = 0;
+                                } else {
+                                        error = EPROTONOSUPPORT;
+                                }
+                        }
+                        break;
+                }
                 default:
                         break;
                 }

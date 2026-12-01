@@ -13,6 +13,7 @@
 #define IP6_IFATTACH    (('I' << 8) | 12)
 #define IP6_ROUTEADD    (('I' << 8) | 13)
 #define IP6_ROUTEDEL    (('I' << 8) | 14)
+#define IP6_BINDPROTO   (('I' << 8) | 15)       /* int32_t, ICMPv6 for ::1. */
 
 struct ip6_ifattach {
         int32_t         ia_muxid;

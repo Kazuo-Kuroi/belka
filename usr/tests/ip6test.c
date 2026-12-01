@@ -36,6 +36,7 @@ static const uint8_t gateway_mac[6] = { 0x52, 0x54, 0, 0x12, 0x34, 0x59 };
 static const uint8_t remote[16] = { 0xfd, 0x52, [15] = 2 };
 static const uint8_t group[16] = { 0xff, 2, [11] = 1, [12] = 0xff, [15] = 1 };
 static const uint8_t unspecified[16];
+static const uint8_t loopaddr[16] = { [15] = 1 };
 static uint8_t learned_mac[6];
 static int failures;
 
@@ -47,21 +48,24 @@ static int failures;
                 }                                                       \
         } while (0)
 
+static uint32_t
+checksum_words(const uint8_t *p, size_t len, uint32_t sum)
+{
+        for (; len >= 2; p += 2, len -= 2)
+                sum += (unsigned int)p[0] << 8 | p[1];
+        if (len != 0)
+                sum += (unsigned int)p[0] << 8;
+        return sum;
+}
+
 static uint16_t
 checksum(const uint8_t *pkt, size_t len)
 {
-        uint8_t pseudo[NALEN] = { 0 };
-        uint32_t sum = 0;
+        uint32_t sum = checksum_words(pkt + 8, 32, len - 40 + 58);
 
-        memcpy(pseudo, pkt + 8, 32);
-        pseudo[35] = len - 40;
-        pseudo[39] = 58;
-        memcpy(pseudo + 40, pkt + 40, len - 40);
-        for (size_t i = 0; i < len; i++) {
-                sum += i % 2 ? pseudo[i] : (unsigned)pseudo[i] << 8;
-                if (sum > 0xffff)
-                        sum -= 0xffff;
-        }
+        sum = checksum_words(pkt + 40, len - 40, sum);
+        while (sum > 0xffff)
+                sum = (sum & 0xffff) + (sum >> 16);
         return (uint16_t)~sum;
 }
 
@@ -385,6 +389,90 @@ check_route(int ipfd, int muxid, int peerfd, uint8_t *echo)
         close(fd);
 }
 
+static int
+bind_loopback(int fd, int32_t proto)
+{
+        struct strioctl sio = { IP6_BINDPROTO, 2, sizeof(proto),
+            (char *)&proto };
+
+        return ioctl(fd, I_STR, &sio);
+}
+
+static int
+read_local(int fd, uint8_t *pkt, size_t len)
+{
+        struct strbuf data = { len, 0, (char *)pkt };
+        int flags = 0;
+
+        return wait_packet(fd, 2000) == 1 &&
+            getmsg(fd, NULL, &data, &flags) == 0 && data.len == (int)len;
+}
+
+static void
+check_loopback(int control)
+{
+        enum { LOOPLEN = 2049 };
+        uint8_t request[LOOPLEN] = { 0x60, [6] = 58, [7] = 1, [40] = 128,
+            [44] = 0x15, [45] = 0x27, [47] = 1 };
+        uint8_t reply[LOOPLEN], received[LOOPLEN];
+        int sender = open("/dev/ip6", O_RDWR);
+        int monitor = open("/dev/ip6", O_RDWR);
+
+        CHECK(sender >= 0 && monitor >= 0);
+        if (sender < 0 || monitor < 0)
+                goto out;
+        CHECK(bind_loopback(monitor, 17) == -1 && errno == EPROTONOSUPPORT);
+        CHECK(bind_loopback(monitor, 58) == 0);
+        request[4] = (LOOPLEN - 40) >> 8;
+        request[5] = (LOOPLEN - 40) & 0xff;
+        memcpy(request + 8, loopaddr, 16);
+        memcpy(request + 24, loopaddr, 16);
+        for (size_t i = 48; i < sizeof(request); i++)
+                request[i] = (uint8_t)i;
+        set_checksum(request, sizeof(request));
+
+        CHECK(write(sender, request, sizeof(request)) == sizeof(request));
+        CHECK(wait_packet(monitor, 100) == 0);
+        CHECK(bind_loopback(sender, 58) == 0);
+
+        CHECK(write(sender, request, sizeof(request)) == sizeof(request));
+        CHECK(read_local(sender, received, sizeof(received)) &&
+            memcmp(request, received, sizeof(request)) == 0);
+        CHECK(read_local(monitor, received, sizeof(received)) &&
+            memcmp(request, received, sizeof(request)) == 0);
+        if (!read_local(sender, reply, sizeof(reply))) {
+                CHECK(0 && "expected a loopback echo reply");
+                goto out;
+        }
+        CHECK(read_local(monitor, received, sizeof(received)) &&
+            memcmp(reply, received, sizeof(reply)) == 0);
+        CHECK(reply[0] >> 4 == 6 && reply[4] == request[4] &&
+            reply[5] == request[5] && reply[6] == 58 && reply[7] > 0);
+        CHECK(memcmp(reply + 8, loopaddr, 16) == 0);
+        CHECK(memcmp(reply + 24, loopaddr, 16) == 0);
+        CHECK(reply[40] == 129 && reply[41] == 0 &&
+            checksum(reply, sizeof(reply)) == 0);
+        CHECK(memcmp(reply + 44, request + 44, sizeof(reply) - 44) == 0);
+        CHECK(wait_packet(control, 0) == 0);
+
+        request[42] ^= 1;
+        CHECK(write(sender, request, sizeof(request)) == sizeof(request));
+        CHECK(wait_packet(monitor, 100) == 0);
+        request[42] ^= 1;
+        CHECK(write(sender, request, sizeof(request) - 1) ==
+            sizeof(request) - 1);
+        CHECK(wait_packet(monitor, 100) == 0);
+        memcpy(request + 8, local, 16);
+        set_checksum(request, sizeof(request));
+        CHECK(write(sender, request, sizeof(request)) == sizeof(request));
+        CHECK(wait_packet(monitor, 100) == 0);
+out:
+        if (monitor >= 0)
+                close(monitor);
+        if (sender >= 0)
+                close(sender);
+}
+
 int
 main(void)
 {
@@ -402,6 +490,7 @@ main(void)
         CHECK(ipfd >= 0 && lower >= 0 && fd >= 0);
         if (failures != 0)
                 return 1;
+        check_loopback(ipfd);
         CHECK(bind_peer(fd) == 0);
         CHECK(join_multicast(fd, group_mac) == 0);
         ia.ia_muxid = ioctl(ipfd, I_LINK, lower);
@@ -445,6 +534,18 @@ main(void)
         set_checksum(pkt, PKTLEN);
         CHECK(send_packet(fd, learned_mac, pkt, PKTLEN) == 0);
         check_reply(fd, pkt, peer_mac);
+
+        /* Neither end of an Ethernet datagram may be the loopback address. */
+        memcpy(pkt + 8, loopaddr, 16);
+        set_checksum(pkt, PKTLEN);
+        CHECK(send_packet(fd, learned_mac, pkt, PKTLEN) == 0);
+        CHECK(wait_packet(fd, 100) == 0);
+        memcpy(pkt + 8, peer, 16);
+        memcpy(pkt + 24, loopaddr, 16);
+        set_checksum(pkt, PKTLEN);
+        CHECK(send_packet(fd, learned_mac, pkt, PKTLEN) == 0);
+        CHECK(wait_packet(fd, 100) == 0);
+        memcpy(pkt + 24, local, 16);
 
         check_cold_neighbor(fd, pkt);
         check_route(ipfd, ia.ia_muxid, fd, pkt);
