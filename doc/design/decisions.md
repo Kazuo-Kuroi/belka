@@ -6008,6 +6008,20 @@ procedures, including link state and pending configuration requests.
    leaves neighbor resolution.
    [RFC 4862](https://datatracker.ietf.org/doc/html/rfc4862#section-5.5.3)
    and [RFC 5942](https://datatracker.ietf.org/doc/html/rfc5942).
+
+   An Ethernet Router Advertisement can set the link's outbound MTU
+   between 1280 and 1500 bytes. Path MTU estimates are separate and keyed
+   by egress link, source, destination and next hop. Each link keeps a
+   bounded history of packets larger than 1280 bytes for up to a minute.
+   Packet Too Big feedback must quote a recent send, including at least
+   eight bytes after the base header. Matching accounts for changes to
+   Hop Limit and Traffic Class in transit. A valid report can lower the
+   path estimate for ten minutes. Output uses the smaller of the link
+   MTU and the path estimate and fragments locally generated echo replies
+   after neighbor resolution. The QEMU test reconstructs the transmitted
+   fragments and checks their checksum, path isolation and MTU changes.
+   [RFC 8201](https://datatracker.ietf.org/doc/html/rfc8201) and
+   [RFC 8200](https://datatracker.ietf.org/doc/html/rfc8200#section-4.5).
 4. **IPv6 sockets.** Carry IPv6 addresses through TPI and sockfs, expose
    `AF_INET6` with scope IDs, and bring up UDP before TCP. Define
    `IPV6_V6ONLY` and IPv4-mapped address behavior with the socket ABI.

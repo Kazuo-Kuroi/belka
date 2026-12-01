@@ -493,6 +493,174 @@ check_router(int from, uint8_t *echo)
         close(fd);
 }
 
+#define LARGE_ECHO_LEN  1451
+#define PTB_QUOTE_LEN   104
+
+static void
+put32(uint8_t *p, uint32_t value)
+{
+        p[0] = value >> 24;
+        p[1] = value >> 16;
+        p[2] = value >> 8;
+        p[3] = value & 0xff;
+}
+
+static void
+send_link_mtu(int fd, uint32_t mtu)
+{
+        uint8_t ra[RALEN + 8] = { 0x60, [5] = RALEN + 8 - 40, [6] = 58,
+            [7] = 255, [40] = 134, [56] = 5, [57] = 1 };
+
+        memcpy(ra + 8, peer, 16);
+        memcpy(ra + 24, allnodes, 16);
+        put32(ra + 60, mtu);
+        set_checksum(ra, sizeof(ra));
+        CHECK(send_packet(fd, allnodes_mac, ra, sizeof(ra)) == 0);
+}
+
+static void
+send_packet_too_big(int fd, const uint8_t *sent, uint32_t mtu, int corrupt)
+{
+        uint8_t err[48 + PTB_QUOTE_LEN] = { 0x60,
+            [5] = 8 + PTB_QUOTE_LEN, [6] = 58, [7] = 64, [40] = 2 };
+
+        memcpy(err + 8, peer, 16);
+        memcpy(err + 24, sent + 8, 16);
+        put32(err + 44, mtu);
+        memcpy(err + 48, sent, PTB_QUOTE_LEN);
+        err[48] |= 0x0a;                /* Router changed the traffic class. */
+        err[55]--;                      /* The quoted Hop Limit was decremented. */
+        if (corrupt)
+                err[48 + 88] ^= 1;
+        set_checksum(err, sizeof(err));
+        CHECK(send_packet(fd, learned_mac, err, sizeof(err)) == 0);
+}
+
+static int
+check_large_echo(const uint8_t *wire, const uint8_t *req)
+{
+        CHECK(wire[0] >> 4 == 6 && wire[6] == 58 && wire[7] > 0);
+        CHECK(wire[4] == req[4] && wire[5] == req[5]);
+        CHECK(memcmp(wire + 8, req + 24, 16) == 0);
+        CHECK(memcmp(wire + 24, req + 8, 16) == 0);
+        CHECK(wire[40] == 129 && wire[41] == 0);
+        CHECK(checksum(wire, LARGE_ECHO_LEN) == 0);
+        CHECK(memcmp(wire + 44, req + 44, LARGE_ECHO_LEN - 44) == 0);
+        return failures == 0;
+}
+
+static int
+read_large_echo(int fd, const uint8_t *req, uint8_t *wire)
+{
+        if (receive_packet(fd, wire, LARGE_ECHO_LEN, peer_mac) != 0) {
+                CHECK(0 && "expected one unfragmented IPv6 datagram");
+                return 0;
+        }
+        return check_large_echo(wire, req);
+}
+
+static int
+read_fragmented_echo(int fd, const uint8_t *req, unsigned int mtu,
+    uint8_t *first)
+{
+        uint8_t last[LARGE_ECHO_LEN], packet[LARGE_ECHO_LEN];
+        size_t chunk = (mtu - 48) & ~(size_t)7;
+        size_t tail = LARGE_ECHO_LEN - 40 - chunk;
+        size_t length[2] = { 48 + chunk, 48 + tail };
+        const uint8_t *frames[2] = { first, last };
+
+        if (receive_packet(fd, first, length[0], peer_mac) != 0 ||
+            receive_packet(fd, last, length[1], peer_mac) != 0) {
+                CHECK(0 && "expected two IPv6 fragments within the MTU");
+                return 0;
+        }
+        for (size_t i = 0; i < 2; i++) {
+                const uint8_t *f = frames[i];
+                size_t plen = (size_t)f[4] << 8 | f[5];
+                size_t offset = (size_t)f[42] << 8 | f[43];
+
+                CHECK(f[0] >> 4 == 6 && f[6] == 44 && f[7] > 0);
+                CHECK(plen + 40 == length[i]);
+                CHECK(f[40] == 58 && f[41] == 0);
+                CHECK(offset == (i == 0 ? 1 : chunk));
+                CHECK(memcmp(f + 8, req + 24, 16) == 0);
+                CHECK(memcmp(f + 24, req + 8, 16) == 0);
+        }
+        CHECK(memcmp(first + 44, last + 44, 4) == 0);
+        memcpy(packet, first, 40);
+        packet[4] = req[4];
+        packet[5] = req[5];
+        packet[6] = 58;
+        memcpy(packet + 40, first + 48, chunk);
+        memcpy(packet + 40 + chunk, last + 48, tail);
+        return check_large_echo(packet, req);
+}
+
+static void
+check_mtu(int fd)
+{
+        uint8_t req[LARGE_ECHO_LEN] = { 0x60,
+            [4] = (LARGE_ECHO_LEN - 40) >> 8,
+            [5] = (LARGE_ECHO_LEN - 40) & 0xff, [6] = 58, [7] = 64,
+            [40] = 128, [44] = 0x67, [45] = 0x29, [47] = 1 };
+        uint8_t original[LARGE_ECHO_LEN], cold_original[LARGE_ECHO_LEN];
+        uint8_t wire[LARGE_ECHO_LEN];
+
+        advertise(fd, peer, peer_mac, 0);
+        memcpy(req + 8, peer, 16);
+        memcpy(req + 24, local, 16);
+        for (size_t i = 48; i < sizeof(req); i++)
+                req[i] = (uint8_t)i;
+        set_checksum(req, sizeof(req));
+
+        send_link_mtu(fd, 1279);
+        CHECK(send_packet(fd, learned_mac, req, sizeof(req)) == 0);
+        if (!read_large_echo(fd, req, original))
+                return;
+
+        send_packet_too_big(fd, original, 1320, 1);
+        send_packet_too_big(fd, original, 1279, 0);
+        CHECK(send_packet(fd, learned_mac, req, sizeof(req)) == 0);
+        if (!read_large_echo(fd, req, wire))
+                return;
+
+        send_packet_too_big(fd, original, 1400, 0);
+        CHECK(send_packet(fd, learned_mac, req, sizeof(req)) == 0);
+        if (!read_fragmented_echo(fd, req, 1400, wire))
+                return;
+
+        /* The router can return feedback about a fragment, too. */
+        send_packet_too_big(fd, wire, 1320, 0);
+        send_packet_too_big(fd, original, 1440, 0);
+        CHECK(send_packet(fd, learned_mac, req, sizeof(req)) == 0);
+        if (!read_fragmented_echo(fd, req, 1320, wire))
+                return;
+
+        /* Path feedback doesn't affect another destination on the link. */
+        memcpy(req + 8, cold_peer, 16);
+        set_checksum(req, sizeof(req));
+        CHECK(send_packet(fd, learned_mac, req, sizeof(req)) == 0);
+        if (!read_large_echo(fd, req, cold_original))
+                return;
+
+        send_link_mtu(fd, 1280);
+        send_link_mtu(fd, 1501);
+        CHECK(send_packet(fd, learned_mac, req, sizeof(req)) == 0);
+        if (!read_fragmented_echo(fd, req, 1280, wire))
+                return;
+
+        /* Remember earlier path feedback across a change of the link MTU. */
+        send_packet_too_big(fd, cold_original, 1360, 0);
+        send_link_mtu(fd, 1500);
+        CHECK(send_packet(fd, learned_mac, req, sizeof(req)) == 0);
+        if (!read_fragmented_echo(fd, req, 1360, wire))
+                return;
+        memcpy(req + 8, peer, 16);
+        set_checksum(req, sizeof(req));
+        CHECK(send_packet(fd, learned_mac, req, sizeof(req)) == 0);
+        (void)read_fragmented_echo(fd, req, 1320, wire);
+}
+
 static int
 listen_multicast(int fd)
 {
@@ -825,6 +993,7 @@ main(void)
 
         check_cold_neighbor(fd, pkt);
         check_route(ipfd, ia.ia_muxid, fd, pkt);
+        check_mtu(fd);
         CHECK(wait_packet(rsfd, 0) == 0);
         close(rsfd);
         int slaacfd = open("/dev/e1000g0", O_RDWR);

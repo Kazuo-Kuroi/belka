@@ -18,13 +18,17 @@
 #include <sys/systm.h>
 
 #include <netinet/ip_var.h>
+#include <netinet/ip6_pmtu.h>
 #include <netinet/ip6_var.h>
 
 #define ETHERTYPE_IPV6  0x86dd
 #define IP6_HLEN        40
 #define IP6_ETHERMTU    1500
 #define IP6_LOMTU       (IP6_HLEN + 65535)
+#define IP6_NH_FRAG     44
 #define IP6_NH_ICMP     58
+#define IP6_FRAGLEN     8
+#define IP6_PKT_TOOBIG  2
 #define IP6_ECHO_REQ    128
 #define IP6_ECHO_REPLY  129
 #define IP6_ECHO_HLEN   8
@@ -41,6 +45,7 @@
 #define ND6_OPT_SOURCE  1
 #define ND6_OPT_TARGET  2
 #define ND6_OPT_PREFIX  3
+#define ND6_OPT_MTU     5
 #define ND6_PREFIX_LEN  32
 #define ND6_PREFIX_L    0x80
 #define ND6_PREFIX_A    0x40
@@ -127,6 +132,8 @@ struct ip6_link {
         unsigned int     il_rs_sent;
         int              il_rs_heard;
         uint8_t          il_hlim;
+        unsigned int     il_mtu;
+        struct ip6_pmtu  il_pmtu;
         struct nd6_prefix il_prefixes[ND6_MAXPREFIXES];
         struct slaac_addr il_auto[SLAAC_MAXADDRS];
         uint8_t          il_iid[8];
@@ -234,9 +241,26 @@ ip6_make_icmp(const uint8_t *src, const uint8_t *dst, unsigned int hops,
         return dp;
 }
 
+static uint32_t
+ip6_get32(const uint8_t *p)
+{
+        return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 |
+            (uint32_t)p[2] << 8 | p[3];
+}
+
+static void
+ip6_put32(uint8_t *p, uint32_t value)
+{
+        p[0] = value >> 24;
+        p[1] = value >> 16;
+        p[2] = value >> 8;
+        p[3] = value & 0xff;
+}
+
 /* Send a complete datagram to an Ethernet next hop. Consumes dp. */
 static int
-ip6_xmit(struct ip6_link *il, const uint8_t *mac, mblk_t *dp)
+ip6_xmit(struct ip6_link *il, const uint8_t *mac, mblk_t *dp,
+    const uint8_t *hop)
 {
         uint16_t sap = ETHERTYPE_IPV6;
         mblk_t *cp;
@@ -261,6 +285,8 @@ ip6_xmit(struct ip6_link *il, const uint8_t *mac, mblk_t *dp)
         memcpy(cp->b_wptr + sizeof(req) + ETHER_ADDRLEN, &sap, sizeof(sap));
         cp->b_wptr += sizeof(req) + ETHER_DLSAPLEN;
         cp->b_cont = dp;
+        if (hop != NULL)
+                ip6_pmtu_record(&il->il_pmtu, hop, dp->b_rptr, MBLKL(dp));
         (void)putnext(il->il_wq, cp);
         return 0;
 }
@@ -271,7 +297,57 @@ ip6_send_icmp(struct ip6_link *il, const uint8_t *mac, const uint8_t *src,
 {
         mblk_t *mp = ip6_make_icmp(src, dst, hops, icmp[0], icmp, len);
 
-        return mp != NULL ? ip6_xmit(il, mac, mp) : ENOMEM;
+        return mp != NULL ? ip6_xmit(il, mac, mp, NULL) : ENOMEM;
+}
+
+/*
+ * Fragment a locally generated base-header datagram. All queued datagrams
+ * are contiguous, and the caller has already resolved the next hop.
+ */
+static void
+ip6_output_frame(struct ip6_link *il, const uint8_t *mac, const uint8_t *hop,
+    mblk_t *mp)
+{
+        const uint8_t *ip = mp->b_rptr;
+        size_t len = MBLKL(mp), mtu, chunk;
+        uint32_t id;
+
+        mtu = ip6_pmtu_get(&il->il_pmtu, hop, ip, il->il_mtu);
+        if (len <= mtu) {
+                (void)ip6_xmit(il, mac, mp, hop);
+                return;
+        }
+
+        rnd_get(&id, sizeof(id));
+        chunk = (mtu - IP6_HLEN - IP6_FRAGLEN) & ~(size_t)7;
+        len -= IP6_HLEN;
+        for (size_t off = 0; off < len; ) {
+                size_t payload = len - off < chunk ? len - off : chunk;
+                size_t plen = IP6_FRAGLEN + payload;
+                unsigned int offset = off | (off + payload < len);
+                mblk_t *frag = allocb(IP6_HLEN + plen, BPRI_MED);
+                uint8_t *fp;
+
+                if (frag == NULL)
+                        break;
+                fp = frag->b_wptr;
+                memcpy(fp, ip, IP6_HLEN);
+                fp[4] = plen >> 8;
+                fp[5] = plen & 0xff;
+                fp[6] = IP6_NH_FRAG;
+                fp[40] = ip[6];
+                fp[41] = 0;
+                fp[42] = offset >> 8;
+                fp[43] = offset & 0xff;
+                ip6_put32(fp + 44, id);
+                memcpy(fp + IP6_HLEN + IP6_FRAGLEN,
+                    ip + IP6_HLEN + off, payload);
+                frag->b_wptr += IP6_HLEN + plen;
+                if (ip6_xmit(il, mac, frag, hop) != 0)
+                        break;
+                off += payload;
+        }
+        freemsg(mp);
 }
 
 static void
@@ -630,7 +706,7 @@ nd6_learn(struct ip6_link *il, struct nd6_entry *ne, const uint8_t *mac,
                     out == il && memcmp(hop, ne->ne_addr, 16) == 0;
 
                 if (routed && ip6_assigned(origin, ip + 8))
-                        (void)ip6_xmit(il, ne->ne_mac, mp);
+                        ip6_output_frame(il, ne->ne_mac, ne->ne_addr, mp);
                 else
                         freemsg(mp);
         }
@@ -691,7 +767,7 @@ nd6_output(struct ip6_link *il, const uint8_t *hop, mblk_t *mp,
                 ne->ne_state = ND6_DELAY;
                 ne->ne_deadline = lbolt + ND6_DELAY_TIME;
         }
-        (void)ip6_xmit(il, ne->ne_mac, mp);
+        ip6_output_frame(il, ne->ne_mac, ne->ne_addr, mp);
 }
 
 /* A queued packet describes a next hop from before the route change. */
@@ -822,13 +898,6 @@ nd6_rs_send(void *arg)
         if (!il->il_rs_heard && il->il_rs_sent < ND6_RS_TRIES)
                 il->il_rs_timer = qtimeout(RD(il->il_wq), nd6_rs_send, il,
                     ND6_RS_INTERVAL);
-}
-
-static uint32_t
-nd6_get_lifetime(const uint8_t *p)
-{
-        return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 |
-            (uint32_t)p[2] << 8 | p[3];
 }
 
 static uint64_t
@@ -970,7 +1039,7 @@ slaac_prefix_update(struct ip6_link *il, const uint8_t *prefix, uint32_t valid,
 }
 
 static void
-nd6_prefix_options(struct ip6_link *il, const uint8_t *icmp, size_t len)
+nd6_ra_options(struct ip6_link *il, const uint8_t *icmp, size_t len)
 {
         uint64_t now = lbolt;
 
@@ -981,14 +1050,20 @@ nd6_prefix_options(struct ip6_link *il, const uint8_t *icmp, size_t len)
                 uint32_t valid, preferred;
                 unsigned int bits;
 
+                if (op[0] == ND6_OPT_MTU && op[1] == 1) {
+                        unsigned int mtu = ip6_get32(op + 4);
+
+                        if (mtu >= IP6_MIN_MTU && mtu <= IP6_ETHERMTU)
+                                il->il_mtu = mtu;
+                }
                 if (op[0] != ND6_OPT_PREFIX || op[1] != ND6_PREFIX_LEN / 8)
                         continue;
                 prefix = op + 16;
                 bits = op[2];
                 if (bits > 128 || ip6_linklocal(prefix) || prefix[0] == 0xff)
                         continue;
-                valid = nd6_get_lifetime(op + 4);
-                preferred = nd6_get_lifetime(op + 8);
+                valid = ip6_get32(op + 4);
+                preferred = ip6_get32(op + 8);
                 if ((op[3] & ND6_PREFIX_L) != 0)
                         nd6_prefix_update(il, prefix, bits, valid, now);
                 if ((op[3] & ND6_PREFIX_A) != 0 && bits == 64 &&
@@ -1012,7 +1087,7 @@ nd6_router_advertisement(struct ip6_link *il, const uint8_t *ip, size_t len)
 
         life = (unsigned int)icmp[6] << 8 | icmp[7];
         nd6_router_update(il, src, life);
-        nd6_prefix_options(il, icmp, len);
+        nd6_ra_options(il, icmp, len);
         if (icmp[4] != 0)
                 il->il_hlim = icmp[4];
         if (lladdr != NULL)
@@ -1172,6 +1247,39 @@ drop:
         freemsg(mp);
 }
 
+/* Only a quotation of a recent transmission can change a path estimate. */
+static void
+ip6_packet_too_big(struct ip6_link *in, const uint8_t *ip, size_t len)
+{
+        const uint8_t *icmp = ip + IP6_HLEN, *quote = icmp + 8;
+        const struct ip6_tx_record *best = NULL;
+        struct ip6_link *out = NULL;
+        unsigned int mtu;
+        int scoped;
+
+        if (len < 8 + IP6_QUOTE_MIN || !ip6_unicast(ip + 8) ||
+            !ip6_assigned(in, ip + 24) || memcmp(ip + 24, quote + 8, 16) != 0)
+                return;
+        mtu = ip6_get32(icmp + 4);
+        if (mtu < IP6_MIN_MTU || mtu >= IP6_ETHERMTU)
+                return;
+        scoped = ip6_linklocal(quote + 8) || ip6_linklocal(quote + 24);
+        for (struct ip6_link *il = ip6_links; il != NULL; il = il->il_next) {
+                const struct ip6_tx_record *tr;
+
+                if (il->il_state != IP6_READY || (scoped && il != in))
+                        continue;
+                tr = ip6_pmtu_match(&il->il_pmtu, quote, len - 8);
+                if (tr != NULL && (best == NULL ||
+                    tr->tr_until > best->tr_until)) {
+                        best = tr;
+                        out = il;
+                }
+        }
+        if (out != NULL)
+                ip6_pmtu_reduce(&out->il_pmtu, best, mtu);
+}
+
 static void
 ip6_input(struct ip6_link *il, mblk_t *mp)
 {
@@ -1211,6 +1319,10 @@ ip6_input(struct ip6_link *il, mblk_t *mp)
                         return;
         }
         switch (ip[IP6_HLEN]) {
+        case IP6_PKT_TOOBIG:
+                if (local)
+                        ip6_packet_too_big(il, ip, len);
+                break;
         case ND6_ROUTER_ADV:
                 nd6_router_advertisement(il, ip, len);
                 break;
@@ -1401,6 +1513,7 @@ ip6_attach(queue_t *q, mblk_t *mp, int32_t muxid, const uint8_t *addr,
         ip6_solicited_node(il->il_solicited, il->il_addr);
         il->il_prefixlen = bits;
         il->il_hlim = 64;
+        il->il_mtu = IP6_ETHERMTU;
         DB_TYPE(bp) = M_PROTO;
         memcpy(bp->b_wptr, &bind, sizeof(bind));
         bp->b_wptr += sizeof(bind);
