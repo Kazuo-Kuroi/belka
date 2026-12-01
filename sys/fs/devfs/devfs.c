@@ -30,6 +30,7 @@
 #include <sys/cons.h>
 #include <sys/cred.h>
 #include <sys/dirent.h>
+#include <sys/dnlc.h>
 #include <sys/errno.h>
 #include <sys/file.h>
 #include <sys/kmem.h>
@@ -48,6 +49,8 @@
 #include <sys/uio.h>
 #include <sys/vfs.h>
 #include <sys/vnode.h>
+
+#include <machine/atomic.h>
 
 #include <vm/seg_dev.h>
 
@@ -74,7 +77,8 @@ static int dv_nblk;
 /* A clone node for each STREAMS device (strdevsw), made at mount. */
 static struct specattr dv_strattr[STRDEV_MAX];
 static struct vnode dv_strvn[STRDEV_MAX];
-static int dv_nstr;
+static volatile int dv_nstr;
+static struct mutex dv_strlock;         /* nodes made after the mount */
 static struct vfs *devfs_vfs;
 static struct mutex dv_tracelock;       /* dv_traceopens */
 static unsigned int dv_traceopens;      /* /dev/trace's opens */
@@ -149,6 +153,7 @@ devfs_mount(struct vfs *vfsp, const void *data __unused,
                 return EBUSY;
         devfs_vfs = vfsp;
         mutex_init(&dv_tracelock, "devtrace");
+        mutex_init(&dv_strlock, "devstr");
         for (int i = 0; i < DV_N; i++) {
                 specattr_init(&dv_attr[i], setup[i].mode, 0, 0,
                     setup[i].rdev);
@@ -308,7 +313,8 @@ devfs_lookup(struct vnode *dvp, const char *nm, struct vnode **vpp,
                 }
         }
         for (int i = 0; i < dv_nstr; i++) {
-                if (strcmp(nm, strdevsw[i].d_name) == 0) {
+                if (!strdevsw[i].d_gone &&
+                    strcmp(nm, strdevsw[i].d_name) == 0) {
                         *vpp = &dv_strvn[i];
                         VN_HOLD(*vpp);
                         return 0;
@@ -371,6 +377,8 @@ devfs_readdir(struct vnode *vp, struct uio *uio, int *eofp,
                         }
                         if (k >= NNAMES + (size_t)dv_nblk) {
                                 k -= NNAMES + (size_t)dv_nblk;
+                                if (strdevsw[k].d_gone)
+                                        continue;       /* unregistered */
                                 snprintf(name, sizeof(name), "%s",
                                     strdevsw[k].d_name);
                                 ino = dv_strattr[k].sa_ino;
@@ -480,9 +488,13 @@ clone_open(struct vnode **vpp, int flags, struct cred *cr)
 
         if (*vpp == &dv_vn[DV_PTMX])
                 return ptm_clone(vpp, flags, cr);
-        if (*vpp >= &dv_strvn[0] && *vpp < &dv_strvn[dv_nstr])
-                return str_clone(&strdevsw[*vpp - &dv_strvn[0]], vpp, flags,
-                    cr);
+        if (*vpp >= &dv_strvn[0] && *vpp < &dv_strvn[dv_nstr]) {
+                struct strdev *sd = &strdevsw[*vpp - &dv_strvn[0]];
+
+                if (sd->d_gone)
+                        return ENXIO;   /* unregistered since its lookup */
+                return str_clone(sd, vpp, flags, cr);
+        }
         /* /dev/tty: the session's terminal, opened in its own right. */
         if ((vp = tty_ctty_vnode(curproc->p_sid)) == NULL)
                 return ENXIO;
@@ -505,6 +517,46 @@ static const struct vnodeops devfs_cloneops = {
         spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
         spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL, NULL
 };
+
+/*
+ * A STREAMS device registered after the mount (kern/str_conf.c): its
+ * node made, or, for an entry it takes over, brought up to date. The
+ * node is ready before dv_nstr counts it.
+ */
+void
+devfs_strdev_added(int i)
+{
+        struct strdev *sd = &strdevsw[i];
+
+        if (devfs_vfs == NULL)
+                return;                 /* the mount makes them all */
+        mutex_lock(&dv_strlock);
+        if (i < dv_nstr) {
+                dv_strattr[i].sa_mode = sd->d_mode;
+                dv_strattr[i].sa_rdev = makedev(sd->d_major,
+                    sd->d_unit << 24);
+        } else {
+                for (; dv_nstr <= i; dv_nstr++) {
+                        struct strdev *n = &strdevsw[dv_nstr];
+
+                        specattr_init(&dv_strattr[dv_nstr], n->d_mode, 0, 0,
+                            makedev(n->d_major, n->d_unit << 24));
+                        vn_init(&dv_strvn[dv_nstr], devfs_vfs, VCHR,
+                            &devfs_cloneops, &dv_strattr[dv_nstr]);
+                        VN_HOLD(&dv_strvn[dv_nstr]);
+                        membar_producer();
+                }
+        }
+        mutex_unlock(&dv_strlock);
+}
+
+/* A STREAMS device unregistered: lookups must not find it in the cache. */
+void
+devfs_strdev_removed(const char *name)
+{
+        if (devfs_vfs != NULL)
+                dnlc_remove(&dv_vn[DV_ROOT], name);
+}
 
 /* --- mnttab: the mount table, made afresh for each read. --- */
 

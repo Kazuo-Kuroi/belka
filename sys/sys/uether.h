@@ -10,7 +10,9 @@
  * serves the system (usr/sbin/uvnetd).
  *
  * /dev/ue<N> (N from 0 to UETHER_UNITS - 1) is the interface's DLPI
- * device, as for any Ethernet driver: netcfg attaches it as "ue<N>".
+ * device, as for any Ethernet driver: netcfg attaches it as "ue<N>". It
+ * appears when its driver's side is first opened, and goes at that
+ * side's close unless a stream (a plumbed IP among them) still has it.
  * /dev/uether<N> is its driver's side, opened by one process at a time
  * (the superuser): UETHER_SETADDR gives the interface its station
  * address; each write() is one frame the interface received (header

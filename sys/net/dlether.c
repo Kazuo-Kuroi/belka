@@ -74,11 +74,32 @@ int
 dlether_register(struct dlether *de, unsigned int major, unsigned int unit)
 {
         mutex_init(&de->de_lock, "dlether");
-        if (strdev_register(de->de_name, &dlether_info, SQLVL_QPAIR, major,
-            unit, 0600, de) == NULL) {
+        de->de_gone = 0;
+        if ((de->de_strdev = strdev_register(de->de_name, &dlether_info,
+            SQLVL_QPAIR, major, unit, 0600, de)) == NULL) {
                 printf("%s: no room for its device\n", de->de_name);
                 return -1;
         }
+        return 0;
+}
+
+/*
+ * Take /dev/<name> away, for a driver that is detaching: EBUSY while any
+ * stream has it open (the IP stack's, plumbed, among them), else 0, and
+ * no stream can open it from then on. A later dlether_register may
+ * bring it back.
+ */
+int
+dlether_unregister(struct dlether *de)
+{
+        mutex_lock(&de->de_lock);
+        if (de->de_streams != NULL) {
+                mutex_unlock(&de->de_lock);
+                return EBUSY;
+        }
+        de->de_gone = 1;
+        mutex_unlock(&de->de_lock);
+        strdev_unregister(de->de_strdev);
         return 0;
 }
 
@@ -176,6 +197,13 @@ de_open(queue_t *q, dev_t *devp, int flag __unused, int sflag,
         ds->ds_state = DL_UNBOUND;
         q->q_ptr = WR(q)->q_ptr = ds;
         mutex_lock(&de->de_lock);
+        if (de->de_gone) {
+                /* Unregistered since the open found it. */
+                mutex_unlock(&de->de_lock);
+                q->q_ptr = WR(q)->q_ptr = NULL;
+                kmem_free(ds, sizeof(*ds));
+                return ENXIO;
+        }
         ds->ds_next = de->de_streams;
         de->de_streams = ds;
         mutex_unlock(&de->de_lock);

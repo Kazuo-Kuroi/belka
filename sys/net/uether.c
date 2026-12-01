@@ -8,16 +8,20 @@
  * User Ethernet interfaces (<sys/uether.h>): Ethernet interfaces whose
  * driver is a user process.
  *
- * Each unit is an Ethernet DLPI provider (net/dlether.c), registered at
- * boot as /dev/ue<N>, like any Ethernet driver's. Its transmit routine
- * copies each frame into a ring of UETHER_QUEUE that the owning
- * process reads (dropping it when the ring is full or no process owns
- * the unit); what the process writes is handed to dlether_input as a
- * received frame. The owner is the one open of /dev/uether<N> (devfs).
+ * Each unit is an Ethernet DLPI provider (net/dlether.c), /dev/ue<N>,
+ * like any Ethernet driver's. It is registered when /dev/uether<N> is
+ * first opened, and taken away at the owner's close unless a stream
+ * still has it open (the IP stack's, plumbed): then it stays, dropping
+ * its frames, for the next owner. Its transmit routine copies each
+ * frame into a ring of UETHER_QUEUE that the owning process reads
+ * (dropping it when the ring is full or no process owns the unit); what
+ * the process writes is handed to dlether_input as a received frame.
+ * The owner is the one open of /dev/uether<N> (devfs).
  *
  * Locks: ue_lock (a spin lock, since the transmit routine may not wait)
  * covers the ring and the owner mark; readers sleep on ue_sv with it.
- * uether_lock (a mutex) makes opens and closes take turns.
+ * uether_lock (a mutex) makes opens and closes take turns, and is held
+ * across registering and unregistering the interface.
  */
 
 #include <stddef.h>
@@ -41,6 +45,7 @@ struct uether {
         struct sv       ue_sv;
         struct pollhead ue_ph;
         int             ue_owned;
+        int             ue_registered;  /* /dev/ue<N> is there */
         unsigned int    ue_head, ue_count;      /* the ring */
         uint16_t        ue_len[UETHER_QUEUE];
         uint8_t         *ue_buf;                /* UETHER_QUEUE frames */
@@ -94,8 +99,6 @@ uether_init(void)
                 pollhead_init(&ue->ue_ph);
                 ue->ue_buf = kmem_alloc((size_t)UETHER_QUEUE *
                     ETHER_MAXFRAME, KM_SLEEP);
-                if (dlether_register(&ue->ue_dl, DEV_UE_MAJOR, i) != 0)
-                        return;
         }
         uether_ready = 1;
 }
@@ -121,6 +124,17 @@ uether_open(unsigned int unit, int flags __unused, struct cred *cr)
                 ue->ue_head = ue->ue_count = 0;
         }
         spin_unlock(&ue->ue_lock, s);
+        /* The interface comes with its first owner. */
+        if (error == 0 && !ue->ue_registered) {
+                if (dlether_register(&ue->ue_dl, DEV_UE_MAJOR, unit) == 0) {
+                        ue->ue_registered = 1;
+                } else {
+                        s = spin_lock(&ue->ue_lock);
+                        ue->ue_owned = 0;
+                        spin_unlock(&ue->ue_lock, s);
+                        error = ENOSPC;
+                }
+        }
         mutex_unlock(&uether_lock);
         return error;
 }
@@ -141,6 +155,9 @@ uether_close(unsigned int unit)
         ue->ue_count = 0;
         sv_broadcast(&ue->ue_sv);
         spin_unlock(&ue->ue_lock, s);
+        /* And goes with its last, unless a stream still has it. */
+        if (ue->ue_registered && dlether_unregister(&ue->ue_dl) == 0)
+                ue->ue_registered = 0;
         mutex_unlock(&uether_lock);
         pollwakeup(&ue->ue_ph);
 }

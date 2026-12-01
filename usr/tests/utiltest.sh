@@ -619,6 +619,10 @@ check "pcitest" "pcitest: 0 failures" /usr/tests/pcitest
 # drivers): it asks QEMU's gateway for its address by ARP.
 check "uvnettest" "uvnettest: 0 failures" /usr/tests/uvnettest
 
+# A user Ethernet interface comes with its driver side's first open and
+# goes with its close, nothing else having it.
+status "uether: an interface made and taken away" 0 sh -c '[ ! -e /dev/ue1 ] && exec 3<>/dev/uether1 && [ -e /dev/ue1 ] && exec 3>&- && [ ! -e /dev/ue1 ]'
+
 # A user-mode driver serving the system: uvnetd drives that function as
 # ue0, which gets an address on the function's own network; its gateway
 # answers ping, through the kernel's IP, /dev/uether0, uvnetd and the

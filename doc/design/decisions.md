@@ -5463,3 +5463,35 @@ the kernel's IP, `/dev/uether0`, uvnetd and the device's DMA behind
 the IOMMU. Stopped with SIGTERM, uvnetd removes its pidfile. Without
 the IOMMU, uvnetd may not have the function, and the check expects
 that.
+
+## STREAMS devices after boot, and user Ethernet interfaces on demand (2026-11-30)
+
+**Context:** the STREAMS device table was filled at boot, and devfs
+made its nodes at its mount, so a device could not appear or go later.
+User Ethernet interfaces
+([User Ethernet interfaces, and a user-mode driver serving the system](#user-ethernet-interfaces-and-a-user-mode-driver-serving-the-system-2026-11-30))
+were therefore all made at boot, and no driver could be detached.
+
+**Decision:**
+- **`strdev_register` works at any time** (`kern/str_conf.c`).
+  - The table only grows, and an entry is written before `nstrdev`
+    counts it, so lookups take no lock. `strdev_reglock` (a spin lock)
+    makes registrations take turns.
+  - A device registered after devfs's mount gets its node from
+    `devfs_strdev_added`, made before devfs counts it.
+- **`strdev_unregister`** marks an entry gone. Lookup, readdir and open
+  skip it, its name is dropped from the name cache, and its open
+  streams are its driver's to finish with. A device of the same name
+  registered later takes the entry over, and devfs brings its node up
+  to date.
+- **`dlether_unregister`** takes an Ethernet driver's device away: it
+  is `EBUSY` while any stream has it open (a plumbed IP among them), and
+  a stream racing it to open gets `ENXIO`.
+- **User Ethernet interfaces come with their owner.** `/dev/ue<N>` is
+  registered when `/dev/uether<N>` is first opened, and taken away at
+  its close unless a stream still has it. If one does, it stays,
+  dropping frames, for the next owner.
+
+**Testing:** utiltest opens `/dev/uether1` from the shell: `/dev/ue1`
+is there while it is open, and not before or after. The uvnetd ping
+test still passes (`ue0` is plumbed, so it stays).

@@ -47,6 +47,8 @@ struct dlether {
          */
         void            (*de_promisc)(struct dlether *, int);
         void            *de_softc;      /* the driver's */
+        void            *de_strdev;     /* its device, registered */
+        int             de_gone;        /* unregistered (de_lock) */
 
         /* The provider's. */
         struct mutex    de_lock;        /* the streams and their state */
@@ -65,5 +67,8 @@ int dlether_register(struct dlether *, unsigned int major, unsigned int unit);
  * it, from a thread that may take a mutex; it is copied.
  */
 void dlether_input(struct dlether *, const uint8_t *, size_t);
+
+/* Take the device away (detaching): 0, or EBUSY while a stream is open. */
+int dlether_unregister(struct dlether *);
 
 #endif /* _SYS_DLETHER_H_ */

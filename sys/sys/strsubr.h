@@ -68,6 +68,7 @@ struct strdev {
         volatile uint32_t d_nextminor;
         unsigned int    d_unit;         /* in the top 8 bits of each minor */
         void            *d_private;     /* the driver's, for its open */
+        volatile int    d_gone;         /* unregistered: hidden, not opened */
 };
 
 #define STRDEV_MAX      32
@@ -165,6 +166,12 @@ extern struct strdev strdevsw[];
 extern int nstrdev;
 struct strdev *strdev_register(const char *, struct streamtab *, int,
             unsigned int, unsigned int, mode_t, void *);
+void    strdev_unregister(struct strdev *);
 void    *strdev_priv(dev_t);
+
+/* devfs (fs/devfs): a node for strdevsw[i], registered after its mount. */
+void    devfs_strdev_added(int);
+/* And its name dropped from the name cache, once it is unregistered. */
+void    devfs_strdev_removed(const char *);
 
 #endif /* _SYS_STRSUBR_H_ */
