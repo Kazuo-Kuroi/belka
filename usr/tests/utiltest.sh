@@ -651,6 +651,12 @@ check "fbtest" "fbtest: 0 failures" /usr/tests/fbtest
 # device calls on edu.
 check "gfxtest" "gfxtest: 0 failures" /usr/tests/gfxtest
 
+# rv100d, the RV100 driver on libgfx, tests itself against QEMU's
+# RV100: EDID over DDC, the mode, 2D fills and copies checked in VRAM,
+# the cursor, vertical blank interrupts and flips, the CRTC put back.
+# Without the IOMMU the chip may not be claimed, which is right.
+status "rv100d: the RV100 driver's own test" 0 sh -c '/usr/sbin/rv100d -t >/tmp/rv100d.log 2>&1; r=$?; cat /tmp/rv100d.log; [ $r -eq 0 ] && grep -q "rv100d: test: 0 failures" /tmp/rv100d.log && exit 0; grep -q "cannot enable" /tmp/rv100d.log && ! dmesg | grep -q "interrupt remapping on" && exit 0; exit 1'
+
 # par: the reports of made traces (partest), then live: a command's
 # calls with their data, a capture saved and replayed, the whole
 # system's scheduling for a second, a child followed (-i), a running

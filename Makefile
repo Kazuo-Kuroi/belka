@@ -642,7 +642,9 @@ test-reboot: $(REBOOT_ISO) $(LIBC_BINS)
 # behind the IOMMU, which the boot leaves to a user driver (pciuser=)
 # for usr/tests/uvnettest.c; and a second kernel-driven virtio-net
 # function (vionet1), on a network of its own, which nothing plumbs, for
-# usr/tests/detachtest.c to take from its driver and give back.
+# usr/tests/detachtest.c to take from its driver and give back; and,
+# beside the standard VGA the console is on, an ATI RV100 behind a
+# fourth root port, for rv100d -t (usr/sbin/rv100d).
 test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
                 $(SYS_DIR)/swaptest $(SYS_DIR)/waittest $(SYS_DIR)/proctest \
                 $(SYS_DIR)/pcitest $(SYS_DIR)/uvnettest $(SYS_DIR)/dlpromisc \
@@ -674,7 +676,9 @@ test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
 	    -netdev user,id=un1,net=10.0.3.0/24 \
 	    -device virtio-net-pci,bus=rp3,netdev=un1,mac=52:54:00:12:34:60,disable-legacy=on,iommu_platform=on \
 	    -netdev user,id=un2,net=10.0.4.0/24 \
-	    -device virtio-net-pci,netdev=un2,mac=52:54:00:12:34:61,disable-legacy=on
+	    -device virtio-net-pci,netdev=un2,mac=52:54:00:12:34:61,disable-legacy=on \
+	    -vga std -device pcie-root-port,id=rp4,chassis=4,slot=4 \
+	    -device ati-vga,model=rv100,bus=rp4
 	$(FSCK_FAT) -n $(FAT_TEST_IMG)
 	$(E2FSCK) -fn $(ROOT_TEST_IMG)
 	$(E2FSCK) -fn $(DATA_TEST_IMG)

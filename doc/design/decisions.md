@@ -5839,3 +5839,69 @@ each driver:
 - The device calls on edu: registers, contiguous and scattered DMA
   memory and their page lists, an export, the usage, MSI and the line
   waited for, the line unmasked, and the watchdog.
+
+## rv100d: the RV100 reference driver (2026-12-01)
+
+**Context:** stage 3 of the RV100 plan. Graphics are to be driven by
+privileged user-mode processes over the kernel's PCI claims, and the
+first real chip is to set the pattern the Skylake driver and later ones
+follow. QEMU emulates an RV100 (`ati-vga,model=rv100`): its CRTC, DAC,
+cursor, DDC lines and 2D engine, but no command processor, GART or 3D.
+
+**Decision:** `usr/sbin/rv100d`, on libgfx, in parts each later driver
+will have its own of:
+- **The program** (`rv100d.c`): the chip found by its IDs (RV100 and
+  R100) or named, claimed, enabled, its register BAR mapped uncached
+  and VRAM write-combining, VRAM sized from `CONFIG_MEMSIZE` (within
+  the BAR), the watchdog set and petted. It detaches once the display
+  is up (`-f` not to), and writes a pidfile (`-P`).
+- **DDC** (`rv100_ddc.c`): libgfx's I2C over the chip's GPIO pairs
+  (output, input and output-enable bits; a line is pulled low by
+  enabling its output at 0). Each pair is tried, VGA's first, since
+  which has the display is the board's.
+- **The pixel clock** (`rv100_pll.c`): the smallest post divider that
+  keeps the oscillator in 125 to 350 MHz, the feedback divider rounded,
+  programmed into the PPLL's third divider set with an atomic update.
+  The reference clock is taken as 27 MHz and the reference divider as
+  the BIOS left it (else 12), not read from the video BIOS.
+- **The CRTC** (`rv100_crtc.c`): what it changes saved first and put
+  back at the end (MMIO and PLL registers); the mode's timings (in
+  8-pixel characters horizontally), 32 bits a pixel, two scanout
+  buffers and the cursor's image laid out in VRAM; the DAC at 8 bits a
+  gun with a ramp in its palette; flips by `CRTC_OFFSET` with the
+  offset taken at vertical sync; the 64 by 64 two-colour cursor, its
+  registers locked while they change and clipped off the top and left;
+  and the vertical blank interrupt, acknowledged in the chip before the
+  line is unmasked.
+- **The 2D engine** (`rv100_2d.c`): solid fills and copies between or
+  within buffers (overlapping ones from the far corner), each waiting
+  for room in the 64-entry FIFO for all its writes first, and an idle
+  wait that flushes the destination cache. Every wait is bounded; an
+  engine that does not answer marks the driver hung and its operations
+  fail.
+- **The mode**: `-m WxH[@Hz]` from the EDID's list or DMT; else the
+  preferred mode; else the largest listed one that fits (two buffers
+  and the cursor in VRAM, the CRTC's limits, a PLL setting); else a
+  standard 1024, 800 or 640 wide.
+- Register offsets and fields come from the MIT-licensed `radeon_reg.h`
+  (ATI and VA Linux), whose notice `rv100reg.h` carries; none from
+  QEMU's sources.
+
+libgfx gains `gfx_wc_flush()` (`sfence` on x86): CPU writes through a
+write-combining mapping are sent on before the device reads them.
+No kernel change, so no lock changes.
+
+**Testing:** `rv100d -t` tests each part against the chip, and utiltest
+runs it on QEMU's RV100 behind a fourth root port (`test-boot` adds
+`-vga std` so the console keeps the standard VGA):
+the chip and its VRAM; the EDID over DDC; the PLL's dividers for 65 MHz
+(and none for 1 MHz); the mode, its CRTC registers read back; a 2D
+fill and nothing beside it, copies between buffers and overlapping each
+way, and 2000 fills through the FIFO, each checked in VRAM; the
+cursor's image, position, clipping and colours; vertical blank
+interrupts on the line (61 in about a second); ten flips, each at a
+vertical blank; the CRTC put back as it was found; and no IOMMU faults.
+All pass. Found in VGA mode, the CRTC's timing registers read as the
+VGA CRTC's, not as written, so the restore check skips them then.
+Without an IOMMU the claim cannot be enabled, and the check accepts
+that.

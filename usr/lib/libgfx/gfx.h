@@ -111,6 +111,21 @@ gfx_wr8(const struct gfx_bar *b, size_t off, uint8_t v)
         b->gb_va[off] = v;
 }
 
+/*
+ * Writes through a write-combining mapping (a prefetchable BAR's) may
+ * sit in the CPU's buffers; this sends them on, before the device is
+ * told to read what they wrote.
+ */
+static inline void
+gfx_wc_flush(void)
+{
+#if defined(__x86_64__) || defined(__i386__)
+        __asm__ __volatile__("sfence" ::: "memory");
+#else
+        __sync_synchronize();
+#endif
+}
+
 /* The claimant's watchdog: ms (0: off), and a pet within each period. */
 int gfx_watchdog(struct gfx_dev *, unsigned int);
 int gfx_pet(struct gfx_dev *);

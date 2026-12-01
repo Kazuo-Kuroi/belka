@@ -979,7 +979,7 @@ TERM_PROGS      := $(addprefix $(SYS_DIR)/,tic infocmp tput ed) \
 
 SYS_PROGS       := $(addprefix $(SYS_DIR)/,init login getty reboot dmesg gpt mount rcorder \
                    netcfg newfs_msdos fsck_msdos mksh tcsh accounts nologin syslogd swap \
-                   uvnetd)
+                   uvnetd rv100d)
 
 sys-progs: $(SYS_PROGS)
 
@@ -1339,7 +1339,8 @@ ROOT_DEPS       := $(wildcard build/native-compiler-sdk/*.stamp \
                    usr/bin/xdig/xdig.1 usr/bin/dnstools/host.1 usr/bin/dnstools/dig.1 \
                    usr/bin/dnstools/host.sh usr/bin/dnstools/dig.sh \
                    contrib/zlib/README usr/bin/chsh/chsh.1 usr/sbin/accounts/accounts.8 \
-                   usr/sbin/netcfg/netcfg.8 usr/sbin/uvnetd/uvnetd.8) \
+                   usr/sbin/netcfg/netcfg.8 usr/sbin/uvnetd/uvnetd.8 \
+                   usr/sbin/rv100d/rv100d.8) \
                    contrib/ucspi-tcp/README.belka contrib/dropbear/README.belka \
                    contrib/dropbear/LICENSE $(wildcard contrib/dropbear/manpages/*) \
                    $(wildcard etc/* etc/defaults/* etc/rc.d/* etc/routed/* etc/dnscache/* etc/dnscache/root/*/* \
@@ -1442,6 +1443,18 @@ $(SYS_OBJ)/gfxtest.o: usr/tests/gfxtest.c usr/lib/libgfx/gfx.h $(MLIBC)
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
 $(SYS_DIR)/gfxtest: $(SYS_OBJ)/gfxtest.o $(GFX_LIB) $(SYS_DYNDEPS)
 	$(call SYS_DYNLINK,$< $(GFX_LIB))
+
+# rv100d (usr/sbin/rv100d): an RV100 driver in user mode, on libgfx.
+RV100D_SRCS     := $(wildcard usr/sbin/rv100d/*.c)
+RV100D_OBJS     := $(patsubst usr/sbin/rv100d/%.c,$(SYS_OBJ)/rv100d/%.o,$(RV100D_SRCS))
+
+$(SYS_OBJ)/rv100d/%.o: usr/sbin/rv100d/%.c usr/sbin/rv100d/rv100.h \
+                usr/sbin/rv100d/rv100reg.h usr/lib/libgfx/gfx.h sys/sys/pciio.h \
+                $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/rv100d: $(RV100D_OBJS) $(GFX_LIB) $(SYS_DEPS)
+	$(call SYS_LINK,$(RV100D_OBJS) $(GFX_LIB))
 
 $(SYS_OBJ)/fbtest.o: usr/tests/fbtest.c sys/sys/pciio.h $(MLIBC)
 	@mkdir -p $(dir $@)

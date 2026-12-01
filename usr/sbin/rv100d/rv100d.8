@@ -1,0 +1,78 @@
+.\" Copyright (c) 2026 Setsuna Software L.C.
+.\" Created: 2026-12-01
+.\" SPDX-License-Identifier: MIT
+.Dd December 1, 2026
+.Dt RV100D 8
+.Os Belka
+.Sh NAME
+.Nm rv100d
+.Nd an RV100 display driver in user mode
+.Sh SYNOPSIS
+.Nm
+.Op Fl ftv
+.Op Fl m Ar W Ns Cm x Ns Ar H Ns Op Cm @ Ns Ar Hz
+.Op Fl P Ar pidfile
+.Op Ar /dev/pci/B:DD.F
+.Sh DESCRIPTION
+.Nm
+drives an ATI RV100 (Radeon 7000 and VE, Mobility M6) or R100
+(Radeon 7200) from user mode, through the chip's PCI handle and
+libgfx.
+Given no handle, it takes the first such chip it finds.
+It is the reference the user-mode drivers for later chips follow.
+.Pp
+It claims the chip, which needs the IOMMU to remap its interrupts, and
+saves the state of the first CRTC as it finds it.
+It reads the display's EDID over the chip's DDC lines, trying each
+pair the chip has, and sets a mode: the one asked for, else the
+display's preferred mode, else the largest it lists that fits, else a
+standard mode.
+Each mode is 32 bits a pixel, with two buffers of it in video memory.
+It programs the pixel clock, the CRTC's timings, the DAC and its
+palette, draws a test pattern in each buffer with the 2D engine, and
+shows the hardware cursor.
+Then, until it is told to stop, it takes the vertical blank interrupt
+on the chip's interrupt line, moves the cursor at each, and flips to
+the other buffer every 60.
+Stopped, it puts the CRTC back as it found it.
+It pets the claim's watchdog as it runs; should it stop doing so, the
+kernel takes the chip back.
+.Pp
+The options are:
+.Bl -tag -width Ds
+.It Fl f
+Stay in the foreground.
+Without it,
+.Nm
+detaches once the display is up, and exits 1 if it does not come up.
+.It Fl m Ar W Ns Cm x Ns Ar H Ns Op Cm @ Ns Ar Hz
+Set this mode, from the display's list or the standard (VESA DMT)
+modes, at 60 Hz if no rate is given.
+.It Fl P Ar pidfile
+Write its process ID to
+.Ar pidfile ,
+and remove it on stopping.
+.It Fl t
+Test each part of the driver against the chip, in the foreground,
+saying of each whether it worked, then how many failed; exit 0 if none
+did.
+It checks the EDID read, the clock's dividers, that the CRTC's
+registers hold the mode, fills and copies by the 2D engine (overlapping
+copies each way, and more writes than its FIFO holds) against video
+memory, the cursor's image and registers, a second of vertical blank
+interrupts, ten page flips each done at a vertical blank, and the CRTC
+put back as it was found.
+.It Fl v
+Say which chip and mode it has.
+.El
+.Sh EXIT STATUS
+0 when stopped, or with
+.Fl t
+when every test passed; 1 otherwise.
+.Sh SEE ALSO
+.Xr uvnetd 8
+.Sh BUGS
+Only the first CRTC and its analogue output (the DAC) are driven.
+The PLL's reference clock and range are the usual ones, not read from
+the board's video BIOS.
+The command processor, the GART and 3D are not used.
