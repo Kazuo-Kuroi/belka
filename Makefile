@@ -193,7 +193,7 @@ $(REBOOT_ISO): $(ISO_DEPS)
 	sh tools/mkiso.sh $(KERNEL) $(LIMINE_DIR) 0 "selftest debugexit testreboot" $@
 
 $(BOOT_ISO): $(ISO_DEPS)
-	sh tools/mkiso.sh $(KERNEL) $(LIMINE_DIR) 0 "debugexit" $@
+	sh tools/mkiso.sh $(KERNEL) $(LIMINE_DIR) 0 "debugexit pciuser=3:00.0" $@
 
 
 $(MKDISK): tools/mkdisk.c
@@ -636,9 +636,14 @@ test-reboot: $(REBOOT_ISO) $(LIBC_BINS)
 # usr/tests/boottest run from /etc/rc.local on the test root image. It
 # halts through uadmin, which must leave the image clean; the console
 # must have shown init's getty.
+# Beside them: QEMU's edu device and a virtio-rng function, each behind
+# a root port of its own, for usr/tests/pcitest.c, and a virtio-net
+# function behind a third (bus 3), on a user-mode network of its own and
+# behind the IOMMU, which the boot leaves to a user driver (pciuser=)
+# for usr/tests/uvnettest.c.
 test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
                 $(SYS_DIR)/swaptest $(SYS_DIR)/waittest $(SYS_DIR)/proctest \
-                $(SYS_DIR)/pcitest \
+                $(SYS_DIR)/pcitest $(SYS_DIR)/uvnettest \
                 $(SYS_DIR)/parfix usr/tests/partest.sh \
                 $(SWAP_TEST_IMG) \
                 usr/tests/utiltest.sh \
@@ -661,7 +666,10 @@ test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
 	    -device pcie-root-port,id=rp1,chassis=1,slot=1 \
 	    -device edu,bus=rp1 \
 	    -device pcie-root-port,id=rp2,chassis=2,slot=2 \
-	    -device virtio-rng-pci,bus=rp2,disable-legacy=on
+	    -device virtio-rng-pci,bus=rp2,disable-legacy=on \
+	    -device pcie-root-port,id=rp3,chassis=3,slot=3 \
+	    -netdev user,id=un1 \
+	    -device virtio-net-pci,bus=rp3,netdev=un1,mac=52:54:00:12:34:60,disable-legacy=on,iommu_platform=on
 	$(FSCK_FAT) -n $(FAT_TEST_IMG)
 	$(E2FSCK) -fn $(ROOT_TEST_IMG)
 	$(E2FSCK) -fn $(DATA_TEST_IMG)

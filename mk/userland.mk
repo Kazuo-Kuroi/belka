@@ -1413,6 +1413,12 @@ $(SYS_OBJ)/pcitest.o: usr/tests/pcitest.c sys/sys/pciio.h $(MLIBC)
 $(SYS_DIR)/pcitest: $(SYS_OBJ)/pcitest.o $(SYS_DYNDEPS)
 	$(call SYS_DYNLINK,$<)
 
+$(SYS_OBJ)/uvnettest.o: usr/tests/uvnettest.c sys/sys/pciio.h $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/uvnettest: $(SYS_OBJ)/uvnettest.o $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$<)
+
 $(SYS_OBJ)/waittest.o: usr/tests/waittest.c $(MLIBC)
 	@mkdir -p $(dir $@)
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<

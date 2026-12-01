@@ -5374,3 +5374,44 @@ and the virtio-rng function behind another. `pcitest` checks:
   claimant's data and replies through it. Reading it, an unknown
   allocation, and a mapping past its end are refused. When the claim
   ends, the child's mapping faults and a new `mmap` gets `EIO`.
+
+## A user-mode driver for a real device, before any GPU (2026-11-30)
+
+**Context:** step 6 of
+[Graphics: a privileged GPU process over a small kernel](#graphics-a-privileged-gpu-process-over-a-small-kernel-decided-2026-11-29):
+drive a simple device end to end from user mode through its PCI handle,
+the way the GPU process will, before any GPU.
+
+**Decision:**
+- **`pciuser=`** on the command line: a comma-separated list of
+  `B:DD.F`, as `/dev/pci` names them. No kernel driver attaches to
+  those functions, so they can be claimed. It stands in for taking a
+  function from its kernel driver, which needs the drivers to be able
+  to detach.
+- **`PCI_MAP_UC`,** or'd into a BAR's `mmap` offset, maps it uncached
+  even if it is prefetchable. A driver's registers must not be
+  write-combined, and virtio's modern structures sit in a prefetchable
+  BAR.
+- **`usr/tests/uvnettest`** is a user-mode virtio-net driver (virtio
+  1.0, the modern PCI interface).
+  - It claims the function left to it, enables it, and finds the
+    common, notify and device structures through its vendor
+    capabilities, mapping their BAR uncached.
+  - It resets the device and agrees on virtio 1.0, access through the
+    platform's IOMMU, and the MAC address.
+  - It sets up a receive and a transmit queue, each in a page of DMA
+    memory, with the receive buffers in more, and takes two MSI-X
+    vectors, the receive queue's on the second.
+  - It sends an ARP request for QEMU's user-mode gateway, waits by
+    `poll()` and `read()` on the handle for the receive interrupt, and
+    finds the reply in the used ring.
+  - In QEMU the device has `iommu_platform=on`, so its DMA really goes
+    through the IOMMU: it reaches only what the claim allocated.
+
+**Not yet:** a driver that serves the system (a network interface
+fed from user mode), and taking a function from its kernel driver
+instead of the boot option.
+
+**Testing:** `test-boot` boots with `pciuser=3:00.0` and a third root
+port carrying the virtio-net function, on a user-mode network of its
+own. `uvnettest` (in utiltest) gets the gateway's ARP reply.

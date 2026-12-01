@@ -15,7 +15,8 @@
  * time, and only of a function no kernel driver has. The claim's file
  * then:
  *
- *   - maps a BAR (mmap at PCI_MAP_BAR(n)), uncached;
+ *   - maps a BAR (mmap at PCI_MAP_BAR(n)): uncached, or write-combining
+ *     if prefetchable unless PCI_MAP_UC is or'd in;
  *   - enables it (PCIIOC_ENABLE: memory decoding and bus mastering;
  *     only if the IOMMU remaps both its DMA and its interrupts, so that
  *     it can reach no memory and raise no interrupt it was not given);
@@ -143,5 +144,7 @@ struct pci_ioexport {
 #define PCI_MAP_SHIFT   40
 #define PCI_MAP_BAR(n)  ((uint64_t)(n) << PCI_MAP_SHIFT)
 #define PCI_MAP_DMA(id) ((uint64_t)(8 + (id)) << PCI_MAP_SHIFT)
+/* Or'd into a BAR's offset: uncached even if prefetchable (registers). */
+#define PCI_MAP_UC      ((uint64_t)1 << (PCI_MAP_SHIFT - 1))
 
 #endif /* _SYS_PCIIO_H_ */

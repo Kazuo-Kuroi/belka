@@ -1105,7 +1105,8 @@ pciu_map(struct pci_dev *pd, off_t off, size_t len, unsigned int prot,
 {
         struct pciown *po = pd->pd_user;
         uint64_t region = (uint64_t)off >> PCI_MAP_SHIFT;
-        uint64_t within = (uint64_t)off & (((uint64_t)1 << PCI_MAP_SHIFT) - 1);
+        uint64_t within = (uint64_t)off & (PCI_MAP_UC - 1);
+        int uc = ((uint64_t)off & PCI_MAP_UC) != 0;
         int error;
 
         if (po == NULL)
@@ -1125,7 +1126,8 @@ pciu_map(struct pci_dev *pd, off_t off, size_t len, unsigned int prot,
                     len <= size - within) {
                         a->dm = po->po_dm;
                         a->pa = b->pb_addr + within;
-                        a->attr = b->pb_prefetch ? HAT_WCOMBINE : HAT_NOCACHE;
+                        a->attr = b->pb_prefetch && !uc ? HAT_WCOMBINE :
+                            HAT_NOCACHE;
                         error = 0;
                 }
         } else if (region >= 8) {

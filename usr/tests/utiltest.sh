@@ -615,6 +615,10 @@ status "truss -p" 0 sh -c '/bin/sleep 2 & p=$!; truss -o tr4 -p $p; grep -q "^ex
 # device, claimed, mapped, its DMA and interrupt, then revoked.
 check "pcitest" "pcitest: 0 failures" /usr/tests/pcitest
 
+# A user-mode virtio-net driver (the function the boot leaves to user
+# drivers): it asks QEMU's gateway for its address by ARP.
+check "uvnettest" "uvnettest: 0 failures" /usr/tests/uvnettest
+
 # par: the reports of made traces (partest), then live: a command's
 # calls with their data, a capture saved and replayed, the whole
 # system's scheduling for a second, a child followed (-i), a running

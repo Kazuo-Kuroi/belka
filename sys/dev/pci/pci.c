@@ -19,6 +19,8 @@
 #include <sys/intr.h>
 #include <sys/systm.h>
 
+#include <machine/bootinfo.h>
+
 #include <vm/hat.h>
 #include <vm/kva.h>
 
@@ -174,6 +176,43 @@ pci_scan_bus(int bus, int depth)
         }
 }
 
+/*
+ * Whether the command line leaves pd to a user driver: "pciuser=" a
+ * comma-separated list of B:DD.F, as /dev/pci names them. No kernel
+ * driver attaches to such a function, so it can be claimed (until a
+ * kernel driver can be detached from one).
+ */
+static int
+pci_for_user(const struct pci_dev *pd)
+{
+        char list[128];
+        const char *p = list;
+
+        if (!boot_option_value("pciuser", list, sizeof(list)))
+                return 0;
+        while (*p != '\0') {
+                unsigned int v[3] = { 0, 0, 0 }, k = 0;
+
+                for (; *p != '\0' && *p != ','; p++) {
+                        if (*p >= '0' && *p <= '9')
+                                v[k] = v[k] * 10 + (unsigned int)(*p - '0');
+                        else if ((*p == ':' && k == 0) ||
+                            (*p == '.' && k == 1))
+                                k++;
+                        else
+                                break;          /* malformed: this entry */
+                }
+                if (k == 2 && v[0] == pd->pd_bus && v[1] == pd->pd_dev &&
+                    v[2] == pd->pd_fn)
+                        return 1;
+                while (*p != '\0' && *p != ',')
+                        p++;
+                if (*p == ',')
+                        p++;
+        }
+        return 0;
+}
+
 void
 pci_init(void)
 {
@@ -199,6 +238,12 @@ pci_init(void)
                 struct pci_dev *pd = &pci_devs[i];
 
                 pci_attaching = pd;
+                if (pci_for_user(pd)) {
+                        printf("pci %u:%02u.%u: left to a user driver "
+                            "(pciuser)\n", pd->pd_bus, pd->pd_dev, pd->pd_fn);
+                        pci_attaching = NULL;
+                        continue;
+                }
                 for (size_t d = 0; d < PCI_NDRIVERS; d++) {
                         if (!pci_drivers[d]->pdr_match(pd))
                                 continue;
