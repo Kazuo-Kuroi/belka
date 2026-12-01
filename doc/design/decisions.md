@@ -5602,3 +5602,29 @@ against vionet2 on QEMU's hub, checks:
   group disabled since.
 - A stream promiscuous for groups gets them all.
 - A unicast or broadcast address, and a group not enabled, are refused.
+
+## A user interface's groups, to its device (2026-12-01)
+
+**Context:** follows
+[Multicast groups in the Ethernet DLPI provider](#multicast-groups-in-the-ethernet-dlpi-provider-2026-12-01)
+for user Ethernet interfaces, whose device only their user driver can
+set.
+
+**Decision:**
+- **The kernel side:** a user interface's `de_multi` hook records the
+  groups (up to 64) or "every group", and tells the owner as it does
+  for promiscuity (`POLLPRI`). `UETHER_GETSTATE` now returns
+  `UETHER_ALLMULTI` and the groups (`us_nmulti`, `us_multi`). A new
+  owner is always told the state as it stands.
+- **uvnetd** gives the device the whole receive filter through its
+  control queue: `VIRTIO_NET_CTRL_RX_PROMISC`,
+  `VIRTIO_NET_CTRL_RX_ALLMULTI`, and `VIRTIO_NET_CTRL_MAC_TABLE_SET`
+  with no extra unicast addresses and the groups. It sends each only
+  when it changes, and sets all of them when it starts: QEMU's
+  virtio-net begins promiscuous.
+
+**Testing:** utiltest's `dlpromisc` enables a group on `ue0` for a
+second while uvnetd runs with `-v`. uvnetd reports 0 groups at the
+start, 1 while the stream has it, and 0 after it closes. The uvnetd
+checks now wait for the previous uvnetd to exit (and so to give up the
+function) before starting the next, rather than sleeping a second.

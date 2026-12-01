@@ -32,9 +32,11 @@ frames between the device and
 until it is told to stop.
 It pets the claim's watchdog as it runs; should it stop doing so, the
 kernel takes the device back.
-When the network stack wants every frame on the interface (a DLPI
-stream turning promiscuous mode on), it puts the device in promiscuous
-mode through its control queue, and back when that ends.
+Through the device's control queue it gives the device the receive
+filter the network stack asks for: promiscuous mode while a DLPI
+stream has it on, every group while one is promiscuous for groups,
+and otherwise the groups streams have enabled.
+It sets that filter when it starts, as the interface stands.
 .Pp
 The function must have no kernel driver: the
 .Cm pciuser=
@@ -48,7 +50,7 @@ Without it,
 .Nm
 detaches once the device is up, and exits 1 if it does not come up.
 .It Fl v
-Say when the device's promiscuous mode changes.
+Say when the device's receive filter changes.
 .It Fl u Ar unit
 Serve
 .Li ue Ns Ar unit ,
@@ -81,6 +83,5 @@ netcfg addr ue0 10.0.3.15/24
 .Sh SEE ALSO
 .Xr netcfg 8
 .Sh BUGS
-It sets no multicast filter: a device without promiscuous mode takes
-what it takes by default (its own station address and broadcasts).
+A device without a control queue keeps its own filter.
 It uses one queue pair, and no checksum or segmentation offload.

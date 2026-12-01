@@ -47,6 +47,9 @@ struct uether {
         int             ue_owned;
         int             ue_registered;  /* /dev/ue<N> is there */
         int             ue_promisc;     /* the stack wants every frame */
+        int             ue_allmulti;    /* every group frame */
+        int             ue_nmulti;
+        uint8_t         ue_multi[UETHER_MAXMULTI][ETHER_ADDRLEN];
         int             ue_changed;     /* since the owner last asked */
         unsigned int    ue_head, ue_count;      /* the ring */
         uint16_t        ue_len[UETHER_QUEUE];
@@ -102,6 +105,29 @@ ue_promisc(struct dlether *de, int on)
         pollwakeup(&ue->ue_ph);
 }
 
+/*
+ * The groups the stack's streams want (or all of them): told to the
+ * owner, as for promiscuity. With de_lock held: it may not wait.
+ */
+static void
+ue_multi(struct dlether *de, const uint8_t (*list)[ETHER_ADDRLEN], int n,
+    int all)
+{
+        struct uether *ue = de->de_softc;
+        int s = spin_lock(&ue->ue_lock);
+
+        if (n > UETHER_MAXMULTI) {
+                n = 0;
+                all = 1;
+        }
+        ue->ue_allmulti = all != 0;
+        ue->ue_nmulti = n;
+        memcpy(ue->ue_multi, list, (size_t)n * ETHER_ADDRLEN);
+        ue->ue_changed = 1;
+        spin_unlock(&ue->ue_lock, s);
+        pollwakeup(&ue->ue_ph);
+}
+
 void
 uether_init(void)
 {
@@ -113,6 +139,7 @@ uether_init(void)
                     "ue%u", i);
                 ue->ue_dl.de_output = ue_output;
                 ue->ue_dl.de_promisc = ue_promisc;
+                ue->ue_dl.de_multi = ue_multi;
                 ue->ue_dl.de_softc = ue;
                 spinlock_init(&ue->ue_lock, "uether");
                 sv_init(&ue->ue_sv, "uether");
@@ -142,7 +169,7 @@ uether_open(unsigned int unit, int flags __unused, struct cred *cr)
         } else {
                 ue->ue_owned = 1;
                 ue->ue_head = ue->ue_count = 0;
-                ue->ue_changed = ue->ue_promisc;     /* as it stands */
+                ue->ue_changed = 1;             /* as it stands */
         }
         spin_unlock(&ue->ue_lock, s);
         /* The interface comes with its first owner. */
@@ -260,6 +287,11 @@ uether_ioctl(unsigned int unit, unsigned long cmd, uint64_t arg)
                 s = spin_lock(&ue->ue_lock);
                 if (ue->ue_promisc)
                         us.us_flags |= UETHER_PROMISC;
+                if (ue->ue_allmulti)
+                        us.us_flags |= UETHER_ALLMULTI;
+                us.us_nmulti = (uint32_t)ue->ue_nmulti;
+                memcpy(us.us_multi, ue->ue_multi,
+                    (size_t)ue->ue_nmulti * ETHER_ADDRLEN);
                 ue->ue_changed = 0;
                 spin_unlock(&ue->ue_lock, s);
                 return copyout(&us, (void *)(uintptr_t)arg, sizeof(us));

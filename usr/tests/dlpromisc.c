@@ -5,14 +5,17 @@
  */
 
 /*
- * dlpromisc: hold an Ethernet DLPI device in promiscuous mode for a
- * while, as a packet capture would.
+ * dlpromisc: hold an Ethernet DLPI device in promiscuous mode, or one
+ * multicast group enabled, for a while, as a packet capture or a
+ * protocol that listens on a group would.
  *
- *      dlpromisc /dev/<interface> seconds
+ *      dlpromisc /dev/<interface> seconds [group]
  *
  * Opens the device, asks for every frame (DL_PROMISCON_REQ,
- * DL_PROMISC_PHYS), waits for the acknowledgment, sleeps, and closes
- * it, which ends the mode. Exits 0 if the device took the request.
+ * DL_PROMISC_PHYS), or for the group's (DL_ENABMULTI_REQ, the group as
+ * six hexadecimal bytes separated by colons), waits for the
+ * acknowledgment, sleeps, and closes it, which ends the mode or
+ * disables the group. Exits 0 if the device took the request.
  */
 
 #include <errno.h>
@@ -20,6 +23,7 @@
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <stropts.h>
 #include <sys/dlpi.h>
 #include <unistd.h>
@@ -28,6 +32,10 @@ int
 main(int argc, char **argv)
 {
         dl_promiscon_req_t pon = { DL_PROMISCON_REQ, DL_PROMISC_PHYS };
+        struct {
+                dl_enabmulti_req_t req;
+                unsigned char addr[6];
+        } em;
         union {
                 t_uscalar_t     prim;
                 dl_ok_ack_t     ok;
@@ -38,9 +46,27 @@ main(int argc, char **argv)
         struct pollfd p;
         int fd, flags = 0;
 
-        if (argc != 3) {
-                fprintf(stderr, "usage: dlpromisc device seconds\n");
+        if (argc != 3 && argc != 4) {
+                fprintf(stderr, "usage: dlpromisc device seconds [group]\n");
                 return 2;
+        }
+        if (argc == 4) {
+                unsigned int b[6];
+
+                if (sscanf(argv[3], "%x:%x:%x:%x:%x:%x", &b[0], &b[1], &b[2],
+                    &b[3], &b[4], &b[5]) != 6) {
+                        fprintf(stderr, "dlpromisc: %s: not an address\n",
+                            argv[3]);
+                        return 2;
+                }
+                memset(&em, 0, sizeof(em));
+                em.req.dl_primitive = DL_ENABMULTI_REQ;
+                em.req.dl_addr_length = 6;
+                em.req.dl_addr_offset = sizeof(em.req);
+                for (int i = 0; i < 6; i++)
+                        em.addr[i] = (unsigned char)b[i];
+                c.len = (int)sizeof(em);
+                c.buf = (char *)&em;
         }
         if ((fd = open(argv[1], O_RDWR)) < 0) {
                 perror(argv[1]);

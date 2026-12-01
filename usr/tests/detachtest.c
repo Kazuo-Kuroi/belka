@@ -125,8 +125,9 @@ main(void)
             "/sbin/netcfg addr ue1 10.0.4.15/24 && "
             "/usr/bin/ping -c 2 10.0.4.2 >/dev/null") == 0);
         (void)system("/sbin/netcfg addr ue1 none");
-        CHECK(system("kill $(cat /tmp/detachtest.pid)") == 0);
-        sleep(2);
+        /* Gone, and its claim with it. */
+        CHECK(system("p=$(cat /tmp/detachtest.pid); kill $p && "
+            "while kill -0 $p 2>/dev/null; do sleep 1; done") == 0);
         CHECK(info(free_fn, &pi) == 0 &&
             strcmp(pi.pi_driver, "virtio") == 0 && exists("/dev/vionet1"));
 out:

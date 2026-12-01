@@ -18,11 +18,11 @@
  * to /dev/uether<unit>, and what the interface sends is read from it
  * and given to the device. It waits on both with poll(), and pets the
  * claim's watchdog as it goes, so that the kernel takes the device back
- * if it stops. When the stack wants every frame on the interface
- * (POLLPRI, UETHER_GETSTATE), it puts the device in promiscuous mode
- * through its control queue, if it has one, and back again; with -v it
- * says so. SIGTERM or SIGINT resets the device and ends it; so does the
- * claim being revoked.
+ * if it stops. Told of the interface's state (POLLPRI, UETHER_GETSTATE),
+ * it gives the device the receive filter the stack asks for through its
+ * control queue, if it has one: promiscuous, every group, or the groups
+ * enabled (its MAC table); with -v it says so. SIGTERM or SIGINT
+ * resets the device and ends it; so does the claim being revoked.
  *
  * Without -f it detaches once the device is up. The function must have
  * no kernel driver (the boot's pciuser= leaves one to user drivers).
@@ -90,7 +90,10 @@ static const char *prog = "uvnetd";
 #define VRING_DESC_F_NEXT 1
 #define VRING_DESC_F_WRITE 2
 #define CTRL_RX         0               /* the control queue's class */
-#define CTRL_RX_PROMISC 0               /* and its command */
+#define CTRL_RX_PROMISC 0               /* and its commands */
+#define CTRL_RX_ALLMULTI 1
+#define CTRL_MAC        1               /* the MAC filter class */
+#define CTRL_MAC_TABLE_SET 0
 #define WATCHDOG_MS     3000
 
 struct vdesc {
@@ -223,32 +226,37 @@ used_idx(const struct vq *v)
 
 /* The control queue, if the device has one, and its buffer. */
 static struct vq ctl;
-static volatile uint8_t *ctlbuf;
+static volatile uint8_t *ctlbuf;        /* header, data at 16, answer at 1024 */
 static uint64_t ctldva;
-static int hasctl, promisc;
+static int hasctl;
+
+/* What the device was last told (-1: nothing yet, so tell it). */
+static int dev_promisc = -1, dev_allmulti = -1, dev_nmulti = -1;
+static uint8_t dev_multi[UETHER_MAXMULTI][6];
 
 /*
- * One command on the control queue (class, command, a byte of data),
- * waiting up to a second for the device's answer: 0 if it took it.
+ * One command on the control queue (class, command, len bytes of
+ * data), waiting up to a second for the device's answer: 0 if it took
+ * it.
  */
 static int
-ctl_command(uint8_t class, uint8_t cmd, uint8_t value)
+ctl_command(uint8_t class, uint8_t cmd, const void *data, size_t len)
 {
         uint16_t before = used_idx(&ctl);
 
         ctlbuf[0] = class;
         ctlbuf[1] = cmd;
-        ctlbuf[2] = value;
-        ctlbuf[16] = 0xff;                      /* its answer, written over */
+        memcpy((void *)(uintptr_t)(ctlbuf + 16), data, len);
+        ctlbuf[1024] = 0xff;                    /* its answer, written over */
         ctl.desc[0].addr = ctldva;
         ctl.desc[0].len = 2;
         ctl.desc[0].flags = VRING_DESC_F_NEXT;
         ctl.desc[0].next = 1;
-        ctl.desc[1].addr = ctldva + 2;
-        ctl.desc[1].len = 1;
+        ctl.desc[1].addr = ctldva + 16;
+        ctl.desc[1].len = (uint32_t)len;
         ctl.desc[1].flags = VRING_DESC_F_NEXT;
         ctl.desc[1].next = 2;
-        ctl.desc[2].addr = ctldva + 16;
+        ctl.desc[2].addr = ctldva + 1024;
         ctl.desc[2].len = 1;
         ctl.desc[2].flags = VRING_DESC_F_WRITE;
         ctl.desc[2].next = 0;
@@ -259,37 +267,80 @@ ctl_command(uint8_t class, uint8_t cmd, uint8_t value)
                 (void)nanosleep(&ts, NULL);
         }
         ctl.lastused = used_idx(&ctl);
-        return used_idx(&ctl) != before && ctlbuf[16] == 0 ? 0 : -1;
+        return used_idx(&ctl) != before && ctlbuf[1024] == 0 ? 0 : -1;
+}
+
+/* A receive-mode switch (promiscuous, every group): 0, or -1. */
+static int
+set_rx(unsigned int unit, uint8_t cmd, int on, int *was, const char *what)
+{
+        uint8_t v = (uint8_t)(on != 0);
+
+        if (on == *was)
+                return 0;
+        if (ctl_command(CTRL_RX, cmd, &v, 1) != 0) {
+                fprintf(stderr, "%s: ue%u: the device refused %s %s\n",
+                    prog, unit, what, on ? "on" : "off");
+                return -1;
+        }
+        *was = on;
+        if (verbose)
+                fprintf(stderr, "%s: ue%u: %s %s\n", prog, unit, what,
+                    on ? "on" : "off");
+        return 0;
+}
+
+/*
+ * The device's group filter: no unicast addresses beyond its own, and
+ * the groups given (VIRTIO_NET_CTRL_MAC_TABLE_SET).
+ */
+static void
+set_groups(unsigned int unit, const struct uether_state *us)
+{
+        uint8_t table[8 + UETHER_MAXMULTI * 6];
+        uint32_t zero = 0, n = us->us_nmulti;
+
+        if ((int)n == dev_nmulti &&
+            memcmp(dev_multi, us->us_multi, (size_t)n * 6) == 0)
+                return;
+        memcpy(table, &zero, 4);                /* the unicast table */
+        memcpy(table + 4, &n, 4);               /* the group table */
+        memcpy(table + 8, us->us_multi, (size_t)n * 6);
+        if (ctl_command(CTRL_MAC, CTRL_MAC_TABLE_SET, table,
+            8 + (size_t)n * 6) != 0) {
+                fprintf(stderr, "%s: ue%u: the device refused its groups\n",
+                    prog, unit);
+                return;
+        }
+        dev_nmulti = (int)n;
+        memcpy(dev_multi, us->us_multi, (size_t)n * 6);
+        if (verbose)
+                fprintf(stderr, "%s: ue%u: %u groups\n", prog, unit, n);
 }
 
 /* The interface's state, from the kernel, given to the device. */
 static void
-set_promisc(unsigned int unit)
+set_state(unsigned int unit)
 {
         struct uether_state us;
-        int want;
 
         if (ioctl(uefd, UETHER_GETSTATE, &us) != 0)
                 return;
-        want = (us.us_flags & UETHER_PROMISC) != 0;
-        if (want == promisc)
-                return;
+        if (us.us_nmulti > UETHER_MAXMULTI)
+                us.us_nmulti = UETHER_MAXMULTI;
         if (!hasctl) {
-                if (verbose)
-                        fprintf(stderr, "%s: ue%u: promiscuous mode asked "
-                            "for, but the device has no control queue\n",
-                            prog, unit);
+                if (verbose && (us.us_flags != 0 || us.us_nmulti != 0))
+                        fprintf(stderr, "%s: ue%u: the device has no control "
+                            "queue: it takes what it takes\n", prog, unit);
                 return;
         }
-        if (ctl_command(CTRL_RX, CTRL_RX_PROMISC, (uint8_t)want) != 0) {
-                fprintf(stderr, "%s: ue%u: the device refused promiscuous "
-                    "mode %s\n", prog, unit, want ? "on" : "off");
-                return;
-        }
-        promisc = want;
-        if (verbose)
-                fprintf(stderr, "%s: ue%u: promiscuous %s\n", prog, unit,
-                    want ? "on" : "off");
+        (void)set_rx(unit, CTRL_RX_PROMISC,
+            (us.us_flags & UETHER_PROMISC) != 0, &dev_promisc,
+            "promiscuous");
+        (void)set_rx(unit, CTRL_RX_ALLMULTI,
+            (us.us_flags & UETHER_ALLMULTI) != 0, &dev_allmulti,
+            "every group");
+        set_groups(unit, &us);
 }
 
 static void
@@ -447,7 +498,7 @@ main(int argc, char **argv)
                 die(uepath);
         if (ioctl(uefd, UETHER_SETADDR, &ua) != 0)
                 die("cannot give the interface its address");
-        set_promisc(unit);                     /* as the interface stands */
+        set_state(unit);                     /* as the interface stands */
 
         memset(&sa, 0, sizeof(sa));
         sa.sa_handler = on_signal;
@@ -508,7 +559,7 @@ main(int argc, char **argv)
 
                 /* The stack wants every frame, or no longer. */
                 if ((p[1].revents & POLLPRI) != 0)
-                        set_promisc(unit);
+                        set_state(unit);
 
                 /* A frame the interface sends, to the device. */
                 if ((p[1].revents & POLLIN) != 0 && ntxfree != 0) {

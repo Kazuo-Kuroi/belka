@@ -628,12 +628,16 @@ status "uether: an interface made and taken away" 0 sh -c '[ ! -e /dev/ue1 ] && 
 # answers ping, through the kernel's IP, /dev/uether0, uvnetd and the
 # device's DMA behind the IOMMU. Stopped, uvnetd removes its pidfile.
 # Without the IOMMU uvnetd may not have the function, which is right.
-status "uvnetd: ping through a user-mode driver" 0 sh -c '/usr/sbin/uvnetd -P /tmp/uvnetd.pid /dev/pci/3:00.0 2>/dev/null || { dmesg | grep -q "interrupt remapping on" && exit 1; exit 0; }; netcfg attach ue0 && netcfg addr ue0 10.0.3.15/24 && ping -c 2 10.0.3.2 >/dev/null; r=$?; netcfg addr ue0 none; kill $(cat /tmp/uvnetd.pid); sleep 1; [ ! -f /tmp/uvnetd.pid ] || r=9; exit $r'
+status "uvnetd: ping through a user-mode driver" 0 sh -c '/usr/sbin/uvnetd -P /tmp/uvnetd.pid /dev/pci/3:00.0 2>/dev/null || { dmesg | grep -q "interrupt remapping on" && exit 1; exit 0; }; netcfg attach ue0 && netcfg addr ue0 10.0.3.15/24 && ping -c 2 10.0.3.2 >/dev/null; r=$?; netcfg addr ue0 none; p=$(cat /tmp/uvnetd.pid); kill $p; while kill -0 $p 2>/dev/null; do sleep 1; done; [ ! -f /tmp/uvnetd.pid ] || r=9; exit $r'
 
 # A packet capture's promiscuous mode on ue0 reaches the device: uvnetd
 # sets it through the device's control queue, and unsets it when the
 # capture ends.
-status "uvnetd: promiscuous mode to the device" 0 sh -c '/usr/sbin/uvnetd -v -P /tmp/uvnetd.pid /dev/pci/3:00.0 2>/tmp/uvnetd.log || { dmesg | grep -q "interrupt remapping on" && exit 1; exit 0; }; /usr/tests/dlpromisc /dev/ue0 1; r=$?; sleep 1; kill $(cat /tmp/uvnetd.pid); sleep 1; [ $r -eq 0 ] && grep -q "ue0: promiscuous on" /tmp/uvnetd.log && grep -q "ue0: promiscuous off" /tmp/uvnetd.log'
+status "uvnetd: promiscuous mode to the device" 0 sh -c '/usr/sbin/uvnetd -v -P /tmp/uvnetd.pid /dev/pci/3:00.0 2>/tmp/uvnetd.log || { dmesg | grep -q "interrupt remapping on" && exit 1; exit 0; }; /usr/tests/dlpromisc /dev/ue0 1; r=$?; sleep 1; p=$(cat /tmp/uvnetd.pid); kill $p; while kill -0 $p 2>/dev/null; do sleep 1; done; [ $r -eq 0 ] && grep -q "ue0: promiscuous on" /tmp/uvnetd.log && grep -q "ue0: promiscuous off" /tmp/uvnetd.log'
+
+# A group enabled on ue0 reaches the device's filter (its MAC table,
+# through its control queue), and goes when the stream closes.
+status "uvnetd: a group to the device" 0 sh -c '/usr/sbin/uvnetd -v -P /tmp/uvnetd.pid /dev/pci/3:00.0 2>/tmp/uvnetd.log || { dmesg | grep -q "interrupt remapping on" && exit 1; exit 0; }; /usr/tests/dlpromisc /dev/ue0 1 01:00:5e:7f:00:01; r=$?; sleep 1; p=$(cat /tmp/uvnetd.pid); kill $p; while kill -0 $p 2>/dev/null; do sleep 1; done; [ $r -eq 0 ] && grep -q "ue0: 1 groups" /tmp/uvnetd.log && grep groups /tmp/uvnetd.log | tail -n 1 | grep -q "ue0: 0 groups$"'
 
 # A function taken from its kernel driver for a user claim, and given
 # back; and uvnetd driving it in the kernel driver's stead.

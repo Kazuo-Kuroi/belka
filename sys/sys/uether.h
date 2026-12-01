@@ -20,7 +20,8 @@
  * to send, waiting for one; poll() reports POLLIN when there are
  * frames to send, and POLLPRI when the interface's state has changed:
  * UETHER_GETSTATE says what it is now (UETHER_PROMISC: the stack wants
- * every frame, and the driver is to make its device take them). With
+ * every frame, and the driver is to make its device take them;
+ * UETHER_ALLMULTI every group frame; else the groups in us_multi). With
  * no process holding it, the interface's frames are dropped.
  *
  * This header is shared with user programs and uses no kernel types.
@@ -43,11 +44,15 @@ struct uether_addr {
 #define UETHER_SETADDR  (UETHERIOC | 1) /* struct uether_addr */
 #define UETHER_GETSTATE (UETHERIOC | 2) /* struct uether_state */
 
+#define UETHER_MAXMULTI 64              /* groups told the driver, at most */
+
 struct uether_state {
         uint32_t        us_flags;       /* UETHER_* */
-        uint32_t        us_pad;
+        uint32_t        us_nmulti;      /* groups in us_multi */
+        uint8_t         us_multi[UETHER_MAXMULTI][6];
 };
 #define UETHER_PROMISC  0x01            /* the stack wants every frame */
+#define UETHER_ALLMULTI 0x02            /* every group frame */
 
 #ifdef _KERNEL
 
