@@ -640,10 +640,13 @@ test-reboot: $(REBOOT_ISO) $(LIBC_BINS)
 # a root port of its own, for usr/tests/pcitest.c, and a virtio-net
 # function behind a third (bus 3), on a user-mode network of its own and
 # behind the IOMMU, which the boot leaves to a user driver (pciuser=)
-# for usr/tests/uvnettest.c.
+# for usr/tests/uvnettest.c; and a second kernel-driven virtio-net
+# function (vionet1), on a network of its own, which nothing plumbs, for
+# usr/tests/detachtest.c to take from its driver and give back.
 test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
                 $(SYS_DIR)/swaptest $(SYS_DIR)/waittest $(SYS_DIR)/proctest \
                 $(SYS_DIR)/pcitest $(SYS_DIR)/uvnettest $(SYS_DIR)/dlpromisc \
+                $(SYS_DIR)/detachtest \
                 $(SYS_DIR)/parfix usr/tests/partest.sh \
                 $(SWAP_TEST_IMG) \
                 usr/tests/utiltest.sh \
@@ -669,7 +672,9 @@ test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
 	    -device virtio-rng-pci,bus=rp2,disable-legacy=on \
 	    -device pcie-root-port,id=rp3,chassis=3,slot=3 \
 	    -netdev user,id=un1,net=10.0.3.0/24 \
-	    -device virtio-net-pci,bus=rp3,netdev=un1,mac=52:54:00:12:34:60,disable-legacy=on,iommu_platform=on
+	    -device virtio-net-pci,bus=rp3,netdev=un1,mac=52:54:00:12:34:60,disable-legacy=on,iommu_platform=on \
+	    -netdev user,id=un2,net=10.0.4.0/24 \
+	    -device virtio-net-pci,netdev=un2,mac=52:54:00:12:34:61,disable-legacy=on
 	$(FSCK_FAT) -n $(FAT_TEST_IMG)
 	$(E2FSCK) -fn $(ROOT_TEST_IMG)
 	$(E2FSCK) -fn $(DATA_TEST_IMG)

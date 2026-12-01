@@ -808,5 +808,5 @@ fail:
 }
 
 const struct pci_driver ahci_pci_driver = {
-        "ahci", ahci_match, ahci_attach
+        "ahci", ahci_match, ahci_attach, NULL
 };

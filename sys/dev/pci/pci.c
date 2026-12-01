@@ -16,6 +16,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <sys/errno.h>
 #include <sys/intr.h>
 #include <sys/systm.h>
 
@@ -256,6 +257,52 @@ pci_init(void)
                 pci_attaching = NULL;
         }
         pci_attach_done = 1;
+}
+
+/*
+ * Take pd from its kernel driver, for a user claim (dev/pci/pci_user.c):
+ * 0, with pd remembering the driver to give it back to, or EBUSY if the
+ * driver cannot let it go (it has no detach, or the function is in
+ * use).
+ */
+int
+pci_detach(struct pci_dev *pd)
+{
+        const struct pci_driver *drv = NULL;
+        int error;
+
+        for (size_t d = 0; d < PCI_NDRIVERS && pd->pd_driver != NULL; d++)
+                if (strcmp(pci_drivers[d]->pdr_name, pd->pd_driver) == 0)
+                        drv = pci_drivers[d];
+        if (drv == NULL || drv->pdr_detach == NULL)
+                return EBUSY;
+        if ((error = drv->pdr_detach(pd)) != 0)
+                return error;
+        printf("pci %u:%02u.%u: %s detached, for a user claim\n", pd->pd_bus,
+            pd->pd_dev, pd->pd_fn, pd->pd_driver);
+        pd->pd_driver = NULL;
+        pd->pd_softc = NULL;
+        pd->pd_detached = drv;
+        return 0;
+}
+
+/* The claim is over: pd's driver, if it was detached, takes it again. */
+void
+pci_reattach(struct pci_dev *pd)
+{
+        const struct pci_driver *drv = pd->pd_detached;
+
+        if (drv == NULL)
+                return;
+        pd->pd_detached = NULL;
+        if (drv->pdr_attach(pd) == 0) {
+                pd->pd_driver = drv->pdr_name;
+                printf("pci %u:%02u.%u: %s attached again\n", pd->pd_bus,
+                    pd->pd_dev, pd->pd_fn, drv->pdr_name);
+        } else {
+                printf("pci %u:%02u.%u: %s did not attach again\n",
+                    pd->pd_bus, pd->pd_dev, pd->pd_fn, drv->pdr_name);
+        }
 }
 
 unsigned int

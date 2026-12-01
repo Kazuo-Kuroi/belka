@@ -951,5 +951,5 @@ e1000g_attach(struct pci_dev *pd)
 }
 
 const struct pci_driver e1000g_pci_driver = {
-        "e1000g", e1000g_match, e1000g_attach
+        "e1000g", e1000g_match, e1000g_attach, NULL
 };

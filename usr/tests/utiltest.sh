@@ -635,6 +635,10 @@ status "uvnetd: ping through a user-mode driver" 0 sh -c '/usr/sbin/uvnetd -P /t
 # capture ends.
 status "uvnetd: promiscuous mode to the device" 0 sh -c '/usr/sbin/uvnetd -v -P /tmp/uvnetd.pid /dev/pci/3:00.0 2>/tmp/uvnetd.log || { dmesg | grep -q "interrupt remapping on" && exit 1; exit 0; }; /usr/tests/dlpromisc /dev/ue0 1; r=$?; sleep 1; kill $(cat /tmp/uvnetd.pid); sleep 1; [ $r -eq 0 ] && grep -q "ue0: promiscuous on" /tmp/uvnetd.log && grep -q "ue0: promiscuous off" /tmp/uvnetd.log'
 
+# A function taken from its kernel driver for a user claim, and given
+# back; and uvnetd driving it in the kernel driver's stead.
+check "detachtest" "detachtest: 0 failures" /usr/tests/detachtest
+
 # par: the reports of made traces (partest), then live: a command's
 # calls with their data, a capture saved and replayed, the whole
 # system's scheduling for a second, a child followed (-i), a running

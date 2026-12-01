@@ -5520,3 +5520,45 @@ either).
 promiscuous mode for a second while uvnetd runs with `-v`. uvnetd
 reports the device's promiscuous mode on, then off once the stream
 closes.
+
+## A function taken from its kernel driver for a claim, and given back (2026-11-30)
+
+**Context:** until now a function could be claimed only if no kernel
+driver had it, which `pciuser=` arranged at boot. A GPU will often have
+a kernel driver, or a console on it, before its process starts, so the
+kernel must let a driver go and take it back.
+
+**Decision:**
+- **Detaching:** a PCI driver may now have `pdr_detach`: 0 with
+  everything it had of the function given back, or `EBUSY` while the
+  function is in use. A claim (the superuser's open for writing) of a
+  function that has a driver calls `pci_detach`, under the claim's
+  lock. The claim proceeds if that succeeds; it fails with the
+  driver's error, `EBUSY`, if the driver has no detach or cannot let go
+  now.
+- **Giving back:** when the claim ends, after its teardown (reset, and
+  the IOMMU domain blocked), the domain is let through again and the
+  driver attaches afresh (`pci_reattach`).
+- **virtio-net is the first driver that can detach** (`vionet_detach`):
+  1. Its interface is unregistered, `EBUSY` while a stream has it (a
+     plumbed IP among them).
+  2. The device is reset, which ends its DMA.
+  3. Both queues' interrupts are let go.
+  4. The receive thread is stopped; it frees what it holds and exits.
+  5. The queues are taken apart (`vq_teardown`): every request still
+     queued is unloaded from the IOMMU and freed, then the rings.
+  6. virtio's PCI layer unmaps the device's registers, and the unit
+     number is free again, so the driver comes back as the same
+     `vionet<N>`.
+- **Other drivers** (virtio's disk, NVMe, AHCI, xHCI, the e1000 and the
+  rtl8139) have no detach yet, so a claim of their functions is still
+  `EBUSY`.
+
+**Testing:** `test-boot` has a second kernel-driven virtio-net function
+(`vionet1`) that nothing plumbs. `detachtest` checks:
+- The plumbed `vionet0`'s function and the virtio disk's are `EBUSY`.
+- `vionet1`'s function, claimed, has no driver and `/dev/vionet1` is
+  gone. When the claim ends both are back.
+- Then uvnetd takes that function from the kernel driver to serve `ue1`,
+  whose network's gateway answers ping, and once uvnetd ends `vionet1`
+  is back.

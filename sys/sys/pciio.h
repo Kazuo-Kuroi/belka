@@ -11,9 +11,11 @@
  *
  * /dev/pci/B:DD.F is function F of device DD on bus B. Anyone the mode
  * lets (the superuser) may open it to look (PCIIOC_INFO,
- * PCIIOC_CFGREAD). Opening it for writing claims it: one claim at a
- * time, and only of a function no kernel driver has. The claim's file
- * then:
+ * PCIIOC_CFGREAD). Opening it for writing claims it, one claim at a
+ * time. A function a kernel driver has is taken from it for the claim,
+ * if the driver can let it go (virtio-net's can, while nothing has its
+ * interface open or plumbed; others are EBUSY), and given back to it
+ * when the claim ends. The claim's file then:
  *
  *   - maps a BAR (mmap at PCI_MAP_BAR(n)): uncached, or write-combining
  *     if prefetchable unless PCI_MAP_UC is or'd in;

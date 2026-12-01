@@ -70,6 +70,7 @@ struct virtio_softc {
         volatile uint8_t *vs_notify_base;
         volatile uint8_t *vs_devcfg;
         uint32_t        vs_notify_mult;
+        uint32_t        vs_common_len, vs_notify_len, vs_devcfg_len;
         uint64_t        vs_features;    /* negotiated */
         int             vs_type;
         int             vs_nvqs;
@@ -82,6 +83,7 @@ uint64_t virtio_negotiate(struct virtio_softc *, uint64_t);
 int virtio_has_feature(const struct virtio_softc *, int);
 struct virtqueue *virtio_alloc_vq(struct virtio_softc *, int, int,
     void (*)(void *, uint32_t), const char *);
+void virtio_reset(struct virtio_softc *);
 void virtio_ready(struct virtio_softc *);
 void virtio_fail(struct virtio_softc *);
 uint32_t virtio_cfg_read(struct virtio_softc *, int, int);
@@ -93,9 +95,12 @@ int vq_submit(struct virtqueue *, const struct vq_seg *, int, int, void *);
 int vq_trysubmit(struct virtqueue *, const struct vq_seg *, int, int, void *);
 int vq_intr(void *);
 int vq_descriptors_needed(const struct vq_seg *, int);
+void vq_release_intr(struct virtqueue *);
+void vq_teardown(struct virtqueue *, void (*)(void *));
 
 /* Device drivers, by type. */
 int vioblk_attach(struct virtio_softc *);
 int vionet_attach(struct virtio_softc *);
+int vionet_detach(struct virtio_softc *);
 
 #endif /* _DEV_VIRTIO_VIRTIOVAR_H_ */

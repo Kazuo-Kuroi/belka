@@ -338,5 +338,5 @@ fail:
 }
 
 const struct pci_driver rtl8139_pci_driver = {
-        "rtl8139", rtl_match, rtl_attach
+        "rtl8139", rtl_match, rtl_attach, NULL
 };

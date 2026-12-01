@@ -61,12 +61,20 @@ struct pci_dev {
         void            *pd_softc;
         void            *pd_iommu;      /* its DMA domain, or NULL */
         void            *pd_user;       /* its user claim (pci_user.c) */
+        const struct pci_driver *pd_detached; /* to give it back to */
 };
 
 struct pci_driver {
         const char      *pdr_name;
         int             (*pdr_match)(const struct pci_dev *);
         int             (*pdr_attach)(struct pci_dev *);
+        /*
+         * Optional: let the function go, for a user claim (pci_detach):
+         * 0 with everything the driver had of it given back (its device
+         * reset, interrupts, memory, its /dev nodes), or EBUSY while it
+         * is in use. pdr_attach may later take it again.
+         */
+        int             (*pdr_detach)(struct pci_dev *);
 };
 
 /* Machine-dependent configuration space access; width is 1, 2, or 4. */
@@ -87,6 +95,10 @@ int pci_dma_loaded(struct pci_dev *, paddr_t);
 int pci_dma_remapped(const struct pci_dev *);
 uint64_t pci_dma_faults(void);
 void pci_dma_block(struct pci_dev *, int);
+
+/* A kernel driver let go of for a user claim, and given back after. */
+int pci_detach(struct pci_dev *);
+void pci_reattach(struct pci_dev *);
 
 /*
  * Interrupt remapping (the same file): a function's MSI and MSI-X

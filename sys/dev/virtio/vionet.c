@@ -65,9 +65,12 @@ struct vionet_softc {
         struct sv       vnet_rxsv;
         struct vnet_rxbuf *vnet_rxhead;     /* completed, for the thread */
         struct vnet_rxbuf *vnet_rxtail;
+        int             vnet_stopping;  /* detaching: the thread is to end */
+        struct sema     vnet_exited;    /* and has */
 };
 
-static unsigned int vionet_nunits;
+/* The units, by number: a unit's number is free again once it detaches. */
+static struct vionet_softc *vionet_units[VN_MAXUNITS];
 
 /* Receive completion: from the interrupt thread, with vq_lock held. */
 static void
@@ -106,6 +109,21 @@ vnet_post(struct vionet_softc *sc, struct vnet_rxbuf *rb)
                 panic("vionet%u: cannot post a receive buffer", sc->vnet_unit);
 }
 
+static void
+vnet_rxfree(void *cookie)
+{
+        struct vnet_rxbuf *rb = cookie;
+
+        kmem_free(rb->rb_data, VN_RXBUFSZ);
+        kmem_free(rb, sizeof(*rb));
+}
+
+static void
+vnet_txfree(void *cookie)
+{
+        vnet_txdone(cookie, 0);
+}
+
 /* The device's kernel thread: frames received, to the streams. */
 static void
 vnet_thread(void *arg)
@@ -116,12 +134,22 @@ vnet_thread(void *arg)
                 struct vnet_rxbuf *rb, *next;
                 int s = spin_lock(&sc->vnet_rxlock);
 
-                while (sc->vnet_rxhead == NULL) {
+                while (sc->vnet_rxhead == NULL && !sc->vnet_stopping) {
                         sv_wait(&sc->vnet_rxsv, &sc->vnet_rxlock, s);
                         s = spin_lock(&sc->vnet_rxlock);
                 }
                 rb = sc->vnet_rxhead;
                 sc->vnet_rxhead = sc->vnet_rxtail = NULL;
+                if (sc->vnet_stopping) {
+                        /* Detaching: what came in goes nowhere. */
+                        spin_unlock(&sc->vnet_rxlock, s);
+                        for (; rb != NULL; rb = next) {
+                                next = rb->rb_next;
+                                vnet_rxfree(rb);
+                        }
+                        vsema(&sc->vnet_exited);
+                        kthread_exit();
+                }
                 spin_unlock(&sc->vnet_rxlock, s);
 
                 for (; rb != NULL; rb = next) {
@@ -164,7 +192,12 @@ vionet_attach(struct virtio_softc *vsc)
         uint64_t features;
         const char *name;
 
-        if (vionet_nunits >= VN_MAXUNITS) {
+        unsigned int unit;
+
+        for (unit = 0; unit < VN_MAXUNITS && vionet_units[unit] != NULL;
+            unit++)
+                continue;
+        if (unit == VN_MAXUNITS) {
                 printf("vionet: too many devices\n");
                 return -1;
         }
@@ -177,9 +210,10 @@ vionet_attach(struct virtio_softc *vsc)
         }
         sc = kmem_zalloc(sizeof(*sc), KM_SLEEP);
         sc->vnet_virtio = vsc;
-        sc->vnet_unit = vionet_nunits;
+        sc->vnet_unit = unit;
         spinlock_init(&sc->vnet_rxlock, "vionetrx");
         sv_init(&sc->vnet_rxsv, "vionetrx");
+        sema_init(&sc->vnet_exited, 0, "vionetexit");
         snprintf(sc->vnet_dl.de_name, sizeof(sc->vnet_dl.de_name),
             "vionet%u", sc->vnet_unit);
         name = sc->vnet_dl.de_name;
@@ -206,11 +240,42 @@ vionet_attach(struct virtio_softc *vsc)
         if (dlether_register(&sc->vnet_dl, DEV_VIONET_MAJOR,
             sc->vnet_unit) != 0)
                 return -1;
-        vionet_nunits++;
+        vionet_units[unit] = sc;
         (void)kthread_create(vnet_thread, sc, PRI_KERNEL + 5, name);
         printf("%s: address %02x:%02x:%02x:%02x:%02x:%02x\n", name,
             sc->vnet_dl.de_addr[0], sc->vnet_dl.de_addr[1],
             sc->vnet_dl.de_addr[2], sc->vnet_dl.de_addr[3],
             sc->vnet_dl.de_addr[4], sc->vnet_dl.de_addr[5]);
+        return 0;
+}
+
+/*
+ * Let the device go (virtio_pci_detach, for a user claim): EBUSY while
+ * a stream has its interface open (a plumbed IP among them). Otherwise
+ * its interface is taken away, the device reset (no more DMA), the
+ * queues' interrupts let go, the thread stopped, and the queues taken
+ * apart with every buffer; its unit number is free again.
+ */
+int
+vionet_detach(struct virtio_softc *vsc)
+{
+        struct vionet_softc *sc = vsc->vs_child;
+        int error, s;
+
+        if ((error = dlether_unregister(&sc->vnet_dl)) != 0)
+                return error;
+        virtio_reset(vsc);
+        vq_release_intr(sc->vnet_rxq);
+        vq_release_intr(sc->vnet_txq);
+        s = spin_lock(&sc->vnet_rxlock);
+        sc->vnet_stopping = 1;
+        sv_signal(&sc->vnet_rxsv);
+        spin_unlock(&sc->vnet_rxlock, s);
+        psema(&sc->vnet_exited);
+        vq_teardown(sc->vnet_rxq, vnet_rxfree);
+        vq_teardown(sc->vnet_txq, vnet_txfree);
+        vionet_units[sc->vnet_unit] = NULL;
+        vsc->vs_child = NULL;
+        kmem_free(sc, sizeof(*sc));
         return 0;
 }

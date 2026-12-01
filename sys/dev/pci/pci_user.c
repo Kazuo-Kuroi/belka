@@ -9,11 +9,13 @@
  * drive itself (<sys/pciio.h>, through devfs's /dev/pci).
  *
  * A claim is the open file that made it (an open for writing, by the
- * superuser, of a function no kernel driver has). It maps the BARs
- * (uncached; prefetchable ones write-combining) and the DMA memory it
- * allocates through device segments (<vm/seg_dev.h>), which record
- * every mapping so that they can all be taken back. DMA memory is
- * physically contiguous, below the limit the claimant gives, and loaded
+ * superuser). A function its kernel driver has is detached from it for
+ * the claim, if the driver can let it go (pci_detach), and given back
+ * when the claim ends (pci_reattach). It maps the BARs (uncached;
+ * prefetchable ones write-combining) and the DMA memory it allocates
+ * through device segments (<vm/seg_dev.h>), which record every mapping
+ * so that they can all be taken back. DMA memory is physically
+ * contiguous, below the limit the claimant gives, and loaded
  * into the function's IOMMU domain at its physical address; without an
  * IOMMU the function is never let master the bus. Its MSI counts
  * interrupts, which read() returns.
@@ -559,12 +561,13 @@ pciu_open(struct pci_dev *pd, int fflag, struct cred *cr)
                 return 0;
         if (!CRED_ISROOT(cr))
                 return EPERM;
-        if (pd->pd_driver != NULL)
-                return EBUSY;           /* the kernel drives it */
         po = pciu_own(pd);
         mutex_lock(&po->po_lock);
         if (po->po_claimed) {
                 error = EBUSY;
+        } else if (pd->pd_driver != NULL &&
+            (error = pci_detach(pd)) != 0) {
+                /* The kernel drives it, and cannot let it go now. */
         } else {
                 int s = spin_lock(&po->po_irqlock);
 
@@ -591,6 +594,11 @@ pciu_close(struct pci_dev *pd, int fflag)
         if (po->po_claimed && !po->po_revoked)
                 pciu_teardown(po);
         po->po_claimed = 0;
+        if (pd->pd_detached != NULL) {
+                /* Its kernel driver takes it back, through the IOMMU. */
+                pci_dma_block(pd, 0);
+                pci_reattach(pd);
+        }
         mutex_unlock(&po->po_lock);
 }
 

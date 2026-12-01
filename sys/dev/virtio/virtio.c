@@ -23,6 +23,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <sys/intr.h>
 #include <sys/kmem.h>
 #include <sys/spinlock.h>
 #include <sys/synch.h>
@@ -243,4 +244,53 @@ vq_intr(void *arg)
 
         spin_unlock(&vq->vq_lock, s);
         return claimed;
+}
+
+/*
+ * Let go of the queue's interrupt (the device reset first): on return
+ * its handler is not running, and nothing reaps the queue any more.
+ */
+void
+vq_release_intr(struct virtqueue *vq)
+{
+        if (vq->vq_intr != NULL) {
+                intr_disestablish(vq->vq_intr);
+                vq->vq_intr = NULL;
+        }
+}
+
+/*
+ * Take the queue apart, the device reset and its interrupt let go: each
+ * request still queued has its pages unloaded and its cookie passed to
+ * drop, and the rings are taken from the device and freed.
+ */
+void
+vq_teardown(struct virtqueue *vq, void (*drop)(void *))
+{
+        struct pci_dev *pd = vq->vq_sc->vs_pci;
+        paddr_t ring = kva_to_phys((const void *)(uintptr_t)vq->vq_desc);
+        paddr_t used = kva_to_phys((const void *)(uintptr_t)vq->vq_used);
+
+        vq_release_intr(vq);
+        for (uint16_t id = 0; id < vq->vq_size; id++) {
+                void *cookie = vq->vq_cookie[id];
+
+                if (cookie == NULL)
+                        continue;
+                for (uint16_t d = id;; d = vq->vq_desc[d].next) {
+                        pci_dma_unload(pd, vq->vq_desc[d].addr,
+                            vq->vq_desc[d].len);
+                        if ((vq->vq_desc[d].flags & VRING_DESC_F_NEXT) == 0)
+                                break;
+                }
+                vq->vq_cookie[id] = NULL;
+                if (drop != NULL)
+                        drop(cookie);
+        }
+        pci_dma_unload(pd, ring, PAGESIZE);
+        pci_dma_unload(pd, used, PAGESIZE);
+        page_free(pa_to_page(ring), 0);
+        page_free(pa_to_page(used), 0);
+        kmem_free(vq->vq_cookie, (size_t)vq->vq_size * sizeof(void *));
+        memset(vq, 0, sizeof(*vq));
 }

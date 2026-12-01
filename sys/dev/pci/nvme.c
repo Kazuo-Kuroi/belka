@@ -856,7 +856,7 @@ fail:
 }
 
 const struct pci_driver nvme_pci_driver = {
-        "nvme", nvme_match, nvme_attach
+        "nvme", nvme_match, nvme_attach, NULL
 };
 
 /*

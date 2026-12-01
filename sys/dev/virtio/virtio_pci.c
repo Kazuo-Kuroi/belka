@@ -18,10 +18,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <sys/errno.h>
 #include <sys/kmem.h>
 #include <sys/systm.h>
 
 #include <machine/vmparam.h>
+
+#include <vm/kva.h>
 
 #include "dev/pci/pcivar.h"
 #include "dev/virtio/virtioreg.h"
@@ -34,11 +37,12 @@
 
 static int virtio_pci_match(const struct pci_dev *);
 static int virtio_pci_attach(struct pci_dev *);
+static int virtio_pci_detach(struct pci_dev *);
 static void *virtio_pci_map_cap(struct pci_dev *, int, uint32_t *,
     uint32_t *);
 
 const struct pci_driver virtio_pci_driver = {
-        "virtio", virtio_pci_match, virtio_pci_attach
+        "virtio", virtio_pci_match, virtio_pci_attach, virtio_pci_detach
 };
 
 static uint8_t
@@ -125,7 +129,7 @@ static int
 virtio_pci_attach(struct pci_dev *pd)
 {
         struct virtio_softc *sc;
-        uint32_t cap, len;
+        uint32_t cap;
         int type;
 
         type = pd->pd_device >= VIRTIO_PCI_DEV_MODERN ?
@@ -135,14 +139,14 @@ virtio_pci_attach(struct pci_dev *pd)
         sc->vs_pci = pd;
         sc->vs_type = type;
         sc->vs_common = virtio_pci_map_cap(pd, VIRTIO_PCI_CAP_COMMON_CFG,
-            &cap, &len);
+            &cap, &sc->vs_common_len);
         sc->vs_notify_base = virtio_pci_map_cap(pd,
-            VIRTIO_PCI_CAP_NOTIFY_CFG, &cap, &len);
+            VIRTIO_PCI_CAP_NOTIFY_CFG, &cap, &sc->vs_notify_len);
         if (sc->vs_notify_base != NULL)
                 sc->vs_notify_mult = pci_conf_read(pd,
                     (int)cap + VIRTIO_PCI_NOTIFY_MULT, 4);
         sc->vs_devcfg = virtio_pci_map_cap(pd, VIRTIO_PCI_CAP_DEVICE_CFG,
-            &cap, &len);
+            &cap, &sc->vs_devcfg_len);
         if (sc->vs_common == NULL || sc->vs_notify_base == NULL) {
                 printf("virtio %u:%02u.%u: no modern interface; legacy "
                     "virtio is not supported\n", pd->pd_bus, pd->pd_dev,
@@ -278,6 +282,51 @@ virtio_alloc_vq(struct virtio_softc *sc, int index, int maxsize,
         if (index >= sc->vs_nvqs)
                 sc->vs_nvqs = index + 1;
         return vq;
+}
+
+/*
+ * Reset the device: once its status reads back 0 it has stopped, its
+ * DMA and its interrupts with it, and forgotten its queues.
+ */
+void
+virtio_reset(struct virtio_softc *sc)
+{
+        common_write8(sc, VIRTIO_COMMON_STATUS, 0);
+        for (int i = 0; i < 1000000 &&
+            common_read8(sc, VIRTIO_COMMON_STATUS) != 0; i++)
+                continue;
+}
+
+/*
+ * Let the function go, for a user claim: its device driver detaches
+ * (only virtio-net's can), then its registers are unmapped. The device
+ * is left reset.
+ */
+static int
+virtio_pci_detach(struct pci_dev *pd)
+{
+        struct virtio_softc *sc = pd->pd_softc;
+        int error;
+
+        if (sc == NULL)
+                return EBUSY;
+        switch (sc->vs_type) {
+        case VIRTIO_ID_NET:
+                if ((error = vionet_detach(sc)) != 0)
+                        return error;
+                break;
+        default:
+                return EBUSY;           /* its driver cannot let it go */
+        }
+        kva_unmap_phys((void *)(uintptr_t)sc->vs_common, sc->vs_common_len);
+        kva_unmap_phys((void *)(uintptr_t)sc->vs_notify_base,
+            sc->vs_notify_len);
+        if (sc->vs_devcfg != NULL)
+                kva_unmap_phys((void *)(uintptr_t)sc->vs_devcfg,
+                    sc->vs_devcfg_len);
+        kmem_free(sc, sizeof(*sc));
+        pd->pd_softc = NULL;
+        return 0;
 }
 
 void
