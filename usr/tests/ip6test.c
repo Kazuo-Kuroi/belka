@@ -24,6 +24,8 @@
 #define PKTLEN          53
 #define NSLEN           64
 #define NALEN           72
+#define RSLEN           56
+#define RALEN           56
 
 static const uint8_t ifmac[6] = { 0x52, 0x54, 0, 0x12, 0x34, 0x57 };
 static const uint8_t peer_mac[6] = { 0x52, 0x54, 0, 0x12, 0x34, 0x58 };
@@ -32,6 +34,11 @@ static const uint8_t local[16] = { 0xfd, 0x51, [15] = 1 };
 static const uint8_t peer[16] = { 0xfe, 0x80, [15] = 2 };
 static const uint8_t cold_peer[16] = { 0xfd, 0x51, [15] = 3 };
 static const uint8_t gateway[16] = { 0xfe, 0x80, [15] = 4 };
+static const uint8_t router[16] = { 0xfe, 0x80, [15] = 6 };
+static const uint8_t allnodes[16] = { 0xff, 2, [15] = 1 };
+static const uint8_t allrouters[16] = { 0xff, 2, [15] = 2 };
+static const uint8_t allnodes_mac[6] = { 0x33, 0x33, 0, 0, 0, 1 };
+static const uint8_t allrouters_mac[6] = { 0x33, 0x33, 0, 0, 0, 2 };
 static const uint8_t gateway_mac[6] = { 0x52, 0x54, 0, 0x12, 0x34, 0x59 };
 static const uint8_t remote[16] = { 0xfd, 0x52, [15] = 2 };
 static const uint8_t group[16] = { 0xff, 2, [11] = 1, [12] = 0xff, [15] = 1 };
@@ -186,14 +193,14 @@ receive_packet(int fd, uint8_t *pkt, int len, const uint8_t *dest)
         return 0;
 }
 
-static void
+static int
 check_reply(int fd, const uint8_t *request, const uint8_t *mac)
 {
         uint8_t pkt[PKTLEN];
 
         if (receive_packet(fd, pkt, sizeof(pkt), mac) != 0) {
                 CHECK(0 && "expected an Ethernet echo reply");
-                return;
+                return -1;
         }
         CHECK(pkt[0] >> 4 == 6 && pkt[4] == 0 && pkt[5] == PKTLEN - 40);
         CHECK(pkt[6] == 58 && pkt[7] > 0);
@@ -201,6 +208,7 @@ check_reply(int fd, const uint8_t *request, const uint8_t *mac)
         CHECK(memcmp(pkt + 24, request + 8, 16) == 0);
         CHECK(pkt[40] == 129 && pkt[41] == 0 && checksum(pkt, PKTLEN) == 0);
         CHECK(memcmp(pkt + 44, request + 44, PKTLEN - 44) == 0);
+        return pkt[7];
 }
 
 static void
@@ -304,11 +312,13 @@ check_solicitation(int fd, const uint8_t *target, const uint8_t *mac)
 }
 
 static void
-advertise(int fd, const uint8_t *addr, const uint8_t *mac)
+advertise(int fd, const uint8_t *addr, const uint8_t *mac, int is_router)
 {
         uint8_t na[NALEN] = { 0x60, [5] = NALEN - 40, [6] = 58,
             [7] = 255, [40] = 136, [44] = 0x60, [64] = 2, [65] = 1 };
 
+        if (is_router)
+                na[44] |= 0x80;
         memcpy(na + 8, addr, 16);
         memcpy(na + 24, local, 16);
         memcpy(na + 48, addr, 16);
@@ -329,7 +339,7 @@ check_cold_neighbor(int fd, uint8_t *echo)
         check_solicitation(fd, cold_peer, mac);
         /* Ignore the first probe and reply to its retransmission. */
         check_solicitation(fd, cold_peer, mac);
-        advertise(fd, cold_peer, peer_mac);
+        advertise(fd, cold_peer, peer_mac, 0);
         check_reply(fd, echo, peer_mac);
         CHECK(send_packet(fd, learned_mac, echo, PKTLEN) == 0);
         check_reply(fd, echo, peer_mac);
@@ -376,7 +386,7 @@ check_route(int ipfd, int muxid, int peerfd, uint8_t *echo)
         CHECK(route_ioctl(ipfd, IP6_ROUTEADD, &fallback) == 0);
         CHECK(send_packet(peerfd, learned_mac, echo, PKTLEN) == 0);
         check_solicitation(fd, gateway, mac);
-        advertise(fd, gateway, gateway_mac);
+        advertise(fd, gateway, gateway_mac, 1);
         check_reply(fd, echo, gateway_mac);
         CHECK(wait_packet(peerfd, 100) == 0);
 
@@ -386,6 +396,99 @@ check_route(int ipfd, int muxid, int peerfd, uint8_t *echo)
             errno == ESRCH);
         CHECK(send_packet(peerfd, learned_mac, echo, PKTLEN) == 0);
         CHECK(wait_packet(fd, 100) == 0);
+        close(fd);
+}
+
+static void
+check_router_solicitation(int fd)
+{
+        uint8_t rs[RSLEN];
+
+        if (receive_packet(fd, rs, sizeof(rs), allrouters_mac) != 0) {
+                CHECK(0 && "expected a Router Solicitation");
+                return;
+        }
+        CHECK(rs[0] >> 4 == 6 && rs[4] == 0 && rs[5] == RSLEN - 40);
+        CHECK(rs[6] == 58 && rs[7] == 255);
+        CHECK(memcmp(rs + 8, local, 16) == 0);
+        CHECK(memcmp(rs + 24, allrouters, 16) == 0);
+        CHECK(rs[40] == 133 && rs[41] == 0 && checksum(rs, RSLEN) == 0);
+        CHECK(rs[48] == 1 && rs[49] == 1);
+        CHECK(memcmp(rs + 50, ifmac, sizeof(ifmac)) == 0);
+}
+
+static void
+send_router_adv(int fd, unsigned int lifetime, const uint8_t *src,
+    unsigned int hlim, int lladdr_len)
+{
+        uint8_t ra[RALEN + 8] = { 0x60, [6] = 58, [40] = 134, [44] = 41 };
+        size_t len = lladdr_len >= 0 ? sizeof(ra) : RALEN;
+
+        ra[5] = len - 40;
+        ra[7] = hlim;
+        ra[46] = lifetime >> 8;
+        ra[47] = lifetime & 0xff;
+        memcpy(ra + 8, src, 16);
+        memcpy(ra + 24, allnodes, 16);
+        if (lladdr_len >= 0) {
+                ra[56] = 1;
+                ra[57] = lladdr_len;
+                memcpy(ra + 58, gateway_mac, sizeof(gateway_mac));
+        }
+        set_checksum(ra, len);
+        CHECK(send_packet(fd, allnodes_mac, ra, len) == 0);
+}
+
+static void
+no_routed_reply(int routerfd, int from, const uint8_t *echo)
+{
+        CHECK(send_packet(from, learned_mac, echo, PKTLEN) == 0);
+        CHECK(wait_packet(routerfd, 125) == 0);
+}
+
+static void
+check_router(int from, uint8_t *echo)
+{
+        const uint8_t mac[6] = { 0x33, 0x33, 0xff, 0, 0, 6 };
+        int fd = open("/dev/e1000g0", O_RDWR);
+
+        CHECK(fd >= 0);
+        if (fd < 0)
+                return;
+        CHECK(bind_peer(fd) == 0);
+        CHECK(join_multicast(fd, mac) == 0);
+
+        memcpy(echo + 8, remote, 16);
+        set_checksum(echo, PKTLEN);
+        send_router_adv(fd, 30, router, 254, 1);
+        no_routed_reply(fd, from, echo);
+        send_router_adv(fd, 30, remote, 255, 1);
+        no_routed_reply(fd, from, echo);
+        send_router_adv(fd, 30, router, 255, 0);
+        no_routed_reply(fd, from, echo);
+
+        /* A router without a link-layer option still needs resolution. */
+        send_router_adv(fd, 2, router, 255, -1);
+        CHECK(send_packet(from, learned_mac, echo, PKTLEN) == 0);
+        check_solicitation(fd, router, mac);
+        advertise(fd, router, gateway_mac, 1);
+        CHECK(check_reply(fd, echo, gateway_mac) == 41);
+        CHECK(poll(NULL, 0, 2200) == 0);
+        no_routed_reply(fd, from, echo);
+
+        /* Refresh it, then withdraw the route without touching the link. */
+        send_router_adv(fd, 30, router, 255, 1);
+        CHECK(send_packet(from, learned_mac, echo, PKTLEN) == 0);
+        CHECK(check_reply(fd, echo, gateway_mac) == 41);
+        send_router_adv(fd, 0, router, 255, 1);
+        no_routed_reply(fd, from, echo);
+
+        /* A Neighbor Advertisement can also demote a default router. */
+        send_router_adv(fd, 30, router, 255, 1);
+        CHECK(send_packet(from, learned_mac, echo, PKTLEN) == 0);
+        CHECK(check_reply(fd, echo, gateway_mac) == 41);
+        advertise(fd, router, gateway_mac, 0);
+        no_routed_reply(fd, from, echo);
         close(fd);
 }
 
@@ -486,13 +589,16 @@ main(void)
         int ipfd = open("/dev/ip6", O_RDWR);
         int lower = open("/dev/vionet1", O_RDWR);
         int fd = open("/dev/vionet2", O_RDWR);
+        int rsfd = open("/dev/e1000g1", O_RDWR);
 
-        CHECK(ipfd >= 0 && lower >= 0 && fd >= 0);
+        CHECK(ipfd >= 0 && lower >= 0 && fd >= 0 && rsfd >= 0);
         if (failures != 0)
                 return 1;
         check_loopback(ipfd);
         CHECK(bind_peer(fd) == 0);
         CHECK(join_multicast(fd, group_mac) == 0);
+        CHECK(bind_peer(rsfd) == 0);
+        CHECK(join_multicast(rsfd, allrouters_mac) == 0);
         ia.ia_muxid = ioctl(ipfd, I_LINK, lower);
         CHECK(ia.ia_muxid > 0);
         close(lower);
@@ -505,6 +611,7 @@ main(void)
                 return 1;
 
         check_dad_probe(fd);
+        check_router_solicitation(rsfd);
         resolve_neighbor(fd);
         check_duplicate(ipfd);
         if (failures != 0)
@@ -512,6 +619,10 @@ main(void)
 
         memcpy(pkt + 8, peer, sizeof(peer));
         memcpy(pkt + 24, local, sizeof(local));
+        set_checksum(pkt, PKTLEN);
+
+        check_router(fd, pkt);
+        memcpy(pkt + 8, peer, 16);
         set_checksum(pkt, PKTLEN);
 
         /* The declared payload ends before the trailing Ethernet bytes. */
@@ -549,6 +660,8 @@ main(void)
 
         check_cold_neighbor(fd, pkt);
         check_route(ipfd, ia.ia_muxid, fd, pkt);
+        CHECK(wait_packet(rsfd, 0) == 0);
+        close(rsfd);
         CHECK(ioctl(ipfd, I_UNLINK, ia.ia_muxid) == 0);
         close(fd);
         close(ipfd);

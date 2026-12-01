@@ -5975,6 +5975,20 @@ procedures, including link state and pending configuration requests.
    path MTU handling, extension header processing and bounded fragment
    reassembly. Exercise off-link traffic through a test router, route
    expiration and MTU changes.
+
+   Once an Ethernet address passes DAD, the host sends up to three
+   Router Solicitations to `ff02::2`, starting after a random delay
+   of at most one second. A valid advertisement with a nonzero router
+   lifetime stops retries. Advertisements from link-local sources can
+   update the outbound hop limit and add or refresh one of eight
+   default-router entries per link. A zero lifetime or a Neighbor
+   Advertisement demoting the router removes the entry. Connected and
+   static routes take precedence. Default-router selection prefers a
+   usable neighbor entry and rotates among unconfirmed routers.
+   Lifetime is checked at lookup and again before releasing a datagram
+   queued for neighbor resolution. The wire test covers solicitation,
+   invalid advertisements, expiry, withdrawal and demotion.
+   [RFC 4861](https://datatracker.ietf.org/doc/html/rfc4861#section-6.3).
 4. **IPv6 sockets.** Carry IPv6 addresses through TPI and sockfs, expose
    `AF_INET6` with scope IDs, and bring up UDP before TCP. Define
    `IPV6_V6ONLY` and IPv4-mapped address behavior with the socket ABI.
