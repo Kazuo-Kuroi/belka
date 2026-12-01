@@ -5696,3 +5696,29 @@ mapped uncached) it reads the interface's identity and sets 640 by 480
 at 32 bits. It draws a gradient into the framebuffer (BAR 0,
 write-combining) and reads it back. After it lets go, the message is
 still there only once.
+
+## A cap on the DMA memory claims pin (2026-12-01)
+
+**Context:** every page a claim allocates for its device is wired and
+loaded into the IOMMU. A GPU process that kept allocating could pin all
+of memory (the design's "pinned memory object, wired against the
+pager").
+
+**Decision:**
+- **The system's cap:** every claim together may pin a quarter of the
+  memory the page allocator manages.
+- **A claim's own cap** is the system's, or lower if `PCIIOC_PINLIMIT`
+  sets it (0 gives back the system's). A supervisor can hold a
+  process's device to less.
+- `PCIIOC_DMAALLOC` past either cap is `ENOMEM`. `PCIIOC_INFO` reports
+  what the claim has pinned (`pi_pinned`) and may pin (`pi_pinlimit`).
+- **Accounting:** the system's total is counted atomically, taken before
+  the allocation and given back if it fails. A claim's total is counted
+  under its lock. Freeing an allocation, or the claim's end, gives both
+  back.
+
+**Testing:** `pcitest` checks:
+- The system's cap is at least 16 MB on the test machine.
+- A claim held to 1 MB takes two allocations of 512 KB and is refused a
+  page more. Freeing one lets it have that page. `pi_pinned` follows
+  each step, and the cap goes back to the system's.

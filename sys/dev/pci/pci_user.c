@@ -110,11 +110,36 @@ struct pciown {
         int             po_lastreset;   /* PCI_RESET_* at the last end */
         uint64_t        po_wdticks;     /* the watchdog's period, or 0 */
         uint64_t        po_lastpet;     /* lbolt at the last pet */
+        uint64_t        po_pinned;      /* bytes of DMA memory, pinned */
+        uint64_t        po_pinlimit;    /* the claim's cap (0: the system's) */
 };
 
 static struct mutex pciu_lock;          /* making the pciowns */
 static struct sema pciu_watchsema;      /* a claim doomed */
 static volatile uint32_t pciu_nwd;      /* claims with a watchdog */
+static volatile uint64_t pciu_pinned;   /* bytes pinned, every claim */
+
+/*
+ * DMA memory every claim together may pin: a quarter of the memory the
+ * page allocator has, so that a device's driver cannot take it all.
+ */
+#define PCIU_PIN_FRACTION       4
+
+static uint64_t
+pciu_syslimit(void)
+{
+        return (uint64_t)page_managed() * PAGESIZE / PCIU_PIN_FRACTION;
+}
+
+/* The claim's own cap: its PCIIOC_PINLIMIT, or the system's. */
+static uint64_t
+pciu_pinlimit(const struct pciown *po)
+{
+        uint64_t sys = pciu_syslimit();
+
+        return po->po_pinlimit != 0 && po->po_pinlimit < sys ?
+            po->po_pinlimit : sys;
+}
 
 #define PCIU_DOOM_FAULTS        1
 #define PCIU_DOOM_WATCHDOG      2
@@ -508,12 +533,16 @@ pciu_reset(struct pci_dev *pd)
 }
 
 static void
-dmaobj_free(struct pci_dev *pd, struct pci_dmaobj *o)
+dmaobj_free(struct pciown *po, struct pci_dmaobj *o)
 {
+        struct pci_dev *pd = po->po_pd;
+
         devmap_revoke(o->dmo_dm);
         pci_dma_unload(pd, page_to_pa(o->dmo_page), o->dmo_size);
         page_free(o->dmo_page, o->dmo_order);
         devmap_rele(o->dmo_dm);
+        po->po_pinned -= o->dmo_size;
+        atomic_add_64(&pciu_pinned, -(int64_t)o->dmo_size);
         kmem_free(o, sizeof(*o));
 }
 
@@ -541,7 +570,7 @@ pciu_teardown(struct pciown *po)
                 struct pci_dmaobj *o = po->po_dma;
 
                 po->po_dma = o->dmo_next;
-                dmaobj_free(pd, o);
+                dmaobj_free(po, o);
         }
         s = spin_lock(&po->po_irqlock);
         po->po_revoked = 1;
@@ -587,6 +616,7 @@ pciu_open(struct pci_dev *pd, int fflag, struct cred *cr)
                 po->po_doomed = 0;
                 spin_unlock(&po->po_irqlock, s);
                 po->po_dm = devmap_alloc();
+                po->po_pinlimit = 0;
         }
         mutex_unlock(&po->po_lock);
         return error;
@@ -643,6 +673,8 @@ pciu_info(struct pci_dev *pd, struct pci_ioinfo *pi)
                 pi->pi_faults = po->po_faults;
                 pi->pi_storms = po->po_storms;
                 pi->pi_lastreset = (uint32_t)po->po_lastreset;
+                pi->pi_pinned = po->po_pinned;
+                pi->pi_pinlimit = pciu_pinlimit(po);
         }
         if (pci_dma_remapped(pd))
                 pi->pi_flags |= PCI_INFO_REMAPPED;
@@ -738,6 +770,7 @@ pciu_dmaalloc(struct pciown *po, struct pci_iodma *io)
         unsigned int order = 0;
         struct pci_dmaobj *o;
         struct page *pg;
+        size_t size;
 
         if (pages == 0)
                 return EINVAL;
@@ -745,14 +778,27 @@ pciu_dmaalloc(struct pciown *po, struct pci_iodma *io)
                 order++;
         if (order > PCI_DMAMAX_ORDER)
                 return EINVAL;
-        pg = io->pd_limit != 0 ? page_alloc_below(order, PA_ZERO,
-            (paddr_t)io->pd_limit) : page_alloc(order, PA_ZERO);
-        if (pg == NULL)
+        /* Pinned for the device: within the claim's and the system's caps. */
+        size = (size_t)PAGESIZE << order;
+        if (po->po_pinned + size > pciu_pinlimit(po))
                 return ENOMEM;
-        if (pci_dma_load(pd, page_to_pa(pg), (size_t)PAGESIZE << order) != 0) {
-                page_free(pg, order);
+        if (atomic_add_64_nv(&pciu_pinned, (int64_t)size) >
+            pciu_syslimit()) {
+                atomic_add_64(&pciu_pinned, -(int64_t)size);
                 return ENOMEM;
         }
+        pg = io->pd_limit != 0 ? page_alloc_below(order, PA_ZERO,
+            (paddr_t)io->pd_limit) : page_alloc(order, PA_ZERO);
+        if (pg == NULL) {
+                atomic_add_64(&pciu_pinned, -(int64_t)size);
+                return ENOMEM;
+        }
+        if (pci_dma_load(pd, page_to_pa(pg), size) != 0) {
+                page_free(pg, order);
+                atomic_add_64(&pciu_pinned, -(int64_t)size);
+                return ENOMEM;
+        }
+        po->po_pinned += size;
         o = kmem_zalloc(sizeof(*o), KM_SLEEP);
         o->dmo_id = po->po_nextid++;
         o->dmo_order = order;
@@ -779,6 +825,7 @@ pciu_ioctl(struct pci_dev *pd, unsigned long cmd, uint64_t arg, int fflag,
         struct pci_ioirq pq;
         struct pci_ioexport pe;
         uint32_t id;
+        uint64_t lim;
         int error;
 
         switch (cmd) {
@@ -854,7 +901,7 @@ pciu_ioctl(struct pci_dev *pd, unsigned long cmd, uint64_t arg, int fflag,
                                 struct pci_dmaobj *o = *op;
 
                                 *op = o->dmo_next;
-                                dmaobj_free(pd, o);
+                                dmaobj_free(po, o);
                                 error = 0;
                                 break;
                         }
@@ -889,6 +936,14 @@ pciu_ioctl(struct pci_dev *pd, unsigned long cmd, uint64_t arg, int fflag,
                 mutex_lock(&po->po_lock);
                 if ((error = pciu_live(po, fflag)) == 0)
                         pciu_wd_set(po, id);
+                break;
+        case PCIIOC_PINLIMIT:
+                mutex_unlock(&po->po_lock);
+                if ((error = copyin(uarg, &lim, sizeof(lim))) != 0)
+                        return error;
+                mutex_lock(&po->po_lock);
+                if ((error = pciu_live(po, fflag)) == 0)
+                        po->po_pinlimit = lim;  /* 0: the system's */
                 break;
         case PCIIOC_PET: {
                 int s = spin_lock(&po->po_irqlock);

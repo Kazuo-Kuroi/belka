@@ -17,11 +17,11 @@
  * polled, a storm of them masked until read, its configuration writes
  * kept from the header and its MSI capability; a claim whose device
  * keeps faulting revoked; the claimant's watchdog, petted and then let
- * lapse; a DMA allocation shared as a descriptor with a child, and
- * taken back with the claim; the reset each function had at its
- * claim's end (edu, alone behind its root port, by its bus; virtio-rng,
- * a PCI Express endpoint, by function-level reset); and MSI-X vectors
- * on the virtio-rng function.
+ * lapse; the pinned memory cap; a DMA allocation shared as a descriptor
+ * with a child, and taken back with the claim; the reset each function
+ * had at its claim's end (edu, alone behind its root port, by its bus;
+ * virtio-rng, a PCI Express endpoint, by function-level reset); and
+ * MSI-X vectors on the virtio-rng function.
  * Without the IOMMU only the refusal to enable it is tested. Prints
  * "pcitest: N failures"; without an edu device "pcitest: no edu device".
  */
@@ -229,6 +229,42 @@ msix_test(void)
                     PCI_IRQ_MAXVEC));
                 close(fd);
         }
+}
+
+/*
+ * Pinned memory has a cap: the system's (a quarter of memory), or the
+ * claim's own, lower, which PCIIOC_PINLIMIT sets.
+ */
+static void
+pin_test(const char *path)
+{
+        struct pci_ioinfo pi;
+        struct pci_iodma a, b, c;
+        uint64_t mb = 1024 * 1024, none = 0;
+        int fd = open(path, O_RDWR);
+
+        CHECK(fd >= 0);
+        if (fd < 0)
+                return;
+        CHECK(ioctl(fd, PCIIOC_INFO, &pi) == 0 && pi.pi_pinned == 0 &&
+            pi.pi_pinlimit >= 16 * mb);
+        CHECK(ioctl(fd, PCIIOC_PINLIMIT, &mb) == 0);
+        CHECK(ioctl(fd, PCIIOC_INFO, &pi) == 0 && pi.pi_pinlimit == mb);
+        memset(&a, 0, sizeof(a));
+        a.pd_size = mb / 2;
+        b = a;
+        c = a;
+        c.pd_size = 4096;
+        CHECK(ioctl(fd, PCIIOC_DMAALLOC, &a) == 0);
+        CHECK(ioctl(fd, PCIIOC_DMAALLOC, &b) == 0);
+        CHECK(ioctl(fd, PCIIOC_DMAALLOC, &c) < 0 && errno == ENOMEM);
+        CHECK(ioctl(fd, PCIIOC_DMAFREE, &a.pd_id) == 0);
+        CHECK(ioctl(fd, PCIIOC_DMAALLOC, &c) == 0);
+        CHECK(ioctl(fd, PCIIOC_INFO, &pi) == 0 &&
+            pi.pi_pinned == mb / 2 + 4096);
+        CHECK(ioctl(fd, PCIIOC_PINLIMIT, &none) == 0);
+        CHECK(ioctl(fd, PCIIOC_INFO, &pi) == 0 && pi.pi_pinlimit > mb);
+        close(fd);
 }
 
 /*
@@ -566,6 +602,7 @@ main(void)
                         close(fd2);
         }
 
+        pin_test(path);
         watchdog_test(path);
         export_test(path);
         fault_test(path);

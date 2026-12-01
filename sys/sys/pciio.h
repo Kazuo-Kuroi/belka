@@ -25,7 +25,9 @@
  *   - writes its configuration space (PCIIOC_CFGWRITE), except what the
  *     kernel keeps: the header, and the MSI, MSI-X and PCI Express
  *     capabilities, and ATS, PRI, PASID, SR-IOV and ACS;
- *   - allocates DMA memory (PCIIOC_DMAALLOC): physically contiguous,
+ *   - allocates DMA memory (PCIIOC_DMAALLOC), pinned: within its cap
+ *     (pi_pinlimit: a quarter of memory, for every claim together, or
+ *     less if PCIIOC_PINLIMIT sets it), else ENOMEM; physically contiguous,
  *     below a limit the device can address, given to the device at its
  *     physical address (pd_dva), and mapped by the claimant at
  *     PCI_MAP_DMA(id); PCIIOC_DMAEXPORT gives an allocation a descriptor
@@ -83,6 +85,8 @@ struct pci_ioinfo {
         uint32_t        pi_storms;      /* vectors masked for storms */
         uint32_t        pi_reset;       /* PCI_RESET_*: how it can be */
         uint32_t        pi_lastreset;   /* PCI_RESET_*: at the last end */
+        uint64_t        pi_pinned;      /* DMA memory the claim has, bytes */
+        uint64_t        pi_pinlimit;    /* and may have */
         struct pci_iobar pi_bar[PCI_NBARS_IO];
         char            pi_driver[16];  /* the kernel's driver, or "" */
 };
@@ -141,6 +145,7 @@ struct pci_ioexport {
 #define PCIIOC_WATCHDOG (PCIIOC | 9)    /* uint32_t: milliseconds, 0 off */
 #define PCIIOC_PET      (PCIIOC | 10)   /* the claimant is alive */
 #define PCIIOC_DMAEXPORT (PCIIOC | 11)  /* struct pci_ioexport */
+#define PCIIOC_PINLIMIT (PCIIOC | 12)   /* uint64_t: bytes, 0 for the most */
 
 /* mmap offsets: a BAR, or a DMA allocation, from its start. */
 #define PCI_MAP_SHIFT   40
