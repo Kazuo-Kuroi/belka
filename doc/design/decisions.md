@@ -5562,3 +5562,43 @@ kernel must let a driver go and take it back.
 - Then uvnetd takes that function from the kernel driver to serve `ue1`,
   whose network's gateway answers ping, and once uvnetd ends `vionet1`
   is back.
+
+## Multicast groups in the Ethernet DLPI provider (2026-12-01)
+
+**Context:** dlether gave every group frame to every stream, and the
+drivers took every group frame (the e1000's `MPE`, the RTL8139's open
+filter). `DL_ENABMULTI_REQ` was refused.
+
+**Decision:**
+- **Per stream** (`net/dlether.c`): `DL_ENABMULTI_REQ` and
+  `DL_DISABMULTI_REQ` take a group address, up to 16 per stream. A
+  unicast or the broadcast address is `DL_BADADDR`, a 17th group
+  `DL_TOOMANY`, and disabling one not enabled `DL_NOTENAB`. A frame for
+  a group other than broadcast goes only to the streams that enabled
+  it, or that are promiscuous (`DL_PROMISC_PHYS` or `DL_PROMISC_MULTI`).
+  A stream's groups go when it closes.
+- **To the driver:** a new optional hook, `de_multi`, is given the
+  union of the streams' groups. It gets "every group" when a stream is
+  promiscuous for groups or there are more than 64. It is called under
+  `de_lock`, like `de_promisc`, so it may not wait. A driver without
+  the hook must take every group frame; dlether filters for it.
+- **e1000g** programs its multicast hash table (12 bits of the address
+  for the 128-register table, 10 for the PCH parts' 32) and uses `MPE`
+  only for every group. It writes RCTL only when `MPE` changes: after
+  any write to RCTL, QEMU's e1000 holds incoming frames back for about
+  a second, as an ethertest run that waited 300 ms showed.
+- **The RTL8139** keeps its filter open (QEMU resets its ring on RCR
+  writes) and has no hook. virtio-net in QEMU takes every frame until
+  told otherwise, and the kernel's virtio-net driver has no control
+  queue, so it has no hook either.
+- `<sys/dlpi.h>` has `dl_enabmulti_req_t` and `dl_disabmulti_req_t`,
+  in the kernel's and mlibc's copies, checked by abicheck.
+
+**Testing:** ethertest, on each of the e1000e, the e1000 and the RTL8139
+against vionet2 on QEMU's hub, checks:
+- A stream that enabled a group gets its frame; another stream on the
+  same device does not.
+- A frame for a group no stream enabled does not come, nor one for a
+  group disabled since.
+- A stream promiscuous for groups gets them all.
+- A unicast or broadcast address, and a group not enabled, are refused.

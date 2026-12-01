@@ -7,7 +7,8 @@
 /*
  * Ethernet driver conformance against vionet2 on an isolated QEMU hub.
  * Check DLPI addresses, short and full-size frames in both directions,
- * broadcast and promiscuity, ring turnover, and UDP through /dev/ip.
+ * broadcast and promiscuity, multicast groups, ring turnover, and UDP
+ * through /dev/ip.
  */
 
 #define _DEFAULT_SOURCE
@@ -46,6 +47,9 @@ static const uint8_t *test_mac;
 static const uint8_t viomac[6] = { 0x52, 0x54, 0x00, 0x12, 0x34, 0x58 };
 static const uint8_t other[6] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 };
 static const uint8_t broadcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+/* Two groups whose hashes differ in every filter the drivers use. */
+static const uint8_t group1[6] = { 0x01, 0x00, 0x5e, 0x7f, 0x00, 0x01 };
+static const uint8_t group2[6] = { 0x01, 0x00, 0x5e, 0x00, 0x12, 0x34 };
 static const uint8_t ourip[4] = { 10, 4, 0, 1 };
 static const uint8_t hostip[4] = { 10, 4, 0, 2 };
 
@@ -113,6 +117,23 @@ dlbind(int fd, t_uscalar_t sap)
         req.dl_sap = sap;
         req.dl_service_mode = DL_CLDLS;
         return dlreq(fd, &req, sizeof(req));
+}
+
+/* DL_ENABMULTI_REQ or DL_DISABMULTI_REQ for addr: the answer. */
+static int
+multi(int fd, t_uscalar_t prim, const uint8_t *addr)
+{
+        struct {
+                dl_enabmulti_req_t req;
+                uint8_t addr[6];
+        } m;
+
+        memset(&m, 0, sizeof(m));
+        m.req.dl_primitive = prim;
+        m.req.dl_addr_length = 6;
+        m.req.dl_addr_offset = sizeof(m.req);
+        memcpy(m.addr, addr, 6);
+        return dlreq(fd, &m, sizeof(m));
 }
 
 /* A frame of type sap to dest, with d. */
@@ -381,6 +402,52 @@ udp_over_ip(int vip, int varp)
 }
 
 /* The whole test on the device test_name, against vionet2. */
+/*
+ * Groups: a stream takes a group's frames once it has enabled the
+ * group, and another stream on the device does not; a group none has
+ * enabled does not come (the device's filter, or dlether's); a stream
+ * promiscuous for groups takes them all.
+ */
+static void
+multicast(int nic, int vio)
+{
+        dl_promiscon_req_t pmulti = { DL_PROMISCON_REQ, DL_PROMISC_MULTI };
+        uint8_t buf[64];
+        int nic2 = open(test_path, O_RDWR);
+
+        CHECK(nic2 >= 0 && dlbind(nic2, ETHERTYPE_TEST) == DL_BIND_ACK);
+        if (nic2 < 0)
+                return;
+        CHECK(multi(nic, DL_ENABMULTI_REQ, group1) == DL_OK_ACK);
+        CHECK(multi(nic, DL_ENABMULTI_REQ, broadcast) == DL_ERROR_ACK);
+        CHECK(multi(nic, DL_ENABMULTI_REQ, test_mac) == DL_ERROR_ACK);
+        CHECK(multi(nic, DL_DISABMULTI_REQ, group2) == DL_ERROR_ACK);
+
+        fill(buf, sizeof(buf), 5);
+        CHECK(unitdata(vio, group1, ETHERTYPE_TEST, buf, sizeof(buf)) == 0);
+        CHECK(next_test(nic, viomac, 2000) == (int)sizeof(buf) &&
+            filled(data, sizeof(buf), 5) && ctl.ind.dl_group_address != 0);
+        CHECK(next_test(nic2, viomac, 300) == -1);
+        fill(buf, sizeof(buf), 6);
+        CHECK(unitdata(vio, group2, ETHERTYPE_TEST, buf, sizeof(buf)) == 0);
+        CHECK(next_test(nic, viomac, 300) == -1);
+
+        CHECK(multi(nic, DL_DISABMULTI_REQ, group1) == DL_OK_ACK);
+        fill(buf, sizeof(buf), 7);
+        CHECK(unitdata(vio, group1, ETHERTYPE_TEST, buf, sizeof(buf)) == 0);
+        CHECK(next_test(nic, viomac, 300) == -1);
+
+        CHECK(dlreq(nic2, &pmulti, sizeof(pmulti)) == DL_OK_ACK);
+        fill(buf, sizeof(buf), 8);
+        CHECK(unitdata(vio, group2, ETHERTYPE_TEST, buf, sizeof(buf)) == 0);
+        CHECK(next_test(nic2, viomac, 2000) == (int)sizeof(buf) &&
+            filled(data, sizeof(buf), 8));
+        CHECK(next_test(nic, viomac, 300) == -1);
+        pmulti.dl_primitive = DL_PROMISCOFF_REQ;
+        CHECK(dlreq(nic2, &pmulti, sizeof(pmulti)) == DL_OK_ACK);
+        close(nic2);
+}
+
 static void
 test_device(void)
 {
@@ -436,6 +503,8 @@ test_device(void)
             filled(data, sizeof(buf), 4));
         pon.dl_primitive = DL_PROMISCOFF_REQ;
         CHECK(dlreq(nic, &pon, sizeof(pon)) == DL_OK_ACK);
+
+        multicast(nic, vio);
 
         /* More than the rings hold, each way. */
         burst(nic, vio, test_mac, viomac);

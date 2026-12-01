@@ -37,6 +37,8 @@
 #include <machine/atomic.h>
 
 #define DE_DLADDRLEN    (ETHER_ADDRLEN + 2)     /* address, then type */
+#define DE_MAXMULTI     16              /* groups a stream may enable */
+#define DE_MAXGROUPS    64              /* told the driver, at most */
 
 /* One open stream. */
 struct dlether_stream {
@@ -48,6 +50,8 @@ struct dlether_stream {
         int             ds_promisc_phys;
         int             ds_promisc_sap;
         int             ds_promisc_multi;
+        int             ds_nmulti;
+        uint8_t         ds_multi[DE_MAXMULTI][ETHER_ADDRLEN];
 };
 
 static const uint8_t de_broadcast[ETHER_ADDRLEN] = {
@@ -58,6 +62,8 @@ static int de_open(queue_t *, dev_t *, int, int, struct cred *);
 static int de_close(queue_t *, int, struct cred *);
 static int de_rput(queue_t *, mblk_t *);
 static int de_wput(queue_t *, mblk_t *);
+static int de_has_multi(const struct dlether_stream *, const uint8_t *);
+static void de_multi_update(struct dlether *);
 
 static struct module_info de_minfo = {
         0x4445, "dlether", 0, INFPSZ, 65536, 4096
@@ -148,7 +154,7 @@ void
 dlether_input(struct dlether *de, const uint8_t *frame, size_t len)
 {
         uint16_t type;
-        int group, forus;
+        int group, multi, forus;
 
         if (len < ETHER_HDRLEN)
                 return;
@@ -156,6 +162,7 @@ dlether_input(struct dlether *de, const uint8_t *frame, size_t len)
         if (type < 0x0600)
                 return;                 /* 802.3 length: not yet */
         group = (frame[0] & 1) != 0;
+        multi = group && memcmp(frame, de_broadcast, ETHER_ADDRLEN) != 0;
         forus = group || memcmp(frame, de->de_addr, ETHER_ADDRLEN) == 0;
         atomic_inc_64_nv(&de->de_ipackets);
 
@@ -165,6 +172,9 @@ dlether_input(struct dlether *de, const uint8_t *frame, size_t len)
                 mblk_t *mp;
 
                 if (!forus && !ds->ds_promisc_phys)
+                        continue;
+                if (multi && !ds->ds_promisc_phys && !ds->ds_promisc_multi &&
+                    !de_has_multi(ds, frame))
                         continue;
                 if (!ds->ds_promisc_sap &&
                     (ds->ds_state != DL_IDLE || ds->ds_sap != type))
@@ -227,6 +237,11 @@ de_close(queue_t *q, int flag __unused, struct cred *cr __unused)
                 last = --de->de_nphys == 0;
         if (last && de->de_promisc != NULL)
                 de->de_promisc(de, 0);
+        if (ds->ds_nmulti != 0 || ds->ds_promisc_multi) {
+                ds->ds_nmulti = 0;
+                ds->ds_promisc_multi = 0;
+                de_multi_update(de);
+        }
         mutex_unlock(&de->de_lock);
         q->q_ptr = WR(q)->q_ptr = NULL;
         kmem_free(ds, sizeof(*ds));
@@ -431,6 +446,111 @@ de_promisc(queue_t *q, mblk_t *mp, t_uscalar_t prim)
         *flag = on;
         if (change && de->de_promisc != NULL)
                 de->de_promisc(de, on);
+        if (flag == &ds->ds_promisc_multi)
+                de_multi_update(de);
+        mutex_unlock(&de->de_lock);
+        de_ok_ack(q, mp, prim);
+}
+
+/* Whether ds has enabled the group addr. */
+static int
+de_has_multi(const struct dlether_stream *ds, const uint8_t *addr)
+{
+        for (int i = 0; i < ds->ds_nmulti; i++)
+                if (memcmp(ds->ds_multi[i], addr, ETHER_ADDRLEN) == 0)
+                        return 1;
+        return 0;
+}
+
+/*
+ * The groups the device is to take: every stream's, once each, and all
+ * of them if a stream is promiscuous for groups or there are more than
+ * DE_MAXGROUPS. Given to the driver's de_multi; de_lock held.
+ */
+static void
+de_multi_update(struct dlether *de)
+{
+        uint8_t list[DE_MAXGROUPS][ETHER_ADDRLEN];
+        int n = 0, all = 0;
+
+        if (de->de_multi == NULL)
+                return;
+        for (struct dlether_stream *ds = de->de_streams; ds != NULL;
+            ds = ds->ds_next) {
+                if (ds->ds_promisc_multi)
+                        all = 1;
+                for (int i = 0; i < ds->ds_nmulti && !all; i++) {
+                        int k;
+
+                        for (k = 0; k < n; k++)
+                                if (memcmp(list[k], ds->ds_multi[i],
+                                    ETHER_ADDRLEN) == 0)
+                                        break;
+                        if (k < n)
+                                continue;
+                        if (n == DE_MAXGROUPS) {
+                                all = 1;
+                                break;
+                        }
+                        memcpy(list[n++], ds->ds_multi[i], ETHER_ADDRLEN);
+                }
+        }
+        de->de_multi(de, (const uint8_t (*)[ETHER_ADDRLEN])list,
+            all ? 0 : n, all);
+}
+
+/*
+ * DL_ENABMULTI_REQ, DL_DISABMULTI_REQ: a group address (not the
+ * broadcast one) this stream takes frames for, or no longer.
+ */
+static void
+de_multi(queue_t *q, mblk_t *mp, t_uscalar_t prim)
+{
+        struct dlether_stream *ds = q->q_ptr;
+        struct dlether *de = ds->ds_de;
+        dl_enabmulti_req_t req;
+        uint8_t addr[ETHER_ADDRLEN];
+        int i;
+
+        memcpy(&req, mp->b_rptr, sizeof(req));
+        if (req.dl_addr_length != ETHER_ADDRLEN ||
+            req.dl_addr_offset < sizeof(req) ||
+            req.dl_addr_offset + ETHER_ADDRLEN > MBLKL(mp)) {
+                de_error_ack(q, mp, prim, DL_BADADDR, 0);
+                return;
+        }
+        memcpy(addr, mp->b_rptr + req.dl_addr_offset, ETHER_ADDRLEN);
+        if ((addr[0] & 1) == 0 ||
+            memcmp(addr, de_broadcast, ETHER_ADDRLEN) == 0) {
+                de_error_ack(q, mp, prim, DL_BADADDR, 0);
+                return;
+        }
+        mutex_lock(&de->de_lock);
+        for (i = 0; i < ds->ds_nmulti; i++)
+                if (memcmp(ds->ds_multi[i], addr, ETHER_ADDRLEN) == 0)
+                        break;
+        if (prim == DL_ENABMULTI_REQ) {
+                if (i == ds->ds_nmulti) {
+                        if (ds->ds_nmulti == DE_MAXMULTI) {
+                                mutex_unlock(&de->de_lock);
+                                de_error_ack(q, mp, prim, DL_TOOMANY, 0);
+                                return;
+                        }
+                        memcpy(ds->ds_multi[ds->ds_nmulti++], addr,
+                            ETHER_ADDRLEN);
+                        de_multi_update(de);
+                }
+        } else {
+                if (i == ds->ds_nmulti) {
+                        mutex_unlock(&de->de_lock);
+                        de_error_ack(q, mp, prim, DL_NOTENAB, 0);
+                        return;
+                }
+                memmove(ds->ds_multi[i], ds->ds_multi[i + 1],
+                    (size_t)(ds->ds_nmulti - i - 1) * ETHER_ADDRLEN);
+                ds->ds_nmulti--;
+                de_multi_update(de);
+        }
         mutex_unlock(&de->de_lock);
         de_ok_ack(q, mp, prim);
 }
@@ -558,6 +678,8 @@ de_proto(queue_t *q, mblk_t *mp)
                 return;
         case DL_ENABMULTI_REQ:
         case DL_DISABMULTI_REQ:
+                need = sizeof(dl_enabmulti_req_t);
+                break;
         case DL_SET_PHYS_ADDR_REQ:
         case DL_GET_STATISTICS_REQ:
         case DL_UDQOS_REQ:
@@ -590,6 +712,10 @@ de_proto(queue_t *q, mblk_t *mp)
                 de_phys_addr(q, mp);
                 break;
         default:
+                if (prim == DL_ENABMULTI_REQ || prim == DL_DISABMULTI_REQ) {
+                        de_multi(q, mp, prim);
+                        break;
+                }
                 de_promisc(q, mp, prim);
                 break;
         }

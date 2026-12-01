@@ -216,6 +216,18 @@ typedef struct {
         t_uscalar_t     dl_addr_offset;
 } dl_phys_addr_ack_t;
 
+typedef struct {
+        t_uscalar_t     dl_primitive;
+        t_uscalar_t     dl_addr_length;
+        t_uscalar_t     dl_addr_offset;
+} dl_enabmulti_req_t;
+
+typedef struct {
+        t_uscalar_t     dl_primitive;
+        t_uscalar_t     dl_addr_length;
+        t_uscalar_t     dl_addr_offset;
+} dl_disabmulti_req_t;
+
 #define DL_INFO_REQ_SIZE        sizeof(dl_info_req_t)
 #define DL_INFO_ACK_SIZE        sizeof(dl_info_ack_t)
 #define DL_ATTACH_REQ_SIZE      sizeof(dl_attach_req_t)
@@ -231,5 +243,7 @@ typedef struct {
 #define DL_PROMISCOFF_REQ_SIZE  sizeof(dl_promiscoff_req_t)
 #define DL_PHYS_ADDR_REQ_SIZE   sizeof(dl_phys_addr_req_t)
 #define DL_PHYS_ADDR_ACK_SIZE   sizeof(dl_phys_addr_ack_t)
+#define DL_ENABMULTI_REQ_SIZE   sizeof(dl_enabmulti_req_t)
+#define DL_DISABMULTI_REQ_SIZE  sizeof(dl_disabmulti_req_t)
 
 #endif /* _SYS_DLPI_H_ */

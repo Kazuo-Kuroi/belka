@@ -28,9 +28,11 @@
  * device's kernel thread,
  * which drains the receive ring into dlether_input and notes link
  * changes. Transmitted slots are reclaimed as the next frames go out.
- * Group frames all come (MPE); every unicast one too while a stream is
- * promiscuous (UPE). A write that must take effect at once (RCTL, RDT)
- * is followed by a read: QEMU's e1000 batches most register writes.
+ * Group frames come as streams enable them (the multicast table), and
+ * all of them (MPE) while one is promiscuous for groups; every unicast
+ * one too while a stream is promiscuous (UPE). A write that must take
+ * effect at once (RCTL, RDT, the table) is followed by a read: QEMU's
+ * e1000 batches most register writes.
  *
  * Locks: e1k_intrlock (a spin lock) covers the causes waiting for the
  * thread; e1k_txlock (a spin lock) the transmit ring and RCTL, and may
@@ -241,6 +243,46 @@ e1k_output(struct dlether *de, const uint8_t *frame, size_t len)
                 e1k_txreclaim(sc);
         spin_unlock(&sc->e1k_txlock, s);
         return 0;
+}
+
+/*
+ * The group frames to take (dlether, with de_lock held): those whose
+ * address hashes into the multicast table, or all of them (MPE). The
+ * hash is 12 bits of the address for the 128-register table, 10 for
+ * the PCH parts' 32 (with the receive control's offset field 0).
+ */
+static void
+e1k_multi(struct dlether *de, const uint8_t (*list)[ETHER_ADDRLEN], int n,
+    int all)
+{
+        struct e1000g_softc *sc = de->de_softc;
+        int pch = (sc->e1k_chip->ec_flags & E1K_PCH) != 0;
+        unsigned int nmta = pch ? E1000_NMTA_PCH : E1000_NMTA;
+        uint32_t mta[E1000_NMTA] = { 0 }, rctl;
+        int s;
+
+        for (int i = 0; i < n; i++) {
+                unsigned int h = pch ?
+                    ((list[i][4] >> 6) | ((unsigned int)list[i][5] << 2)) &
+                    0x3ff :
+                    ((list[i][4] >> 4) | ((unsigned int)list[i][5] << 4)) &
+                    0xfff;
+
+                mta[h >> 5] |= 1u << (h & 31);
+        }
+        s = spin_lock(&sc->e1k_txlock);
+        for (unsigned int i = 0; i < nmta; i++)
+                e1k_write(sc, E1000_MTA + 4 * i, mta[i]);
+        /*
+         * RCTL only if MPE changes: QEMU's e1000 holds received frames
+         * back for a second after every write to it.
+         */
+        rctl = e1k_read(sc, E1000_RCTL);
+        if (((rctl & E1000_RCTL_MPE) != 0) != (all != 0))
+                e1k_write(sc, E1000_RCTL, all ? rctl | E1000_RCTL_MPE :
+                    rctl & ~E1000_RCTL_MPE);
+        (void)e1k_read(sc, E1000_STATUS);       /* now, as for promisc */
+        spin_unlock(&sc->e1k_txlock, s);
 }
 
 /* Every unicast frame, or only ours (dlether, with de_lock held). */
@@ -762,8 +804,9 @@ e1k_rxinit(struct e1000g_softc *sc)
         e1k_write(sc, E1000_RDT, E1000_NDESC - 1);
         e1k_write(sc, E1000_RDTR, 0);
         e1k_write(sc, E1000_RADV, 0);
+        /* Group frames only as streams ask for them (e1k_multi). */
         e1k_write(sc, E1000_RCTL, E1000_RCTL_EN | E1000_RCTL_BAM |
-            E1000_RCTL_MPE | E1000_RCTL_BSIZE_2048 | E1000_RCTL_SECRC);
+            E1000_RCTL_BSIZE_2048 | E1000_RCTL_SECRC);
 }
 
 static void
@@ -891,6 +934,7 @@ e1000g_attach(struct pci_dev *pd)
         sc->e1k_dl.de_addr[5] = (uint8_t)(rah >> 8);
         sc->e1k_dl.de_output = e1k_output;
         sc->e1k_dl.de_promisc = e1k_promisc;
+        sc->e1k_dl.de_multi = e1k_multi;
         sc->e1k_dl.de_softc = sc;
         for (int i = 0; i < ((sc->e1k_chip->ec_flags & E1K_PCH) != 0 ?
             E1000_NMTA_PCH : E1000_NMTA); i++)

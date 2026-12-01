@@ -46,6 +46,14 @@ struct dlether {
          * close procedure, with de_lock held, so it may not wait.
          */
         void            (*de_promisc)(struct dlether *, int);
+        /*
+         * Optional: the group addresses the device is to take (n of them
+         * in list), or every group (all), as streams enable and disable
+         * them; with de_lock held, so it may not wait. Without it the
+         * device must take every group frame (the provider filters).
+         */
+        void            (*de_multi)(struct dlether *,
+                            const uint8_t (*)[ETHER_ADDRLEN], int, int);
         void            *de_softc;      /* the driver's */
         void            *de_strdev;     /* its device, registered */
         int             de_gone;        /* unregistered (de_lock) */
