@@ -188,7 +188,8 @@ receive_packet(int fd, uint8_t *pkt, int len, const uint8_t *dest)
             ind.dl_src_addr_offset > (unsigned)ctl.len - 8 ||
             ind.dl_dest_addr_offset > (unsigned)ctl.len - 8 ||
             memcmp(buf + ind.dl_src_addr_offset, ifmac, sizeof(ifmac)) != 0 ||
-            memcmp(buf + ind.dl_dest_addr_offset, dest, sizeof(ifmac)) != 0)
+            (dest != NULL &&
+            memcmp(buf + ind.dl_dest_addr_offset, dest, sizeof(ifmac)) != 0))
                 return -1;
         return 0;
 }
@@ -204,7 +205,7 @@ check_reply(int fd, const uint8_t *request, const uint8_t *mac)
         }
         CHECK(pkt[0] >> 4 == 6 && pkt[4] == 0 && pkt[5] == PKTLEN - 40);
         CHECK(pkt[6] == 58 && pkt[7] > 0);
-        CHECK(memcmp(pkt + 8, local, sizeof(local)) == 0);
+        CHECK(memcmp(pkt + 8, request + 24, 16) == 0);
         CHECK(memcmp(pkt + 24, request + 8, 16) == 0);
         CHECK(pkt[40] == 129 && pkt[41] == 0 && checksum(pkt, PKTLEN) == 0);
         CHECK(memcmp(pkt + 44, request + 44, PKTLEN - 44) == 0);
@@ -400,7 +401,7 @@ check_route(int ipfd, int muxid, int peerfd, uint8_t *echo)
 }
 
 static void
-check_router_solicitation(int fd)
+check_router_solicitation(int fd, const uint8_t *source)
 {
         uint8_t rs[RSLEN];
 
@@ -410,7 +411,7 @@ check_router_solicitation(int fd)
         }
         CHECK(rs[0] >> 4 == 6 && rs[4] == 0 && rs[5] == RSLEN - 40);
         CHECK(rs[6] == 58 && rs[7] == 255);
-        CHECK(memcmp(rs + 8, local, 16) == 0);
+        CHECK(memcmp(rs + 8, source, 16) == 0);
         CHECK(memcmp(rs + 24, allrouters, 16) == 0);
         CHECK(rs[40] == 133 && rs[41] == 0 && checksum(rs, RSLEN) == 0);
         CHECK(rs[48] == 1 && rs[49] == 1);
@@ -490,6 +491,170 @@ check_router(int from, uint8_t *echo)
         advertise(fd, router, gateway_mac, 0);
         no_routed_reply(fd, from, echo);
         close(fd);
+}
+
+static int
+listen_multicast(int fd)
+{
+        dl_promiscon_req_t req = { DL_PROMISCON_REQ, DL_PROMISC_MULTI };
+        dl_ok_ack_t ack;
+        struct strbuf ctl = { 0, sizeof(req), (char *)&req };
+        int flags = 0;
+
+        if (putmsg(fd, &ctl, NULL, 0) != 0 || wait_packet(fd, 2000) != 1)
+                return -1;
+        ctl = (struct strbuf){ sizeof(ack), 0, (char *)&ack };
+        if (getmsg(fd, &ctl, NULL, &flags) != 0 || ctl.len != (int)sizeof(ack))
+                return -1;
+        return ack.dl_primitive == DL_OK_ACK &&
+            ack.dl_correct_primitive == DL_PROMISCON_REQ ? 0 : -1;
+}
+
+static void
+send_prefix_advertisement(int fd, const uint8_t *prefix, uint8_t flags,
+    uint8_t valid, uint8_t preferred)
+{
+        uint8_t ra[RALEN + 32] = { 0x60, [5] = RALEN + 32 - 40, [6] = 58,
+            [7] = 255, [40] = 134, [56] = 3, [57] = 4, [58] = 64 };
+
+        memcpy(ra + 8, router, 16);
+        memcpy(ra + 24, allnodes, 16);
+        ra[59] = flags;
+        ra[63] = valid;
+        ra[67] = preferred;
+        memcpy(ra + 72, prefix, 16);
+        set_checksum(ra, sizeof(ra));
+        CHECK(send_packet(fd, allnodes_mac, ra, sizeof(ra)) == 0);
+}
+
+/* The randomized identifier is obtained from the host's DAD solicitation. */
+static int
+get_auto_dad(int fd, const uint8_t *prefix, uint8_t *dad)
+{
+        if (receive_packet(fd, dad, NSLEN, NULL) != 0) {
+                CHECK(0 && "expected a SLAAC DAD solicitation");
+                return -1;
+        }
+        CHECK(dad[0] >> 4 == 6 && dad[5] == NSLEN - 40 && dad[6] == 58);
+        CHECK(dad[7] == 255 && memcmp(dad + 8, unspecified, 16) == 0);
+        CHECK(dad[40] == 135 && dad[41] == 0 && checksum(dad, NSLEN) == 0);
+        CHECK(memcmp(dad + 48, prefix, 8) == 0);
+        CHECK(memcmp(dad + 24, group, 13) == 0);
+        CHECK(memcmp(dad + 37, dad + 61, 3) == 0);
+        return 0;
+}
+
+static void
+check_slaac(int fd)
+{
+        static const uint8_t subnet[16] = { 0xfd, 0x73 };
+        static const uint8_t duplicate[16] = { 0xfd, 0x74 };
+        uint8_t dad[NSLEN], addr[16], mac[6] = { 0x33, 0x33 };
+        uint8_t echo[PKTLEN] = { 0x60, [5] = PKTLEN - 40, [6] = 58,
+            [7] = 64, [40] = 128, [46] = 1, [48] = 'S' };
+        uint8_t ns[NALEN] = { 0x60, [5] = NALEN - 40, [6] = 58,
+            [7] = 255, [40] = 135, [64] = 1, [65] = 1 };
+        uint8_t na[NALEN];
+
+        CHECK(bind_peer(fd) == 0);
+        CHECK(listen_multicast(fd) == 0);
+        send_prefix_advertisement(fd, subnet, 0xc0, 5, 3);
+        if (get_auto_dad(fd, subnet, dad) != 0)
+                return;
+        memcpy(addr, dad + 48, 16);
+        memcpy(mac + 2, dad + 36, 4);
+        memcpy(echo + 8, router, 16);
+        memcpy(echo + 24, addr, 16);
+        set_checksum(echo, sizeof(echo));
+
+        CHECK(send_packet(fd, learned_mac, echo, sizeof(echo)) == 0);
+        CHECK(wait_packet(fd, 100) == 0);
+        CHECK(poll(NULL, 0, 1050) == 0);
+
+        /* Resolve our on-link peer while it resolves the SLAAC address. */
+        memcpy(ns + 8, subnet, 16);
+        ns[23] = 2;
+        memcpy(ns + 24, dad + 24, 16);
+        memcpy(ns + 48, addr, 16);
+        memcpy(ns + 66, gateway_mac, 6);
+        set_checksum(ns, sizeof(ns));
+        CHECK(send_packet(fd, mac, ns, sizeof(ns)) == 0);
+        if (receive_packet(fd, na, sizeof(na), gateway_mac) != 0) {
+                CHECK(0 && "expected a Neighbor Advertisement for SLAAC");
+                return;
+        }
+        CHECK(na[40] == 136 && checksum(na, sizeof(na)) == 0);
+        CHECK(memcmp(na + 8, addr, 16) == 0 && memcmp(na + 48, addr, 16) == 0);
+
+        memcpy(echo + 8, ns + 8, 16);
+        set_checksum(echo, sizeof(echo));
+        CHECK(send_packet(fd, learned_mac, echo, sizeof(echo)) == 0);
+        (void)check_reply(fd, echo, gateway_mac);
+        advertise(fd, ns + 8, gateway_mac, 0);
+
+        /* Withdraw L. A zero valid lifetime cannot shorten this address. */
+        send_prefix_advertisement(fd, subnet, 0xc0, 0, 0);
+        CHECK(send_packet(fd, learned_mac, echo, sizeof(echo)) == 0);
+        CHECK(wait_packet(fd, 100) == 0);
+        memcpy(echo + 8, router, 16);
+        set_checksum(echo, sizeof(echo));
+        CHECK(send_packet(fd, learned_mac, echo, sizeof(echo)) == 0);
+        (void)check_reply(fd, echo, gateway_mac);
+
+        /* A second prefix uses the same IID but runs its own DAD. */
+        send_prefix_advertisement(fd, duplicate, 0x40, 30, 30);
+        if (get_auto_dad(fd, duplicate, dad) != 0)
+                return;
+        CHECK(memcmp(dad + 56, addr + 8, 8) == 0);
+        CHECK(send_packet(fd, mac, dad, NSLEN) == 0);
+        CHECK(poll(NULL, 0, 1100) == 0);
+        memcpy(echo + 24, dad + 48, 16);
+        set_checksum(echo, sizeof(echo));
+        CHECK(send_packet(fd, learned_mac, echo, sizeof(echo)) == 0);
+        CHECK(wait_packet(fd, 100) == 0);
+
+        CHECK(poll(NULL, 0, 4000) == 0);
+        memcpy(echo + 24, addr, 16);
+        set_checksum(echo, sizeof(echo));
+        CHECK(send_packet(fd, learned_mac, echo, sizeof(echo)) == 0);
+        CHECK(wait_packet(fd, 100) == 0);
+}
+
+static void
+check_addressless_attach(int ipfd)
+{
+        static const uint8_t linklocal[16] = { 0xfe, 0x80 };
+        static const uint8_t subnet[16] = { 0xfd, 0x75 };
+        uint8_t dad[NSLEN], global_dad[NSLEN];
+        int32_t muxid;
+        struct strioctl sio = { IP6_IFAUTO, 4, sizeof(muxid), (char *)&muxid };
+        int fd = open("/dev/e1000g0", O_RDWR);
+        int lower = open("/dev/vionet1", O_RDWR);
+
+        CHECK(fd >= 0 && lower >= 0);
+        if (fd < 0 || lower < 0)
+                goto out;
+        CHECK(bind_peer(fd) == 0);
+        CHECK(listen_multicast(fd) == 0);
+        muxid = ioctl(ipfd, I_LINK, lower);
+        CHECK(muxid > 0);
+        if (muxid <= 0)
+                goto out;
+        close(lower);
+        lower = -1;
+        CHECK(ioctl(ipfd, I_STR, &sio) == 0);
+        if (get_auto_dad(fd, linklocal, dad) == 0) {
+                check_router_solicitation(fd, dad + 48);
+                send_prefix_advertisement(fd, subnet, 0x40, 30, 30);
+                if (get_auto_dad(fd, subnet, global_dad) == 0)
+                        CHECK(memcmp(dad + 56, global_dad + 56, 8) == 0);
+        }
+        CHECK(ioctl(ipfd, I_UNLINK, muxid) == 0);
+out:
+        if (lower >= 0)
+                close(lower);
+        if (fd >= 0)
+                close(fd);
 }
 
 static int
@@ -611,7 +776,7 @@ main(void)
                 return 1;
 
         check_dad_probe(fd);
-        check_router_solicitation(rsfd);
+        check_router_solicitation(rsfd, local);
         resolve_neighbor(fd);
         check_duplicate(ipfd);
         if (failures != 0)
@@ -662,8 +827,15 @@ main(void)
         check_route(ipfd, ia.ia_muxid, fd, pkt);
         CHECK(wait_packet(rsfd, 0) == 0);
         close(rsfd);
+        int slaacfd = open("/dev/e1000g0", O_RDWR);
+        CHECK(slaacfd >= 0);
+        if (slaacfd >= 0) {
+                check_slaac(slaacfd);
+                close(slaacfd);
+        }
         CHECK(ioctl(ipfd, I_UNLINK, ia.ia_muxid) == 0);
         close(fd);
+        check_addressless_attach(ipfd);
         close(ipfd);
         printf("ip6test: %d failures\n", failures);
         return failures != 0;

@@ -5989,6 +5989,25 @@ procedures, including link state and pending configuration requests.
    queued for neighbor resolution. The wire test covers solicitation,
    invalid advertisements, expiry, withdrawal and demotion.
    [RFC 4861](https://datatracker.ietf.org/doc/html/rfc4861#section-6.3).
+
+   Prefix Information's on-link and autonomous bits update separate
+   tables. An on-link advertisement supplies a scoped connected prefix
+   until its valid lifetime ends. Zero lifetime withdraws that prefix.
+   An autonomous /64 can add an address using a randomized interface
+   identifier, shared for the duration of the Ethernet attachment.
+   Automatic addresses share one solicited-node multicast membership
+   and each passes its own DAD check. The privileged `IP6_IFAUTO`
+   ioctl bootstraps an Ethernet link with a generated `fe80::/64`
+   address. A manually configured address can also bootstrap the link.
+   Preferred and valid lifetimes are independent. Deprecation preserves
+   local delivery until the valid lifetime ends. Unauthenticated
+   advertisements obey the
+   two-hour rule for reducing an existing address's valid lifetime.
+   The link bounds each table at eight entries and reuses expired slots.
+   The output path rechecks the address and route when a queued datagram
+   leaves neighbor resolution.
+   [RFC 4862](https://datatracker.ietf.org/doc/html/rfc4862#section-5.5.3)
+   and [RFC 5942](https://datatracker.ietf.org/doc/html/rfc5942).
 4. **IPv6 sockets.** Carry IPv6 addresses through TPI and sockfs, expose
    `AF_INET6` with scope IDs, and bring up UDP before TCP. Define
    `IPV6_V6ONLY` and IPv4-mapped address behavior with the socket ABI.

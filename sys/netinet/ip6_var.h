@@ -14,6 +14,7 @@
 #define IP6_ROUTEADD    (('I' << 8) | 13)
 #define IP6_ROUTEDEL    (('I' << 8) | 14)
 #define IP6_BINDPROTO   (('I' << 8) | 15)       /* int32_t, ICMPv6 for ::1. */
+#define IP6_IFAUTO      (('I' << 8) | 16)       /* int32_t muxid, link-local. */
 
 struct ip6_ifattach {
         int32_t         ia_muxid;
