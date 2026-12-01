@@ -27,12 +27,15 @@
  *     capabilities, and ATS, PRI, PASID, SR-IOV and ACS;
  *   - allocates DMA memory (PCIIOC_DMAALLOC), pinned: within its cap
  *     (pi_pinlimit: a quarter of memory, for every claim together, or
- *     less if PCIIOC_PINLIMIT sets it), else ENOMEM; physically contiguous,
- *     below a limit the device can address, given to the device at its
- *     physical address (pd_dva), and mapped by the claimant at
- *     PCI_MAP_DMA(id); PCIIOC_DMAEXPORT gives an allocation a descriptor
- *     of its own, to pass to other processes, which map it from offset
- *     0 (MAP_SHARED) and lose the mapping when the claim ends;
+ *     less if PCIIOC_PINLIMIT sets it), else ENOMEM; physically
+ *     contiguous (up to 4 MB), or scattered pages (PCI_DMA_SG, up to
+ *     256 MB, each one's address from PCIIOC_DMAPAGES, for the device's
+ *     own page tables); below a limit the device can address, given to
+ *     the device at its physical address (pd_dva), and mapped by the
+ *     claimant, as one range, at PCI_MAP_DMA(id); PCIIOC_DMAEXPORT
+ *     gives an allocation a descriptor of its own, to pass to other
+ *     processes, which map it from offset 0 (MAP_SHARED) and lose the
+ *     mapping when the claim ends;
  *   - takes its interrupts (PCIIOC_IRQ: up to pq_want MSI-X vectors,
  *     else its one MSI): read() then returns, for each vector, the
  *     interrupts since the last read (a uint64_t each, as many as fit),
@@ -113,7 +116,16 @@ struct pci_iodma {
                                            have; 0 for any */
         uint64_t        pd_dva;         /* out: the device's address */
         uint32_t        pd_id;          /* out: for PCI_MAP_DMA, DMAFREE */
-        uint32_t        pd_pad;
+        uint32_t        pd_flags;       /* in: PCI_DMA_* */
+};
+#define PCI_DMA_SG      0x01            /* scattered pages (up to 256 MB):
+                                           pd_dva is the first's; each
+                                           one's by PCIIOC_DMAPAGES */
+
+struct pci_iopages {
+        uint32_t        pp_id;          /* in: the allocation */
+        uint32_t        pp_count;       /* in: room; out: its pages */
+        uint64_t        pp_addrs;       /* in: where (uint64_t each) */
 };
 
 struct pci_ioirq {
@@ -146,6 +158,7 @@ struct pci_ioexport {
 #define PCIIOC_PET      (PCIIOC | 10)   /* the claimant is alive */
 #define PCIIOC_DMAEXPORT (PCIIOC | 11)  /* struct pci_ioexport */
 #define PCIIOC_PINLIMIT (PCIIOC | 12)   /* uint64_t: bytes, 0 for the most */
+#define PCIIOC_DMAPAGES (PCIIOC | 13)   /* struct pci_iopages */
 
 /* mmap offsets: a BAR, or a DMA allocation, from its start. */
 #define PCI_MAP_SHIFT   40

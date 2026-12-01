@@ -207,8 +207,20 @@ segdev_fault(struct seg *seg, vaddr_t va, enum seg_rw rw)
         if (sd->sd_dm->dm_revoked) {
                 fc = FC_NOMAP;
         } else {
-                r = hat_memload(seg->s_as->a_hat, ptrunc(va),
-                    sd->sd_pa + (ptrunc(va) - seg->s_base), hat_attr(sd));
+                paddr_t pa = sd->sd_pa + (ptrunc(va) - seg->s_base);
+
+                /* A scattered object: pa is the offset of the page. */
+                if (sd->sd_dm->dm_pages != NULL) {
+                        size_t i = (size_t)(pa / PAGESIZE);
+
+                        if (i >= sd->sd_dm->dm_npages) {
+                                mutex_unlock(&sd->sd_dm->dm_lock);
+                                return FC_NOMAP;
+                        }
+                        pa = sd->sd_dm->dm_pages[i];
+                }
+                r = hat_memload(seg->s_as->a_hat, ptrunc(va), pa,
+                    hat_attr(sd));
                 fc = r == 0 || r == -1 ? FC_OK : FC_NOMEM;
         }
         mutex_unlock(&sd->sd_dm->dm_lock);

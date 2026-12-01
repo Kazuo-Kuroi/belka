@@ -17,11 +17,12 @@
  * polled, a storm of them masked until read, its configuration writes
  * kept from the header and its MSI capability; a claim whose device
  * keeps faulting revoked; the claimant's watchdog, petted and then let
- * lapse; the pinned memory cap; a DMA allocation shared as a descriptor
- * with a child, and taken back with the claim; the reset each function
- * had at its claim's end (edu, alone behind its root port, by its bus;
- * virtio-rng, a PCI Express endpoint, by function-level reset); and
- * MSI-X vectors on the virtio-rng function.
+ * lapse; the pinned memory cap; a scattered allocation of 8 MB, the
+ * device's DMA between two of its pages; a DMA allocation shared as a
+ * descriptor with a child, and taken back with the claim; the reset
+ * each function had at its claim's end (edu, alone behind its root
+ * port, by its bus; virtio-rng, a PCI Express endpoint, by
+ * function-level reset); and MSI-X vectors on the virtio-rng function.
  * Without the IOMMU only the refusal to enable it is tested. Prints
  * "pcitest: N failures"; without an edu device "pcitest: no edu device".
  */
@@ -229,6 +230,68 @@ msix_test(void)
                     PCI_IRQ_MAXVEC));
                 close(fd);
         }
+}
+
+/*
+ * A scattered allocation, larger than a contiguous one may be: its
+ * pages' addresses, each below the device's reach, and the device's
+ * DMA moving a page from one of them to another, as seen through the
+ * claimant's one mapping of it all.
+ */
+static void
+sg_test(const char *path)
+{
+        static uint64_t addrs[2048];
+        struct pci_iodma s;
+        struct pci_iopages pp;
+        size_t size = 8 * 1024 * 1024;
+        volatile uint8_t *p;
+        int fd = open(path, O_RDWR), sorted = 1;
+
+        CHECK(fd >= 0);
+        if (fd < 0)
+                return;
+        CHECK(ioctl(fd, PCIIOC_ENABLE, 0) == 0);
+        regs = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+            (off_t)PCI_MAP_BAR(0));
+        memset(&s, 0, sizeof(s));
+        s.pd_size = size;
+        s.pd_limit = (1u << 28) - 1;
+        CHECK(ioctl(fd, PCIIOC_DMAALLOC, &s) < 0 && errno == EINVAL);
+        s.pd_flags = PCI_DMA_SG;
+        CHECK(regs != MAP_FAILED && ioctl(fd, PCIIOC_DMAALLOC, &s) == 0 &&
+            s.pd_size == size);
+        memset(&pp, 0, sizeof(pp));
+        pp.pp_id = s.pd_id;
+        pp.pp_count = 4;
+        pp.pp_addrs = (uint64_t)(uintptr_t)addrs;
+        CHECK(ioctl(fd, PCIIOC_DMAPAGES, &pp) == 0 && pp.pp_count == 2048 &&
+            addrs[0] == s.pd_dva);
+        pp.pp_count = 2048;
+        CHECK(ioctl(fd, PCIIOC_DMAPAGES, &pp) == 0 && pp.pp_count == 2048);
+        for (int i = 0; i < 2048; i++) {
+                CHECK((addrs[i] & 4095) == 0 && addrs[i] < (1u << 28));
+                if (i > 0 && addrs[i] == addrs[i - 1])
+                        sorted = 0;
+        }
+        CHECK(sorted);
+        p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+            (off_t)PCI_MAP_DMA(s.pd_id));
+        CHECK(p != MAP_FAILED);
+        if (p != MAP_FAILED && regs != MAP_FAILED) {
+                for (int i = 0; i < 4096; i++)
+                        p[1000 * 4096 + i] = (uint8_t)(i * 5 + 1);
+                CHECK(dma(addrs[1000], EDU_BUF, EDU_DMA_TODEV) == 0);
+                CHECK(dma(EDU_BUF, addrs[2000], EDU_DMA_FROMDEV) == 0);
+                for (int i = 0; i < 4096; i++)
+                        if (p[2000 * 4096 + i] != (uint8_t)(i * 5 + 1)) {
+                                CHECK(p[2000 * 4096 + i] ==
+                                    (uint8_t)(i * 5 + 1));
+                                break;
+                        }
+        }
+        CHECK(ioctl(fd, PCIIOC_DMAFREE, &s.pd_id) == 0);
+        close(fd);
 }
 
 /*
@@ -603,6 +666,7 @@ main(void)
         }
 
         pin_test(path);
+        sg_test(path);
         watchdog_test(path);
         export_test(path);
         fault_test(path);

@@ -37,11 +37,18 @@ struct devmap {
         volatile uint32_t dm_ref;
         int             dm_revoked;
         struct segdev_data *dm_segs;
+        /*
+         * A scattered object: its pages' addresses, the segments' pa
+         * then being an offset into it. Set before the first mapping;
+         * the owner frees the list only once the map is revoked.
+         */
+        const paddr_t   *dm_pages;
+        size_t          dm_npages;
 };
 
 struct segdev_crargs {
         struct devmap   *dm;
-        paddr_t         pa;             /* the first page */
+        paddr_t         pa;             /* the first page (or its offset) */
         unsigned int    prot;           /* PROT_* */
         unsigned int    attr;           /* HAT_NOCACHE for registers */
 };

@@ -5722,3 +5722,40 @@ pager").
 - A claim held to 1 MB takes two allocations of 512 KB and is refused a
   page more. Freeing one lets it have that page. `pi_pinned` follows
   each step, and the cap goes back to the system's.
+
+## Scattered DMA allocations (2026-12-01)
+
+**Context:** a claim's DMA memory was one physically contiguous block,
+4 MB at most. A GPU's buffers are far larger, and its own page tables
+take each page's address, so they need not be contiguous.
+
+**Decision:**
+- **`PCI_DMA_SG`** in `pd_flags` asks `PCIIOC_DMAALLOC` for scattered
+  pages, up to 256 MB.
+  - Each page is allocated on its own, below the device's limit if it
+    has one, and loaded into the function's IOMMU domain.
+  - It counts against the pinned-memory caps like any allocation.
+  - `pd_dva` is the first page's address.
+- **`PCIIOC_DMAPAGES`** (`struct pci_iopages`) copies out each page's
+  device address, as many as the caller has room for, and says how many
+  there are. It also works for a contiguous allocation.
+- **The claimant maps it as one range** at `PCI_MAP_DMA(id)`, and
+  exports it like any allocation. A device map may now carry a page
+  list (`dm_pages`). A segment on such a map keeps an offset into the
+  object instead of a physical address, and a fault looks the page up
+  in the list. Splitting and duplicating segments work unchanged. The
+  list is freed only after the map is revoked, and faults check the
+  revoked mark first.
+
+**Not yet:** I/O virtual addresses. The IOMMU still maps each page at
+its own address, so a device that wants one contiguous range for
+something large still needs a contiguous allocation.
+
+**Testing:** `pcitest` checks:
+- 8 MB contiguous is refused, and 8 MB scattered below edu's 28-bit
+  reach is given.
+- The page list comes back whole, and partly into a smaller buffer.
+  Every page is aligned, in reach, and distinct from its neighbour.
+- A pattern written through the mapping into page 1000 is moved by
+  edu's DMA, through its listed address, to page 2000, and read back
+  through the mapping.

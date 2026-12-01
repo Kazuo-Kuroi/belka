@@ -71,7 +71,14 @@
 #include "dev/pci/pcivar.h"
 
 #define PCI_DMAMAX_ORDER 10             /* 4 MB at most, contiguous */
+#define PCI_DMASG_MAXPAGES 65536        /* 256 MB at most, scattered */
 
+/*
+ * A DMA allocation: one contiguous block (dmo_page, of dmo_order), or
+ * scattered pages (dmo_pages, their addresses in dmo_pas, which the
+ * device map has too). dmo_base is what a mapping's offset is added
+ * to: the block's address, or 0 (an offset into the pages).
+ */
 struct pci_dmaobj {
         struct pci_dmaobj *dmo_next;
         uint32_t        dmo_id;
@@ -79,6 +86,10 @@ struct pci_dmaobj {
         struct page     *dmo_page;
         size_t          dmo_size;
         struct devmap   *dmo_dm;
+        size_t          dmo_npages;     /* scattered: their number */
+        struct page     **dmo_pages;
+        paddr_t         *dmo_pas;
+        paddr_t         dmo_base;
 };
 
 /* One of the claim's interrupt vectors. */
@@ -538,8 +549,17 @@ dmaobj_free(struct pciown *po, struct pci_dmaobj *o)
         struct pci_dev *pd = po->po_pd;
 
         devmap_revoke(o->dmo_dm);
-        pci_dma_unload(pd, page_to_pa(o->dmo_page), o->dmo_size);
-        page_free(o->dmo_page, o->dmo_order);
+        if (o->dmo_pages != NULL) {
+                for (size_t i = 0; i < o->dmo_npages; i++) {
+                        pci_dma_unload(pd, o->dmo_pas[i], PAGESIZE);
+                        page_free(o->dmo_pages[i], 0);
+                }
+                kmem_free(o->dmo_pages, o->dmo_npages * sizeof(*o->dmo_pages));
+                kmem_free(o->dmo_pas, o->dmo_npages * sizeof(*o->dmo_pas));
+        } else {
+                pci_dma_unload(pd, page_to_pa(o->dmo_page), o->dmo_size);
+                page_free(o->dmo_page, o->dmo_order);
+        }
         devmap_rele(o->dmo_dm);
         po->po_pinned -= o->dmo_size;
         atomic_add_64(&pciu_pinned, -(int64_t)o->dmo_size);
@@ -762,6 +782,101 @@ pciu_cfg_kept(const struct pci_dev *pd, uint32_t reg, uint32_t width)
 
 /* --- The claim's calls. --- */
 
+/*
+ * A scattered allocation: pages pages, each on its own (below the
+ * device's limit, if it has one), each given to the device; mapped by
+ * the claimant as one range, the device given each page's address
+ * (PCIIOC_DMAPAGES). Within the caps, as any allocation. po_lock held.
+ */
+static int
+pciu_dmaalloc_sg(struct pciown *po, struct pci_iodma *io, size_t pages)
+{
+        struct pci_dev *pd = po->po_pd;
+        struct pci_dmaobj *o;
+        size_t size, got = 0;
+
+        if (pages > PCI_DMASG_MAXPAGES)
+                return EINVAL;
+        size = pages * PAGESIZE;
+        if (po->po_pinned + size > pciu_pinlimit(po))
+                return ENOMEM;
+        if (atomic_add_64_nv(&pciu_pinned, (int64_t)size) >
+            pciu_syslimit()) {
+                atomic_add_64(&pciu_pinned, -(int64_t)size);
+                return ENOMEM;
+        }
+        o = kmem_zalloc(sizeof(*o), KM_SLEEP);
+        o->dmo_npages = pages;
+        o->dmo_pages = kmem_zalloc(pages * sizeof(*o->dmo_pages), KM_SLEEP);
+        o->dmo_pas = kmem_zalloc(pages * sizeof(*o->dmo_pas), KM_SLEEP);
+        for (; got < pages; got++) {
+                struct page *pg = io->pd_limit != 0 ?
+                    page_alloc_below(0, PA_ZERO, (paddr_t)io->pd_limit) :
+                    page_alloc(0, PA_ZERO);
+
+                if (pg == NULL)
+                        break;
+                if (pci_dma_load(pd, page_to_pa(pg), PAGESIZE) != 0) {
+                        page_free(pg, 0);
+                        break;
+                }
+                o->dmo_pages[got] = pg;
+                o->dmo_pas[got] = page_to_pa(pg);
+        }
+        if (got < pages) {
+                while (got-- > 0) {
+                        pci_dma_unload(pd, o->dmo_pas[got], PAGESIZE);
+                        page_free(o->dmo_pages[got], 0);
+                }
+                kmem_free(o->dmo_pages, pages * sizeof(*o->dmo_pages));
+                kmem_free(o->dmo_pas, pages * sizeof(*o->dmo_pas));
+                kmem_free(o, sizeof(*o));
+                atomic_add_64(&pciu_pinned, -(int64_t)size);
+                return ENOMEM;
+        }
+        po->po_pinned += size;
+        o->dmo_id = po->po_nextid++;
+        o->dmo_size = size;
+        o->dmo_base = 0;                /* mappings: offsets into the pages */
+        o->dmo_dm = devmap_alloc();
+        o->dmo_dm->dm_pages = o->dmo_pas;
+        o->dmo_dm->dm_npages = pages;
+        o->dmo_next = po->po_dma;
+        po->po_dma = o;
+        io->pd_dva = o->dmo_pas[0];     /* the first; PCIIOC_DMAPAGES, all */
+        io->pd_id = o->dmo_id;
+        io->pd_size = size;
+        return 0;
+}
+
+/* The device addresses of an allocation's pages, as many as fit. */
+static int
+pciu_dmapages(struct pciown *po, struct pci_iopages *pp)
+{
+        struct pci_dmaobj *o;
+        size_t n;
+
+        for (o = po->po_dma; o != NULL && o->dmo_id != pp->pp_id;
+            o = o->dmo_next)
+                continue;
+        if (o == NULL)
+                return ENOENT;
+        n = o->dmo_size / PAGESIZE;
+        if (n > pp->pp_count)
+                n = pp->pp_count;
+        for (size_t i = 0; i < n; i++) {
+                uint64_t a = o->dmo_pas != NULL ? o->dmo_pas[i] :
+                    o->dmo_base + i * PAGESIZE;
+                int error = copyout(&a, (void *)(uintptr_t)(pp->pp_addrs +
+                    i * sizeof(a)), sizeof(a));
+
+                if (error != 0)
+                        return error;
+        }
+        pp->pp_count = (uint32_t)(o->dmo_size / PAGESIZE);
+        return 0;
+}
+
 static int
 pciu_dmaalloc(struct pciown *po, struct pci_iodma *io)
 {
@@ -774,6 +889,8 @@ pciu_dmaalloc(struct pciown *po, struct pci_iodma *io)
 
         if (pages == 0)
                 return EINVAL;
+        if ((io->pd_flags & PCI_DMA_SG) != 0)
+                return pciu_dmaalloc_sg(po, io, pages);
         while (((size_t)1 << order) < pages)
                 order++;
         if (order > PCI_DMAMAX_ORDER)
@@ -804,6 +921,7 @@ pciu_dmaalloc(struct pciown *po, struct pci_iodma *io)
         o->dmo_order = order;
         o->dmo_page = pg;
         o->dmo_size = (size_t)PAGESIZE << order;
+        o->dmo_base = page_to_pa(pg);
         o->dmo_dm = devmap_alloc();
         o->dmo_next = po->po_dma;
         po->po_dma = o;
@@ -826,6 +944,7 @@ pciu_ioctl(struct pci_dev *pd, unsigned long cmd, uint64_t arg, int fflag,
         struct pci_ioexport pe;
         uint32_t id;
         uint64_t lim;
+        struct pci_iopages pp;
         int error;
 
         switch (cmd) {
@@ -936,6 +1055,17 @@ pciu_ioctl(struct pci_dev *pd, unsigned long cmd, uint64_t arg, int fflag,
                 mutex_lock(&po->po_lock);
                 if ((error = pciu_live(po, fflag)) == 0)
                         pciu_wd_set(po, id);
+                break;
+        case PCIIOC_DMAPAGES:
+                mutex_unlock(&po->po_lock);
+                if ((error = copyin(uarg, &pp, sizeof(pp))) != 0)
+                        return error;
+                mutex_lock(&po->po_lock);
+                if ((error = pciu_live(po, fflag)) == 0 &&
+                    (error = pciu_dmapages(po, &pp)) == 0) {
+                        mutex_unlock(&po->po_lock);
+                        return copyout(&pp, uarg, sizeof(pp));
+                }
                 break;
         case PCIIOC_PINLIMIT:
                 mutex_unlock(&po->po_lock);
@@ -1154,7 +1284,7 @@ pciu_dmaexport(struct pciown *po, struct pci_ioexport *pe)
         db = kmem_zalloc(sizeof(*db), KM_SLEEP);
         db->db_dm = o->dmo_dm;
         devmap_hold(db->db_dm);
-        db->db_pa = page_to_pa(o->dmo_page);
+        db->db_pa = o->dmo_base;
         db->db_size = o->dmo_size;
         specattr_init(&db->db_attr, 0600, CRED()->cr_uid, CRED()->cr_gid,
             0);
@@ -1210,7 +1340,7 @@ pciu_map(struct pci_dev *pd, off_t off, size_t len, unsigned int prot,
                         if (within < o->dmo_size &&
                             len <= o->dmo_size - within) {
                                 a->dm = o->dmo_dm;
-                                a->pa = page_to_pa(o->dmo_page) + within;
+                                a->pa = o->dmo_base + within;
                                 a->attr = 0;
                                 error = 0;
                         }
