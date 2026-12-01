@@ -643,6 +643,10 @@ status "uvnetd: a group to the device" 0 sh -c '/usr/sbin/uvnetd -v -P /tmp/uvne
 # back; and uvnetd driving it in the kernel driver's stead.
 check "detachtest" "detachtest: 0 failures" /usr/tests/detachtest
 
+# A user-mode display driver: QEMU's VGA claimed, the console letting
+# its display go, a mode set and the framebuffer drawn on.
+check "fbtest" "fbtest: 0 failures" /usr/tests/fbtest
+
 # par: the reports of made traces (partest), then live: a command's
 # calls with their data, a capture saved and replayed, the whole
 # system's scheduling for a second, a child followed (-i), a running

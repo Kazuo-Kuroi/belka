@@ -241,7 +241,7 @@ md_cons_init(void)
                         continue;
                 pixels = kva_map_phys(f->bf_pa, len, HAT_WRITE | HAT_WCOMBINE);
                 fbcons_init(pixels, f->bf_width, f->bf_height, f->bf_pitch,
-                    f->bf_red, f->bf_green, f->bf_blue);
+                    f->bf_red, f->bf_green, f->bf_blue, f->bf_pa, len);
                 printf("framebuffer: %ju x %ju, 32-bit RGB\n",
                     (uintmax_t)f->bf_width, (uintmax_t)f->bf_height);
                 return;

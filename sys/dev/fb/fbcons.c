@@ -38,6 +38,8 @@
 
 #include <machine/atomic.h>
 
+#include <vm/kva.h>
+
 #include <misc-fixed/ascii8x13.h>
 
 #define FB_COLS         80
@@ -102,6 +104,11 @@ struct fbterm {
 };
 
 static struct fbterm fb;
+
+/* The display's physical range, and the mapping of it; 0 once let go. */
+static uint64_t fb_pa;
+static size_t fb_len;
+static volatile uint32_t *fb_pixels;
 
 /* The graphics set's characters: line pieces, or an ASCII stand-in. */
 static unsigned int
@@ -734,7 +741,7 @@ fb_rgb(const unsigned int *shift, unsigned int r, unsigned int g,
 void
 fbcons_init(volatile uint32_t *pixels, size_t width, size_t height,
     size_t pitch, unsigned int rshift, unsigned int gshift,
-    unsigned int bshift)
+    unsigned int bshift, uint64_t pa, size_t len)
 {
         static struct consdev dev = { fb_putc, NULL, NULL, "framebuffer" };
         static const uint8_t ansi[8][3] = {
@@ -770,11 +777,36 @@ fbcons_init(volatile uint32_t *pixels, size_t width, size_t height,
         for (unsigned int r = 0; r < FB_ROWS; r++)
                 for (unsigned int c = 0; c < FB_COLS; c++)
                         fb.cells[r][c].c = 0xff;
+        fb_pa = pa;
+        fb_len = len;
+        fb_pixels = pixels;
         fb.publish = 1;
         fb_reset(&fb);
         fb_showcursor(&fb, 1);
         membar_sync();
         cnmirror(&dev);
+}
+
+int
+fbcons_within(uint64_t base, uint64_t size)
+{
+        return fb_len != 0 && base < fb_pa + fb_len && fb_pa < base + size;
+}
+
+void
+fbcons_release(void)
+{
+        size_t len = fb_len;
+
+        if (len == 0)
+                return;
+        cons_unmirror();                /* no one is drawing, from here */
+        fb_len = 0;
+        fb.origin = NULL;
+        kva_unmap_phys((void *)(uintptr_t)fb_pixels, len);
+        fb_pixels = NULL;
+        printf("fbcons: the display is taken; the console goes on "
+            "without it\n");
 }
 
 /* --- The self-test: a terminal of its own, drawing nothing. --- */

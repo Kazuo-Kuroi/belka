@@ -23,6 +23,8 @@ struct consdev {
 
 void cninit(struct consdev *);
 void cnmirror(struct consdev *);
+/* No mirror from now on, with printf's lock held (subr_prf.c). */
+void cons_unmirror(void);
 void cnputc(int);
 void cnflush(void);
 void cnputc_raw(int);

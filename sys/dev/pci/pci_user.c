@@ -43,6 +43,7 @@
 
 #include <sys/cred.h>
 #include <sys/errno.h>
+#include <sys/fbcons.h>
 #include <sys/file.h>
 #include <sys/intr.h>
 #include <sys/kmem.h>
@@ -569,8 +570,16 @@ pciu_open(struct pci_dev *pd, int fflag, struct cred *cr)
             (error = pci_detach(pd)) != 0) {
                 /* The kernel drives it, and cannot let it go now. */
         } else {
-                int s = spin_lock(&po->po_irqlock);
+                int s;
 
+                /* The console draws on its display: no more. */
+                for (int i = 0; i < PCI_NBARS; i++)
+                        if (pd->pd_bar[i].pb_addr != 0 &&
+                            !pd->pd_bar[i].pb_io &&
+                            fbcons_within(pd->pd_bar[i].pb_addr,
+                            pd->pd_bar[i].pb_size))
+                                fbcons_release();
+                s = spin_lock(&po->po_irqlock);
                 po->po_claimed = 1;
                 po->po_revoked = 0;
                 po->po_faults = 0;

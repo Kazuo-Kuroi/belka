@@ -524,3 +524,16 @@ msgbuf_read(uint64_t *pos, char *buf, size_t len)
         *pos = start + n;
         return n;
 }
+
+/*
+ * The console's mirror (the framebuffer) goes, under the lock its
+ * writers hold, so none is drawing on it once this returns.
+ */
+void
+cons_unmirror(void)
+{
+        int s = spin_lock(&prf_lock);
+
+        cnmirror(NULL);
+        spin_unlock(&prf_lock, s);
+}

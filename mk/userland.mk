@@ -1422,6 +1422,12 @@ $(SYS_OBJ)/pcitest.o: usr/tests/pcitest.c sys/sys/pciio.h $(MLIBC)
 $(SYS_DIR)/pcitest: $(SYS_OBJ)/pcitest.o $(SYS_DYNDEPS)
 	$(call SYS_DYNLINK,$<)
 
+$(SYS_OBJ)/fbtest.o: usr/tests/fbtest.c sys/sys/pciio.h $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/fbtest: $(SYS_OBJ)/fbtest.o $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$<)
+
 $(SYS_OBJ)/detachtest.o: usr/tests/detachtest.c sys/sys/pciio.h $(MLIBC)
 	@mkdir -p $(dir $@)
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<

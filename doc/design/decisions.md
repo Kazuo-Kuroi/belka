@@ -5659,3 +5659,40 @@ process tests. It lets go of each e1000g, rtl8139 and virtio-net
 function no stream has open (six on the self-test machine) and takes
 it again, checking that the interface goes and comes back under the
 same name. ethertest and fwdtest then pass on the re-attached drivers.
+
+## The console lets a claimed display go (2026-12-01)
+
+**Context:** the console item of
+[Graphics: a privileged GPU process over a small kernel](#graphics-a-privileged-gpu-process-over-a-small-kernel-decided-2026-11-29).
+The framebuffer console draws on the boot framebuffer, which lies in a
+display function's BAR. A claim of that function (QEMU's VGA, or a
+GPU) would have had the console and the claimant writing the same
+memory.
+
+**Decision:**
+- **fbcons** records the framebuffer's physical range.
+  `fbcons_within(base, size)` says whether a range overlaps it.
+- **A claim** of a function with a BAR over the framebuffer first calls
+  `fbcons_release()`, before the claim is made and outside every spin
+  lock (the unmapping shoots down TLBs).
+- **`fbcons_release()`:**
+  - drops the console's mirror under printf's lock
+    (`cons_unmirror`), so nothing is drawing once it returns;
+  - unmaps the framebuffer;
+  - says so on the consoles left: "the display is taken; the console
+    goes on without it".
+- **It is for good:** the display is not given back when the claim ends.
+  The function is reset then, and the firmware's mode with it.
+  Messages and panics go on on the serial line and into the message
+  buffer.
+
+**Not yet:** a console the GPU process draws for the kernel (its own
+text layer), and taking the display back on a panic.
+
+**Testing:** `fbtest` (in utiltest) is a user-mode display driver for
+QEMU's standard VGA. It claims the function and finds the console's
+message once in the message buffer. Through the Bochs interface (BAR 2,
+mapped uncached) it reads the interface's identity and sets 640 by 480
+at 32 bits. It draws a gradient into the framebuffer (BAR 0,
+write-combining) and reads it back. After it lets go, the message is
+still there only once.
