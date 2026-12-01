@@ -15,6 +15,8 @@
 #   /sbin/mount, umount Belka's (usr/sbin/mount), System V's, over vfstab
 #   /sbin/rcorder       Belka's (usr/sbin/rcorder), for /etc/rc and rc.d
 #   /sbin/netcfg        Belka's (usr/sbin/netcfg), the network's plumbing
+#   /usr/sbin/uvnetd    Belka's (usr/sbin/uvnetd), a virtio-net driver in
+#                       user mode, serving a user Ethernet interface
 #   /usr/libexec/getty  Belka's (usr/sbin/getty)
 #   /usr/bin/login      NetBSD's (contrib/netbsd/usr.bin/login)
 #   /usr/bin/sh, mksh   mksh R59c (contrib/mksh), and a copy as /sbin/sh
@@ -196,6 +198,12 @@ $(SYS_OBJ)/netcfg.o: usr/sbin/netcfg/netcfg.c $(MLIBC)
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
 $(SYS_DIR)/netcfg: $(SYS_OBJ)/netcfg.o $(SYS_DEPS)
 	$(call SYS_LINK,$(SYS_OBJ)/netcfg.o)
+
+$(SYS_OBJ)/uvnetd.o: usr/sbin/uvnetd/uvnetd.c sys/sys/pciio.h sys/sys/uether.h $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/uvnetd: $(SYS_OBJ)/uvnetd.o $(SYS_DEPS)
+	$(call SYS_LINK,$(SYS_OBJ)/uvnetd.o)
 
 $(SYS_OBJ)/nologin.o: usr/sbin/nologin/nologin.c $(MLIBC)
 	@mkdir -p $(dir $@)
@@ -970,7 +978,8 @@ TERM_PROGS      := $(addprefix $(SYS_DIR)/,tic infocmp tput ed) \
                    $(SYS_DIR)/passwd $(SYS_DIR)/su $(TEXT_PROGS)
 
 SYS_PROGS       := $(addprefix $(SYS_DIR)/,init login getty reboot dmesg gpt mount rcorder \
-                   netcfg newfs_msdos fsck_msdos mksh tcsh accounts nologin syslogd swap)
+                   netcfg newfs_msdos fsck_msdos mksh tcsh accounts nologin syslogd swap \
+                   uvnetd)
 
 sys-progs: $(SYS_PROGS)
 
@@ -1330,7 +1339,7 @@ ROOT_DEPS       := $(wildcard build/native-compiler-sdk/*.stamp \
                    usr/bin/xdig/xdig.1 usr/bin/dnstools/host.1 usr/bin/dnstools/dig.1 \
                    usr/bin/dnstools/host.sh usr/bin/dnstools/dig.sh \
                    contrib/zlib/README usr/bin/chsh/chsh.1 usr/sbin/accounts/accounts.8 \
-                   usr/sbin/netcfg/netcfg.8) \
+                   usr/sbin/netcfg/netcfg.8 usr/sbin/uvnetd/uvnetd.8) \
                    contrib/ucspi-tcp/README.belka contrib/dropbear/README.belka \
                    contrib/dropbear/LICENSE $(wildcard contrib/dropbear/manpages/*) \
                    $(wildcard etc/* etc/defaults/* etc/rc.d/* etc/routed/* etc/dnscache/* etc/dnscache/root/*/* \

@@ -1,0 +1,241 @@
+/*
+ * Copyright (c) 2026 Setsuna Software L.C.
+ * Created: 2026-11-30
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
+ * User Ethernet interfaces (<sys/uether.h>): Ethernet interfaces whose
+ * driver is a user process.
+ *
+ * Each unit is an Ethernet DLPI provider (net/dlether.c), registered at
+ * boot as /dev/ue<N>, like any Ethernet driver's. Its transmit routine
+ * copies each frame into a ring of UETHER_QUEUE that the owning
+ * process reads (dropping it when the ring is full or no process owns
+ * the unit); what the process writes is handed to dlether_input as a
+ * received frame. The owner is the one open of /dev/uether<N> (devfs).
+ *
+ * Locks: ue_lock (a spin lock, since the transmit routine may not wait)
+ * covers the ring and the owner mark; readers sleep on ue_sv with it.
+ * uether_lock (a mutex) makes opens and closes take turns.
+ */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include <sys/cred.h>
+#include <sys/dlether.h>
+#include <sys/errno.h>
+#include <sys/kmem.h>
+#include <sys/mkdev.h>
+#include <sys/poll.h>
+#include <sys/spinlock.h>
+#include <sys/synch.h>
+#include <sys/systm.h>
+#include <sys/uether.h>
+#include <sys/uio.h>
+
+struct uether {
+        struct dlether  ue_dl;
+        struct spinlock ue_lock;
+        struct sv       ue_sv;
+        struct pollhead ue_ph;
+        int             ue_owned;
+        unsigned int    ue_head, ue_count;      /* the ring */
+        uint16_t        ue_len[UETHER_QUEUE];
+        uint8_t         *ue_buf;                /* UETHER_QUEUE frames */
+};
+
+static struct uether uether_units[UETHER_UNITS];
+static struct mutex uether_lock;
+static int uether_ready;
+
+/* The stack sends a frame: queued for the owner to read, or dropped. */
+static int
+ue_output(struct dlether *de, const uint8_t *frame, size_t len)
+{
+        struct uether *ue = de->de_softc;
+        int s, queued = 0;
+
+        if (len > ETHER_MAXFRAME)
+                return -1;
+        s = spin_lock(&ue->ue_lock);
+        if (ue->ue_owned && ue->ue_count < UETHER_QUEUE) {
+                unsigned int slot = (ue->ue_head + ue->ue_count) %
+                    UETHER_QUEUE;
+
+                memcpy(ue->ue_buf + (size_t)slot * ETHER_MAXFRAME, frame,
+                    len);
+                ue->ue_len[slot] = (uint16_t)len;
+                ue->ue_count++;
+                queued = 1;
+                sv_broadcast(&ue->ue_sv);
+        }
+        spin_unlock(&ue->ue_lock, s);
+        if (!queued)
+                return -1;
+        pollwakeup(&ue->ue_ph);
+        return 0;
+}
+
+void
+uether_init(void)
+{
+        mutex_init(&uether_lock, "uether");
+        for (unsigned int i = 0; i < UETHER_UNITS; i++) {
+                struct uether *ue = &uether_units[i];
+
+                snprintf(ue->ue_dl.de_name, sizeof(ue->ue_dl.de_name),
+                    "ue%u", i);
+                ue->ue_dl.de_output = ue_output;
+                ue->ue_dl.de_softc = ue;
+                spinlock_init(&ue->ue_lock, "uether");
+                sv_init(&ue->ue_sv, "uether");
+                pollhead_init(&ue->ue_ph);
+                ue->ue_buf = kmem_alloc((size_t)UETHER_QUEUE *
+                    ETHER_MAXFRAME, KM_SLEEP);
+                if (dlether_register(&ue->ue_dl, DEV_UE_MAJOR, i) != 0)
+                        return;
+        }
+        uether_ready = 1;
+}
+
+/* The driver's side opened: by the superuser, one process at a time. */
+int
+uether_open(unsigned int unit, int flags __unused, struct cred *cr)
+{
+        struct uether *ue;
+        int error = 0, s;
+
+        if (!uether_ready || unit >= UETHER_UNITS)
+                return ENXIO;
+        if (!CRED_ISROOT(cr))
+                return EPERM;
+        ue = &uether_units[unit];
+        mutex_lock(&uether_lock);
+        s = spin_lock(&ue->ue_lock);
+        if (ue->ue_owned) {
+                error = EBUSY;
+        } else {
+                ue->ue_owned = 1;
+                ue->ue_head = ue->ue_count = 0;
+        }
+        spin_unlock(&ue->ue_lock, s);
+        mutex_unlock(&uether_lock);
+        return error;
+}
+
+/* Its last close: the interface drops its frames until the next owner. */
+void
+uether_close(unsigned int unit)
+{
+        struct uether *ue;
+        int s;
+
+        if (!uether_ready || unit >= UETHER_UNITS)
+                return;
+        ue = &uether_units[unit];
+        mutex_lock(&uether_lock);
+        s = spin_lock(&ue->ue_lock);
+        ue->ue_owned = 0;
+        ue->ue_count = 0;
+        sv_broadcast(&ue->ue_sv);
+        spin_unlock(&ue->ue_lock, s);
+        mutex_unlock(&uether_lock);
+        pollwakeup(&ue->ue_ph);
+}
+
+/* One frame to send, waiting for one; cut to the buffer if it is short. */
+int
+uether_read(unsigned int unit, struct uio *uio)
+{
+        uint8_t frame[ETHER_MAXFRAME];
+        struct uether *ue;
+        size_t len;
+        int s;
+
+        if (!uether_ready || unit >= UETHER_UNITS)
+                return ENXIO;
+        ue = &uether_units[unit];
+        s = spin_lock(&ue->ue_lock);
+        while (ue->ue_count == 0 && ue->ue_owned) {
+                if (sv_wait_sig(&ue->ue_sv, &ue->ue_lock, s) != 0)
+                        return EINTR;
+                s = spin_lock(&ue->ue_lock);
+        }
+        if (!ue->ue_owned) {
+                spin_unlock(&ue->ue_lock, s);
+                return EIO;
+        }
+        len = ue->ue_len[ue->ue_head];
+        memcpy(frame, ue->ue_buf + (size_t)ue->ue_head * ETHER_MAXFRAME,
+            len);
+        ue->ue_head = (ue->ue_head + 1) % UETHER_QUEUE;
+        ue->ue_count--;
+        spin_unlock(&ue->ue_lock, s);
+        if ((size_t)uio->uio_resid < len)
+                len = (size_t)uio->uio_resid;
+        return uiomove(frame, len, UIO_READ, uio);
+}
+
+/* One frame the interface received, to the streams that want it. */
+int
+uether_write(unsigned int unit, struct uio *uio)
+{
+        uint8_t frame[ETHER_MAXFRAME];
+        size_t len = (size_t)uio->uio_resid;
+        int error;
+
+        if (!uether_ready || unit >= UETHER_UNITS)
+                return ENXIO;
+        if (len < ETHER_HDRLEN || len > ETHER_MAXFRAME)
+                return EINVAL;
+        if ((error = uiomove(frame, len, UIO_WRITE, uio)) != 0)
+                return error;
+        dlether_input(&uether_units[unit].ue_dl, frame, len);
+        return 0;
+}
+
+int
+uether_ioctl(unsigned int unit, unsigned long cmd, uint64_t arg)
+{
+        struct uether_addr ua;
+        int error;
+
+        if (!uether_ready || unit >= UETHER_UNITS)
+                return ENXIO;
+        switch (cmd) {
+        case UETHER_SETADDR:
+                if ((error = copyin((void *)(uintptr_t)arg, &ua,
+                    sizeof(ua))) != 0)
+                        return error;
+                if ((ua.ua_addr[0] & 1) != 0)
+                        return EINVAL;  /* not a group address */
+                memcpy(uether_units[unit].ue_dl.de_addr, ua.ua_addr,
+                    ETHER_ADDRLEN);
+                return 0;
+        default:
+                return EINVAL;
+        }
+}
+
+int
+uether_poll(unsigned int unit, short events, short *reventsp,
+    struct pollhead **phpp)
+{
+        struct uether *ue;
+        short rev;
+        int s;
+
+        if (!uether_ready || unit >= UETHER_UNITS)
+                return ENXIO;
+        ue = &uether_units[unit];
+        rev = events & (POLLOUT | POLLWRNORM);
+        s = spin_lock(&ue->ue_lock);
+        if (ue->ue_count != 0)
+                rev |= events & (POLLIN | POLLRDNORM);
+        spin_unlock(&ue->ue_lock, s);
+        *reventsp = rev;
+        *phpp = &ue->ue_ph;
+        return 0;
+}

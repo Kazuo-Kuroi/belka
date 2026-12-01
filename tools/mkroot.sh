@@ -92,6 +92,7 @@ install_prog reboot sbin/reboot
 install_prog dmesg sbin/dmesg
 install_prog syslogd usr/sbin/syslogd
 install_prog swap usr/sbin/swap
+install_prog uvnetd usr/sbin/uvnetd
 install_prog gpt sbin/gpt
 ln "$src/sbin/reboot" "$src/sbin/halt"
 ln "$src/sbin/reboot" "$src/sbin/poweroff"
@@ -300,6 +301,7 @@ sed -e 's/@PACKAGE_VERSION@/6.24.16/g' \
     > "$src/usr/share/man/man1/tcsh.1"
 cp usr/sbin/accounts/accounts.8 "$src/usr/share/man/man8/useradd.8"
 cp usr/sbin/netcfg/netcfg.8 "$src/usr/share/man/man8/netcfg.8"
+cp usr/sbin/uvnetd/uvnetd.8 "$src/usr/share/man/man8/uvnetd.8"
 cp contrib/netbsd/sbin/ping/ping.8 "$src/usr/share/man/man8/ping.8"
 for page in usr.bin/logger/logger.1 usr.bin/cal/cal.1 usr.bin/nohup/nohup.1 \
     usr.bin/split/split.1 usr.bin/fold/fold.1 bin/kill/kill.1 \

@@ -24,6 +24,7 @@
 #include <sys/trace.h>
 #include <sys/systm.h>
 #include <sys/uadmin.h>
+#include <sys/uether.h>
 #include <sys/vfs.h>
 #include <sys/vnode.h>
 
@@ -161,6 +162,7 @@ main(void)
         pageout_init();
         trace_init();
         pciu_init();
+        uether_init();
         as_init();
         cred_init();
         proc_init();

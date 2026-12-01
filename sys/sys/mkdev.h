@@ -37,5 +37,7 @@
 #define DEV_LOG_MAJOR           15      /* the STREAMS log driver (/dev/log) */
 #define DEV_CONSLOG_MAJOR       16      /* and its console side (/dev/conslog) */
 #define DEV_PCI_MAJOR           17      /* PCI handles; minor: the function */
+#define DEV_UE_MAJOR            18      /* user Ethernet DLPI (/dev/ue<N>) */
+#define DEV_UETHER_MAJOR        19      /* their drivers' side (/dev/uether<N>) */
 
 #endif /* _SYS_MKDEV_H_ */

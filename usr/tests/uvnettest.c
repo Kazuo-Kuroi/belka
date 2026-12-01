@@ -12,11 +12,11 @@
  * structures found in its configuration space and their BARs mapped
  * uncached, the device reset and its features agreed, a receive and a
  * transmit queue set up in DMA memory, and an MSI-X vector taken for
- * the receive queue. It then asks, by ARP, for QEMU's user-mode gateway
- * (10.0.2.2) and waits, by poll() and read() on the handle, for the
- * answer. Without the IOMMU only the refusal to enable it is tested.
- * Prints "uvnettest: N failures"; without such a function "uvnettest:
- * no user virtio-net function".
+ * the receive queue. It then asks, by ARP, for the gateway of its own
+ * user-mode network (10.0.3.2) and waits, by poll() and read() on the
+ * handle, for the answer. Without the IOMMU only the refusal to enable
+ * it is tested. Prints "uvnettest: N failures"; without such a function
+ * "uvnettest: no user virtio-net function".
  */
 
 #define _XOPEN_SOURCE 700
@@ -245,8 +245,8 @@ find_function(char *path, size_t len)
 int
 main(void)
 {
-        static const uint8_t gateway[4] = { 10, 0, 2, 2 };
-        static const uint8_t self[4] = { 10, 0, 2, 15 };
+        static const uint8_t gateway[4] = { 10, 0, 3, 2 };
+        static const uint8_t self[4] = { 10, 0, 3, 15 };
         struct pci_ioinfo pi;
         struct pci_iodma qdma, bdma;
         struct pci_ioirq pq;

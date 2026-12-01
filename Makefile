@@ -668,7 +668,7 @@ test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
 	    -device pcie-root-port,id=rp2,chassis=2,slot=2 \
 	    -device virtio-rng-pci,bus=rp2,disable-legacy=on \
 	    -device pcie-root-port,id=rp3,chassis=3,slot=3 \
-	    -netdev user,id=un1 \
+	    -netdev user,id=un1,net=10.0.3.0/24 \
 	    -device virtio-net-pci,bus=rp3,netdev=un1,mac=52:54:00:12:34:60,disable-legacy=on,iommu_platform=on
 	$(FSCK_FAT) -n $(FAT_TEST_IMG)
 	$(E2FSCK) -fn $(ROOT_TEST_IMG)

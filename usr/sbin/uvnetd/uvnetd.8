@@ -1,0 +1,80 @@
+.\" Copyright (c) 2026 Setsuna Software L.C.
+.\" Created: 2026-11-30
+.\" SPDX-License-Identifier: MIT
+.Dd November 30, 2026
+.Dt UVNETD 8
+.Os Belka
+.Sh NAME
+.Nm uvnetd
+.Nd a virtio-net driver in user mode
+.Sh SYNOPSIS
+.Nm
+.Op Fl f
+.Op Fl u Ar unit
+.Op Fl P Ar pidfile
+.Ar /dev/pci/B:DD.F
+.Sh DESCRIPTION
+.Nm
+drives a virtio-net network function from user mode and serves the
+system through the user Ethernet interface
+.Li ue Ns Ar unit
+(0 if not given), which
+.Xr netcfg 8
+attaches and configures like any other.
+.Pp
+It claims the function through its PCI handle, which needs the IOMMU
+to remap both its DMA and its interrupts, and sets it up: virtio 1.0
+(the modern PCI interface), a receive and a transmit queue in DMA
+memory, and an MSI-X vector for receiving.
+It gives the interface the device's station address, then moves
+frames between the device and
+.Pa /dev/uether Ns Ar unit
+until it is told to stop.
+It pets the claim's watchdog as it runs; should it stop doing so, the
+kernel takes the device back.
+.Pp
+The function must have no kernel driver: the
+.Cm pciuser=
+boot option leaves functions to user drivers.
+.Pp
+The options are:
+.Bl -tag -width Ds
+.It Fl f
+Stay in the foreground.
+Without it,
+.Nm
+detaches once the device is up, and exits 1 if it does not come up.
+.It Fl u Ar unit
+Serve
+.Li ue Ns Ar unit ,
+0 to 3.
+.It Fl P Ar pidfile
+Write its process ID to
+.Ar pidfile ,
+and remove it at the end.
+.El
+.Pp
+SIGTERM or SIGINT resets the device and ends
+.Nm ;
+so does the claim being revoked.
+.Sh FILES
+.Bl -tag -width Ds -compact
+.It Pa /dev/pci/B:DD.F
+the function's PCI handle
+.It Pa /dev/uether Ns Ar N
+the driver's side of
+.Li ue Ns Ar N
+.El
+.Sh EXAMPLES
+With the boot option
+.Cm pciuser=3:00.0 :
+.Bd -literal -offset indent
+uvnetd -P /var/run/uvnetd.pid /dev/pci/3:00.0
+netcfg attach ue0
+netcfg addr ue0 10.0.3.15/24
+.Ed
+.Sh SEE ALSO
+.Xr netcfg 8
+.Sh BUGS
+It has no control queue: the device receives what QEMU's virtio-net
+passes it by default (its own station address and broadcasts).

@@ -619,6 +619,13 @@ check "pcitest" "pcitest: 0 failures" /usr/tests/pcitest
 # drivers): it asks QEMU's gateway for its address by ARP.
 check "uvnettest" "uvnettest: 0 failures" /usr/tests/uvnettest
 
+# A user-mode driver serving the system: uvnetd drives that function as
+# ue0, which gets an address on the function's own network; its gateway
+# answers ping, through the kernel's IP, /dev/uether0, uvnetd and the
+# device's DMA behind the IOMMU. Stopped, uvnetd removes its pidfile.
+# Without the IOMMU uvnetd may not have the function, which is right.
+status "uvnetd: ping through a user-mode driver" 0 sh -c '/usr/sbin/uvnetd -P /tmp/uvnetd.pid /dev/pci/3:00.0 2>/dev/null || { dmesg | grep -q "interrupt remapping on" && exit 1; exit 0; }; netcfg attach ue0 && netcfg addr ue0 10.0.3.15/24 && ping -c 2 10.0.3.2 >/dev/null; r=$?; netcfg addr ue0 none; kill $(cat /tmp/uvnetd.pid); sleep 1; [ ! -f /tmp/uvnetd.pid ] || r=9; exit $r'
+
 # par: the reports of made traces (partest), then live: a command's
 # calls with their data, a capture saved and replayed, the whole
 # system's scheduling for a second, a child followed (-i), a running

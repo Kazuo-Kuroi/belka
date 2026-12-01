@@ -49,7 +49,7 @@ The system programs are built statically against mlibc and put on an
 ext2 root image by `tools/mkroot.sh` (it needs `fakeroot`): NetBSD's
 `init`, `login` and `su` (`contrib/netbsd`), its `newfs_msdos` and
 `fsck_msdos` for FAT disks, Belka's `dmesg` (the kernel's messages,
-from `/dev/msgbuf`), its `syslogd` (System V's logger, over the STREAMS log driver `/dev/log`), its `swap` (System V's, over `swapctl`), its `truss` (over `/proc`), its `par` (process activity, over `/dev/trace`), its `gpt` (a disk's GUID partition table), mksh as `/usr/bin/sh`
+from `/dev/msgbuf`), its `syslogd` (System V's logger, over the STREAMS log driver `/dev/log`), its `swap` (System V's, over `swapctl`), its `truss` (over `/proc`), its `par` (process activity, over `/dev/trace`), its `uvnetd` (a virtio-net driver in user mode, through a PCI handle, serving a user Ethernet interface), its `gpt` (a disk's GUID partition table), mksh as `/usr/bin/sh`
 (`contrib/mksh`), and Belka's own `getty`, `reboot`/`halt`, System
 V's `mount`/`umount` and `rcorder` (`usr/sbin`), over a small compat
 library (`usr/lib/compat`), and in `/usr/bin` the Ksenon utilities, `ls`,

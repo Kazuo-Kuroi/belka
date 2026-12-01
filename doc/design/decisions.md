@@ -5415,3 +5415,51 @@ instead of the boot option.
 **Testing:** `test-boot` boots with `pciuser=3:00.0` and a third root
 port carrying the virtio-net function, on a user-mode network of its
 own. `uvnettest` (in utiltest) gets the gateway's ARP reply.
+
+## User Ethernet interfaces, and a user-mode driver serving the system (2026-11-30)
+
+**Context:** follows
+[A user-mode driver for a real device, before any GPU](#a-user-mode-driver-for-a-real-device-before-any-gpu-2026-11-30),
+which drove a device from user mode but served nobody. Here a user-mode
+driver serves the system: the kernel's network stack uses a device that
+only a user process drives, as the system's display will use a GPU that
+only the GPU process drives.
+
+**Decision:**
+- **User Ethernet interfaces** (`net/uether.c`, `<sys/uether.h>`): an
+  Ethernet interface whose driver is a user process.
+  - Four units are made at boot (STREAMS devices are registered only
+    then). Each is an Ethernet DLPI provider like any driver's,
+    `/dev/ue<N>`, which netcfg attaches as `ue<N>`.
+  - Its driver's side is `/dev/uether<N>`, opened by the superuser, one
+    process at a time. `UETHER_SETADDR` gives the interface its station
+    address. Each `write` is one frame the interface received, handed
+    to the stack. Each `read` is one frame the stack sends, waiting for
+    one. `poll` reports frames to send.
+  - The stack's transmit routine may not wait. It copies each frame
+    into a ring of 64 under a spin lock, and drops it when the ring is
+    full or no process holds the unit.
+- **`uvnetd`** (`usr/sbin/uvnetd`, uvnetd(8)) is a virtio-net driver in
+  user mode that serves `ue<N>`.
+  - It sets up the function as `uvnettest` does, gives the interface
+    the device's address, and moves frames both ways. It waits on the
+    PCI handle (receive interrupts) and on `/dev/uether<N>` (frames to
+    send) with one `poll`.
+  - It pets the claim's watchdog each turn, so the kernel takes the
+    device back if the daemon wedges. A revoked claim (`POLLHUP`) ends
+    it. SIGTERM resets the device and ends it.
+  - It detaches once the device is up, unless given `-f`, and writes a
+    pidfile with `-P`.
+
+**Not yet:** a control queue (multicast, promiscuous mode), more than
+one queue pair, checksum and segmentation offload, link state, and
+interfaces made after boot.
+
+**Testing:** `test-boot`'s user-driven virtio-net function now sits on
+a user-mode network of its own, 10.0.3.0/24. utiltest starts uvnetd
+for `ue0`, attaches it and gives it 10.0.3.15/24 with netcfg, and pings
+the gateway (10.0.3.2) with the system's ping. The packets go through
+the kernel's IP, `/dev/uether0`, uvnetd and the device's DMA behind
+the IOMMU. Stopped with SIGTERM, uvnetd removes its pidfile. Without
+the IOMMU, uvnetd may not have the function, and the check expects
+that.

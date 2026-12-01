@@ -43,6 +43,7 @@
 #include <sys/swap.h>
 #include <sys/systm.h>
 #include <sys/trace.h>
+#include <sys/uether.h>
 #include <sys/tty.h>
 #include <sys/uio.h>
 #include <sys/vfs.h>
@@ -53,7 +54,8 @@
 #include "dev/pci/pcivar.h"
 
 enum { DV_ROOT, DV_PTS, DV_NULL, DV_ZERO, DV_TTY, DV_PTMX, DV_MNTTAB,
-    DV_RANDOM, DV_URANDOM, DV_MSGBUF, DV_TRACE, DV_PCI, DV_N };
+    DV_RANDOM, DV_URANDOM, DV_MSGBUF, DV_TRACE, DV_PCI, DV_UE0, DV_UE1,
+    DV_UE2, DV_UE3, DV_N };
 
 /* /dev/pci's nodes: a PCI function each (dev/pci/pci_user.c). */
 #define DV_MAXPCI       256
@@ -78,7 +80,8 @@ static struct mutex dv_tracelock;       /* dv_traceopens */
 static unsigned int dv_traceopens;      /* /dev/trace's opens */
 
 static const struct vnodeops devfs_dirops, devfs_memops, devfs_cloneops,
-    devfs_mntops, devfs_blkops, devfs_msgops, devfs_traceops, devfs_pciops;
+    devfs_mntops, devfs_blkops, devfs_msgops, devfs_traceops, devfs_pciops,
+    devfs_ueops;
 
 /* The root's names, in order; NULL: the console's own vnode. */
 static const struct {
@@ -97,6 +100,10 @@ static const struct {
         { "trace", DV_TRACE },
         { "pts", DV_PTS },
         { "pci", DV_PCI },
+        { "uether0", DV_UE0 },
+        { "uether1", DV_UE1 },
+        { "uether2", DV_UE2 },
+        { "uether3", DV_UE3 },
 };
 #define NNAMES  (sizeof(devfs_names) / sizeof(devfs_names[0]))
 
@@ -128,6 +135,14 @@ devfs_mount(struct vfs *vfsp, const void *data __unused,
                 [DV_MNTTAB] = { VREG, 0444, 0, &devfs_mntops },
                 [DV_MSGBUF] = { VREG, 0444, 0, &devfs_msgops },
                 [DV_TRACE] = { VREG, 0666, 0, &devfs_traceops },
+                [DV_UE0] = { VCHR, 0600, makedev(DEV_UETHER_MAJOR, 0),
+                    &devfs_ueops },
+                [DV_UE1] = { VCHR, 0600, makedev(DEV_UETHER_MAJOR, 1),
+                    &devfs_ueops },
+                [DV_UE2] = { VCHR, 0600, makedev(DEV_UETHER_MAJOR, 2),
+                    &devfs_ueops },
+                [DV_UE3] = { VCHR, 0600, makedev(DEV_UETHER_MAJOR, 3),
+                    &devfs_ueops },
         };
 
         if (devfs_vfs != NULL)
@@ -616,6 +631,65 @@ static const struct vnodeops devfs_traceops = {
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
         spec_putpage, spec_reclaim, spec_getpage, fs_poll, trace_ioctl, NULL
+};
+
+/* --- uether<N>: user Ethernet interfaces' drivers (net/uether.c). --- */
+
+static unsigned int
+ue_unit(const struct vnode *vp)
+{
+        const struct specattr *sa = vp->v_data;
+
+        return (unsigned int)minor(sa->sa_rdev);
+}
+
+static int
+uen_open(struct vnode **vpp, int flags, struct cred *cr)
+{
+        return uether_open(ue_unit(*vpp), flags, cr);
+}
+
+static int
+uen_close(struct vnode *vp, int flags __unused, struct cred *cr __unused)
+{
+        uether_close(ue_unit(vp));
+        return 0;
+}
+
+static int
+uen_read(struct vnode *vp, struct uio *uio, int ioflag __unused,
+    struct cred *cr __unused)
+{
+        return uether_read(ue_unit(vp), uio);
+}
+
+static int
+uen_write(struct vnode *vp, struct uio *uio, int ioflag __unused,
+    struct cred *cr __unused)
+{
+        return uether_write(ue_unit(vp), uio);
+}
+
+static int
+uen_ioctl(struct vnode *vp, unsigned long cmd, uint64_t arg,
+    int flags __unused, struct cred *cr __unused)
+{
+        return uether_ioctl(ue_unit(vp), cmd, arg);
+}
+
+static int
+uen_poll(struct vnode *vp, short events, short *reventsp,
+    struct pollhead **phpp, struct cred *cr __unused)
+{
+        return uether_poll(ue_unit(vp), events, reventsp, phpp);
+}
+
+static const struct vnodeops devfs_ueops = {
+        uen_open, uen_close, uen_read, uen_write, spec_getattr,
+        spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
+        spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
+        spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
+        spec_putpage, spec_reclaim, spec_getpage, uen_poll, uen_ioctl, NULL
 };
 
 /* --- pci: PCI function handles (dev/pci/pci_user.c). --- */
