@@ -5759,3 +5759,35 @@ something large still needs a contiguous allocation.
 - A pattern written through the mapping into page 1000 is moved by
   edu's DMA, through its listed address, to page 2000, and read back
   through the mapping.
+
+## A claim's line interrupt (INTx) (2026-12-01)
+
+**Context:** stage 1 of the RV100 reference driver. A claim could take
+MSI or MSI-X only, and the Radeon 7000 (RV100, QEMU's
+`ati-vga,model=rv100`), like many older devices, interrupts on its
+INTx line.
+
+**Decision:**
+- **`PCIIOC_IRQ`** gives the line to a function with neither MSI nor
+  MSI-X, or to any claimant that asks with `PCI_IRQ_INTX`, which then
+  comes back in `pq_flags`.
+- **The handler** reads the function's interrupt status (PCI 2.3). If
+  it is clear, the interrupt is another device's on a shared line.
+  Otherwise the handler masks the line at the function (the command
+  register's interrupt-disable bit), counts the interrupt for `read()`,
+  and wakes `poll()`.
+- **Unmasking is the claimant's:** `PCIIOC_IRQUNMASK`, once it has
+  cleared the device's cause. The line is level-triggered, so unmasking
+  it with the cause still there interrupts again at once. Because it
+  stays masked between, no storm can build.
+- **The command register** is now changed only under the claim's
+  `po_irqlock`, since the handler sets bits in it. That covers
+  `PCIIOC_ENABLE`, the INTx mask, and the teardown.
+
+**Testing:** `pcitest` asks for edu's line although edu has MSI, and
+checks:
+- A raise is counted once, and nothing more comes while the line is
+  masked.
+- Unmasked with the cause still set, it interrupts again.
+- With the cause cleared first and then unmasked, it stays quiet until
+  the next raise.

@@ -112,6 +112,8 @@ struct pciown {
         struct pciu_vec po_vec[PCI_IRQ_MAXVEC];
         unsigned int    po_nvec;
         int             po_msix;
+        int             po_intx;        /* the line (else messages) */
+        int             po_intx_masked; /* by its handler, until unmasked */
         struct spinlock po_irqlock;     /* the counts, masks, faults */
         struct sv       po_irqsv;
         struct pollhead po_ph;
@@ -193,14 +195,42 @@ pciu_own(struct pci_dev *pd)
 
 /* --- Interrupts. --- */
 
-/* Mask vector i (masked) or unmask it: its MSI-X entry, or MSI itself. */
+/*
+ * The function's command register: the set bits on, the clear ones off.
+ * po_irqlock held, as the INTx handler changes it too.
+ */
+static void
+pciu_cmd_locked(struct pciown *po, uint32_t set, uint32_t clear)
+{
+        struct pci_dev *pd = po->po_pd;
+        uint32_t cmd = pci_conf_read(pd, PCI_COMMAND_STATUS_REG, 2);
+
+        pci_conf_write(pd, PCI_COMMAND_STATUS_REG, 2, (cmd | set) & ~clear);
+}
+
+static void
+pciu_cmd(struct pciown *po, uint32_t set, uint32_t clear)
+{
+        int s = spin_lock(&po->po_irqlock);
+
+        pciu_cmd_locked(po, set, clear);
+        spin_unlock(&po->po_irqlock, s);
+}
+
+/*
+ * Mask vector i (masked) or unmask it: its MSI-X entry, MSI itself, or
+ * the line at the function (its interrupt-disable bit). po_irqlock held.
+ */
 static void
 pciu_vec_mask(struct pciown *po, unsigned int i, int masked)
 {
         struct pci_dev *pd = po->po_pd;
         int cap;
 
-        if (po->po_msix) {
+        if (po->po_intx) {
+                pciu_cmd_locked(po, masked ? PCI_COMMAND_INTX_DISABLE : 0,
+                    masked ? 0 : PCI_COMMAND_INTX_DISABLE);
+        } else if (po->po_msix) {
                 volatile uint32_t *e = pd->pd_msix_table +
                     po->po_vec[i].pv_index * (PCI_MSIX_ENTRY_SIZE / 4);
 
@@ -243,7 +273,36 @@ pciu_intr(void *arg)
         return 1;
 }
 
-/* The claim's vectors let go, MSI and MSI-X turned off. po_lock held. */
+/*
+ * The line's interrupt (INTx): the function's, if its interrupt status
+ * says so (the line may be shared). It is masked at the function until
+ * the claimant, having cleared the cause, unmasks it (PCIIOC_IRQUNMASK):
+ * a level-triggered line would otherwise interrupt again at once.
+ */
+static int
+pciu_intx(void *arg)
+{
+        struct pciu_vec *pv = arg;
+        struct pciown *po = pv->pv_po;
+        int s;
+
+        if ((pci_conf_read(po->po_pd, PCI_COMMAND_STATUS_REG, 4) &
+            PCI_STATUS_INTR) == 0)
+                return 0;               /* another's, on a shared line */
+        s = spin_lock(&po->po_irqlock);
+        pciu_cmd_locked(po, PCI_COMMAND_INTX_DISABLE, 0);
+        po->po_intx_masked = 1;
+        pv->pv_count++;
+        sv_broadcast(&po->po_irqsv);
+        spin_unlock(&po->po_irqlock, s);
+        pollwakeup(&po->po_ph);
+        return 1;
+}
+
+/*
+ * The claim's vectors let go: MSI and MSI-X turned off, the line masked
+ * at the function. po_lock held.
+ */
 static void
 pciu_irq_free(struct pciown *po)
 {
@@ -268,11 +327,46 @@ pciu_irq_free(struct pciown *po)
                 pci_conf_write(pd, cap + PCI_MSIX_CTL, 2,
                     pci_conf_read(pd, cap + PCI_MSIX_CTL, 2) &
                     ~(uint32_t)PCI_MSIX_CTL_ENABLE);
+        pciu_cmd(po, PCI_COMMAND_INTX_DISABLE, 0);
+        po->po_intx = po->po_intx_masked = 0;
+}
+
+/*
+ * The function's line (INTx), for a claim that asks for it or has no
+ * messages. Masked at the function while its handler is set up.
+ * po_lock held.
+ */
+static int
+pciu_irq_intx(struct pciown *po, struct pci_ioirq *pq)
+{
+        struct pci_dev *pd = po->po_pd;
+        struct pciu_vec *pv = &po->po_vec[0];
+
+        if (pd->pd_intpin == 0)
+                return ENXIO;
+        pv->pv_po = po;
+        pv->pv_index = 0;
+        pv->pv_count = 0;
+        pv->pv_masked = 0;
+        po->po_msix = 0;
+        po->po_intx = 1;
+        po->po_intx_masked = 0;
+        pciu_cmd(po, PCI_COMMAND_INTX_DISABLE, 0);
+        if ((pv->pv_ih = pci_intx_establish(pd, 0, pciu_intx, pv,
+            "pciuser")) == NULL) {
+                po->po_intx = 0;
+                return ENXIO;
+        }
+        po->po_nvec = 1;
+        pciu_cmd(po, 0, PCI_COMMAND_INTX_DISABLE);
+        pq->pq_got = 1;
+        pq->pq_flags = PCI_IRQ_INTX;
+        return 0;
 }
 
 /*
  * Up to pq_want vectors: MSI-X where the function has it, else its one
- * MSI. po_lock held.
+ * MSI, else (or if PCI_IRQ_INTX asks for it) its line. po_lock held.
  */
 static int
 pciu_irq(struct pciown *po, struct pci_ioirq *pq)
@@ -286,6 +380,9 @@ pciu_irq(struct pciown *po, struct pci_ioirq *pq)
                 return EINVAL;
         if (want > PCI_IRQ_MAXVEC)
                 want = PCI_IRQ_MAXVEC;
+        if ((pq->pq_flags & PCI_IRQ_INTX) != 0 ||
+            (pci_msix_count(pd) == 0 && pci_find_cap(pd, PCI_CAP_MSI, 0) == 0))
+                return pciu_irq_intx(po, pq);
         po->po_msix = (n = (unsigned int)pci_msix_count(pd)) != 0;
         if (!po->po_msix)
                 n = pci_find_cap(pd, PCI_CAP_MSI, 0) != 0 ? 1 : 0;
@@ -571,12 +668,10 @@ static void
 pciu_teardown(struct pciown *po)
 {
         struct pci_dev *pd = po->po_pd;
-        uint32_t cmd = pci_conf_read(pd, PCI_COMMAND_STATUS_REG, 2);
         int s;
 
-        pci_conf_write(pd, PCI_COMMAND_STATUS_REG, 2, cmd &
-            ~(uint32_t)(PCI_COMMAND_MASTER | PCI_COMMAND_MEM |
-            PCI_COMMAND_IO));
+        pciu_cmd(po, 0, PCI_COMMAND_MASTER | PCI_COMMAND_MEM |
+            PCI_COMMAND_IO);
         pci_dma_block(pd, 1);           /* whatever it still has mapped */
         pciu_wd_set(po, 0);
         pciu_irq_free(po);
@@ -993,7 +1088,7 @@ pciu_ioctl(struct pci_dev *pd, unsigned long cmd, uint64_t arg, int fflag,
                         break;
                 error = 0;
                 pci_dma_block(pd, 0);
-                pci_enable(pd, 0);
+                pciu_cmd(po, PCI_COMMAND_MEM | PCI_COMMAND_MASTER, 0);
                 break;
         case PCIIOC_DMAALLOC:
                 mutex_unlock(&po->po_lock);
@@ -1067,6 +1162,22 @@ pciu_ioctl(struct pci_dev *pd, unsigned long cmd, uint64_t arg, int fflag,
                         return copyout(&pp, uarg, sizeof(pp));
                 }
                 break;
+        case PCIIOC_IRQUNMASK: {
+                int s;
+
+                if (po->po_nvec == 0) {
+                        error = EINVAL;
+                        break;
+                }
+                /* The line, its cause cleared: it may interrupt again. */
+                s = spin_lock(&po->po_irqlock);
+                if (po->po_intx && po->po_intx_masked) {
+                        po->po_intx_masked = 0;
+                        pciu_cmd_locked(po, 0, PCI_COMMAND_INTX_DISABLE);
+                }
+                spin_unlock(&po->po_irqlock, s);
+                break;
+        }
         case PCIIOC_PINLIMIT:
                 mutex_unlock(&po->po_lock);
                 if ((error = copyin(uarg, &lim, sizeof(lim))) != 0)

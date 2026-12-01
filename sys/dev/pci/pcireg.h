@@ -30,6 +30,7 @@
 #define PCI_COMMAND_MASTER      0x0004
 #define PCI_COMMAND_INTX_DISABLE 0x0400
 #define PCI_STATUS_CAPLIST      0x00100000      /* in the 32-bit register */
+#define PCI_STATUS_INTR         0x00080000      /* INTx asserted (PCI 2.3) */
 
 #define PCI_HDR_TYPE_MASK       0x7f
 #define PCI_HDR_MULTIFN         0x80

@@ -17,7 +17,8 @@
  * polled, a storm of them masked until read, its configuration writes
  * kept from the header and its MSI capability; a claim whose device
  * keeps faulting revoked; the claimant's watchdog, petted and then let
- * lapse; the pinned memory cap; a scattered allocation of 8 MB, the
+ * lapse; the pinned memory cap; the line (INTx), masked by each
+ * interrupt until unmasked; a scattered allocation of 8 MB, the
  * device's DMA between two of its pages; a DMA allocation shared as a
  * descriptor with a child, and taken back with the claim; the reset
  * each function had at its claim's end (edu, alone behind its root
@@ -230,6 +231,56 @@ msix_test(void)
                     PCI_IRQ_MAXVEC));
                 close(fd);
         }
+}
+
+/*
+ * The line (INTx), asked for although edu has MSI: an interrupt masks
+ * it at the function until the claimant unmasks it; unmasked with its
+ * cause still there, it interrupts again at once (it is level-
+ * triggered); with the cause cleared first, not until the next.
+ */
+static void
+intx_test(const char *path)
+{
+        struct pci_ioirq pq;
+        struct pollfd pfd;
+        uint64_t n;
+        int fd = open(path, O_RDWR);
+
+        CHECK(fd >= 0);
+        if (fd < 0)
+                return;
+        CHECK(ioctl(fd, PCIIOC_ENABLE, 0) == 0);
+        regs = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd,
+            (off_t)PCI_MAP_BAR(0));
+        memset(&pq, 0, sizeof(pq));
+        pq.pq_want = 1;
+        pq.pq_flags = PCI_IRQ_INTX;
+        CHECK(regs != MAP_FAILED && ioctl(fd, PCIIOC_IRQ, &pq) == 0 &&
+            pq.pq_got == 1 && pq.pq_flags == PCI_IRQ_INTX);
+        if (regs == MAP_FAILED) {
+                close(fd);
+                return;
+        }
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        CHECK(poll(&pfd, 1, 0) == 0);
+        w32(EDU_IRQRAISE, 1);
+        CHECK(poll(&pfd, 1, 2000) == 1 && read(fd, &n, sizeof(n)) ==
+            (ssize_t)sizeof(n) && n == 1);
+        CHECK(poll(&pfd, 1, 300) == 0);        /* masked, though asserted */
+        CHECK(ioctl(fd, PCIIOC_IRQUNMASK, 0) == 0);
+        CHECK(poll(&pfd, 1, 2000) == 1 && read(fd, &n, sizeof(n)) ==
+            (ssize_t)sizeof(n) && n >= 1);   /* still asserted */
+        w32(EDU_IRQACK, 1);                     /* the cause cleared */
+        CHECK(ioctl(fd, PCIIOC_IRQUNMASK, 0) == 0);
+        CHECK(poll(&pfd, 1, 300) == 0);
+        w32(EDU_IRQRAISE, 1);
+        CHECK(poll(&pfd, 1, 2000) == 1 && read(fd, &n, sizeof(n)) ==
+            (ssize_t)sizeof(n) && n == 1);
+        w32(EDU_IRQACK, 1);
+        CHECK(ioctl(fd, PCIIOC_IRQUNMASK, 0) == 0);
+        close(fd);
 }
 
 /*
@@ -667,6 +718,7 @@ main(void)
 
         pin_test(path);
         sg_test(path);
+        intx_test(path);
         watchdog_test(path);
         export_test(path);
         fault_test(path);

@@ -37,7 +37,10 @@
  *     processes, which map it from offset 0 (MAP_SHARED) and lose the
  *     mapping when the claim ends;
  *   - takes its interrupts (PCIIOC_IRQ: up to pq_want MSI-X vectors,
- *     else its one MSI): read() then returns, for each vector, the
+ *     else its one MSI, else, or with PCI_IRQ_INTX, its line: masked at
+ *     the function by each interrupt until PCIIOC_IRQUNMASK, once the
+ *     claimant has cleared the cause): read() then returns, for each
+ *     vector, the
  *     interrupts since the last read (a uint64_t each, as many as fit),
  *     waiting for one; poll() reports POLLIN when there are some. A
  *     vector with PCI_IRQ_STORM unread is masked until the next read,
@@ -131,7 +134,7 @@ struct pci_iopages {
 struct pci_ioirq {
         uint32_t        pq_want;        /* in: vectors wanted */
         uint32_t        pq_got;         /* out: vectors given */
-        uint32_t        pq_flags;       /* out: PCI_IRQ_* */
+        uint32_t        pq_flags;       /* in, out: PCI_IRQ_* */
         uint32_t        pq_pad;
 };
 struct pci_ioexport {
@@ -140,7 +143,8 @@ struct pci_ioexport {
         uint64_t        pe_size;        /* out: its size in bytes */
 };
 
-#define PCI_IRQ_MSIX    0x01            /* MSI-X (else MSI) */
+#define PCI_IRQ_MSIX    0x01            /* out: MSI-X (else MSI) */
+#define PCI_IRQ_INTX    0x02            /* in: the line, please; out: it */
 #define PCI_IRQ_MAXVEC  32
 #define PCI_IRQ_STORM   1024            /* unread, and a vector is masked */
 #define PCI_FAULT_LIMIT 8               /* IOMMU faults, and it is revoked */
@@ -159,6 +163,7 @@ struct pci_ioexport {
 #define PCIIOC_DMAEXPORT (PCIIOC | 11)  /* struct pci_ioexport */
 #define PCIIOC_PINLIMIT (PCIIOC | 12)   /* uint64_t: bytes, 0 for the most */
 #define PCIIOC_DMAPAGES (PCIIOC | 13)   /* struct pci_iopages */
+#define PCIIOC_IRQUNMASK (PCIIOC | 14)  /* the line again, its cause cleared */
 
 /* mmap offsets: a BAR, or a DMA allocation, from its start. */
 #define PCI_MAP_SHIFT   40
