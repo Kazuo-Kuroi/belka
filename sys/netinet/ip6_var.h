@@ -11,10 +11,20 @@
 
 /* Bring-up interface shared with the wire test, pending address management. */
 #define IP6_IFATTACH    (('I' << 8) | 12)
+#define IP6_ROUTEADD    (('I' << 8) | 13)
+#define IP6_ROUTEDEL    (('I' << 8) | 14)
 
 struct ip6_ifattach {
         int32_t         ia_muxid;
         uint8_t         ia_addr[16];
+        uint32_t        ia_prefixlen;   /* Omitted by the original /64 ioctl. */
+};
+
+struct ip6_route {
+        int32_t         ir_muxid;       /* Output link and gateway scope. */
+        uint32_t        ir_prefixlen;
+        uint8_t         ir_prefix[16];  /* Network byte order, host bits zero. */
+        uint8_t         ir_gateway[16]; /* :: for a directly attached route. */
 };
 
 #endif /* _NETINET_IP6_VAR_H_ */

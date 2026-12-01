@@ -12,6 +12,7 @@
 #include <sys/errno.h>
 #include <sys/kmem.h>
 #include <sys/param.h>
+#include <sys/random.h>
 #include <sys/stream.h>
 #include <sys/stropts.h>
 #include <sys/systm.h>
@@ -33,12 +34,36 @@
 #define ND6_OPT_TARGET  2
 #define ND6_SOLICITED   0x40    /* High byte of the advertisement flags. */
 #define ND6_OVERRIDE    0x20
+#define ND6_MAXENTRIES  32
+#define ND6_MAXPROBES   3
+#define ND6_REACHABLE_MIN (15 * HZ)
+#define ND6_REACHABLE_MAX (45 * HZ)
+#define ND6_STALE_LIFE  (120 * HZ)
+#define ND6_DELAY_TIME  (5 * HZ)
+#define ND6_RETRANS     HZ
 #define ETHER_ADDRLEN   6
 #define ETHER_DLSAPLEN  (ETHER_ADDRLEN + sizeof(uint16_t))
 
 enum ip6_state {
         IP6_IDLE, IP6_BINDING, IP6_JOIN_ALLNODES, IP6_JOIN_SOLICITED,
         IP6_TENTATIVE, IP6_READY, IP6_FAILED
+};
+
+enum nd6_state { ND6_INCOMPLETE, ND6_REACHABLE, ND6_STALE, ND6_DELAY, ND6_PROBE };
+
+struct nd6_entry {
+        struct nd6_entry *ne_next;
+        uint8_t           ne_addr[16];
+        uint8_t           ne_mac[ETHER_ADDRLEN];
+        enum nd6_state    ne_state;
+        unsigned int      ne_probes;
+        uint64_t          ne_deadline;
+        mblk_t           *ne_packet;
+};
+
+struct ip6_route_entry {
+        struct ip6_route_entry *re_next;
+        struct ip6_route        re_route;
 };
 
 /* All upper and lower queues share the same module syncq. */
@@ -48,6 +73,11 @@ struct ip6_link {
         int              il_muxid;
         enum ip6_state   il_state;
         uint8_t          il_addr[16];
+        unsigned int     il_prefixlen;
+        struct ip6_route_entry *il_routes;
+        struct nd6_entry *il_neighbors;
+        unsigned int     il_nneighbors;
+        int64_t          il_nd_timer;
         uint8_t          il_solicited[16];
         uint8_t          il_mac[ETHER_ADDRLEN];
         int64_t          il_dad_timer;
@@ -109,30 +139,16 @@ ip6_dlsap(const mblk_t *mp, size_t off, size_t len, size_t minoff)
         return sap == ETHERTYPE_IPV6 ? mp->b_rptr + off : NULL;
 }
 
-/* Send one ICMPv6 message on an Ethernet link. */
-static int
-ip6_send_icmp(struct ip6_link *il, const uint8_t *mac, const uint8_t *src,
-    const uint8_t *dst, unsigned int hops, const uint8_t *icmp, size_t len)
+static mblk_t *
+ip6_make_icmp(const uint8_t *src, const uint8_t *dst, unsigned int hops,
+    const uint8_t *icmp, size_t len)
 {
-        uint16_t sap = ETHERTYPE_IPV6, sum;
-        mblk_t *dp, *cp;
+        uint16_t sum;
+        mblk_t *dp = allocb(IP6_HLEN + len, BPRI_MED);
         uint8_t *ip;
-        dl_unitdata_req_t req = {
-                .dl_primitive = DL_UNITDATA_REQ,
-                .dl_dest_addr_length = ETHER_DLSAPLEN,
-                .dl_dest_addr_offset = sizeof(req)
-        };
 
-        if (!canputnext(il->il_wq))
-                return ENOBUFS;
-        dp = allocb(IP6_HLEN + len, BPRI_MED);
         if (dp == NULL)
-                return ENOMEM;
-        cp = allocb(sizeof(req) + ETHER_DLSAPLEN, BPRI_MED);
-        if (cp == NULL) {
-                freemsg(dp);
-                return ENOMEM;
-        }
+                return NULL;
         ip = dp->b_wptr;
         memset(ip, 0, IP6_HLEN);
         ip[0] = 0x60;
@@ -148,7 +164,30 @@ ip6_send_icmp(struct ip6_link *il, const uint8_t *mac, const uint8_t *src,
         sum = ip6_icmp_cksum(dp, len);
         ip[IP6_HLEN + 2] = sum >> 8;
         ip[IP6_HLEN + 3] = sum & 0xff;
+        return dp;
+}
 
+/* Send a complete datagram to an Ethernet next hop. Consumes dp. */
+static int
+ip6_xmit(struct ip6_link *il, const uint8_t *mac, mblk_t *dp)
+{
+        uint16_t sap = ETHERTYPE_IPV6;
+        mblk_t *cp;
+        dl_unitdata_req_t req = {
+                .dl_primitive = DL_UNITDATA_REQ,
+                .dl_dest_addr_length = ETHER_DLSAPLEN,
+                .dl_dest_addr_offset = sizeof(req)
+        };
+
+        if (!canputnext(il->il_wq)) {
+                freemsg(dp);
+                return ENOBUFS;
+        }
+        cp = allocb(sizeof(req) + ETHER_DLSAPLEN, BPRI_MED);
+        if (cp == NULL) {
+                freemsg(dp);
+                return ENOMEM;
+        }
         DB_TYPE(cp) = M_PROTO;
         memcpy(cp->b_wptr, &req, sizeof(req));
         memcpy(cp->b_wptr + sizeof(req), mac, ETHER_ADDRLEN);
@@ -157,6 +196,318 @@ ip6_send_icmp(struct ip6_link *il, const uint8_t *mac, const uint8_t *src,
         cp->b_cont = dp;
         (void)putnext(il->il_wq, cp);
         return 0;
+}
+
+static int
+ip6_send_icmp(struct ip6_link *il, const uint8_t *mac, const uint8_t *src,
+    const uint8_t *dst, unsigned int hops, const uint8_t *icmp, size_t len)
+{
+        mblk_t *mp = ip6_make_icmp(src, dst, hops, icmp, len);
+
+        return mp != NULL ? ip6_xmit(il, mac, mp) : ENOMEM;
+}
+
+static void
+ip6_solicited_node(uint8_t *group, const uint8_t *addr)
+{
+        static const uint8_t prefix[13] = { 0xff, 2, [11] = 1, [12] = 0xff };
+
+        memcpy(group, prefix, sizeof(prefix));
+        memcpy(group + sizeof(prefix), addr + sizeof(prefix), 3);
+}
+
+static int
+ip6_linklocal(const uint8_t *addr)
+{
+        return addr[0] == 0xfe && (addr[1] & 0xc0) == 0x80;
+}
+
+static int
+ip6_prefix_match(const uint8_t *addr, const uint8_t *prefix, unsigned int bits)
+{
+        unsigned int bytes = bits / 8, rest = bits % 8;
+
+        return memcmp(addr, prefix, bytes) == 0 && (rest == 0 ||
+            ((addr[bytes] ^ prefix[bytes]) >> (8 - rest)) == 0);
+}
+
+static int
+ip6_onlink(const struct ip6_link *il, const uint8_t *addr)
+{
+        return ip6_linklocal(addr) ||
+            ip6_prefix_match(addr, il->il_addr, il->il_prefixlen);
+}
+
+/*
+ * A link-local destination is scoped to the ingress link. A link-local
+ * source also pins the egress link and cannot go through a router.
+ */
+static struct ip6_link *
+ip6_route_lookup(struct ip6_link *in, const uint8_t *src, const uint8_t *dst,
+    const uint8_t **hop)
+{
+        struct ip6_link *best = NULL;
+        int longest = -1, connected = 0;
+        int local_source = ip6_linklocal(src);
+
+        *hop = dst;
+        if (ip6_linklocal(dst))
+                return in;
+        for (struct ip6_link *il = ip6_links; il != NULL; il = il->il_next) {
+                if (il->il_state != IP6_READY || (local_source && il != in))
+                        continue;
+                if (ip6_onlink(il, dst) && ((int)il->il_prefixlen > longest ||
+                    ((int)il->il_prefixlen == longest &&
+                    (!connected || il == in)))) {
+                        best = il;
+                        longest = il->il_prefixlen;
+                        connected = 1;
+                        *hop = dst;
+                }
+                for (struct ip6_route_entry *re = il->il_routes; re != NULL;
+                    re = re->re_next) {
+                        const struct ip6_route *rt = &re->re_route;
+                        int direct = memcmp(rt->ir_gateway,
+                            ip6_unspecified, 16) == 0;
+
+                        if ((int)rt->ir_prefixlen < longest ||
+                            ((int)rt->ir_prefixlen == longest &&
+                            (connected || il != in)) ||
+                            (local_source && !direct) ||
+                            !ip6_prefix_match(dst, rt->ir_prefix,
+                            rt->ir_prefixlen))
+                                continue;
+                        best = il;
+                        longest = rt->ir_prefixlen;
+                        connected = 0;
+                        *hop = direct ? dst : rt->ir_gateway;
+                }
+        }
+        return best;
+}
+
+static struct nd6_entry *
+nd6_find(struct ip6_link *il, const uint8_t *addr)
+{
+        for (struct nd6_entry *ne = il->il_neighbors; ne != NULL;
+            ne = ne->ne_next)
+                if (memcmp(ne->ne_addr, addr, 16) == 0)
+                        return ne;
+        return NULL;
+}
+
+static void
+nd6_remove(struct ip6_link *il, struct nd6_entry **entry)
+{
+        struct nd6_entry *ne = *entry;
+
+        *entry = ne->ne_next;
+        il->il_nneighbors--;
+        freemsg(ne->ne_packet);
+        kmem_free(ne, sizeof(*ne));
+}
+
+static void
+nd6_stop(struct ip6_link *il)
+{
+        if (il->il_nd_timer != 0) {
+                quntimeout(RD(il->il_wq), il->il_nd_timer);
+                il->il_nd_timer = 0;
+        }
+        while (il->il_neighbors != NULL)
+                nd6_remove(il, &il->il_neighbors);
+}
+
+static void
+nd6_probe(struct ip6_link *il, struct nd6_entry *ne)
+{
+        uint8_t ns[ND6_HLEN + 8] = { ND6_SOLICIT };
+        uint8_t group[16], group_mac[ETHER_ADDRLEN];
+        const uint8_t *dst = ne->ne_addr, *mac = ne->ne_mac;
+
+        if (ne->ne_state == ND6_INCOMPLETE) {
+                ip6_solicited_node(group, dst);
+                ip6_multicast_mac(group_mac, group);
+                dst = group;
+                mac = group_mac;
+        }
+        memcpy(ns + 8, ne->ne_addr, 16);
+        ns[24] = ND6_OPT_SOURCE;
+        ns[25] = 1;
+        memcpy(ns + 26, il->il_mac, ETHER_ADDRLEN);
+        ne->ne_probes++;
+        ne->ne_deadline = lbolt + ND6_RETRANS;
+        (void)ip6_send_icmp(il, mac, il->il_addr, dst, 255, ns, sizeof(ns));
+}
+
+static void
+nd6_tick(void *arg)
+{
+        struct ip6_link *il = arg;
+        struct nd6_entry **link = &il->il_neighbors, *ne;
+        uint64_t now = lbolt;
+
+        il->il_nd_timer = 0;
+        while ((ne = *link) != NULL) {
+                if (ne->ne_deadline <= now) {
+                        switch (ne->ne_state) {
+                        case ND6_REACHABLE:
+                                ne->ne_state = ND6_STALE;
+                                ne->ne_deadline = now + ND6_STALE_LIFE;
+                                break;
+                        case ND6_DELAY:
+                                ne->ne_state = ND6_PROBE;
+                                ne->ne_probes = 0;
+                                nd6_probe(il, ne);
+                                break;
+                        case ND6_INCOMPLETE:
+                        case ND6_PROBE:
+                                if (ne->ne_probes < ND6_MAXPROBES) {
+                                        nd6_probe(il, ne);
+                                        break;
+                                }
+                                /* FALLTHROUGH */
+                        case ND6_STALE:
+                                nd6_remove(il, link);
+                                continue;
+                        }
+                }
+                link = &ne->ne_next;
+        }
+        if (il->il_neighbors != NULL) {
+                il->il_nd_timer = qtimeout(RD(il->il_wq), nd6_tick, il,
+                    ND6_RETRANS);
+                if (il->il_nd_timer == 0)
+                        nd6_stop(il);
+        }
+}
+
+static struct nd6_entry *
+nd6_new(struct ip6_link *il, const uint8_t *addr)
+{
+        struct nd6_entry *ne;
+
+        if (il->il_nneighbors >= ND6_MAXENTRIES)
+                return NULL;
+        ne = kmem_zalloc(sizeof(*ne), KM_NOSLEEP);
+        if (ne == NULL)
+                return NULL;
+        if (il->il_nd_timer == 0)
+                il->il_nd_timer = qtimeout(RD(il->il_wq), nd6_tick, il,
+                    ND6_RETRANS);
+        if (il->il_nd_timer == 0) {
+                kmem_free(ne, sizeof(*ne));
+                return NULL;
+        }
+        memcpy(ne->ne_addr, addr, sizeof(ne->ne_addr));
+        ne->ne_next = il->il_neighbors;
+        il->il_neighbors = ne;
+        il->il_nneighbors++;
+        return ne;
+}
+
+static void
+nd6_learn(struct ip6_link *il, struct nd6_entry *ne, const uint8_t *mac,
+    int confirm)
+{
+        mblk_t *mp = ne->ne_packet;
+
+        ne->ne_packet = NULL;
+        if (mac != NULL)
+                memcpy(ne->ne_mac, mac, ETHER_ADDRLEN);
+        if (confirm) {
+                uint32_t random;
+
+                rnd_get(&random, sizeof(random));
+                ne->ne_state = ND6_REACHABLE;
+                ne->ne_deadline = lbolt + ND6_REACHABLE_MIN +
+                    random % (ND6_REACHABLE_MAX - ND6_REACHABLE_MIN + 1);
+        } else {
+                ne->ne_state = ND6_STALE;
+                ne->ne_deadline = lbolt + ND6_STALE_LIFE;
+        }
+        if (mp != NULL)
+                (void)ip6_xmit(il, ne->ne_mac, mp);
+}
+
+static void
+nd6_advertisement(struct ip6_link *il, const uint8_t *target,
+    const uint8_t *mac, uint8_t flags)
+{
+        struct nd6_entry *ne = nd6_find(il, target);
+        int confirm = (flags & ND6_SOLICITED) != 0;
+
+        if (ne == NULL)
+                return;
+        if (ne->ne_state == ND6_INCOMPLETE) {
+                if (mac != NULL)
+                        nd6_learn(il, ne, mac, confirm);
+        } else if (mac != NULL &&
+            memcmp(mac, ne->ne_mac, ETHER_ADDRLEN) != 0) {
+                if ((flags & ND6_OVERRIDE) != 0)
+                        nd6_learn(il, ne, mac, confirm);
+                else if (ne->ne_state == ND6_REACHABLE)
+                        nd6_learn(il, ne, NULL, 0);
+        } else if (confirm) {
+                nd6_learn(il, ne, NULL, 1);
+        }
+}
+
+/* Consume mp and retain at most the newest packet for an unresolved hop. */
+static void
+nd6_output(struct ip6_link *il, const uint8_t *hop, mblk_t *mp)
+{
+        struct nd6_entry *ne = nd6_find(il, hop);
+
+        if (ne == NULL) {
+                ne = nd6_new(il, hop);
+                if (ne == NULL) {
+                        freemsg(mp);
+                        return;
+                }
+                ne->ne_state = ND6_INCOMPLETE;
+        }
+        if (ne->ne_state == ND6_INCOMPLETE) {
+                freemsg(ne->ne_packet);
+                ne->ne_packet = mp;
+                if (ne->ne_probes == 0)
+                        nd6_probe(il, ne);
+                return;
+        }
+        if (ne->ne_state == ND6_STALE) {
+                ne->ne_state = ND6_DELAY;
+                ne->ne_deadline = lbolt + ND6_DELAY_TIME;
+        }
+        (void)ip6_xmit(il, ne->ne_mac, mp);
+}
+
+/* A queued packet describes a next hop from before the route change. */
+static void
+nd6_drop_pending(void)
+{
+        for (struct ip6_link *il = ip6_links; il != NULL; il = il->il_next)
+                for (struct nd6_entry *ne = il->il_neighbors; ne != NULL;
+                    ne = ne->ne_next) {
+                        freemsg(ne->ne_packet);
+                        ne->ne_packet = NULL;
+                }
+}
+
+static void
+ip6_echo_reply(struct ip6_link *in, mblk_t *request, size_t len)
+{
+        uint8_t *ip = request->b_rptr;
+        const uint8_t *hop;
+        struct ip6_link *out = ip6_route_lookup(in, ip + 24, ip + 8, &hop);
+        mblk_t *mp;
+
+        if (out == NULL)
+                return;
+        /* pullupmsg made the request's data block private. */
+        ip[IP6_HLEN] = IP6_ECHO_REPLY;
+        mp = ip6_make_icmp(ip + 24, ip + 8, 64, ip + IP6_HLEN, len);
+        if (mp != NULL)
+                nd6_output(out, hop, mp);
 }
 
 /* Address resolution and DAD use only the link on which the packet arrived. */
@@ -173,9 +524,10 @@ ip6_neighbor(struct ip6_link *il, const uint8_t *ip, size_t len,
         uint8_t reply[ND6_HLEN + 8] = { ND6_ADVERTISE };
         uint8_t group_mac[ETHER_ADDRLEN];
 
-        if (ip[7] != 255 || len < ND6_HLEN ||
-            memcmp(icmp + 8, il->il_addr, 16) != 0 ||
-            memcmp(mac, il->il_mac, ETHER_ADDRLEN) == 0)
+        if (ip[7] != 255 || len < ND6_HLEN || !ip6_unicast(icmp + 8) ||
+            memcmp(mac, il->il_mac, ETHER_ADDRLEN) == 0 ||
+            ((solicit || il->il_state != IP6_READY) &&
+            memcmp(icmp + 8, il->il_addr, 16) != 0))
                 return;
         for (size_t off = ND6_HLEN; off < len; ) {
                 size_t n;
@@ -211,8 +563,10 @@ ip6_neighbor(struct ip6_link *il, const uint8_t *ip, size_t len,
                         ip6_attach_done(il, IP6_FAILED, EADDRINUSE);
                 return;
         }
-        if (!solicit)
+        if (!solicit) {
+                nd6_advertisement(il, icmp + 8, lladdr, icmp[4]);
                 return;
+        }
 
         memcpy(reply + 8, il->il_addr, 16);
         reply[4] = ND6_OVERRIDE;
@@ -225,8 +579,16 @@ ip6_neighbor(struct ip6_link *il, const uint8_t *ip, size_t len,
                 mac = group_mac;
         } else {
                 reply[4] |= ND6_SOLICITED;
-                if (lladdr != NULL)
+                if (lladdr != NULL) {
+                        struct nd6_entry *ne = nd6_find(il, src);
+
+                        if (ne == NULL)
+                                ne = nd6_new(il, src);
+                        if (ne != NULL && (ne->ne_state == ND6_INCOMPLETE ||
+                            memcmp(lladdr, ne->ne_mac, ETHER_ADDRLEN) != 0))
+                                nd6_learn(il, ne, lladdr, 0);
                         mac = lladdr;
+                }
         }
         (void)ip6_send_icmp(il, mac, il->il_addr, src, 255, reply,
             sizeof(reply));
@@ -280,12 +642,8 @@ ip6_input(struct ip6_link *il, mblk_t *mp)
                 ip6_neighbor(il, ip, len, mac);
                 break;
         case IP6_ECHO_REQ:
-                if (local && il->il_state == IP6_READY && ip6_unicast(ip + 8)) {
-                        /* pullupmsg made this data block private. */
-                        dp->b_rptr[IP6_HLEN] = IP6_ECHO_REPLY;
-                        (void)ip6_send_icmp(il, mac, il->il_addr, ip + 8, 64,
-                            ip + IP6_HLEN, len);
-                }
+                if (local && il->il_state == IP6_READY && ip6_unicast(ip + 8))
+                        ip6_echo_reply(il, dp, len);
                 break;
         default:
                 break;
@@ -341,6 +699,7 @@ ip6_dad_done(void *arg)
         struct ip6_link *il = arg;
 
         il->il_dad_timer = 0;
+        nd6_drop_pending();
         ip6_attach_done(il, IP6_READY, 0);
 }
 
@@ -365,8 +724,62 @@ ip6_dad_start(struct ip6_link *il)
                 ip6_attach_done(il, IP6_FAILED, error);
 }
 
+static struct ip6_link *
+ip6_by_muxid(int muxid)
+{
+        for (struct ip6_link *il = ip6_links; il != NULL; il = il->il_next)
+                if (il->il_muxid == muxid)
+                        return il;
+        return NULL;
+}
+
 static int
-ip6_attach(queue_t *q, mblk_t *mp, const struct ip6_ifattach *ia)
+ip6_route_ioctl(int cmd, const struct ip6_route *rt)
+{
+        struct ip6_link *il = ip6_by_muxid(rt->ir_muxid);
+        struct ip6_route_entry **link, *re;
+
+        if (il == NULL || il->il_state != IP6_READY)
+                return ENXIO;
+        if (rt->ir_prefixlen > 128)
+                return EINVAL;
+        for (unsigned int bit = rt->ir_prefixlen; bit < 128; bit++)
+                if ((rt->ir_prefix[bit / 8] & (0x80 >> (bit % 8))) != 0)
+                        return EINVAL;
+        if (rt->ir_prefix[0] == 0xff ||
+            (rt->ir_prefixlen >= 10 && ip6_linklocal(rt->ir_prefix)))
+                return EINVAL;
+        for (link = &il->il_routes; (re = *link) != NULL; link = &re->re_next)
+                if (rt->ir_prefixlen == re->re_route.ir_prefixlen &&
+                    memcmp(rt->ir_prefix, re->re_route.ir_prefix, 16) == 0)
+                        break;
+        if (cmd == IP6_ROUTEDEL) {
+                if (re == NULL)
+                        return ESRCH;
+                *link = re->re_next;
+                kmem_free(re, sizeof(*re));
+        } else {
+                if (re != NULL)
+                        return EEXIST;
+                if (memcmp(rt->ir_gateway, ip6_unspecified, 16) != 0 &&
+                    (!ip6_unicast(rt->ir_gateway) ||
+                    !ip6_onlink(il, rt->ir_gateway) ||
+                    memcmp(rt->ir_gateway, il->il_addr, 16) == 0))
+                        return EINVAL;
+                re = kmem_alloc(sizeof(*re), KM_NOSLEEP);
+                if (re == NULL)
+                        return ENOMEM;
+                re->re_route = *rt;
+                re->re_next = il->il_routes;
+                il->il_routes = re;
+        }
+        nd6_drop_pending();
+        return 0;
+}
+
+static int
+ip6_attach(queue_t *q, mblk_t *mp, const struct ip6_ifattach *ia,
+    size_t len)
 {
         struct ip6_link *il;
         dl_bind_req_t bind = {
@@ -375,12 +788,11 @@ ip6_attach(queue_t *q, mblk_t *mp, const struct ip6_ifattach *ia)
                 .dl_service_mode = DL_CLDLS
         };
         mblk_t *bp;
+        unsigned int bits = len >= sizeof(*ia) ? ia->ia_prefixlen : 64;
 
-        if (!ip6_unicast(ia->ia_addr))
+        if (bits > 128 || !ip6_unicast(ia->ia_addr))
                 return EINVAL;
-        for (il = ip6_links; il != NULL; il = il->il_next)
-                if (il->il_muxid == ia->ia_muxid)
-                        break;
+        il = ip6_by_muxid(ia->ia_muxid);
         if (il == NULL)
                 return EINVAL;
         if (il->il_state != IP6_IDLE)
@@ -392,11 +804,8 @@ ip6_attach(queue_t *q, mblk_t *mp, const struct ip6_ifattach *ia)
         il->il_iocq = q;
         il->il_ioc = mp;
         memcpy(il->il_addr, ia->ia_addr, sizeof(il->il_addr));
-        il->il_solicited[0] = 0xff;
-        il->il_solicited[1] = 0x02;
-        il->il_solicited[11] = 1;
-        il->il_solicited[12] = 0xff;
-        memcpy(il->il_solicited + 13, il->il_addr + 13, 3);
+        ip6_solicited_node(il->il_solicited, il->il_addr);
+        il->il_prefixlen = bits;
         DB_TYPE(bp) = M_PROTO;
         memcpy(bp->b_wptr, &bind, sizeof(bind));
         bp->b_wptr += sizeof(bind);
@@ -423,6 +832,14 @@ ip6_link_ioctl(int cmd, const struct linkblk *lb)
                 if (il->il_muxid == lb->l_index) {
                         *prev = il->il_next;
                         ip6_attach_done(il, IP6_FAILED, ENXIO);
+                        nd6_stop(il);
+                        nd6_drop_pending();
+                        while (il->il_routes != NULL) {
+                                struct ip6_route_entry *re = il->il_routes;
+
+                                il->il_routes = re->re_next;
+                                kmem_free(re, sizeof(*re));
+                        }
                         kmem_free(il, sizeof(*il));
                         return 0;
                 }
@@ -479,11 +896,19 @@ ip6_uwput(queue_t *q, mblk_t *mp)
                 case IP6_IFATTACH:
                         if (ioc->ioc_cr == NULL || !CRED_ISROOT(ioc->ioc_cr))
                                 error = EPERM;
-                        else if (len >= sizeof(struct ip6_ifattach)) {
-                                error = ip6_attach(q, mp, data);
+                        else if (len == offsetof(struct ip6_ifattach,
+                            ia_prefixlen) || len >= sizeof(struct ip6_ifattach)) {
+                                error = ip6_attach(q, mp, data, len);
                                 if (error == 0)
                                         return 0; /* Wait for address validation. */
                         }
+                        break;
+                case IP6_ROUTEADD:
+                case IP6_ROUTEDEL:
+                        if (ioc->ioc_cr == NULL || !CRED_ISROOT(ioc->ioc_cr))
+                                error = EPERM;
+                        else if (len >= sizeof(struct ip6_route))
+                                error = ip6_route_ioctl(ioc->ioc_cmd, data);
                         break;
                 default:
                         break;

@@ -5943,8 +5943,22 @@ procedures, including link state and pending configuration requests.
    address. A conflicting solicitation or advertisement fails attach
    with `EADDRINUSE`. A failed attach after binding requires a fresh
    DLPI stream. Active addresses answer Neighbor Solicitations, including
-   probes from a peer performing Duplicate Address Detection. The
-   next step moves echo replies onto route lookup and neighbor resolution.
+   probes from a peer performing Duplicate Address Detection.
+
+   Echo replies use the longest matching connected or static prefix.
+   Attach can specify a prefix length and accepts the earlier request
+   format with a /64 prefix. Private route ioctls add and remove routes
+   keyed by link and prefix. Link-local destinations use the ingress
+   link as their scope, and link-local sources stay on that link.
+   Gateway addresses are on-link for the selected interface.
+   Neighbor caches are per link, limited to 32 entries, and hold the
+   newest outbound datagram per unresolved next hop. The cache retries
+   multicast solicitations, confirms reachability from solicited
+   advertisements, and probes stale entries in unicast after use.
+   Route changes discard waiting datagrams. Unlink cancels cache timers
+   and discards the link's routes and neighbors. The QEMU peer exercises
+   cold resolution, a lost solicitation, cache reuse and reply delivery
+   through a distinct Ethernet gateway.
 3. **Routed host traffic.** Add Router Solicitation and Advertisement,
    SLAAC, default-router selection and lifetimes, Packet Too Big and
    path MTU handling, extension header processing and bounded fragment
