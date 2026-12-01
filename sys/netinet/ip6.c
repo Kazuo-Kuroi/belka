@@ -11,6 +11,7 @@
 #include <sys/dlpi.h>
 #include <sys/errno.h>
 #include <sys/kmem.h>
+#include <sys/param.h>
 #include <sys/stream.h>
 #include <sys/stropts.h>
 #include <sys/systm.h>
@@ -25,10 +26,20 @@
 #define IP6_ECHO_REQ    128
 #define IP6_ECHO_REPLY  129
 #define IP6_ECHO_HLEN   8
+#define ND6_SOLICIT     135
+#define ND6_ADVERTISE   136
+#define ND6_HLEN        24
+#define ND6_OPT_SOURCE  1
+#define ND6_OPT_TARGET  2
+#define ND6_SOLICITED   0x40    /* High byte of the advertisement flags. */
+#define ND6_OVERRIDE    0x20
 #define ETHER_ADDRLEN   6
 #define ETHER_DLSAPLEN  (ETHER_ADDRLEN + sizeof(uint16_t))
 
-enum ip6_state { IP6_IDLE, IP6_BINDING, IP6_READY };
+enum ip6_state {
+        IP6_IDLE, IP6_BINDING, IP6_JOIN_ALLNODES, IP6_JOIN_SOLICITED,
+        IP6_TENTATIVE, IP6_READY, IP6_FAILED
+};
 
 /* All upper and lower queues share the same module syncq. */
 struct ip6_link {
@@ -37,21 +48,27 @@ struct ip6_link {
         int              il_muxid;
         enum ip6_state   il_state;
         uint8_t          il_addr[16];
+        uint8_t          il_solicited[16];
+        uint8_t          il_mac[ETHER_ADDRLEN];
+        int64_t          il_dad_timer;
         queue_t         *il_iocq;
         mblk_t          *il_ioc;
 };
 
 static struct ip6_link *ip6_links;
+static const uint8_t ip6_unspecified[16];
+static const uint8_t ip6_allnodes[16] = { 0xff, 0x02, [15] = 1 };
+
+static void ip6_attach_done(struct ip6_link *, enum ip6_state, int);
 
 static int
 ip6_unicast(const uint8_t *addr)
 {
-        static const uint8_t unspecified[16];
         static const uint8_t loopback[16] = { [15] = 1 };
         static const uint8_t mapped[12] = { [10] = 0xff, [11] = 0xff };
 
         return addr[0] != 0xff &&
-            memcmp(addr, unspecified, sizeof(unspecified)) != 0 &&
+            memcmp(addr, ip6_unspecified, 16) != 0 &&
             memcmp(addr, loopback, sizeof(loopback)) != 0 &&
             memcmp(addr, mapped, sizeof(mapped)) != 0;
 }
@@ -65,98 +82,287 @@ ip6_icmp_cksum(const mblk_t *mp, size_t len)
         return in_fold(in_sum(mp, IP6_HLEN, len, sum));
 }
 
-/* A static address answers unicast echo on its ingress Ethernet link. */
 static void
-ip6_echo(struct ip6_link *il, mblk_t *mp)
+ip6_multicast_mac(uint8_t *mac, const uint8_t *addr)
 {
-        const dl_unitdata_ind_t *ind = (const void *)mp->b_rptr;
-        static const uint8_t zero_mac[ETHER_ADDRLEN];
-        const uint8_t *src, *ip;
-        mblk_t *dp = mp->b_cont, *rp, *cp;
+        mac[0] = mac[1] = 0x33;
+        memcpy(mac + 2, addr + 12, 4);
+}
+
+static int
+ip6_mac_unicast(const uint8_t *mac)
+{
+        static const uint8_t zero[ETHER_ADDRLEN];
+
+        return (mac[0] & 1) == 0 && memcmp(mac, zero, sizeof(zero)) != 0;
+}
+
+static const uint8_t *
+ip6_dlsap(const mblk_t *mp, size_t off, size_t len, size_t minoff)
+{
+        uint16_t sap;
+
+        if (len != ETHER_DLSAPLEN || off < minoff || off > MBLKL(mp) ||
+            len > MBLKL(mp) - off)
+                return NULL;
+        memcpy(&sap, mp->b_rptr + off + ETHER_ADDRLEN, sizeof(sap));
+        return sap == ETHERTYPE_IPV6 ? mp->b_rptr + off : NULL;
+}
+
+/* Send one ICMPv6 message on an Ethernet link. */
+static int
+ip6_send_icmp(struct ip6_link *il, const uint8_t *mac, const uint8_t *src,
+    const uint8_t *dst, unsigned int hops, const uint8_t *icmp, size_t len)
+{
+        uint16_t sap = ETHERTYPE_IPV6, sum;
+        mblk_t *dp, *cp;
+        uint8_t *ip;
         dl_unitdata_req_t req = {
                 .dl_primitive = DL_UNITDATA_REQ,
                 .dl_dest_addr_length = ETHER_DLSAPLEN,
                 .dl_dest_addr_offset = sizeof(req)
         };
-        uint16_t sap, sum;
-        size_t len;
-        uint8_t *reply;
 
-        if (MBLKL(mp) < sizeof(*ind) || ind->dl_group_address != 0 ||
-            ind->dl_src_addr_length != ETHER_DLSAPLEN ||
-            ind->dl_src_addr_offset < sizeof(*ind) ||
-            ind->dl_src_addr_offset > MBLKL(mp) ||
-            ETHER_DLSAPLEN > MBLKL(mp) - ind->dl_src_addr_offset)
-                return;
-        src = mp->b_rptr + ind->dl_src_addr_offset;
-        memcpy(&sap, src + ETHER_ADDRLEN, sizeof(sap));
-        if (sap != ETHERTYPE_IPV6 || (src[0] & 1) != 0 ||
-            memcmp(src, zero_mac, sizeof(zero_mac)) == 0)
-                return;
-
-        if (dp == NULL || DB_TYPE(dp) != M_DATA ||
-            !pullupmsg(dp, IP6_HLEN + IP6_ECHO_HLEN))
-                return;
-        ip = dp->b_rptr;
-        len = (size_t)ip[4] << 8 | ip[5];
-        if ((ip[0] >> 4) != 6 || ip[6] != IP6_NH_ICMP || ip[7] == 0 ||
-            len < IP6_ECHO_HLEN || len > IP6_ETHERMTU - IP6_HLEN ||
-            !ip6_unicast(ip + 8) || memcmp(ip + 24, il->il_addr, 16) != 0 ||
-            ip[IP6_HLEN] != IP6_ECHO_REQ || ip[IP6_HLEN + 1] != 0 ||
-            !canputnext(il->il_wq))
-                return;
-
-        if (!pullupmsg(dp, IP6_HLEN + len) || ip6_icmp_cksum(dp, len) != 0)
-                return;
-        ip = dp->b_rptr;
-        rp = allocb(IP6_HLEN + len, BPRI_MED);
-        if (rp == NULL)
-                return;
+        if (!canputnext(il->il_wq))
+                return ENOBUFS;
+        dp = allocb(IP6_HLEN + len, BPRI_MED);
+        if (dp == NULL)
+                return ENOMEM;
         cp = allocb(sizeof(req) + ETHER_DLSAPLEN, BPRI_MED);
         if (cp == NULL) {
-                freemsg(rp);
-                return;
+                freemsg(dp);
+                return ENOMEM;
         }
-        reply = rp->b_wptr;
-        memset(reply, 0, IP6_HLEN);
-        reply[0] = 0x60;
-        reply[4] = ip[4];
-        reply[5] = ip[5];
-        reply[6] = IP6_NH_ICMP;
-        reply[7] = 64;
-        memcpy(reply + 8, il->il_addr, 16);
-        memcpy(reply + 24, ip + 8, 16);
-        memcpy(reply + IP6_HLEN, ip + IP6_HLEN, len);
-        reply[IP6_HLEN] = IP6_ECHO_REPLY;
-        reply[IP6_HLEN + 2] = reply[IP6_HLEN + 3] = 0;
-        rp->b_wptr += IP6_HLEN + len;
-        sum = ip6_icmp_cksum(rp, len);
-        reply[IP6_HLEN + 2] = sum >> 8;
-        reply[IP6_HLEN + 3] = sum & 0xff;
+        ip = dp->b_wptr;
+        memset(ip, 0, IP6_HLEN);
+        ip[0] = 0x60;
+        ip[4] = len >> 8;
+        ip[5] = len & 0xff;
+        ip[6] = IP6_NH_ICMP;
+        ip[7] = hops;
+        memcpy(ip + 8, src, 16);
+        memcpy(ip + 24, dst, 16);
+        memcpy(ip + IP6_HLEN, icmp, len);
+        ip[IP6_HLEN + 2] = ip[IP6_HLEN + 3] = 0;
+        dp->b_wptr += IP6_HLEN + len;
+        sum = ip6_icmp_cksum(dp, len);
+        ip[IP6_HLEN + 2] = sum >> 8;
+        ip[IP6_HLEN + 3] = sum & 0xff;
 
         DB_TYPE(cp) = M_PROTO;
         memcpy(cp->b_wptr, &req, sizeof(req));
-        memcpy(cp->b_wptr + sizeof(req), src, ETHER_DLSAPLEN);
+        memcpy(cp->b_wptr + sizeof(req), mac, ETHER_ADDRLEN);
+        memcpy(cp->b_wptr + sizeof(req) + ETHER_ADDRLEN, &sap, sizeof(sap));
         cp->b_wptr += sizeof(req) + ETHER_DLSAPLEN;
-        cp->b_cont = rp;
+        cp->b_cont = dp;
         (void)putnext(il->il_wq, cp);
+        return 0;
+}
+
+/* Address resolution and DAD use only the link on which the packet arrived. */
+static void
+ip6_neighbor(struct ip6_link *il, const uint8_t *ip, size_t len,
+    const uint8_t *mac)
+{
+        const uint8_t *src = ip + 8, *dst = ip + 24;
+        const uint8_t *icmp = ip + IP6_HLEN, *lladdr = NULL;
+        int solicit = icmp[0] == ND6_SOLICIT;
+        int dad = memcmp(src, ip6_unspecified, 16) == 0;
+        int to_solicited = memcmp(dst, il->il_solicited, 16) == 0;
+        int to_allnodes = memcmp(dst, ip6_allnodes, 16) == 0;
+        uint8_t reply[ND6_HLEN + 8] = { ND6_ADVERTISE };
+        uint8_t group_mac[ETHER_ADDRLEN];
+
+        if (ip[7] != 255 || len < ND6_HLEN ||
+            memcmp(icmp + 8, il->il_addr, 16) != 0 ||
+            memcmp(mac, il->il_mac, ETHER_ADDRLEN) == 0)
+                return;
+        for (size_t off = ND6_HLEN; off < len; ) {
+                size_t n;
+                unsigned int opt = icmp[off];
+
+                if (len - off < 2)
+                        return;
+                n = (size_t)icmp[off + 1] * 8;
+                if (n == 0 || n > len - off)
+                        return;
+                if (opt == (solicit ? ND6_OPT_SOURCE : ND6_OPT_TARGET)) {
+                        if (n != 8 || lladdr != NULL ||
+                            !ip6_mac_unicast(icmp + off + 2))
+                                return;
+                        lladdr = icmp + off + 2;
+                }
+                off += n;
+        }
+        if (solicit) {
+                if (dad) {
+                        if (!to_solicited || lladdr != NULL)
+                                return;
+                } else if (!ip6_unicast(src) ||
+                    (to_solicited && lladdr == NULL) || to_allnodes) {
+                        return;
+                }
+        } else if (!ip6_unicast(src) || to_solicited ||
+            (to_allnodes && (icmp[4] & ND6_SOLICITED) != 0)) {
+                return;
+        }
+        if (il->il_state != IP6_READY) {
+                if (!solicit || dad)
+                        ip6_attach_done(il, IP6_FAILED, EADDRINUSE);
+                return;
+        }
+        if (!solicit)
+                return;
+
+        memcpy(reply + 8, il->il_addr, 16);
+        reply[4] = ND6_OVERRIDE;
+        reply[24] = ND6_OPT_TARGET;
+        reply[25] = 1;
+        memcpy(reply + 26, il->il_mac, ETHER_ADDRLEN);
+        if (dad) {
+                src = ip6_allnodes;
+                ip6_multicast_mac(group_mac, src);
+                mac = group_mac;
+        } else {
+                reply[4] |= ND6_SOLICITED;
+                if (lladdr != NULL)
+                        mac = lladdr;
+        }
+        (void)ip6_send_icmp(il, mac, il->il_addr, src, 255, reply,
+            sizeof(reply));
 }
 
 static void
-ip6_attach_done(struct ip6_link *il, int error)
+ip6_input(struct ip6_link *il, mblk_t *mp)
+{
+        const dl_unitdata_ind_t *ind = (const void *)mp->b_rptr;
+        const uint8_t *mac, *dest, *ip, *dst;
+        mblk_t *dp = mp->b_cont;
+        size_t len;
+        int local;
+
+        if (MBLKL(mp) < sizeof(*ind))
+                return;
+        mac = ip6_dlsap(mp, ind->dl_src_addr_offset, ind->dl_src_addr_length,
+            sizeof(*ind));
+        dest = ip6_dlsap(mp, ind->dl_dest_addr_offset, ind->dl_dest_addr_length,
+            sizeof(*ind));
+        if (mac == NULL || dest == NULL || !ip6_mac_unicast(mac) ||
+            dp == NULL || DB_TYPE(dp) != M_DATA ||
+            !pullupmsg(dp, IP6_HLEN + IP6_ECHO_HLEN))
+                return;
+        ip = dp->b_rptr;
+        dst = ip + 24;
+        local = memcmp(dst, il->il_addr, 16) == 0;
+        if (local) {
+                if (memcmp(dest, il->il_mac, ETHER_ADDRLEN) != 0)
+                        return;
+        } else {
+                uint8_t group_mac[ETHER_ADDRLEN];
+
+                if (memcmp(dst, il->il_solicited, 16) != 0 &&
+                    memcmp(dst, ip6_allnodes, 16) != 0)
+                        return;
+                ip6_multicast_mac(group_mac, dst);
+                if (memcmp(dest, group_mac, sizeof(group_mac)) != 0)
+                        return;
+        }
+        len = (size_t)ip[4] << 8 | ip[5];
+        if ((ip[0] >> 4) != 6 || ip[6] != IP6_NH_ICMP || ip[7] == 0 ||
+            len < IP6_ECHO_HLEN || len > IP6_ETHERMTU - IP6_HLEN ||
+            ip[IP6_HLEN + 1] != 0 || !pullupmsg(dp, IP6_HLEN + len) ||
+            ip6_icmp_cksum(dp, len) != 0)
+                return;
+        ip = dp->b_rptr;
+        switch (ip[IP6_HLEN]) {
+        case ND6_SOLICIT:
+        case ND6_ADVERTISE:
+                ip6_neighbor(il, ip, len, mac);
+                break;
+        case IP6_ECHO_REQ:
+                if (local && il->il_state == IP6_READY && ip6_unicast(ip + 8)) {
+                        /* pullupmsg made this data block private. */
+                        dp->b_rptr[IP6_HLEN] = IP6_ECHO_REPLY;
+                        (void)ip6_send_icmp(il, mac, il->il_addr, ip + 8, 64,
+                            ip + IP6_HLEN, len);
+                }
+                break;
+        default:
+                break;
+        }
+}
+
+static void
+ip6_attach_done(struct ip6_link *il, enum ip6_state state, int error)
 {
         mblk_t *mp = il->il_ioc;
         queue_t *q = il->il_iocq;
 
+        if (il->il_dad_timer != 0) {
+                quntimeout(RD(il->il_wq), il->il_dad_timer);
+                il->il_dad_timer = 0;
+        }
         il->il_ioc = NULL;
         il->il_iocq = NULL;
-        il->il_state = error == 0 ? IP6_READY : IP6_IDLE;
+        il->il_state = state;
         if (mp != NULL) {
                 if (error == 0)
                         miocack(q, mp, 0, 0);
                 else
                         miocnak(q, mp, 0, error);
         }
+}
+
+static void
+ip6_join(struct ip6_link *il, enum ip6_state state, const uint8_t *addr)
+{
+        dl_enabmulti_req_t req = {
+                .dl_primitive = DL_ENABMULTI_REQ,
+                .dl_addr_length = ETHER_ADDRLEN,
+                .dl_addr_offset = sizeof(req)
+        };
+        mblk_t *mp = allocb(sizeof(req) + ETHER_ADDRLEN, BPRI_MED);
+
+        if (mp == NULL) {
+                ip6_attach_done(il, IP6_FAILED, ENOMEM);
+                return;
+        }
+        il->il_state = state;
+        DB_TYPE(mp) = M_PROTO;
+        memcpy(mp->b_wptr, &req, sizeof(req));
+        ip6_multicast_mac(mp->b_wptr + sizeof(req), addr);
+        mp->b_wptr += sizeof(req) + ETHER_ADDRLEN;
+        (void)putnext(il->il_wq, mp);
+}
+
+static void
+ip6_dad_done(void *arg)
+{
+        struct ip6_link *il = arg;
+
+        il->il_dad_timer = 0;
+        ip6_attach_done(il, IP6_READY, 0);
+}
+
+static void
+ip6_dad_start(struct ip6_link *il)
+{
+        uint8_t ns[ND6_HLEN] = { ND6_SOLICIT };
+        uint8_t mac[ETHER_ADDRLEN];
+        int error;
+
+        il->il_dad_timer = qtimeout(RD(il->il_wq), ip6_dad_done, il, HZ);
+        if (il->il_dad_timer == 0) {
+                ip6_attach_done(il, IP6_FAILED, ENOMEM);
+                return;
+        }
+        il->il_state = IP6_TENTATIVE;
+        memcpy(ns + 8, il->il_addr, 16);
+        ip6_multicast_mac(mac, il->il_solicited);
+        error = ip6_send_icmp(il, mac, ip6_unspecified, il->il_solicited, 255,
+            ns, sizeof(ns));
+        if (error != 0)
+                ip6_attach_done(il, IP6_FAILED, error);
 }
 
 static int
@@ -186,6 +392,11 @@ ip6_attach(queue_t *q, mblk_t *mp, const struct ip6_ifattach *ia)
         il->il_iocq = q;
         il->il_ioc = mp;
         memcpy(il->il_addr, ia->ia_addr, sizeof(il->il_addr));
+        il->il_solicited[0] = 0xff;
+        il->il_solicited[1] = 0x02;
+        il->il_solicited[11] = 1;
+        il->il_solicited[12] = 0xff;
+        memcpy(il->il_solicited + 13, il->il_addr + 13, 3);
         DB_TYPE(bp) = M_PROTO;
         memcpy(bp->b_wptr, &bind, sizeof(bind));
         bp->b_wptr += sizeof(bind);
@@ -211,7 +422,7 @@ ip6_link_ioctl(int cmd, const struct linkblk *lb)
         for (prev = &ip6_links; (il = *prev) != NULL; prev = &il->il_next)
                 if (il->il_muxid == lb->l_index) {
                         *prev = il->il_next;
-                        ip6_attach_done(il, ENXIO);
+                        ip6_attach_done(il, IP6_FAILED, ENXIO);
                         kmem_free(il, sizeof(*il));
                         return 0;
                 }
@@ -271,7 +482,7 @@ ip6_uwput(queue_t *q, mblk_t *mp)
                         else if (len >= sizeof(struct ip6_ifattach)) {
                                 error = ip6_attach(q, mp, data);
                                 if (error == 0)
-                                        return 0; /* Wait for the DLPI bind. */
+                                        return 0; /* Wait for address validation. */
                         }
                         break;
                 default:
@@ -307,19 +518,43 @@ ip6_lrput(queue_t *q, mblk_t *mp)
                 goto out;
 
         memcpy(&prim, mp->b_rptr, sizeof(prim));
-        if (prim == DL_UNITDATA_IND && il->il_state == IP6_READY)
-                ip6_echo(il, mp);
-        if (il->il_state == IP6_BINDING && prim == DL_BIND_ACK) {
+        if (prim == DL_UNITDATA_IND && (il->il_state == IP6_READY ||
+            il->il_state == IP6_TENTATIVE)) {
+                ip6_input(il, mp);
+        } else if (il->il_state == IP6_BINDING && prim == DL_BIND_ACK) {
                 const dl_bind_ack_t *ack = (const void *)mp->b_rptr;
+                const uint8_t *mac = NULL;
 
-                ip6_attach_done(il, MBLKL(mp) >= sizeof(*ack) &&
-                    ack->dl_sap == ETHERTYPE_IPV6 ? 0 : EPROTO);
-        } else if (il->il_state == IP6_BINDING && prim == DL_ERROR_ACK &&
+                if (MBLKL(mp) >= sizeof(*ack) && ack->dl_sap == ETHERTYPE_IPV6)
+                        mac = ip6_dlsap(mp, ack->dl_addr_offset,
+                            ack->dl_addr_length, sizeof(*ack));
+                if (mac == NULL || !ip6_mac_unicast(mac)) {
+                        ip6_attach_done(il, IP6_FAILED, EPROTO);
+                } else {
+                        memcpy(il->il_mac, mac, ETHER_ADDRLEN);
+                        ip6_join(il, IP6_JOIN_ALLNODES, ip6_allnodes);
+                }
+        } else if (prim == DL_OK_ACK && MBLKL(mp) >= sizeof(dl_ok_ack_t)) {
+                const dl_ok_ack_t *ack = (const void *)mp->b_rptr;
+
+                if (ack->dl_correct_primitive == DL_ENABMULTI_REQ) {
+                        if (il->il_state == IP6_JOIN_ALLNODES)
+                                ip6_join(il, IP6_JOIN_SOLICITED,
+                                    il->il_solicited);
+                        else if (il->il_state == IP6_JOIN_SOLICITED)
+                                ip6_dad_start(il);
+                }
+        } else if (prim == DL_ERROR_ACK &&
             MBLKL(mp) >= sizeof(dl_error_ack_t)) {
                 const dl_error_ack_t *ack = (const void *)mp->b_rptr;
 
-                if (ack->dl_error_primitive == DL_BIND_REQ)
-                        ip6_attach_done(il, EIO);
+                if (il->il_state == IP6_BINDING &&
+                    ack->dl_error_primitive == DL_BIND_REQ)
+                        ip6_attach_done(il, IP6_IDLE, EIO);
+                else if ((il->il_state == IP6_JOIN_ALLNODES ||
+                    il->il_state == IP6_JOIN_SOLICITED) &&
+                    ack->dl_error_primitive == DL_ENABMULTI_REQ)
+                        ip6_attach_done(il, IP6_FAILED, EIO);
         }
 out:
         freemsg(mp);

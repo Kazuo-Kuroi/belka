@@ -5935,6 +5935,16 @@ procedures, including link state and pending configuration requests.
    conflicting address.
    [RFC 4861](https://www.rfc-editor.org/rfc/rfc4861),
    [RFC 4862](https://www.rfc-editor.org/rfc/rfc4862).
+
+   The first step within this stage keeps one explicitly configured
+   address per Ethernet link. Attach joins the all-nodes and
+   solicited-node Ethernet groups through DLPI, sends one Duplicate
+   Address Detection probe, and waits one second before enabling the
+   address. A conflicting solicitation or advertisement fails attach
+   with `EADDRINUSE`. A failed attach after binding requires a fresh
+   DLPI stream. Active addresses answer Neighbor Solicitations, including
+   probes from a peer performing Duplicate Address Detection. The
+   next step moves echo replies onto route lookup and neighbor resolution.
 3. **Routed host traffic.** Add Router Solicitation and Advertisement,
    SLAAC, default-router selection and lifetimes, Packet Too Big and
    path MTU handling, extension header processing and bounded fragment

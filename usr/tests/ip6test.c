@@ -21,10 +21,17 @@
 
 #define ETHERTYPE_IPV6  0x86dd
 #define PKTLEN          53
+#define NSLEN           64
+#define NALEN           72
 
 static const uint8_t ifmac[6] = { 0x52, 0x54, 0, 0x12, 0x34, 0x57 };
-static const uint8_t local[16] = { 0xfd, [15] = 1 };
-static const uint8_t peer[16] = { 0xfd, [15] = 2 };
+static const uint8_t peer_mac[6] = { 0x52, 0x54, 0, 0x12, 0x34, 0x58 };
+static const uint8_t group_mac[6] = { 0x33, 0x33, 0xff, 0, 0, 1 };
+static const uint8_t local[16] = { 0xfe, 0x80, [15] = 1 };
+static const uint8_t peer[16] = { 0xfe, 0x80, [15] = 2 };
+static const uint8_t group[16] = { 0xff, 2, [11] = 1, [12] = 0xff, [15] = 1 };
+static const uint8_t unspecified[16];
+static uint8_t learned_mac[6];
 static int failures;
 
 #define CHECK(expr)                                                     \
@@ -36,16 +43,16 @@ static int failures;
         } while (0)
 
 static uint16_t
-checksum(const uint8_t *pkt)
+checksum(const uint8_t *pkt, size_t len)
 {
-        uint8_t pseudo[PKTLEN] = { 0 };
+        uint8_t pseudo[NALEN] = { 0 };
         uint32_t sum = 0;
 
         memcpy(pseudo, pkt + 8, 32);
-        pseudo[35] = PKTLEN - 40;
+        pseudo[35] = len - 40;
         pseudo[39] = 58;
-        memcpy(pseudo + 40, pkt + 40, PKTLEN - 40);
-        for (size_t i = 0; i < sizeof(pseudo); i++) {
+        memcpy(pseudo + 40, pkt + 40, len - 40);
+        for (size_t i = 0; i < len; i++) {
                 sum += i % 2 ? pseudo[i] : (unsigned)pseudo[i] << 8;
                 if (sum > 0xffff)
                         sum -= 0xffff;
@@ -54,12 +61,12 @@ checksum(const uint8_t *pkt)
 }
 
 static void
-set_checksum(uint8_t *pkt)
+set_checksum(uint8_t *pkt, size_t len)
 {
         uint16_t sum;
 
         pkt[42] = pkt[43] = 0;
-        sum = checksum(pkt);
+        sum = checksum(pkt, len);
         pkt[42] = sum >> 8;
         pkt[43] = sum & 0xff;
 }
@@ -97,7 +104,7 @@ bind_peer(int fd)
 }
 
 static int
-send_echo(int fd, const uint8_t *pkt, int len)
+send_packet(int fd, const uint8_t *dest, const uint8_t *pkt, int len)
 {
         struct {
                 dl_unitdata_req_t req;
@@ -113,39 +120,156 @@ send_echo(int fd, const uint8_t *pkt, int len)
         struct strbuf ctl = { 0, sizeof(m), (char *)&m };
         struct strbuf data = { 0, len, (char *)pkt };
 
-        memcpy(m.dest, ifmac, sizeof(ifmac));
+        memcpy(m.dest, dest, sizeof(ifmac));
         memcpy(m.dest + sizeof(ifmac), &sap, sizeof(sap));
         return putmsg(fd, &ctl, &data, 0);
+}
+
+static int
+join_solicited(int fd)
+{
+        struct {
+                dl_enabmulti_req_t req;
+                uint8_t addr[6];
+        } m = {
+                .req = {
+                        .dl_primitive = DL_ENABMULTI_REQ,
+                        .dl_addr_length = sizeof(m.addr),
+                        .dl_addr_offset = sizeof(m.req)
+                }
+        };
+        struct strbuf ctl = { 0, sizeof(m), (char *)&m };
+        dl_ok_ack_t ack;
+        int flags = 0;
+
+        memcpy(m.addr, group_mac, sizeof(m.addr));
+        if (putmsg(fd, &ctl, NULL, 0) != 0 || wait_packet(fd, 2000) != 1)
+                return -1;
+        ctl = (struct strbuf){ sizeof(ack), 0, (char *)&ack };
+        if (getmsg(fd, &ctl, NULL, &flags) != 0 ||
+            ctl.len != (int)sizeof(ack))
+                return -1;
+        return ack.dl_primitive == DL_OK_ACK &&
+            ack.dl_correct_primitive == DL_ENABMULTI_REQ ? 0 : -1;
+}
+
+static int
+receive_packet(int fd, uint8_t *pkt, int len, const uint8_t *dest)
+{
+        dl_unitdata_ind_t ind;
+        char buf[128];
+        struct strbuf ctl = { sizeof(buf), 0, buf };
+        struct strbuf data = { len, 0, (char *)pkt };
+        int flags = 0;
+
+        if (wait_packet(fd, 2000) != 1 ||
+            getmsg(fd, &ctl, &data, &flags) != 0 ||
+            ctl.len < (int)sizeof(ind) || data.len != len)
+                return -1;
+        memcpy(&ind, buf, sizeof(ind));
+        if (ind.dl_primitive != DL_UNITDATA_IND ||
+            ind.dl_src_addr_length != 8 || ind.dl_dest_addr_length != 8 ||
+            ind.dl_src_addr_offset > (unsigned)ctl.len - 8 ||
+            ind.dl_dest_addr_offset > (unsigned)ctl.len - 8 ||
+            memcmp(buf + ind.dl_src_addr_offset, ifmac, sizeof(ifmac)) != 0 ||
+            memcmp(buf + ind.dl_dest_addr_offset, dest, sizeof(ifmac)) != 0)
+                return -1;
+        return 0;
 }
 
 static void
 check_reply(int fd, const uint8_t *request)
 {
-        dl_unitdata_ind_t ind;
-        char buf[128];
-        uint8_t pkt[128];
-        struct strbuf ctl = { sizeof(buf), 0, buf };
-        struct strbuf data = { sizeof(pkt), 0, (char *)pkt };
-        int flags = 0;
+        uint8_t pkt[PKTLEN];
 
-        if (wait_packet(fd, 2000) != 1 ||
-            getmsg(fd, &ctl, &data, &flags) != 0 ||
-            ctl.len < (int)sizeof(ind) || data.len != PKTLEN) {
+        if (receive_packet(fd, pkt, sizeof(pkt), peer_mac) != 0) {
                 CHECK(0 && "expected an Ethernet echo reply");
                 return;
         }
-        memcpy(&ind, buf, sizeof(ind));
-        CHECK(ind.dl_primitive == DL_UNITDATA_IND);
-        CHECK(ind.dl_group_address == 0);
-        CHECK(ind.dl_src_addr_length == 8);
-        CHECK(ind.dl_src_addr_offset <= (unsigned)ctl.len - 8 &&
-            memcmp(buf + ind.dl_src_addr_offset, ifmac, sizeof(ifmac)) == 0);
         CHECK(pkt[0] >> 4 == 6 && pkt[4] == 0 && pkt[5] == PKTLEN - 40);
         CHECK(pkt[6] == 58 && pkt[7] > 0);
         CHECK(memcmp(pkt + 8, local, sizeof(local)) == 0);
         CHECK(memcmp(pkt + 24, peer, sizeof(peer)) == 0);
-        CHECK(pkt[40] == 129 && pkt[41] == 0 && checksum(pkt) == 0);
+        CHECK(pkt[40] == 129 && pkt[41] == 0 && checksum(pkt, PKTLEN) == 0);
         CHECK(memcmp(pkt + 44, request + 44, PKTLEN - 44) == 0);
+}
+
+static void
+check_dad_probe(int fd)
+{
+        uint8_t pkt[NSLEN];
+
+        if (receive_packet(fd, pkt, sizeof(pkt), group_mac) != 0) {
+                CHECK(0 && "expected a DAD solicitation");
+                return;
+        }
+        CHECK(pkt[0] >> 4 == 6 && pkt[4] == 0 && pkt[5] == NSLEN - 40);
+        CHECK(pkt[6] == 58 && pkt[7] == 255);
+        CHECK(memcmp(pkt + 8, unspecified, 16) == 0);
+        CHECK(memcmp(pkt + 24, group, 16) == 0);
+        CHECK(pkt[40] == 135 && pkt[41] == 0 && checksum(pkt, NSLEN) == 0);
+        CHECK(memcmp(pkt + 48, local, 16) == 0);
+}
+
+static void
+resolve_neighbor(int fd)
+{
+        uint8_t req[NALEN] = { 0x60, [5] = NALEN - 40, [6] = 58,
+            [7] = 254, [40] = 135, [64] = 1, [65] = 1 };
+        uint8_t reply[NALEN];
+
+        memcpy(req + 8, peer, 16);
+        memcpy(req + 24, group, 16);
+        memcpy(req + 48, local, 16);
+        memcpy(req + 66, peer_mac, sizeof(peer_mac));
+
+        set_checksum(req, sizeof(req));
+        CHECK(send_packet(fd, group_mac, req, sizeof(req)) == 0);
+        CHECK(wait_packet(fd, 100) == 0);
+
+        req[7] = 255;
+        req[65] = 0;
+        set_checksum(req, sizeof(req));
+        CHECK(send_packet(fd, group_mac, req, sizeof(req)) == 0);
+        CHECK(wait_packet(fd, 100) == 0);
+
+        req[65] = 1;
+        set_checksum(req, sizeof(req));
+        CHECK(send_packet(fd, group_mac, req, sizeof(req)) == 0);
+        if (receive_packet(fd, reply, sizeof(reply), peer_mac) != 0) {
+                CHECK(0 && "expected a solicited Neighbor Advertisement");
+                return;
+        }
+        CHECK(reply[0] >> 4 == 6 && reply[4] == 0 && reply[5] == NALEN - 40);
+        CHECK(reply[6] == 58 && reply[7] == 255);
+        CHECK(memcmp(reply + 8, local, 16) == 0);
+        CHECK(memcmp(reply + 24, peer, 16) == 0);
+        CHECK(reply[40] == 136 && reply[41] == 0 &&
+            checksum(reply, NALEN) == 0);
+        CHECK(reply[44] == 0x60 && memcmp(reply + 48, local, 16) == 0);
+        CHECK(reply[64] == 2 && reply[65] == 1);
+        memcpy(learned_mac, reply + 66, sizeof(learned_mac));
+        CHECK(memcmp(learned_mac, ifmac, sizeof(ifmac)) == 0);
+}
+
+static void
+check_duplicate(int ipfd)
+{
+        int fd = open("/dev/vionet2", O_RDWR);
+        struct ip6_ifattach ia;
+        struct strioctl sio = { IP6_IFATTACH, 4, sizeof(ia), (char *)&ia };
+
+        CHECK(fd >= 0);
+        if (fd < 0)
+                return;
+        ia.ia_muxid = ioctl(ipfd, I_LINK, fd);
+        close(fd);
+        CHECK(ia.ia_muxid > 0);
+        if (ia.ia_muxid <= 0)
+                return;
+        memcpy(ia.ia_addr, local, sizeof(local));
+        CHECK(ioctl(ipfd, I_STR, &sio) == -1 && errno == EADDRINUSE);
+        CHECK(ioctl(ipfd, I_UNLINK, ia.ia_muxid) == 0);
 }
 
 int
@@ -157,7 +281,7 @@ main(void)
                 [48] = 'B', 'e', 'l', 'k', 'a', 0xab, 0xcd
         };
         struct ip6_ifattach ia = { 0 };
-        struct strioctl sio = { IP6_IFATTACH, 2, sizeof(ia), (char *)&ia };
+        struct strioctl sio = { IP6_IFATTACH, 4, sizeof(ia), (char *)&ia };
         int ipfd = open("/dev/ip6", O_RDWR);
         int lower = open("/dev/vionet1", O_RDWR);
         int fd = open("/dev/vionet2", O_RDWR);
@@ -166,6 +290,7 @@ main(void)
         if (failures != 0)
                 return 1;
         CHECK(bind_peer(fd) == 0);
+        CHECK(join_solicited(fd) == 0);
         ia.ia_muxid = ioctl(ipfd, I_LINK, lower);
         CHECK(ia.ia_muxid > 0);
         close(lower);
@@ -177,29 +302,35 @@ main(void)
         if (failures != 0)
                 return 1;
 
+        check_dad_probe(fd);
+        resolve_neighbor(fd);
+        check_duplicate(ipfd);
+        if (failures != 0)
+                return 1;
+
         memcpy(pkt + 8, peer, sizeof(peer));
         memcpy(pkt + 24, local, sizeof(local));
-        set_checksum(pkt);
+        set_checksum(pkt, PKTLEN);
 
         /* The declared payload ends before the trailing Ethernet bytes. */
-        CHECK(send_echo(fd, pkt, sizeof(pkt)) == 0);
+        CHECK(send_packet(fd, learned_mac, pkt, sizeof(pkt)) == 0);
         check_reply(fd, pkt);
 
-        CHECK(send_echo(fd, pkt, PKTLEN - 1) == 0);
+        CHECK(send_packet(fd, learned_mac, pkt, PKTLEN - 1) == 0);
         CHECK(wait_packet(fd, 100) == 0);
         pkt[42] ^= 1;
-        CHECK(send_echo(fd, pkt, PKTLEN) == 0);
+        CHECK(send_packet(fd, learned_mac, pkt, PKTLEN) == 0);
         CHECK(wait_packet(fd, 100) == 0);
 
         /* A packet addressed elsewhere with a valid checksum. */
         pkt[39] = 3;
-        set_checksum(pkt);
-        CHECK(send_echo(fd, pkt, PKTLEN) == 0);
+        set_checksum(pkt, PKTLEN);
+        CHECK(send_packet(fd, learned_mac, pkt, PKTLEN) == 0);
         CHECK(wait_packet(fd, 100) == 0);
 
         pkt[39] = local[15];
-        set_checksum(pkt);
-        CHECK(send_echo(fd, pkt, PKTLEN) == 0);
+        set_checksum(pkt, PKTLEN);
+        CHECK(send_packet(fd, learned_mac, pkt, PKTLEN) == 0);
         check_reply(fd, pkt);
 
         CHECK(ioctl(ipfd, I_UNLINK, ia.ia_muxid) == 0);
