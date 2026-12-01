@@ -9,7 +9,7 @@
 .Nd a virtio-net driver in user mode
 .Sh SYNOPSIS
 .Nm
-.Op Fl f
+.Op Fl fv
 .Op Fl u Ar unit
 .Op Fl P Ar pidfile
 .Ar /dev/pci/B:DD.F
@@ -32,6 +32,9 @@ frames between the device and
 until it is told to stop.
 It pets the claim's watchdog as it runs; should it stop doing so, the
 kernel takes the device back.
+When the network stack wants every frame on the interface (a DLPI
+stream turning promiscuous mode on), it puts the device in promiscuous
+mode through its control queue, and back when that ends.
 .Pp
 The function must have no kernel driver: the
 .Cm pciuser=
@@ -44,6 +47,8 @@ Stay in the foreground.
 Without it,
 .Nm
 detaches once the device is up, and exits 1 if it does not come up.
+.It Fl v
+Say when the device's promiscuous mode changes.
 .It Fl u Ar unit
 Serve
 .Li ue Ns Ar unit ,
@@ -76,5 +81,6 @@ netcfg addr ue0 10.0.3.15/24
 .Sh SEE ALSO
 .Xr netcfg 8
 .Sh BUGS
-It has no control queue: the device receives what QEMU's virtio-net
-passes it by default (its own station address and broadcasts).
+It sets no multicast filter: a device without promiscuous mode takes
+what it takes by default (its own station address and broadcasts).
+It uses one queue pair, and no checksum or segmentation offload.

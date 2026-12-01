@@ -46,6 +46,8 @@ struct uether {
         struct pollhead ue_ph;
         int             ue_owned;
         int             ue_registered;  /* /dev/ue<N> is there */
+        int             ue_promisc;     /* the stack wants every frame */
+        int             ue_changed;     /* since the owner last asked */
         unsigned int    ue_head, ue_count;      /* the ring */
         uint16_t        ue_len[UETHER_QUEUE];
         uint8_t         *ue_buf;                /* UETHER_QUEUE frames */
@@ -83,6 +85,23 @@ ue_output(struct dlether *de, const uint8_t *frame, size_t len)
         return 0;
 }
 
+/*
+ * The stack's streams want every frame (on) or no longer (off): told to
+ * the owner, by POLLPRI and UETHER_GETSTATE, as its device is its to set.
+ * From a stream's put or close, with de_lock held: it may not wait.
+ */
+static void
+ue_promisc(struct dlether *de, int on)
+{
+        struct uether *ue = de->de_softc;
+        int s = spin_lock(&ue->ue_lock);
+
+        ue->ue_promisc = on != 0;
+        ue->ue_changed = 1;
+        spin_unlock(&ue->ue_lock, s);
+        pollwakeup(&ue->ue_ph);
+}
+
 void
 uether_init(void)
 {
@@ -93,6 +112,7 @@ uether_init(void)
                 snprintf(ue->ue_dl.de_name, sizeof(ue->ue_dl.de_name),
                     "ue%u", i);
                 ue->ue_dl.de_output = ue_output;
+                ue->ue_dl.de_promisc = ue_promisc;
                 ue->ue_dl.de_softc = ue;
                 spinlock_init(&ue->ue_lock, "uether");
                 sv_init(&ue->ue_sv, "uether");
@@ -122,6 +142,7 @@ uether_open(unsigned int unit, int flags __unused, struct cred *cr)
         } else {
                 ue->ue_owned = 1;
                 ue->ue_head = ue->ue_count = 0;
+                ue->ue_changed = ue->ue_promisc;     /* as it stands */
         }
         spin_unlock(&ue->ue_lock, s);
         /* The interface comes with its first owner. */
@@ -217,7 +238,9 @@ int
 uether_ioctl(unsigned int unit, unsigned long cmd, uint64_t arg)
 {
         struct uether_addr ua;
-        int error;
+        struct uether_state us;
+        struct uether *ue;
+        int error, s;
 
         if (!uether_ready || unit >= UETHER_UNITS)
                 return ENXIO;
@@ -231,6 +254,15 @@ uether_ioctl(unsigned int unit, unsigned long cmd, uint64_t arg)
                 memcpy(uether_units[unit].ue_dl.de_addr, ua.ua_addr,
                     ETHER_ADDRLEN);
                 return 0;
+        case UETHER_GETSTATE:
+                ue = &uether_units[unit];
+                memset(&us, 0, sizeof(us));
+                s = spin_lock(&ue->ue_lock);
+                if (ue->ue_promisc)
+                        us.us_flags |= UETHER_PROMISC;
+                ue->ue_changed = 0;
+                spin_unlock(&ue->ue_lock, s);
+                return copyout(&us, (void *)(uintptr_t)arg, sizeof(us));
         default:
                 return EINVAL;
         }
@@ -251,6 +283,8 @@ uether_poll(unsigned int unit, short events, short *reventsp,
         s = spin_lock(&ue->ue_lock);
         if (ue->ue_count != 0)
                 rev |= events & (POLLIN | POLLRDNORM);
+        if (ue->ue_changed)
+                rev |= events & POLLPRI;
         spin_unlock(&ue->ue_lock, s);
         *reventsp = rev;
         *phpp = &ue->ue_ph;

@@ -8,7 +8,7 @@
  * uvnetd: a user-mode driver for a virtio-net function, serving the
  * system through a user Ethernet interface (<sys/uether.h>).
  *
- *      uvnetd [-f] [-u unit] [-P pidfile] /dev/pci/B:DD.F
+ *      uvnetd [-fv] [-u unit] [-P pidfile] /dev/pci/B:DD.F
  *
  * It claims the function through its PCI handle (<sys/pciio.h>), sets
  * it up (virtio 1.0, the modern PCI interface: its structures mapped
@@ -18,8 +18,11 @@
  * to /dev/uether<unit>, and what the interface sends is read from it
  * and given to the device. It waits on both with poll(), and pets the
  * claim's watchdog as it goes, so that the kernel takes the device back
- * if it stops. SIGTERM or SIGINT resets the device and ends it; so does
- * the claim being revoked.
+ * if it stops. When the stack wants every frame on the interface
+ * (POLLPRI, UETHER_GETSTATE), it puts the device in promiscuous mode
+ * through its control queue, if it has one, and back again; with -v it
+ * says so. SIGTERM or SIGINT resets the device and ends it; so does the
+ * claim being revoked.
  *
  * Without -f it detaches once the device is up. The function must have
  * no kernel driver (the boot's pciuser= leaves one to user drivers).
@@ -39,6 +42,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../../../sys/sys/pciio.h"
@@ -73,6 +77,8 @@ static const char *prog = "uvnetd";
 #define VS_FEATURES_OK  0x08
 
 #define VF_MAC          ((uint64_t)1 << 5)
+#define VF_CTRL_VQ      ((uint64_t)1 << 17)
+#define VF_CTRL_RX      ((uint64_t)1 << 18)
 #define VF_VERSION_1    ((uint64_t)1 << 32)
 #define VF_ACCESS_PLATFORM ((uint64_t)1 << 33)
 #define NO_VECTOR       0xffff
@@ -81,7 +87,10 @@ static const char *prog = "uvnetd";
 #define BUFSIZE         2048
 #define NETHDR          12              /* virtio_net_hdr, with VERSION_1 */
 #define MAXFRAME        1514
+#define VRING_DESC_F_NEXT 1
 #define VRING_DESC_F_WRITE 2
+#define CTRL_RX         0               /* the control queue's class */
+#define CTRL_RX_PROMISC 0               /* and its command */
 #define WATCHDOG_MS     3000
 
 struct vdesc {
@@ -105,6 +114,7 @@ static int pcifd = -1, uefd = -1;
 static volatile uint8_t *common, *devcfg, *notifybase;
 static uint32_t notifymult;
 static volatile sig_atomic_t stopping;
+static int verbose;
 
 static void
 die(const char *what)
@@ -211,6 +221,77 @@ used_idx(const struct vq *v)
         return (uint16_t)(v->used[0] >> 16);
 }
 
+/* The control queue, if the device has one, and its buffer. */
+static struct vq ctl;
+static volatile uint8_t *ctlbuf;
+static uint64_t ctldva;
+static int hasctl, promisc;
+
+/*
+ * One command on the control queue (class, command, a byte of data),
+ * waiting up to a second for the device's answer: 0 if it took it.
+ */
+static int
+ctl_command(uint8_t class, uint8_t cmd, uint8_t value)
+{
+        uint16_t before = used_idx(&ctl);
+
+        ctlbuf[0] = class;
+        ctlbuf[1] = cmd;
+        ctlbuf[2] = value;
+        ctlbuf[16] = 0xff;                      /* its answer, written over */
+        ctl.desc[0].addr = ctldva;
+        ctl.desc[0].len = 2;
+        ctl.desc[0].flags = VRING_DESC_F_NEXT;
+        ctl.desc[0].next = 1;
+        ctl.desc[1].addr = ctldva + 2;
+        ctl.desc[1].len = 1;
+        ctl.desc[1].flags = VRING_DESC_F_NEXT;
+        ctl.desc[1].next = 2;
+        ctl.desc[2].addr = ctldva + 16;
+        ctl.desc[2].len = 1;
+        ctl.desc[2].flags = VRING_DESC_F_WRITE;
+        ctl.desc[2].next = 0;
+        offer(&ctl, 0);
+        for (int i = 0; i < 1000 && used_idx(&ctl) == before; i++) {
+                struct timespec ts = { 0, 1000000 };
+
+                (void)nanosleep(&ts, NULL);
+        }
+        ctl.lastused = used_idx(&ctl);
+        return used_idx(&ctl) != before && ctlbuf[16] == 0 ? 0 : -1;
+}
+
+/* The interface's state, from the kernel, given to the device. */
+static void
+set_promisc(unsigned int unit)
+{
+        struct uether_state us;
+        int want;
+
+        if (ioctl(uefd, UETHER_GETSTATE, &us) != 0)
+                return;
+        want = (us.us_flags & UETHER_PROMISC) != 0;
+        if (want == promisc)
+                return;
+        if (!hasctl) {
+                if (verbose)
+                        fprintf(stderr, "%s: ue%u: promiscuous mode asked "
+                            "for, but the device has no control queue\n",
+                            prog, unit);
+                return;
+        }
+        if (ctl_command(CTRL_RX, CTRL_RX_PROMISC, (uint8_t)want) != 0) {
+                fprintf(stderr, "%s: ue%u: the device refused promiscuous "
+                    "mode %s\n", prog, unit, want ? "on" : "off");
+                return;
+        }
+        promisc = want;
+        if (verbose)
+                fprintf(stderr, "%s: ue%u: promiscuous %s\n", prog, unit,
+                    want ? "on" : "off");
+}
+
 static void
 on_signal(int sig)
 {
@@ -221,7 +302,7 @@ on_signal(int sig)
 static void
 usage(void)
 {
-        fprintf(stderr, "usage: %s [-f] [-u unit] [-P pidfile] "
+        fprintf(stderr, "usage: %s [-fv] [-u unit] [-P pidfile] "
             "/dev/pci/B:DD.F\n", prog);
         exit(2);
 }
@@ -244,13 +325,16 @@ main(int argc, char **argv)
         int foreground = 0, readyfd = -1, c;
         uint32_t wd = WATCHDOG_MS;
 
-        while ((c = getopt(argc, argv, "fu:P:")) != -1) {
+        while ((c = getopt(argc, argv, "fvu:P:")) != -1) {
                 switch (c) {
                 case 'f':
                         foreground = 1;
                         break;
                 case 'u':
                         unit = (unsigned int)strtoul(optarg, NULL, 10);
+                        break;
+                case 'v':
+                        verbose = 1;
                         break;
                 case 'P':
                         pidfile = optarg;
@@ -304,7 +388,8 @@ main(int argc, char **argv)
         errno = 0;
         if ((df & VF_VERSION_1) == 0 || (df & VF_MAC) == 0)
                 die("it lacks virtio 1.0 or a station address");
-        df &= VF_VERSION_1 | VF_ACCESS_PLATFORM | VF_MAC;
+        df &= VF_VERSION_1 | VF_ACCESS_PLATFORM | VF_MAC |
+            ((df & VF_CTRL_RX) != 0 ? VF_CTRL_VQ | VF_CTRL_RX : 0);
         C32(VC_GFSELECT) = 0;
         C32(VC_GF) = (uint32_t)df;
         C32(VC_GFSELECT) = 1;
@@ -325,13 +410,13 @@ main(int argc, char **argv)
 
         /* The queues, in a page each, and their buffers. */
         memset(&qdma, 0, sizeof(qdma));
-        qdma.pd_size = 8192;
+        qdma.pd_size = 3 * 4096;          /* receive, transmit, control */
         bdma = qdma;
-        bdma.pd_size = 2 * QSIZE * BUFSIZE;
+        bdma.pd_size = (2 * QSIZE + 1) * BUFSIZE;
         if (ioctl(pcifd, PCIIOC_DMAALLOC, &qdma) != 0 ||
             ioctl(pcifd, PCIIOC_DMAALLOC, &bdma) != 0)
                 die("no DMA memory");
-        qva = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, pcifd,
+        qva = mmap(NULL, 3 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, pcifd,
             (off_t)PCI_MAP_DMA(qdma.pd_id));
         bva = mmap(NULL, (size_t)bdma.pd_size, PROT_READ | PROT_WRITE,
             MAP_SHARED, pcifd, (off_t)PCI_MAP_DMA(bdma.pd_id));
@@ -339,6 +424,13 @@ main(int argc, char **argv)
                 die("cannot map its DMA memory");
         setup_queue(&rx, 0, qva, qdma.pd_dva, 1);
         setup_queue(&tx, 1, qva + 4096, qdma.pd_dva + 4096, NO_VECTOR);
+        if ((df & VF_CTRL_VQ) != 0) {
+                setup_queue(&ctl, 2, qva + 8192, qdma.pd_dva + 8192,
+                    NO_VECTOR);
+                ctlbuf = bva + (size_t)2 * QSIZE * BUFSIZE;
+                ctldva = bdma.pd_dva + (uint64_t)2 * QSIZE * BUFSIZE;
+                hasctl = 1;
+        }
         C8(VC_STATUS) = VS_ACK | VS_DRIVER | VS_FEATURES_OK | VS_DRIVER_OK;
         for (uint16_t i = 0; i < QSIZE; i++) {
                 rx.desc[i].addr = bdma.pd_dva + (uint64_t)i * BUFSIZE;
@@ -355,6 +447,7 @@ main(int argc, char **argv)
                 die(uepath);
         if (ioctl(uefd, UETHER_SETADDR, &ua) != 0)
                 die("cannot give the interface its address");
+        set_promisc(unit);                     /* as the interface stands */
 
         memset(&sa, 0, sizeof(sa));
         sa.sa_handler = on_signal;
@@ -377,7 +470,8 @@ main(int argc, char **argv)
         while (!stopping) {
                 struct pollfd p[2] = {
                         { pcifd, POLLIN, 0 },
-                        { uefd, ntxfree != 0 ? POLLIN : 0, 0 },
+                        { uefd, (short)((ntxfree != 0 ? POLLIN : 0) |
+                            POLLPRI), 0 },
                 };
 
                 /* Sent frames' descriptors come back. */
@@ -411,6 +505,10 @@ main(int argc, char **argv)
                         if (id < QSIZE)
                                 offer(&rx, id);
                 }
+
+                /* The stack wants every frame, or no longer. */
+                if ((p[1].revents & POLLPRI) != 0)
+                        set_promisc(unit);
 
                 /* A frame the interface sends, to the device. */
                 if ((p[1].revents & POLLIN) != 0 && ntxfree != 0) {

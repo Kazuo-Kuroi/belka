@@ -5495,3 +5495,28 @@ were therefore all made at boot, and no driver could be detached.
 **Testing:** utiltest opens `/dev/uether1` from the shell: `/dev/ue1`
 is there while it is open, and not before or after. The uvnetd ping
 test still passes (`ue0` is plumbed, so it stays).
+
+## A user interface's promiscuous mode, to its device (2026-11-30)
+
+**Context:** a stream on a user Ethernet interface could turn on
+promiscuous mode (as a packet capture does), but nothing told the user
+driver, so its device never took the frames.
+
+**Decision:**
+- **The kernel side** (`net/uether.c`): the interface's `de_promisc`
+  hook records whether the stack wants every frame and marks the state
+  changed. The owner's `poll` reports `POLLPRI`, and `UETHER_GETSTATE`
+  returns the state (`UETHER_PROMISC`) and clears the mark. A new owner
+  is told the state as it stands.
+- **uvnetd** negotiates virtio-net's control queue (`CTRL_VQ`,
+  `CTRL_RX`) where the device offers it, as a third queue. On
+  `POLLPRI` it sends `VIRTIO_NET_CTRL_RX_PROMISC` on or off and waits
+  up to a second for the device's answer; `-v` reports each change.
+
+**Not yet:** multicast filters (`DL_ENABMULTI_REQ` is not in dlether
+either).
+
+**Testing:** utiltest's `dlpromisc` holds `/dev/ue0` in physical
+promiscuous mode for a second while uvnetd runs with `-v`. uvnetd
+reports the device's promiscuous mode on, then off once the stream
+closes.

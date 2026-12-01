@@ -18,8 +18,10 @@
  * address; each write() is one frame the interface received (header
  * and data, no frame check sequence), and each read() one frame it is
  * to send, waiting for one; poll() reports POLLIN when there are
- * frames to send. With no process holding it, the interface's frames
- * are dropped.
+ * frames to send, and POLLPRI when the interface's state has changed:
+ * UETHER_GETSTATE says what it is now (UETHER_PROMISC: the stack wants
+ * every frame, and the driver is to make its device take them). With
+ * no process holding it, the interface's frames are dropped.
  *
  * This header is shared with user programs and uses no kernel types.
  */
@@ -39,6 +41,13 @@ struct uether_addr {
 
 #define UETHERIOC       ('U' << 8)
 #define UETHER_SETADDR  (UETHERIOC | 1) /* struct uether_addr */
+#define UETHER_GETSTATE (UETHERIOC | 2) /* struct uether_state */
+
+struct uether_state {
+        uint32_t        us_flags;       /* UETHER_* */
+        uint32_t        us_pad;
+};
+#define UETHER_PROMISC  0x01            /* the stack wants every frame */
 
 #ifdef _KERNEL
 

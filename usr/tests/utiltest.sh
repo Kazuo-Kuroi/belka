@@ -630,6 +630,11 @@ status "uether: an interface made and taken away" 0 sh -c '[ ! -e /dev/ue1 ] && 
 # Without the IOMMU uvnetd may not have the function, which is right.
 status "uvnetd: ping through a user-mode driver" 0 sh -c '/usr/sbin/uvnetd -P /tmp/uvnetd.pid /dev/pci/3:00.0 2>/dev/null || { dmesg | grep -q "interrupt remapping on" && exit 1; exit 0; }; netcfg attach ue0 && netcfg addr ue0 10.0.3.15/24 && ping -c 2 10.0.3.2 >/dev/null; r=$?; netcfg addr ue0 none; kill $(cat /tmp/uvnetd.pid); sleep 1; [ ! -f /tmp/uvnetd.pid ] || r=9; exit $r'
 
+# A packet capture's promiscuous mode on ue0 reaches the device: uvnetd
+# sets it through the device's control queue, and unsets it when the
+# capture ends.
+status "uvnetd: promiscuous mode to the device" 0 sh -c '/usr/sbin/uvnetd -v -P /tmp/uvnetd.pid /dev/pci/3:00.0 2>/tmp/uvnetd.log || { dmesg | grep -q "interrupt remapping on" && exit 1; exit 0; }; /usr/tests/dlpromisc /dev/ue0 1; r=$?; sleep 1; kill $(cat /tmp/uvnetd.pid); sleep 1; [ $r -eq 0 ] && grep -q "ue0: promiscuous on" /tmp/uvnetd.log && grep -q "ue0: promiscuous off" /tmp/uvnetd.log'
+
 # par: the reports of made traces (partest), then live: a command's
 # calls with their data, a capture saved and replayed, the whole
 # system's scheduling for a second, a child followed (-i), a running

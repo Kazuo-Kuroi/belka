@@ -643,7 +643,7 @@ test-reboot: $(REBOOT_ISO) $(LIBC_BINS)
 # for usr/tests/uvnettest.c.
 test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
                 $(SYS_DIR)/swaptest $(SYS_DIR)/waittest $(SYS_DIR)/proctest \
-                $(SYS_DIR)/pcitest $(SYS_DIR)/uvnettest \
+                $(SYS_DIR)/pcitest $(SYS_DIR)/uvnettest $(SYS_DIR)/dlpromisc \
                 $(SYS_DIR)/parfix usr/tests/partest.sh \
                 $(SWAP_TEST_IMG) \
                 usr/tests/utiltest.sh \
