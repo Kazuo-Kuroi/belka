@@ -278,6 +278,7 @@ selftest_proc(void)
         char *tcptest[] = { "tcptest", NULL };
         char *fwdtest[] = { "fwdtest", NULL };
         char *ethertest[] = { "ethertest", NULL };
+        char *ip6test[] = { "ip6test", NULL };
         size_t used1, used2, zone0[NPROCZONES];
         int zones_ok = 1;
 
@@ -317,6 +318,7 @@ selftest_proc(void)
         CHECK(run("/p/bin/tcptest", tcptest, CLD_EXITED, 0));
         CHECK(run("/p/bin/fwdtest", fwdtest, CLD_EXITED, 0));
         CHECK(run("/p/bin/ethertest", ethertest, CLD_EXITED, 0));
+        CHECK(run("/p/bin/ip6test", ip6test, CLD_EXITED, 0));
         CHECK(run("/p/bin/sproctest", sproctest, CLD_EXITED, 0));
         CHECK(run("/p/bin/sproctest-static", sproctest, CLD_EXITED, 0));
         test_kernel_signal();

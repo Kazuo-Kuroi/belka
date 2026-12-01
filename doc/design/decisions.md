@@ -2408,7 +2408,8 @@ heap bookkeeping with address-space-owned heap state.
   `SOCK_DGRAM`; (6) TCP; (7) the userland (`ifconfig`, `route`,
   `ping`, `netstat`, a resolver configuration). QEMU's user-mode
   network is the test peer, so the tests need no host privilege.
-- **Deferred:** IPv6, congestion control beyond the RFC 5681 basics,
+- **Deferred:** IPv6 (see [IPv6 host support](#ipv6-host-support-2026-12-01)),
+  congestion control beyond the RFC 5681 basics,
   SACK, multicast routing, IPsec, and NetBSD drivers through an `ifnet`
   shim (the open question above).
 
@@ -5905,3 +5906,47 @@ All pass. Found in VGA mode, the CRTC's timing registers read as the
 VGA CRTC's, not as written, so the restore check skips them then.
 Without an IOMMU the claim cannot be enabled, and the check accepts
 that.
+
+## IPv6 host support (2026-12-01)
+
+IPv6 has its own `/dev/ip6` STREAMS multiplexor alongside `/dev/ip`.
+Both attach to the same Ethernet DLPI providers through separate SAP
+bindings. The IPv6 module syncq serializes its upper and lower
+procedures, including link state and pending configuration requests.
+
+1. **Ethernet and unicast echo.** Bind EtherType 0x86dd after linking
+   a DLPI stream. Configure one static unicast address per lower link
+   through a root-only bring-up ioctl. Validate the IPv6 base header
+   and ICMPv6 checksum, then return a matching echo reply to the source
+   MAC on the ingress link. This direct reply is for the controlled
+   local-link test with the peer's MAC already known. The QEMU test
+   checks the wire reply, Ethernet padding, malformed requests and
+   unlink. Keep the bring-up ioctl in the source tree with the test
+   until address configuration has a stable interface.
+   [RFC 8200](https://www.rfc-editor.org/rfc/rfc8200),
+   [RFC 4443](https://www.rfc-editor.org/rfc/rfc4443),
+   [RFC 2464](https://www.rfc-editor.org/rfc/rfc2464).
+2. **Addresses and Neighbor Discovery.** Add loopback, scoped link-local
+   addresses, prefixes and static routes. Join solicited-node groups
+   through DLPI, implement Neighbor Solicitation and Advertisement,
+   Duplicate Address Detection and neighbor cache timers. Send echo
+   replies through route lookup and neighbor resolution. Verify with a
+   peer that starts without a neighbor entry and separately with a
+   conflicting address.
+   [RFC 4861](https://www.rfc-editor.org/rfc/rfc4861),
+   [RFC 4862](https://www.rfc-editor.org/rfc/rfc4862).
+3. **Routed host traffic.** Add Router Solicitation and Advertisement,
+   SLAAC, default-router selection and lifetimes, Packet Too Big and
+   path MTU handling, extension header processing and bounded fragment
+   reassembly. Exercise off-link traffic through a test router, route
+   expiration and MTU changes.
+4. **IPv6 sockets.** Carry IPv6 addresses through TPI and sockfs, expose
+   `AF_INET6` with scope IDs, and bring up UDP before TCP. Define
+   `IPV6_V6ONLY` and IPv4-mapped address behavior with the socket ABI.
+   Verify loopback, on-link and routed traffic, plus dual-stack binding
+   and IPv4 regressions.
+   [RFC 3493](https://www.rfc-editor.org/rfc/rfc3493).
+5. **System integration.** Add interface, route and diagnostic tools,
+   resolver and startup configuration. Test boot and operation on QEMU
+   and physical Ethernet. IPv6 forwarding is a separate router-mode
+   milestone.

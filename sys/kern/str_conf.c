@@ -27,8 +27,8 @@
 
 #include <machine/atomic.h>
 
-extern struct streamtab ipinfo, loginfo, strloopinfo, strmuxinfo, strpassinfo,
-    strupinfo, tcpinfo, udpinfo;
+extern struct streamtab ip6info, ipinfo, loginfo, strloopinfo, strmuxinfo,
+    strpassinfo, strupinfo, tcpinfo, udpinfo;
 
 static struct fmodsw fmodsw[] = {
         { "strpass", &strpassinfo, SQLVL_QPAIR, NULL },
@@ -42,6 +42,8 @@ struct strdev strdevsw[STRDEV_MAX] = {
             NULL, 0, 0, NULL, 0 },
         { "ip", &ipinfo, SQLVL_MODULE, DEV_IP_MAJOR, 0666, NULL, 0, 0, NULL,
             0 },
+        { "ip6", &ip6info, SQLVL_MODULE, DEV_IP6_MAJOR, 0600, NULL, 0, 0, NULL,
+            0 },
         { "udp", &udpinfo, SQLVL_MODULE, DEV_UDP_MAJOR, 0666, NULL, 0, 0,
             NULL, 0 },
         { "tcp", &tcpinfo, SQLVL_MODULE, DEV_TCP_MAJOR, 0666, NULL, 0, 0,
@@ -51,7 +53,7 @@ struct strdev strdevsw[STRDEV_MAX] = {
         { "conslog", &loginfo, SQLVL_MODULE, DEV_CONSLOG_MAJOR, 0222, NULL,
             0, 0, NULL, 0 },
 };
-int nstrdev = 7;
+int nstrdev = 8;
 static struct spinlock strdev_reglock = SPINLOCK_INITIALIZER("strdev");
 
 struct fmodsw *

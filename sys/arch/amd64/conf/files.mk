@@ -135,6 +135,7 @@ MI_SRCS         := sys/kern/init_main.c \
                    sys/net/uether.c \
                    sys/netinet/arp.c \
                    sys/netinet/ip.c \
+                   sys/netinet/ip6.c \
                    sys/netinet/ip_reass.c \
                    sys/netinet/tcp.c \
                    sys/netinet/tpi_opt.c \

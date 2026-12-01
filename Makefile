@@ -448,7 +448,7 @@ LIBC_DBGDIR     := $(LIBC_DIR)-debug
 LIBC_PROGS      := hello segv argtest utest sigtest lwptest libctest \
                    threadtest dyntest credtest ttytest ptytest sproctest \
                    strtest nettest iptest udptest tcptest fwdtest \
-                   ethertest
+                   ethertest ip6test
 LIBC_SPROGS     := libctest-static sproctest-static
 LIBC_PIEPROGS   := dyntest-pie
 LIBC_DBGBINS    := $(addprefix $(LIBC_DBGDIR)/,$(LIBC_PROGS))
@@ -496,6 +496,7 @@ $(TEXTREL_OBJ): usr/tests/textrel_amd64.S
 	$(LIBC_CC) -c -o $@ $<
 
 $(LIBC_DBGDIR)/dyntest: usr/tests/dyntest.c $(TEXTREL_OBJ)
+$(LIBC_DBGDIR)/ip6test: usr/tests/ip6test.c sys/netinet/ip6_var.h
 
 $(LIBC_DBGBINS): $(LIBC_DBGDIR)/%: usr/tests/%.c $(LIBC_PROG_DEPS) \
                 $(TESTLIB)
