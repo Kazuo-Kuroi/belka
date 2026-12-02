@@ -65,6 +65,7 @@ static const struct tpiproto {
         { AF_INET, SOCK_DGRAM, IPPROTO_UDP, "udp" },
         { AF_INET, SOCK_STREAM, IPPROTO_TCP, "tcp" },
         { AF_INET6, SOCK_DGRAM, IPPROTO_UDP, "udp6" },
+        { AF_INET6, SOCK_STREAM, IPPROTO_TCP, "tcp6" },
 };
 
 /* Raw sockets: IP's own upper streams, bound to their protocol. */
@@ -75,6 +76,7 @@ struct tpisock {
         struct vnode    ts_vnode;
         struct vnode    *ts_stream;     /* held */
         struct stdata   *ts_sd;
+        const struct tpiproto *ts_provider;
         struct mutex    ts_rdlock;      /* a stream's one reader */
         struct mutex    ts_lock;        /* one request at a time; below */
         int             ts_family;
@@ -107,7 +109,7 @@ tpi_sock(struct vnode *vp)
         return vp->v_data;
 }
 
-static int tpi_sconnect(struct tpisock *, const struct sockaddr_in *, int);
+static int tpi_sconnect(struct tpisock *, const union inet_sockaddr *, int);
 static void tpi_tidy(struct tpisock *);
 static int tpi_rawopen(struct tpisock *, int);
 static int tpi_rawdeaf(struct tpisock *);
@@ -211,13 +213,6 @@ tpi_readaddr(const mblk_t *mp, t_scalar_t len, t_scalar_t off,
                 return EPROTO;
         memcpy(addr, mp->b_rptr + off, size);
         return 0;
-}
-
-static int
-tpi_getaddr(const mblk_t *mp, t_scalar_t len, t_scalar_t off,
-    struct sockaddr_in *sin)
-{
-        return tpi_readaddr(mp, len, off, sin, sizeof(*sin));
 }
 
 static size_t
@@ -442,7 +437,7 @@ tpisock_connect(struct file *fp, uint64_t uaddr, uint64_t len)
         if (!unspec && sin.sin.sin_port == 0)
                 return EINVAL;
         if (ts->ts_type == SOCK_STREAM)
-                return unspec ? EAFNOSUPPORT : tpi_sconnect(ts, &sin.sin,
+                return unspec ? EAFNOSUPPORT : tpi_sconnect(ts, &sin,
                     fp->f_flag);
         mutex_lock(&ts->ts_lock);
         if (ts->ts_conn)
@@ -620,10 +615,11 @@ tpi_settle(struct tpisock *ts)
  * is writable, and SO_ERROR (or connect again) says how it went.
  */
 static int
-tpi_sconnect(struct tpisock *ts, const struct sockaddr_in *sin, int fflag)
+tpi_sconnect(struct tpisock *ts, const union inet_sockaddr *sin, int fflag)
 {
         struct T_conn_req cr;
         mblk_t *req;
+        size_t size = tpi_addrsize(ts);
         int error = 0;
 
         tpi_tidy(ts);                   /* how an earlier one went */
@@ -643,13 +639,13 @@ tpi_sconnect(struct tpisock *ts, const struct sockaddr_in *sin, int fflag)
         if (error == 0) {
                 memset(&cr, 0, sizeof(cr));
                 cr.PRIM_type = T_CONN_REQ;
-                cr.DEST_length = sizeof(*sin);
+                cr.DEST_length = size;
                 cr.DEST_offset = sizeof(cr);
-                req = tpi_reqblk(sizeof(cr) + sizeof(*sin));
+                req = tpi_reqblk(sizeof(cr) + size);
                 memcpy(req->b_rptr, &cr, sizeof(cr));
-                memcpy(req->b_rptr + sizeof(cr), sin, sizeof(*sin));
+                memcpy(req->b_rptr + sizeof(cr), sin, size);
                 if ((error = tpi_okreq(ts, req, T_CONN_REQ)) == 0) {
-                        ts->ts_peer.sin = *sin;
+                        ts->ts_peer = *sin;
                         ts->ts_connecting = 1;
                         ts->ts_used = 1;
                 }
@@ -843,7 +839,7 @@ tpisock_listen(struct vnode *vp, int backlog)
 {
         struct tpisock *ts = tpi_sock(vp);
         struct T_unbind_req ur = { T_UNBIND_REQ };
-        struct sockaddr_in sin;
+        union inet_sockaddr sin;
         int error = 0;
 
         if (ts->ts_type != SOCK_STREAM)
@@ -860,7 +856,7 @@ tpisock_listen(struct vnode *vp, int backlog)
                         mblk_t *req = tpi_reqblk(sizeof(ur));
 
                         memcpy(req->b_rptr, &ur, sizeof(ur));
-                        sin = ts->ts_local.sin;
+                        sin = ts->ts_local;
                         if ((error = tpi_okreq(ts, req, T_UNBIND_REQ)) == 0) {
                                 ts->ts_bound = 0;
                                 error = tpi_bind(ts, &sin, (unsigned)backlog);
@@ -885,7 +881,8 @@ tpisock_accept(struct file *fp, const uint64_t *args, uint64_t *rv)
         struct tpisock *ts = tpi_sock(fp->f_vnode), *nts;
         int flags = (int)args[3], error = 0, fd;
         struct file *nfp = NULL;
-        struct sockaddr_in from;
+        union inet_sockaddr from = { 0 };
+        size_t size = tpi_addrsize(ts);
 
         if ((flags & ~(SOCK_CLOEXEC | SOCK_NONBLOCK)) != 0)
                 return EINVAL;
@@ -911,8 +908,8 @@ tpisock_accept(struct file *fp, const uint64_t *args, uint64_t *rv)
                         break;
                 }
                 if (tpi_prim(mp, &pr) != T_CONN_IND ||
-                    tpi_getaddr(mp, pr.conn_ind.SRC_length,
-                    pr.conn_ind.SRC_offset, &from) != 0) {
+                    tpi_readaddr(mp, pr.conn_ind.SRC_length,
+                    pr.conn_ind.SRC_offset, &from, size) != 0) {
                         freemsg(mp);    /* a T_DISCON_IND, for one */
                         continue;
                 }
@@ -920,7 +917,7 @@ tpisock_accept(struct file *fp, const uint64_t *args, uint64_t *rv)
                 freemsg(mp);
 
                 /* The stream that takes it, and its id. */
-                if ((error = tpi_new(&tpiprotos[1], (flags &
+                if ((error = tpi_new(ts->ts_provider, (flags &
                     SOCK_NONBLOCK) != 0 ? FNONBLOCK : 0, &nfp, &nts)) != 0)
                         break;
                 req = tpi_reqblk(sizeof(cq));
@@ -956,7 +953,7 @@ tpisock_accept(struct file *fp, const uint64_t *args, uint64_t *rv)
                 return error;
         nts->ts_bound = nts->ts_conn = nts->ts_used = 1;
         nts->ts_local = ts->ts_local;
-        nts->ts_peer.sin = from;
+        nts->ts_peer = from;
         error = fd_alloc_flags(curproc, nfp, 0,
             (flags & SOCK_CLOEXEC) != 0 ? FD_CLOEXEC : 0, &fd);
         if (error != 0) {
@@ -965,7 +962,7 @@ tpisock_accept(struct file *fp, const uint64_t *args, uint64_t *rv)
         }
         *rv = (uint64_t)fd;
         /* The descriptor is the caller's now, address or no address. */
-        (void)sockaddr_out(&from, sizeof(from), args[1], args[2]);
+        (void)sockaddr_out(&from, size, args[1], args[2]);
         return 0;
 }
 
@@ -1013,14 +1010,15 @@ tpisock_shutdown(struct vnode *vp, int how)
         return error;
 }
 
-/* ts_lock held: a stream socket's own address and its peer's, from TCP. */
+/* ts_lock held: a stream socket's local address, from TCP. */
 static int
-tpi_addrs(struct tpisock *ts, struct sockaddr_in *loc, struct sockaddr_in *rem)
+tpi_localaddr(struct tpisock *ts, union inet_sockaddr *loc)
 {
         struct T_addr_req ar = { T_ADDR_REQ };
         struct T_addr_ack aa;
         mblk_t *req = tpi_reqblk(sizeof(ar)), *ack;
         int error;
+        size_t size = tpi_addrsize(ts);
 
         memcpy(req->b_rptr, &ar, sizeof(ar));
         if ((error = tpi_request(ts, req, T_ADDR_ACK, &ack)) != 0)
@@ -1028,12 +1026,9 @@ tpi_addrs(struct tpisock *ts, struct sockaddr_in *loc, struct sockaddr_in *rem)
         memset(&aa, 0, sizeof(aa));
         memcpy(&aa, ack->b_rptr, MBLKL(ack) < sizeof(aa) ? MBLKL(ack) :
             sizeof(aa));
-        if (aa.LOCADDR_length == 0 || tpi_getaddr(ack, aa.LOCADDR_length,
-            aa.LOCADDR_offset, loc) != 0)
+        if (aa.LOCADDR_length == 0 || tpi_readaddr(ack, aa.LOCADDR_length,
+            aa.LOCADDR_offset, loc, size) != 0)
                 memset(loc, 0, sizeof(*loc));
-        if (aa.REMADDR_length == 0 || tpi_getaddr(ack, aa.REMADDR_length,
-            aa.REMADDR_offset, rem) != 0)
-                memset(rem, 0, sizeof(*rem));
         freemsg(ack);
         return 0;
 }
@@ -1462,11 +1457,8 @@ tpisock_name(struct vnode *vp, int peer, uint64_t uaddr, uint64_t ulen)
         sin = peer ? ts->ts_peer : ts->ts_local;
         /* A connection's own address is IP's choice: TCP knows it. */
         if (error == 0 && !peer && ts->ts_type == SOCK_STREAM &&
-            ts->ts_bound) {
-                struct sockaddr_in rem;
-
-                error = tpi_addrs(ts, &sin.sin, &rem);
-        }
+            ts->ts_bound)
+                error = tpi_localaddr(ts, &sin);
         mutex_unlock(&ts->ts_lock);
         if (error != 0)
                 return error;
@@ -1830,6 +1822,7 @@ tpi_new(const struct tpiproto *tp, int fflag, struct file **fpp,
         ts = kmem_zalloc(sizeof(*ts), KM_SLEEP);
         ts->ts_stream = svp;
         ts->ts_sd = svp->v_stream;
+        ts->ts_provider = tp;
         ts->ts_family = tp->tp_family;
         ts->ts_type = tp->tp_type;
         mutex_init(&ts->ts_rdlock, "tpisockrd");

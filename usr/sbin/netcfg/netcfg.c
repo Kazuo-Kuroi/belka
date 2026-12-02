@@ -142,7 +142,8 @@ cmd_plumb(void)
         static const struct {
                 const char *transport;
                 const char *ip;
-        } pairs[] = { { "udp", "ip" }, { "tcp", "ip" }, { "udp6", "ip6" } };
+        } pairs[] = { { "udp", "ip" }, { "tcp", "ip" },
+            { "udp6", "ip6" }, { "tcp6", "ip6" } };
         int failed = 0;
 
         for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) {

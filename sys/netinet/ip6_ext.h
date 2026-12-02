@@ -13,6 +13,7 @@
 #include <sys/stream.h>
 
 #define IP6_BASELEN     40
+#define IP6_TCP_HLEN    20
 #define IP6_FRAGLEN     8
 #define IP6_NH_FRAG     44
 #define IP6_NH_ICMP     58

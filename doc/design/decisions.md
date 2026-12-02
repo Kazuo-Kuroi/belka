@@ -6057,6 +6057,20 @@ procedures, including link state and pending configuration requests.
    It validates the UDP length and mandatory checksum before delivering
    incoming datagrams. The TPI address layout uses mlibc's existing
    `sockaddr_in6` and is checked by the ABI audit.
+   `AF_INET6` stream sockets use `/dev/tcp6`, also linked by
+   `netcfg plumb`. The providers share the TCP state machine and TPI
+   requests, with a separate module claim, timer and port space per
+   family. The IPv6 provider is unicast-only and enforces
+   `IPV6_V6ONLY`. Connection and listener lookups include the link
+   scope of link-local addresses. Socket name and accept queries use
+   the provider's address family. IPv6 validates the TCP header and
+   pseudo-header checksum after parsing extension headers and
+   reassembling fragments. It selects the source before checksumming
+   outbound segments. TCPv6 advertises and caps its MSS at 1220 bytes
+   and uses that default when the peer omits its MSS, keeping data
+   segments within the IPv6 minimum MTU.
+   [RFC 9293](https://datatracker.ietf.org/doc/html/rfc9293#section-3.7.1).
+
 5. **System integration.** Add interface, route and diagnostic tools,
    resolver and startup configuration. Test boot and operation on QEMU
    and physical Ethernet. IPv6 forwarding is a separate router-mode

@@ -40,6 +40,7 @@
 #define DEV_UE_MAJOR            18      /* user Ethernet DLPI (/dev/ue<N>) */
 #define DEV_UETHER_MAJOR        19      /* their drivers' side (/dev/uether<N>) */
 #define DEV_UDP6_MAJOR          21      /* IPv6 UDP (/dev/udp6) clone */
+#define DEV_TCP6_MAJOR          22      /* IPv6 TCP (/dev/tcp6) clone */
 #define DEV_IP6_MAJOR           20      /* IPv6 (/dev/ip6) clone */
 
 #endif /* _SYS_MKDEV_H_ */

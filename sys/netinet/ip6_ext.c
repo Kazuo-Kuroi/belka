@@ -143,10 +143,19 @@ ip6_walk_headers(const uint8_t *ip, size_t end, struct ip6_walk *walk)
                 case IP6_NH_NONE:
                         return IP6_WALK_DROP;
                 default:
-                        if (result == IP6_WALK_FRAGMENT &&
-                            ((proto != IP6_NH_ICMP && proto != IPPROTO_UDP) ||
-                            end - off < IP6_ICMP_HLEN))
-                                return IP6_WALK_DROP;
+                        if (result == IP6_WALK_FRAGMENT) {
+                                if (proto == IPPROTO_TCP) {
+                                        if (end - off < IP6_TCP_HLEN)
+                                                return IP6_WALK_DROP;
+                                        len = (size_t)(ip[off + 12] >> 4) * 4;
+                                        if (len < IP6_TCP_HLEN || len > end - off)
+                                                return IP6_WALK_DROP;
+                                } else if ((proto != IP6_NH_ICMP &&
+                                    proto != IPPROTO_UDP) ||
+                                    end - off < IP6_ICMP_HLEN) {
+                                        return IP6_WALK_DROP;
+                                }
+                        }
                         walk->iw_proto = proto;
                         walk->iw_upper = off;
                         return result;

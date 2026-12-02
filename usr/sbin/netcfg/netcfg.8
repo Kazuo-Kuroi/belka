@@ -44,7 +44,9 @@ and
 .Pa /dev/tcp ,
 each with an IPv4 stream linked below it.
 .Pa /dev/udp6
-has an IPv6 stream linked below it.
+and
+.Pa /dev/tcp6 ,
+each with an IPv6 stream linked below it.
 .Nm
 makes those links and configures IP.
 The links are persistent: they last after
@@ -56,9 +58,9 @@ The commands are:
 .It Cm plumb
 Link IPv4 streams under UDP and TCP for
 .Dv AF_INET
-sockets and an IPv6 stream under UDP for
+sockets and IPv6 streams under UDP and TCP for
 .Dv AF_INET6
-datagram sockets.
+sockets.
 A transport that is plumbed already is left as it is.
 .It Cm attach Ar interface
 Make an interface of the DLPI device

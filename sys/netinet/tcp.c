@@ -5,9 +5,9 @@
  */
 
 /*
- * TCP (RFC 9293) as a multiplexing STREAMS driver, /dev/tcp, and a
- * connection-oriented TPI provider with orderly release (T_COTS_ORD) to
- * its upper streams. Its one lower stream is an IP stream linked by
+ * TCP (RFC 9293) over /dev/tcp and /dev/tcp6, STREAMS multiplexing
+ * drivers and TPI providers with orderly release (T_COTS_ORD).
+ * Each has one lower IP stream for its address family, linked by
  * I_PLINK, which TCP binds to protocol 6; IP fills in the source of a
  * segment sent before it is known, and computes the checksum.
  *
@@ -15,8 +15,8 @@
  * listening or connected. A connection a listener takes is a child of
  * its tcb until T_CONN_RES gives it to the acceptor stream; one whose
  * stream has closed is an orphan, which finishes closing by itself.
- * Every queue of TCP's and its timer (a tick every 100 ms, on the lower
- * stream) are in one syncq (SQLVL_MODULE), which guards all of it.
+ * Each family has its own module syncq (SQLVL_MODULE), including its
+ * 100 ms timer on the lower stream.
  *
  * Options come by T_OPTMGMT_REQ: a stream's, kept in its tcp_up until
  * it binds, then in its tcb too; a child takes its listener's, and the
@@ -25,8 +25,9 @@
  * Initial sequence numbers are RFC 6528's: a clock and a keyed hash.
  * Congestion control is RFC 5681's, with fast retransmit and NewReno's
  * fast recovery (RFC 6582); windows are scaled (RFC 7323 2) when both
- * sides offer it; segments are sent with DF, and "fragmentation needed"
- * makes them smaller (path MTU discovery, RFC 1191). Segments that come
+ * sides offer it. IPv4 segments carry DF and adapt to "fragmentation
+ * needed" (RFC 1191). IPv6 segments fit the minimum link MTU.
+ * Segments that come
  * out of order are held until the gap fills; ACKs for data in order
  * are delayed (to the second segment, or 200 ms), and small writes wait
  * for what is unacknowledged (Nagle's algorithm) unless TCP_NODELAY.
@@ -56,11 +57,14 @@
 #include <netinet/in.h>
 #include <netinet/ip.h>
 #include <netinet/ip_var.h>
+#include <netinet/ip6_ext.h>
+#include <netinet/ip6_var.h>
 #include <netinet/tcp.h>
 
 #define TCP_HLEN        20
 #define TCP_MSS         1460    /* what we take: an Ethernet's */
 #define TCP_DEFMSS      536     /* what a peer takes without saying */
+#define TCP6_MSS        1220    /* fits the IPv6 minimum MTU */
 #define TCP_SNDBUF      65536
 #define TCP_RCVBUF      131072  /* a window past 64 KB needs scaling */
 #define TCP_MAXRCVBUF   262144
@@ -116,6 +120,15 @@ enum {
 #define TF_ONESEG       0x0008  /* output: one segment, a retransmission */
 
 struct tcb;
+struct tcp_stack;
+
+struct tcp_addr {
+        union {
+                in_addr_t       v4;
+                struct in6_addr v6;
+        } ta_ip;
+        uint32_t                ta_scope;
+};
 
 /* A stream's options. */
 struct tcp_opt {
@@ -143,6 +156,7 @@ static const struct tcp_opt tcp_defopt = {
 struct tcp_up {
         struct tcp_up   *tu_next;
         queue_t         *tu_rq;
+        struct tcp_stack *tu_stack;
         uint32_t        tu_id;          /* the ACCEPTOR_id */
         int             tu_priv;
         struct tcb      *tu_tcb;        /* NULL: unbound */
@@ -151,6 +165,7 @@ struct tcp_up {
 
 struct tcb {
         struct tcb      *tc_next;
+        struct tcp_stack *tc_stack;
         struct tcp_up   *tc_up;         /* NULL: a child, or an orphan */
         struct tcb      *tc_listener;   /* a child: whose */
         struct tcb      *tc_children;   /* a listener's, by tc_sibling */
@@ -162,8 +177,8 @@ struct tcb {
         int             tc_state;
         int             tc_wasconn;     /* has been used to connect */
         int             tc_flags;
-        in_addr_t       tc_laddr;       /* network order, as the ports */
-        in_addr_t       tc_faddr;
+        struct tcp_addr tc_laddr;       /* network order, as the ports */
+        struct tcp_addr tc_faddr;
         in_port_t       tc_lport;
         in_port_t       tc_fport;
 
@@ -226,8 +241,9 @@ struct tcp_ooo {
 
 /* A segment that has arrived. */
 struct tcp_seg {
-        in_addr_t       ts_src;
-        in_addr_t       ts_dst;
+        struct tcp_stack *ts_stack;
+        struct tcp_addr ts_src;
+        struct tcp_addr ts_dst;
         in_port_t       ts_sport;
         in_port_t       ts_dport;
         uint32_t        ts_seq;
@@ -239,16 +255,26 @@ struct tcp_seg {
         size_t          ts_len;         /* data bytes */
 };
 
-static struct tcp_up *tcp_ups;
-static struct tcb *tcp_tcbs;
-static queue_t *tcp_lower;              /* the IP stream's l_qbot */
-static int tcp_muxid;
-static int64_t tcp_timer;
-static uint32_t tcp_nextid = 1;
-static t_scalar_t tcp_nextseqno = 1;
-static uint16_t tcp_nextport = TCP_PORT_FIRST;
-static uint8_t tcp_isskey[SIPHASH_KEYLEN];
-static int tcp_isskeyed;
+/* Each family's TCBs, timers and endpoints live in its module syncq. */
+struct tcp_stack {
+        int             st_family;
+        struct tcp_up   *st_ups;
+        struct tcb      *st_tcbs;
+        queue_t         *st_lower;
+        int             st_muxid;
+        int64_t         st_timer;
+        uint32_t        st_nextid;
+        t_scalar_t      st_nextseq;
+        uint16_t        st_nextport;
+        uint8_t         st_isskey[SIPHASH_KEYLEN];
+        int             st_isskeyed;
+};
+
+static struct tcp_stack tcp4 = { .st_family = AF_INET, .st_nextid = 1,
+    .st_nextseq = 1, .st_nextport = TCP_PORT_FIRST };
+static struct tcp_stack tcp6 = { .st_family = AF_INET6, .st_nextid = 1,
+    .st_nextseq = 1, .st_nextport = TCP_PORT_FIRST };
+static const struct tcp_addr tcp_unspec;
 
 static int tcp_open(queue_t *, dev_t *, int, int, struct cred *);
 static int tcp_close(queue_t *, int, struct cred *);
@@ -278,6 +304,66 @@ static struct qinit tcp_lwinit = {
 struct streamtab tcpinfo = {
         &tcp_urinit, &tcp_uwinit, &tcp_lrinit, &tcp_lwinit
 };
+
+static struct module_info tcp6_minfo = {
+        0x5436, "tcp6", 0, INFPSZ, 65536, 16384
+};
+static struct qinit tcp6_urinit = {
+        NULL, tcp_ursrv, tcp_open, tcp_close, NULL, &tcp6_minfo, NULL
+};
+static struct qinit tcp6_uwinit = {
+        tcp_uwput, tcp_uwsrv, NULL, NULL, NULL, &tcp6_minfo, NULL
+};
+static struct qinit tcp6_lrinit = {
+        tcp_lrput, NULL, NULL, NULL, NULL, &tcp6_minfo, NULL
+};
+static struct qinit tcp6_lwinit = {
+        tcp_lwput, NULL, NULL, NULL, NULL, &tcp6_minfo, NULL
+};
+struct streamtab tcp6info = {
+        &tcp6_urinit, &tcp6_uwinit, &tcp6_lrinit, &tcp6_lwinit
+};
+
+static size_t
+tcp_addrsize(const struct tcp_stack *stack)
+{
+        return stack == &tcp6 ? sizeof(struct sockaddr_in6) :
+            sizeof(struct sockaddr_in);
+}
+
+static uint32_t
+tcp_maxmss(const struct tcp_stack *stack)
+{
+        return stack == &tcp6 ? TCP6_MSS : TCP_MSS;
+}
+
+static uint32_t
+tcp_defaultmss(const struct tcp_stack *stack)
+{
+        return stack == &tcp6 ? TCP6_MSS : TCP_DEFMSS;
+}
+
+static int
+tcp_addr_equal(const struct tcp_stack *stack, const struct tcp_addr *a,
+    const struct tcp_addr *b)
+{
+        if (stack == &tcp4)
+                return a->ta_ip.v4 == b->ta_ip.v4;
+        return a->ta_scope == b->ta_scope &&
+            memcmp(&a->ta_ip.v6, &b->ta_ip.v6, sizeof(a->ta_ip.v6)) == 0;
+}
+
+static int
+tcp_addr_any(const struct tcp_stack *stack, const struct tcp_addr *addr)
+{
+        return tcp_addr_equal(stack, addr, &tcp_unspec);
+}
+
+static int
+tcp_broadcast(const struct tcp_stack *stack, const struct tcp_addr *addr)
+{
+        return stack == &tcp4 && addr->ta_ip.v4 == INADDR_BROADCAST;
+}
 
 /* --- TPI replies and indications. --- */
 
@@ -329,30 +415,39 @@ tcp_okack(queue_t *q, mblk_t *mp, t_scalar_t prim)
 }
 
 static void
-tcp_sin(struct sockaddr_in *sin, in_addr_t addr, in_port_t port)
+tcp_sin(const struct tcp_stack *stack, union inet_sockaddr *sin,
+    const struct tcp_addr *addr, in_port_t port)
 {
         memset(sin, 0, sizeof(*sin));
-        sin->sin_family = AF_INET;
-        sin->sin_port = port;
-        sin->sin_addr.s_addr = addr;
+        if (stack == &tcp6) {
+                sin->sin6.sin6_family = AF_INET6;
+                sin->sin6.sin6_port = port;
+                sin->sin6.sin6_addr = addr->ta_ip.v6;
+                sin->sin6.sin6_scope_id = addr->ta_scope;
+        } else {
+                sin->sin.sin_family = AF_INET;
+                sin->sin.sin_port = port;
+                sin->sin.sin_addr.s_addr = addr->ta_ip.v4;
+        }
 }
 
-/* An M_PROTO block of size bytes (zeroed) with a sockaddr_in after. */
+/* An M_PROTO block with an optional TPI address after the primitive. */
 static mblk_t *
-tcp_ind(size_t size, int withaddr, in_addr_t addr, in_port_t port)
+tcp_ind(size_t size, const struct tcp_stack *stack, const struct tcp_addr *addr,
+    in_port_t port)
 {
-        size_t total = size + (withaddr ? sizeof(struct sockaddr_in) : 0);
+        size_t total = size + (addr != NULL ? tcp_addrsize(stack) : 0);
         mblk_t *mp = allocb(total, BPRI_HI);
 
         if (mp == NULL)
                 return NULL;
-        mp->b_datap->db_type = M_PROTO;
+        DB_TYPE(mp) = M_PROTO;
         memset(mp->b_wptr, 0, total);
-        if (withaddr) {
-                struct sockaddr_in sin;
+        if (addr != NULL) {
+                union inet_sockaddr sin;
 
-                tcp_sin(&sin, addr, port);
-                memcpy(mp->b_wptr + size, &sin, sizeof(sin));
+                tcp_sin(stack, &sin, addr, port);
+                memcpy(mp->b_wptr + size, &sin, total - size);
         }
         mp->b_wptr += total;
         return mp;
@@ -362,7 +457,7 @@ static mblk_t *
 tcp_discon_ind(int reason, t_scalar_t seqno)
 {
         struct T_discon_ind di = { T_DISCON_IND, reason, seqno };
-        mblk_t *mp = tcp_ind(sizeof(di), 0, 0, 0);
+        mblk_t *mp = tcp_ind(sizeof(di), NULL, NULL, 0);
 
         if (mp != NULL)
                 memcpy(mp->b_rptr, &di, sizeof(di));
@@ -372,18 +467,37 @@ tcp_discon_ind(int reason, t_scalar_t seqno)
 /* --- Endpoints. --- */
 
 static int
-tcp_addr(const mblk_t *mp, t_scalar_t len, t_scalar_t off,
-    struct sockaddr_in *sin)
+tcp_addr(const struct tcp_stack *stack, const mblk_t *mp, t_scalar_t len,
+    t_scalar_t off, struct tcp_addr *addr, in_port_t *port)
 {
-        size_t have = MBLKL(mp);
+        union inet_sockaddr sin;
+        size_t have = MBLKL(mp), size = tcp_addrsize(stack);
+        size_t min = stack == &tcp6 ? size :
+            offsetof(struct sockaddr_in, sin_zero);
 
-        memset(sin, 0, sizeof(*sin));
-        if (len < (t_scalar_t)offsetof(struct sockaddr_in, sin_zero) ||
-            off < 0 || (size_t)off > have || (size_t)len > have - (size_t)off)
+        memset(&sin, 0, sizeof(sin));
+        if (len < (t_scalar_t)min || off < 0 || (size_t)off > have ||
+            (size_t)len > have - (size_t)off)
                 return TBADADDR;
-        memcpy(sin, mp->b_rptr + off, (size_t)len < sizeof(*sin) ?
-            (size_t)len : sizeof(*sin));
-        return sin->sin_family == AF_INET ? 0 : TBADADDR;
+        memcpy(&sin, mp->b_rptr + off, (size_t)len < size ? (size_t)len : size);
+        if (sin.sin.sin_family != stack->st_family)
+                return TBADADDR;
+        *addr = tcp_unspec;
+        if (stack == &tcp6) {
+                const struct in6_addr *in6 = &sin.sin6.sin6_addr;
+                uint32_t scope = sin.sin6.sin6_scope_id;
+
+                if (in6_v4mapped(in6) || in6->s6_addr[0] == 0xff ||
+                    scope > INT32_MAX || in6_linklocal(in6) != (scope != 0))
+                        return TBADADDR;
+                *port = sin.sin6.sin6_port;
+                addr->ta_ip.v6 = *in6;
+                addr->ta_scope = scope;
+        } else {
+                *port = sin.sin.sin_port;
+                addr->ta_ip.v4 = sin.sin.sin_addr.s_addr;
+        }
+        return 0;
 }
 
 /*
@@ -396,32 +510,44 @@ tcp_addr(const mblk_t *mp, t_scalar_t len, t_scalar_t off,
 static uint32_t
 tcp_newiss(const struct tcb *tc)
 {
-        uint8_t id[12];
+        struct tcp_stack *stack = tc->tc_stack;
+        uint8_t id[44];
+        size_t len;
 
-        if (!tcp_isskeyed) {
-                rnd_get(tcp_isskey, sizeof(tcp_isskey));
-                tcp_isskeyed = 1;
+        if (!stack->st_isskeyed) {
+                rnd_get(stack->st_isskey, sizeof(stack->st_isskey));
+                stack->st_isskeyed = 1;
         }
-        memcpy(id, &tc->tc_laddr, 4);
-        memcpy(id + 4, &tc->tc_faddr, 4);
-        memcpy(id + 8, &tc->tc_lport, 2);
-        memcpy(id + 10, &tc->tc_fport, 2);
+        if (stack == &tcp4) {
+                memcpy(id, &tc->tc_laddr.ta_ip.v4, 4);
+                memcpy(id + 4, &tc->tc_faddr.ta_ip.v4, 4);
+                len = 8;
+        } else {
+                memcpy(id, &tc->tc_laddr.ta_ip.v6, 16);
+                memcpy(id + 16, &tc->tc_faddr.ta_ip.v6, 16);
+                memcpy(id + 32, &tc->tc_laddr.ta_scope, 4);
+                memcpy(id + 36, &tc->tc_faddr.ta_scope, 4);
+                len = 40;
+        }
+        memcpy(id + len, &tc->tc_lport, 2);
+        memcpy(id + len + 2, &tc->tc_fport, 2);
         return (uint32_t)(gethrtime() / 4000) +
-            (uint32_t)siphash24(tcp_isskey, id, sizeof(id));
+            (uint32_t)siphash24(stack->st_isskey, id, len + 4);
 }
 
 static struct tcb *
-tcp_newtcb(void)
+tcp_newtcb(struct tcp_stack *stack)
 {
         struct tcb *tc = kmem_zalloc(sizeof(*tc), KM_NOSLEEP);
 
         if (tc == NULL)
                 return NULL;
+        tc->tc_stack = stack;
         tc->tc_rto = TCP_RTOINIT;
-        tc->tc_mss = TCP_DEFMSS;
+        tc->tc_mss = tcp_defaultmss(stack);
         tc->tc_opt = tcp_defopt;
-        tc->tc_next = tcp_tcbs;
-        tcp_tcbs = tc;
+        tc->tc_next = stack->st_tcbs;
+        stack->st_tcbs = tc;
         return tc;
 }
 
@@ -517,7 +643,7 @@ tcp_free(struct tcb *tc)
 {
         struct tcb **link;
 
-        for (link = &tcp_tcbs; *link != NULL; link = &(*link)->tc_next)
+        for (link = &tc->tc_stack->st_tcbs; *link != NULL; link = &(*link)->tc_next)
                 if (*link == tc) {
                         *link = tc->tc_next;
                         break;
@@ -535,11 +661,14 @@ tcp_free(struct tcb *tc)
  * not (in TIME_WAIT, say), unless the binder has SO_REUSEADDR.
  */
 static int
-tcp_inuse(in_addr_t addr, in_port_t port, int reuse)
+tcp_inuse(const struct tcp_stack *stack, const struct tcp_addr *addr,
+    in_port_t port, int reuse)
 {
-        for (struct tcb *tc = tcp_tcbs; tc != NULL; tc = tc->tc_next) {
-                if (tc->tc_lport != port || (tc->tc_laddr != INADDR_ANY &&
-                    addr != INADDR_ANY && tc->tc_laddr != addr))
+        for (struct tcb *tc = stack->st_tcbs; tc != NULL; tc = tc->tc_next) {
+                if (tc->tc_lport != port ||
+                    (!tcp_addr_any(stack, &tc->tc_laddr) &&
+                    !tcp_addr_any(stack, addr) &&
+                    !tcp_addr_equal(stack, &tc->tc_laddr, addr)))
                         continue;
                 if (tc->tc_state == TCPS_LISTEN ||
                     (tc->tc_state == TCPS_CLOSED && !tc->tc_wasconn) ||
@@ -550,18 +679,18 @@ tcp_inuse(in_addr_t addr, in_port_t port, int reuse)
 }
 
 static int
-tcp_portfree(in_port_t port)
+tcp_portfree(const struct tcp_stack *stack, in_port_t port)
 {
-        for (struct tcb *tc = tcp_tcbs; tc != NULL; tc = tc->tc_next)
+        for (struct tcb *tc = stack->st_tcbs; tc != NULL; tc = tc->tc_next)
                 if (tc->tc_lport == port)
                         return 0;
         return 1;
 }
 
 static struct tcp_up *
-tcp_up_byid(uint32_t id)
+tcp_up_byid(const struct tcp_stack *stack, uint32_t id)
 {
-        for (struct tcp_up *tu = tcp_ups; tu != NULL; tu = tu->tu_next)
+        for (struct tcp_up *tu = stack->st_ups; tu != NULL; tu = tu->tu_next)
                 if (tu->tu_id == id)
                         return tu;
         return NULL;
@@ -616,29 +745,23 @@ tcp_sndwin(const struct tcb *tc, const struct tcp_seg *sg)
  * bytes, a multiple of 4) among its options.
  */
 static void
-tcp_xmit(in_addr_t src, in_addr_t dst, in_port_t sport, in_port_t dport,
+tcp_xmit(struct tcp_stack *stack, const struct tcp_addr *src,
+    const struct tcp_addr *dst, in_port_t sport, in_port_t dport,
     uint32_t seq, uint32_t ack, uint8_t flags, uint32_t win,
     const uint8_t *opt, size_t optlen, mblk_t *data)
 {
-        size_t hl = IP_MINHLEN + TCP_HLEN + optlen;
-        struct ip *ip;
+        size_t hlen = stack == &tcp6 ? IP6_BASELEN : IP_MINHLEN;
+        size_t hl = hlen + TCP_HLEN + optlen;
         uint8_t *th;
         mblk_t *hp;
 
-        if (tcp_lower == NULL || !canputnext(tcp_lower) ||
+        if (stack->st_lower == NULL || !canputnext(stack->st_lower) ||
             (hp = allocb(hl, BPRI_MED)) == NULL) {
-                if (data != NULL)
-                        freemsg(data);  /* lost: retransmission's to mend */
+                freemsg(data);          /* retransmission's to mend */
                 return;
         }
         memset(hp->b_wptr, 0, hl);
-        ip = (struct ip *)hp->b_wptr;
-        ip->ip_vhl = 0x45;
-        ip->ip_p = IPPROTO_TCP;
-        ip->ip_off = htons(IP_DF);      /* path MTU discovery (RFC 1191) */
-        ip->ip_src = src;
-        ip->ip_dst = dst;
-        th = hp->b_wptr + IP_MINHLEN;
+        th = hp->b_wptr + hlen;
         memcpy(th, &sport, 2);
         memcpy(th + 2, &dport, 2);
         seq = htonl(seq);
@@ -655,7 +778,39 @@ tcp_xmit(in_addr_t src, in_addr_t dst, in_port_t sport, in_port_t dport,
                 memcpy(th + TCP_HLEN, opt, optlen);
         hp->b_wptr += hl;
         hp->b_cont = data;
-        (void)putnext(tcp_lower, hp);
+        if (stack == &tcp6) {
+                uint8_t *ip = hp->b_rptr;
+                size_t len = TCP_HLEN + optlen + msgdsize(data);
+                struct ip6_datagram info = { dst->ta_scope != 0 ?
+                    dst->ta_scope : src->ta_scope, IP6_BASELEN };
+                mblk_t *ctl;
+
+                if ((src->ta_scope != 0 && src->ta_scope != info.id_scope) ||
+                    (ctl = allocb(sizeof(info), BPRI_MED)) == NULL) {
+                        freemsg(hp);
+                        return;
+                }
+                ip[0] = 0x60;
+                ip[4] = len >> 8;
+                ip[5] = len & 0xff;
+                ip[6] = IPPROTO_TCP;
+                memcpy(ip + 8, &src->ta_ip.v6, 16);
+                memcpy(ip + 24, &dst->ta_ip.v6, 16);
+                DB_TYPE(ctl) = M_CTL;
+                memcpy(ctl->b_wptr, &info, sizeof(info));
+                ctl->b_wptr += sizeof(info);
+                ctl->b_cont = hp;
+                hp = ctl;
+        } else {
+                struct ip *ip = (struct ip *)hp->b_rptr;
+
+                ip->ip_vhl = 0x45;
+                ip->ip_p = IPPROTO_TCP;
+                ip->ip_off = htons(IP_DF);
+                ip->ip_src = src->ta_ip.v4;
+                ip->ip_dst = dst->ta_ip.v4;
+        }
+        (void)putnext(stack->st_lower, hp);
 }
 
 /* len bytes of tc's send queue from off, in a new message. */
@@ -697,10 +852,12 @@ tcp_send(struct tcb *tc, uint32_t seq, uint8_t flags, mblk_t *data)
         size_t optlen = 0;
 
         if (syn) {
+                uint32_t mss = tcp_maxmss(tc->tc_stack);
+
                 opt[0] = 2;             /* MSS */
                 opt[1] = 4;
-                opt[2] = (uint8_t)(TCP_MSS >> 8);
-                opt[3] = (uint8_t)TCP_MSS;
+                opt[2] = (uint8_t)(mss >> 8);
+                opt[3] = (uint8_t)mss;
                 optlen = 4;
                 /* Window scale: offered first, or answering the offer. */
                 if (tc->tc_state == TCPS_SYN_SENT || tc->tc_wsok) {
@@ -714,8 +871,8 @@ tcp_send(struct tcb *tc, uint32_t seq, uint8_t flags, mblk_t *data)
         if ((flags & TH_ACK) != 0 && win > 0 &&
             SEQ_GT(tc->tc_rcv_nxt + win, tc->tc_rcv_adv))
                 tc->tc_rcv_adv = tc->tc_rcv_nxt + win;
-        tcp_xmit(tc->tc_laddr, tc->tc_faddr, tc->tc_lport, tc->tc_fport,
-            seq, (flags & TH_ACK) != 0 ? tc->tc_rcv_nxt : 0, flags, field,
+        tcp_xmit(tc->tc_stack, &tc->tc_laddr, &tc->tc_faddr, tc->tc_lport,
+            tc->tc_fport, seq, (flags & TH_ACK) != 0 ? tc->tc_rcv_nxt : 0, flags, field,
             opt, optlen, data);
         if ((flags & TH_ACK) != 0) {
                 /* Whatever ACK was owed, or held, has gone with this. */
@@ -838,14 +995,14 @@ tcp_rexmit1(struct tcb *tc)
 static void
 tcp_reset_reply(const struct tcp_seg *sg)
 {
-        if ((sg->ts_flags & TH_RST) != 0 || sg->ts_dst == INADDR_BROADCAST)
+        if ((sg->ts_flags & TH_RST) != 0 || tcp_broadcast(sg->ts_stack, &sg->ts_dst))
                 return;
         if ((sg->ts_flags & TH_ACK) != 0)
-                tcp_xmit(sg->ts_dst, sg->ts_src, sg->ts_dport, sg->ts_sport,
-                    sg->ts_ack, 0, TH_RST, 0, NULL, 0, NULL);
+                tcp_xmit(sg->ts_stack, &sg->ts_dst, &sg->ts_src, sg->ts_dport,
+                    sg->ts_sport, sg->ts_ack, 0, TH_RST, 0, NULL, 0, NULL);
         else
-                tcp_xmit(sg->ts_dst, sg->ts_src, sg->ts_dport, sg->ts_sport,
-                    0, sg->ts_seq + (uint32_t)sg->ts_len +
+                tcp_xmit(sg->ts_stack, &sg->ts_dst, &sg->ts_src, sg->ts_dport,
+                    sg->ts_sport, 0, sg->ts_seq + (uint32_t)sg->ts_len +
                     ((sg->ts_flags & TH_SYN) != 0) +
                     ((sg->ts_flags & TH_FIN) != 0), TH_RST | TH_ACK, 0, NULL,
                     0, NULL);
@@ -888,7 +1045,7 @@ tcp_push(struct tcb *tc)
         /* A window update, once it has grown by two segments. */
         edge = tc->tc_rcv_nxt + tcp_window(tc);
         if (TCPS_SYNCED(tc->tc_state) && tc->tc_state != TCPS_TIME_WAIT &&
-            SEQ_GEQ(edge, tc->tc_rcv_adv + 2 * TCP_MSS)) {
+            SEQ_GEQ(edge, tc->tc_rcv_adv + 2 * tcp_maxmss(tc->tc_stack))) {
                 tc->tc_flags |= TF_ACKNOW;
                 tcp_output(tc);
         }
@@ -923,7 +1080,7 @@ tcp_drop(struct tcb *tc, int error, int rst)
 {
         if (rst && (TCPS_SYNCED(tc->tc_state) ||
             tc->tc_state == TCPS_SYN_RCVD) && tc->tc_state != TCPS_TIME_WAIT)
-                tcp_xmit(tc->tc_laddr, tc->tc_faddr, tc->tc_lport,
+                tcp_xmit(tc->tc_stack, &tc->tc_laddr, &tc->tc_faddr, tc->tc_lport,
                     tc->tc_fport, tc->tc_snd_nxt, tc->tc_rcv_nxt,
                     TH_RST | TH_ACK, 0, NULL, 0, NULL);
         if (tc->tc_listener != NULL) {
@@ -959,15 +1116,14 @@ tcp_indicate(struct tcb *tc)
         struct T_conn_ind ci;
         mblk_t *mp;
 
-        if (l->tc_up == NULL ||
-            (mp = tcp_ind(sizeof(ci), 1, tc->tc_faddr, tc->tc_fport)) ==
-            NULL) {
+        if (l->tc_up == NULL || (mp = tcp_ind(sizeof(ci), tc->tc_stack,
+            &tc->tc_faddr, tc->tc_fport)) == NULL) {
                 tcp_drop(tc, ECONNABORTED, 1);
                 return 0;
         }
         memset(&ci, 0, sizeof(ci));
         ci.PRIM_type = T_CONN_IND;
-        ci.SRC_length = sizeof(struct sockaddr_in);
+        ci.SRC_length = tcp_addrsize(tc->tc_stack);
         ci.SRC_offset = sizeof(ci);
         ci.SEQ_number = tc->tc_seqno;
         memcpy(mp->b_rptr, &ci, sizeof(ci));
@@ -981,13 +1137,14 @@ static void
 tcp_connected(struct tcb *tc)
 {
         struct T_conn_con cc;
-        mblk_t *mp = tcp_ind(sizeof(cc), 1, tc->tc_faddr, tc->tc_fport);
+        mblk_t *mp = tcp_ind(sizeof(cc), tc->tc_stack, &tc->tc_faddr,
+            tc->tc_fport);
 
         if (mp == NULL)
                 return;
         memset(&cc, 0, sizeof(cc));
         cc.PRIM_type = T_CONN_CON;
-        cc.RES_length = sizeof(struct sockaddr_in);
+        cc.RES_length = tcp_addrsize(tc->tc_stack);
         cc.RES_offset = sizeof(cc);
         memcpy(mp->b_rptr, &cc, sizeof(cc));
         tcp_rcvappend(tc, mp);
@@ -1142,16 +1299,20 @@ tcp_listen_input(struct tcb *l, const struct tcp_seg *sg)
                 tcp_reset_reply(sg);
                 return;
         }
-        if ((sg->ts_flags & TH_SYN) == 0 || sg->ts_dst == INADDR_BROADCAST ||
-            l->tc_nchildren >= l->tc_backlog || (tc = tcp_newtcb()) == NULL)
+        if ((sg->ts_flags & TH_SYN) == 0 || tcp_broadcast(sg->ts_stack, &sg->ts_dst) ||
+            l->tc_nchildren >= l->tc_backlog ||
+            (tc = tcp_newtcb(l->tc_stack)) == NULL)
                 return;                 /* the peer will try again */
         tc->tc_opt = l->tc_opt;
         tc->tc_laddr = sg->ts_dst;
         tc->tc_lport = sg->ts_dport;
         tc->tc_faddr = sg->ts_src;
         tc->tc_fport = sg->ts_sport;
-        if (sg->ts_mss != 0)
-                tc->tc_mss = sg->ts_mss < TCP_MSS ? sg->ts_mss : TCP_MSS;
+        if (sg->ts_mss != 0) {
+                uint32_t mss = tcp_maxmss(tc->tc_stack);
+
+                tc->tc_mss = sg->ts_mss < mss ? sg->ts_mss : mss;
+        }
         tcp_begin(tc);
         if (sg->ts_wscale >= 0) {
                 tc->tc_wsok = 1;        /* offered: ours goes back */
@@ -1165,9 +1326,9 @@ tcp_listen_input(struct tcb *l, const struct tcp_seg *sg)
         tc->tc_snd_wnd = sg->ts_win;
         tc->tc_snd_wl1 = sg->ts_seq;
         tc->tc_listener = l;
-        tc->tc_seqno = tcp_nextseqno++;
-        if (tcp_nextseqno <= 0)
-                tcp_nextseqno = 1;
+        tc->tc_seqno = tc->tc_stack->st_nextseq;
+        tc->tc_stack->st_nextseq = tc->tc_seqno == INT32_MAX ?
+            1 : tc->tc_seqno + 1;
         tc->tc_sibling = l->tc_children;
         l->tc_children = tc;
         l->tc_nchildren++;
@@ -1194,8 +1355,11 @@ tcp_synsent_input(struct tcb *tc, const struct tcp_seg *sg)
                 return;
         tc->tc_irs = sg->ts_seq;
         tc->tc_rcv_nxt = tc->tc_rcv_adv = sg->ts_seq + 1;
-        if (sg->ts_mss != 0)
-                tc->tc_mss = sg->ts_mss < TCP_MSS ? sg->ts_mss : TCP_MSS;
+        if (sg->ts_mss != 0) {
+                uint32_t mss = tcp_maxmss(tc->tc_stack);
+
+                tc->tc_mss = sg->ts_mss < mss ? sg->ts_mss : mss;
+        }
         tc->tc_cwnd = tcp_iw(tc->tc_mss);
         /* Our offer of a window scale taken, or not (RFC 7323 2.2). */
         if (sg->ts_wscale >= 0) {
@@ -1268,7 +1432,7 @@ static void
 tcp_ordrel_ind(struct tcb *tc)
 {
         struct T_ordrel_ind oi = { T_ORDREL_IND };
-        mblk_t *mp = tcp_ind(sizeof(oi), 0, 0, 0);
+        mblk_t *mp = tcp_ind(sizeof(oi), NULL, NULL, 0);
 
         if (mp != NULL) {
                 memcpy(mp->b_rptr, &oi, sizeof(oi));
@@ -1564,39 +1728,57 @@ drop:
 
 /* A segment from IP, its IP header first. Frees mp. */
 static void
-tcp_input(mblk_t *mp)
+tcp_input(mblk_t *mp, struct tcp_stack *stack, size_t hlen, uint32_t scope)
 {
         struct tcp_seg sg;
         struct tcb *tc, *best = NULL;
-        size_t hlen, len, off;
-        struct ip *ip;
+        size_t len = msgdsize(mp), off;
         uint8_t *th;
         uint32_t v;
 
-        if (!pullupmsg(mp, IP_MINHLEN))
+        if (stack == &tcp4) {
+                if (!pullupmsg(mp, IP_MINHLEN))
+                        goto drop;
+                hlen = IP_HLEN((struct ip *)mp->b_rptr);
+                if (hlen < IP_MINHLEN)
+                        goto drop;
+        } else if (hlen < IP6_BASELEN) {
                 goto drop;
-        ip = (struct ip *)mp->b_rptr;
-        hlen = IP_HLEN(ip);
-        len = msgdsize(mp);
-        if (hlen < IP_MINHLEN || len < hlen + TCP_HLEN ||
+        }
+        if (hlen > len || len - hlen < TCP_HLEN ||
             !pullupmsg(mp, (ssize_t)(hlen + TCP_HLEN)))
                 goto drop;
         th = mp->b_rptr + hlen;
         off = (size_t)(th[12] >> 4) * 4;
-        if (off < TCP_HLEN || hlen + off > len ||
+        if (off < TCP_HLEN || off > len - hlen ||
             !pullupmsg(mp, (ssize_t)(hlen + off)))
                 goto drop;
-        ip = (struct ip *)mp->b_rptr;
         th = mp->b_rptr + hlen;
         memset(&sg, 0, sizeof(sg));
-        sg.ts_src = ip->ip_src;
-        sg.ts_dst = ip->ip_dst;
-        if (in_fold(in_sum(mp, hlen, len - hlen, in_pseudo(sg.ts_src,
-            sg.ts_dst, IPPROTO_TCP, len - hlen))) != 0)
-                goto drop;
-        if (sg.ts_dst == INADDR_BROADCAST || sg.ts_src == INADDR_ANY ||
-            sg.ts_src == INADDR_BROADCAST)
-                goto drop;
+        sg.ts_stack = stack;
+        if (stack == &tcp4) {
+                const struct ip *ip = (const struct ip *)mp->b_rptr;
+
+                sg.ts_src.ta_ip.v4 = ip->ip_src;
+                sg.ts_dst.ta_ip.v4 = ip->ip_dst;
+                if (in_fold(in_sum(mp, hlen, len - hlen, in_pseudo(ip->ip_src,
+                    ip->ip_dst, IPPROTO_TCP, len - hlen))) != 0 ||
+                    ip->ip_dst == INADDR_BROADCAST ||
+                    ip->ip_src == INADDR_ANY || ip->ip_src == INADDR_BROADCAST)
+                        goto drop;
+        } else {
+                /* IP6 trimmed the packet and verified its TCP checksum. */
+                memcpy(&sg.ts_src.ta_ip.v6, mp->b_rptr + 8, 16);
+                memcpy(&sg.ts_dst.ta_ip.v6, mp->b_rptr + 24, 16);
+                if (tcp_addr_any(stack, &sg.ts_src) ||
+                    sg.ts_src.ta_ip.v6.s6_addr[0] == 0xff ||
+                    sg.ts_dst.ta_ip.v6.s6_addr[0] == 0xff)
+                        goto drop;
+                if (in6_linklocal(&sg.ts_src.ta_ip.v6))
+                        sg.ts_src.ta_scope = scope;
+                if (in6_linklocal(&sg.ts_dst.ta_ip.v6))
+                        sg.ts_dst.ta_scope = scope;
+        }
         memcpy(&sg.ts_sport, th, 2);
         memcpy(&sg.ts_dport, th + 2, 2);
         memcpy(&v, th + 4, 4);
@@ -1635,17 +1817,18 @@ tcp_input(mblk_t *mp)
         mp->b_rptr += hlen + off;
 
         /* The connection; else a listener. */
-        for (tc = tcp_tcbs; tc != NULL; tc = tc->tc_next) {
+        for (tc = stack->st_tcbs; tc != NULL; tc = tc->tc_next) {
                 if (tc->tc_lport != sg.ts_dport)
                         continue;
                 if (tc->tc_state > TCPS_LISTEN &&
                     tc->tc_fport == sg.ts_sport &&
-                    tc->tc_faddr == sg.ts_src &&
-                    (tc->tc_laddr == sg.ts_dst || tc->tc_laddr == INADDR_ANY))
+                    tcp_addr_equal(stack, &tc->tc_faddr, &sg.ts_src) &&
+                    (tcp_addr_equal(stack, &tc->tc_laddr, &sg.ts_dst) ||
+                    tcp_addr_any(stack, &tc->tc_laddr)))
                         break;
                 if (tc->tc_state == TCPS_LISTEN &&
-                    (tc->tc_laddr == sg.ts_dst ||
-                    (tc->tc_laddr == INADDR_ANY && best == NULL)))
+                    (tcp_addr_equal(stack, &tc->tc_laddr, &sg.ts_dst) ||
+                    (tcp_addr_any(stack, &tc->tc_laddr) && best == NULL)))
                         best = tc;
         }
         if (tc == NULL)
@@ -1727,17 +1910,18 @@ tcp_keepalive(struct tcb *tc)
                 return;
         }
         tc->tc_kprobes++;
-        tcp_xmit(tc->tc_laddr, tc->tc_faddr, tc->tc_lport, tc->tc_fport,
-            tc->tc_snd_una - 1, tc->tc_rcv_nxt, TH_ACK,
+        tcp_xmit(tc->tc_stack, &tc->tc_laddr, &tc->tc_faddr, tc->tc_lport,
+            tc->tc_fport, tc->tc_snd_una - 1, tc->tc_rcv_nxt, TH_ACK,
             tcp_winfield(tc, tcp_window(tc), 0), NULL, 0, NULL);
 }
 
 static void
-tcp_tick(void *arg __unused)
+tcp_tick(void *arg)
 {
+        struct tcp_stack *stack = arg;
         struct tcb *tc, *next;
 
-        for (tc = tcp_tcbs; tc != NULL; tc = next) {
+        for (tc = stack->st_tcbs; tc != NULL; tc = next) {
                 next = tc->tc_next;
                 if (tc->tc_rtt != 0)
                         tc->tc_rtt++;
@@ -1755,8 +1939,8 @@ tcp_tick(void *arg __unused)
                         tcp_keepalive(tc);
                 }
         }
-        tcp_timer = tcp_lower != NULL ?
-            qtimeout(RD(tcp_lower), tcp_tick, NULL, TCP_TICK) : 0;
+        stack->st_timer = stack->st_lower != NULL ?
+            qtimeout(RD(stack->st_lower), tcp_tick, stack, TCP_TICK) : 0;
 }
 
 /* --- Requests from the stream. --- */
@@ -1793,9 +1977,9 @@ tcp_infoack(const struct tcp_up *tu, struct T_info_ack *ia)
         ia->ETSDU_size = T_INVALID;
         ia->CDATA_size = T_INVALID;
         ia->DDATA_size = T_INVALID;
-        ia->ADDR_size = sizeof(struct sockaddr_in);
+        ia->ADDR_size = (t_scalar_t)tcp_addrsize(tu->tu_stack);
         ia->OPT_size = TCP_REPLYSZ;
-        ia->TIDU_size = TCP_MSS;
+        ia->TIDU_size = (t_scalar_t)tcp_maxmss(tu->tu_stack);
         ia->SERV_type = T_COTS_ORD;
         ia->CURRENT_state = tcp_tpistate(tu);
         ia->PROVIDER_flag = 0;
@@ -1807,7 +1991,11 @@ tcp_bind(queue_t *q, mblk_t *mp)
         struct tcp_up *tu = q->q_ptr;
         struct T_bind_req br;
         struct T_bind_ack ba;
-        struct sockaddr_in sin;
+        struct tcp_stack *stack = tu->tu_stack;
+        struct tcp_addr addr = tcp_unspec;
+        in_port_t port = 0;
+        union inet_sockaddr sin;
+        size_t size = tcp_addrsize(stack);
         struct tcb *tc;
         int error;
 
@@ -1820,42 +2008,40 @@ tcp_bind(queue_t *q, mblk_t *mp)
                 tcp_errack(q, mp, T_BIND_REQ, TOUTSTATE, 0);
                 return;
         }
-        if (br.ADDR_length == 0)
-                tcp_sin(&sin, INADDR_ANY, 0);
-        else if ((error = tcp_addr(mp, br.ADDR_length, br.ADDR_offset,
-            &sin)) != 0) {
+        if (br.ADDR_length != 0 && (error = tcp_addr(stack, mp,
+            br.ADDR_length, br.ADDR_offset, &addr, &port)) != 0) {
                 tcp_errack(q, mp, T_BIND_REQ, error, 0);
                 return;
         }
-        if (sin.sin_port == 0) {
+        if (port == 0) {
                 int span = TCP_PORT_LAST - TCP_PORT_FIRST + 1;
 
-                for (int i = 0; i < span && sin.sin_port == 0; i++) {
-                        in_port_t p = htons(tcp_nextport);
+                for (int i = 0; i < span && port == 0; i++) {
+                        in_port_t p = htons(stack->st_nextport);
 
-                        tcp_nextport = tcp_nextport == TCP_PORT_LAST ?
-                            TCP_PORT_FIRST : tcp_nextport + 1;
-                        if (tcp_portfree(p))
-                                sin.sin_port = p;
+                        stack->st_nextport = stack->st_nextport == TCP_PORT_LAST ?
+                            TCP_PORT_FIRST : stack->st_nextport + 1;
+                        if (tcp_portfree(stack, p))
+                                port = p;
                 }
-                if (sin.sin_port == 0) {
+                if (port == 0) {
                         tcp_errack(q, mp, T_BIND_REQ, TNOADDR, 0);
                         return;
                 }
-        } else if (ntohs(sin.sin_port) < 1024 && !tu->tu_priv) {
+        } else if (ntohs(port) < 1024 && !tu->tu_priv) {
                 tcp_errack(q, mp, T_BIND_REQ, TACCES, 0);
                 return;
-        } else if (tcp_inuse(sin.sin_addr.s_addr, sin.sin_port,
+        } else if (tcp_inuse(stack, &addr, port,
             tu->tu_opt.to_reuseaddr)) {
                 tcp_errack(q, mp, T_BIND_REQ, TADDRBUSY, 0);
                 return;
         }
-        if ((tc = tcp_newtcb()) == NULL) {
+        if ((tc = tcp_newtcb(stack)) == NULL) {
                 tcp_errack(q, mp, T_BIND_REQ, TSYSERR, ENOMEM);
                 return;
         }
-        tc->tc_laddr = sin.sin_addr.s_addr;
-        tc->tc_lport = sin.sin_port;
+        tc->tc_laddr = addr;
+        tc->tc_lport = port;
         tc->tc_up = tu;
         tc->tc_opt = tu->tu_opt;
         tu->tu_tcb = tc;
@@ -1866,14 +2052,14 @@ tcp_bind(queue_t *q, mblk_t *mp)
         }
         memset(&ba, 0, sizeof(ba));
         ba.PRIM_type = T_BIND_ACK;
-        ba.ADDR_length = sizeof(sin);
+        ba.ADDR_length = size;
         ba.ADDR_offset = sizeof(ba);
         ba.CONIND_number = (t_uscalar_t)tc->tc_backlog;
-        if ((mp = tcp_reply(mp, sizeof(ba) + sizeof(sin), M_PCPROTO)) == NULL)
+        if ((mp = tcp_reply(mp, sizeof(ba) + size, M_PCPROTO)) == NULL)
                 return;
-        tcp_sin(&sin, tc->tc_laddr, tc->tc_lport);
+        tcp_sin(stack, &sin, &tc->tc_laddr, tc->tc_lport);
         memcpy(mp->b_rptr, &ba, sizeof(ba));
-        memcpy(mp->b_rptr + sizeof(ba), &sin, sizeof(sin));
+        memcpy(mp->b_rptr + sizeof(ba), &sin, size);
         qreply(q, mp);
 }
 
@@ -1891,7 +2077,9 @@ tcp_connect(queue_t *q, mblk_t *mp)
         struct tcp_up *tu = q->q_ptr;
         struct tcb *tc = tu->tu_tcb;
         struct T_conn_req cr;
-        struct sockaddr_in sin;
+        struct tcp_stack *stack = tu->tu_stack;
+        struct tcp_addr addr;
+        in_port_t port;
 
         if (MBLKL(mp) < sizeof(cr)) {
                 tcp_errack(q, mp, T_CONN_REQ, TSYSERR, EINVAL);
@@ -1902,26 +2090,29 @@ tcp_connect(queue_t *q, mblk_t *mp)
                 tcp_errack(q, mp, T_CONN_REQ, TOUTSTATE, 0);
                 return;
         }
-        if (tcp_addr(mp, cr.DEST_length, cr.DEST_offset, &sin) != 0 ||
-            sin.sin_port == 0 || sin.sin_addr.s_addr == INADDR_ANY ||
-            sin.sin_addr.s_addr == INADDR_BROADCAST) {
+        if (tcp_addr(stack, mp, cr.DEST_length, cr.DEST_offset, &addr, &port)
+            != 0 || port == 0 || tcp_addr_any(stack, &addr) ||
+            tcp_broadcast(stack, &addr) ||
+            (addr.ta_scope != 0 && tc->tc_laddr.ta_scope != 0 &&
+            addr.ta_scope != tc->tc_laddr.ta_scope)) {
                 tcp_errack(q, mp, T_CONN_REQ, TBADADDR, 0);
                 return;
         }
-        for (struct tcb *o = tcp_tcbs; o != NULL; o = o->tc_next)
+        for (struct tcb *o = stack->st_tcbs; o != NULL; o = o->tc_next)
                 if (o != tc && o->tc_state > TCPS_LISTEN &&
                     o->tc_lport == tc->tc_lport &&
-                    o->tc_fport == sin.sin_port &&
-                    o->tc_faddr == sin.sin_addr.s_addr &&
-                    (o->tc_laddr == tc->tc_laddr ||
-                    o->tc_laddr == INADDR_ANY || tc->tc_laddr == INADDR_ANY)) {
+                    o->tc_fport == port &&
+                    tcp_addr_equal(stack, &o->tc_faddr, &addr) &&
+                    (tcp_addr_equal(stack, &o->tc_laddr, &tc->tc_laddr) ||
+                    tcp_addr_any(stack, &o->tc_laddr) ||
+                    tcp_addr_any(stack, &tc->tc_laddr))) {
                         tcp_errack(q, mp, T_CONN_REQ, TADDRBUSY, 0);
                         return;
                 }
         tcp_clear(tc);
-        tc->tc_faddr = sin.sin_addr.s_addr;
-        tc->tc_fport = sin.sin_port;
-        tc->tc_mss = TCP_DEFMSS;
+        tc->tc_faddr = addr;
+        tc->tc_fport = port;
+        tc->tc_mss = tcp_defaultmss(stack);
         tcp_begin(tc);
         tc->tc_state = TCPS_SYN_SENT;
         tcp_okack(q, mp, T_CONN_REQ);
@@ -1952,7 +2143,7 @@ tcp_accept(queue_t *q, mblk_t *mp)
                 tcp_errack(q, mp, T_CONN_RES, TBADSEQ, 0);
                 return;
         }
-        acc = tcp_up_byid(cr.ACCEPTOR_id);
+        acc = tcp_up_byid(tu->tu_stack, cr.ACCEPTOR_id);
         if (acc == NULL || acc == tu || acc->tu_tcb != NULL) {
                 tcp_errack(q, mp, T_CONN_RES, TBADF, 0);
                 return;
@@ -1998,7 +2189,7 @@ tcp_discon(queue_t *q, mblk_t *mp)
         }
         /* An abort: a reset to the peer, and nothing kept. */
         if (tc->tc_state != TCPS_SYN_SENT && tc->tc_state != TCPS_TIME_WAIT)
-                tcp_xmit(tc->tc_laddr, tc->tc_faddr, tc->tc_lport,
+                tcp_xmit(tc->tc_stack, &tc->tc_laddr, &tc->tc_faddr, tc->tc_lport,
                     tc->tc_fport, tc->tc_snd_nxt, tc->tc_rcv_nxt,
                     TH_RST | TH_ACK, 0, NULL, 0, NULL);
         tcp_clear(tc);
@@ -2013,32 +2204,33 @@ tcp_addrack(queue_t *q, mblk_t *mp)
         struct tcp_up *tu = q->q_ptr;
         struct tcb *tc = tu->tu_tcb;
         struct T_addr_ack aa;
-        struct sockaddr_in loc, rem;
+        union inet_sockaddr loc, rem;
+        size_t size = tcp_addrsize(tu->tu_stack);
         int conn = tc != NULL && tc->tc_state > TCPS_LISTEN;
 
         memset(&aa, 0, sizeof(aa));
         aa.PRIM_type = T_ADDR_ACK;
         if (tc != NULL) {
-                aa.LOCADDR_length = sizeof(loc);
+                aa.LOCADDR_length = size;
                 aa.LOCADDR_offset = sizeof(aa);
-                tcp_sin(&loc, tc->tc_laddr, tc->tc_lport);
+                tcp_sin(tu->tu_stack, &loc, &tc->tc_laddr, tc->tc_lport);
         }
         if (conn) {
-                aa.REMADDR_length = sizeof(rem);
-                aa.REMADDR_offset = sizeof(aa) + sizeof(loc);
-                tcp_sin(&rem, tc->tc_faddr, tc->tc_fport);
+                aa.REMADDR_length = size;
+                aa.REMADDR_offset = sizeof(aa) + size;
+                tcp_sin(tu->tu_stack, &rem, &tc->tc_faddr, tc->tc_fport);
         }
-        if ((mp = tcp_reply(mp, sizeof(aa) + 2 * sizeof(loc), M_PCPROTO)) ==
+        if ((mp = tcp_reply(mp, sizeof(aa) + 2 * size, M_PCPROTO)) ==
             NULL)
                 return;
-        mp->b_wptr = mp->b_rptr + sizeof(aa) + (tc != NULL ? sizeof(loc) :
-            0) + (conn ? sizeof(rem) : 0);
+        mp->b_wptr = mp->b_rptr + sizeof(aa) + (tc != NULL ? size :
+            0) + (conn ? size : 0);
         memcpy(mp->b_rptr, &aa, sizeof(aa));
         if (tc != NULL)
-                memcpy(mp->b_rptr + sizeof(aa), &loc, sizeof(loc));
+                memcpy(mp->b_rptr + sizeof(aa), &loc, size);
         if (conn)
-                memcpy(mp->b_rptr + sizeof(aa) + sizeof(loc), &rem,
-                    sizeof(rem));
+                memcpy(mp->b_rptr + sizeof(aa) + size, &rem,
+                    size);
         qreply(q, mp);
 }
 
@@ -2113,7 +2305,8 @@ tcp_optfn(void *arg, int mgmt, int level, int name, const void *val,
                                 return T_READONLY;
                         v = tu->tu_tcb != NULL &&
                             TCPS_SYNCED(tu->tu_tcb->tc_state) ?
-                            (int)tu->tu_tcb->tc_mss : TCP_DEFMSS;
+                            (int)tu->tu_tcb->tc_mss :
+                            (int)tcp_defaultmss(tu->tu_stack);
                         break;
                 case TCP_KEEPIDLE:
                 case TCP_KEEPINTVL:
@@ -2134,6 +2327,11 @@ tcp_optfn(void *arg, int mgmt, int level, int name, const void *val,
                 default:
                         return T_NOTSUPPORT;
                 }
+        } else if (tu->tu_stack == &tcp6 && level == IPPROTO_IPV6 &&
+            name == IPV6_V6ONLY) {
+                if (set && v == 0)
+                        return T_FAILURE;
+                v = 1;
         } else {
                 return T_NOTSUPPORT;
         }
@@ -2330,18 +2528,20 @@ tcp_open(queue_t *q, dev_t *devp __unused, int flag __unused, int sflag,
     struct cred *cr)
 {
         struct tcp_up *tu;
+        struct tcp_stack *stack = q->q_qinfo == &tcp6_urinit ? &tcp6 : &tcp4;
 
         if (sflag != CLONEOPEN)
                 return ENXIO;
         tu = kmem_zalloc(sizeof(*tu), KM_SLEEP);
+        tu->tu_stack = stack;
         tu->tu_rq = q;
         tu->tu_priv = CRED_ISROOT(cr);
         tu->tu_opt = tcp_defopt;
-        tu->tu_id = tcp_nextid++;
-        if (tcp_nextid == 0)
-                tcp_nextid = 1;
-        tu->tu_next = tcp_ups;
-        tcp_ups = tu;
+        tu->tu_id = stack->st_nextid++;
+        if (stack->st_nextid == 0)
+                stack->st_nextid = 1;
+        tu->tu_next = stack->st_ups;
+        stack->st_ups = tu;
         q->q_ptr = WR(q)->q_ptr = tu;
         return 0;
 }
@@ -2376,7 +2576,7 @@ tcp_close(queue_t *q, int flag __unused, struct cred *cr __unused)
 
         while ((mp = getq(WR(q))) != NULL)
                 tcp_wdo(WR(q), mp);
-        for (link = &tcp_ups; *link != NULL; link = &(*link)->tu_next)
+        for (link = &tu->tu_stack->st_ups; *link != NULL; link = &(*link)->tu_next)
                 if (*link == tu) {
                         *link = tu->tu_next;
                         break;
@@ -2428,16 +2628,16 @@ tcp_close(queue_t *q, int flag __unused, struct cred *cr __unused)
 
 /* The IP stream has gone: every connection with it. */
 static void
-tcp_netdown(void)
+tcp_netdown(struct tcp_stack *stack)
 {
         struct tcb *tc, *next;
 
-        if (tcp_timer != 0)
-                quntimeout(RD(tcp_lower), tcp_timer);
-        tcp_timer = 0;
-        tcp_lower = NULL;
+        if (stack->st_timer != 0)
+                quntimeout(RD(stack->st_lower), stack->st_timer);
+        stack->st_timer = 0;
+        stack->st_lower = NULL;
         /* Each drop frees no tcb but its own (a child, or an orphan). */
-        for (tc = tcp_tcbs; tc != NULL; tc = next) {
+        for (tc = stack->st_tcbs; tc != NULL; tc = next) {
                 next = tc->tc_next;
                 if (tc->tc_state > TCPS_LISTEN)
                         tcp_drop(tc, ENETDOWN, 0);
@@ -2445,7 +2645,7 @@ tcp_netdown(void)
 }
 
 static void
-tcp_bindproto(void)
+tcp_bindproto(struct tcp_stack *stack)
 {
         struct iocblk *ioc;
         int32_t proto = IPPROTO_TCP;
@@ -2460,20 +2660,22 @@ tcp_bindproto(void)
         mp->b_datap->db_type = M_IOCTL;
         ioc = (struct iocblk *)mp->b_wptr;
         memset(ioc, 0, sizeof(*ioc));
-        ioc->ioc_cmd = IP_BINDPROTO;
+        ioc->ioc_cmd = stack == &tcp6 ? IP6_BINDPROTO : IP_BINDPROTO;
         ioc->ioc_cr = kcred;
         ioc->ioc_count = sizeof(proto);
         mp->b_wptr += sizeof(*ioc);
         memcpy(dp->b_wptr, &proto, sizeof(proto));
         dp->b_wptr += sizeof(proto);
         mp->b_cont = dp;
-        (void)putnext(tcp_lower, mp);
+        (void)putnext(stack->st_lower, mp);
 }
 
 static void
 tcp_ioctl(queue_t *q, mblk_t *mp)
 {
         struct iocblk *ioc = (struct iocblk *)mp->b_rptr;
+        struct tcp_up *tu = q->q_ptr;
+        struct tcp_stack *stack = tu->tu_stack;
         struct linkblk *lb = NULL;
         int error = 0;
 
@@ -2487,21 +2689,21 @@ tcp_ioctl(queue_t *q, mblk_t *mp)
                         error = EINVAL;
                 else if (ioc->ioc_cr == NULL || !CRED_ISROOT(ioc->ioc_cr))
                         error = EPERM;
-                else if (tcp_lower != NULL)
+                else if (stack->st_lower != NULL)
                         error = EBUSY;          /* one IP stream */
                 if (error != 0)
                         break;
-                tcp_lower = lb->l_qbot;
-                tcp_muxid = lb->l_index;
-                tcp_bindproto();
-                tcp_timer = qtimeout(RD(tcp_lower), tcp_tick, NULL, TCP_TICK);
+                stack->st_lower = lb->l_qbot;
+                stack->st_muxid = lb->l_index;
+                tcp_bindproto(stack);
+                stack->st_timer = qtimeout(RD(stack->st_lower), tcp_tick, stack, TCP_TICK);
                 break;
         case I_UNLINK:
         case I_PUNLINK:
                 if (lb == NULL)
                         error = EINVAL;
-                else if (tcp_lower != NULL && lb->l_index == tcp_muxid)
-                        tcp_netdown();
+                else if (stack->st_lower != NULL && lb->l_index == stack->st_muxid)
+                        tcp_netdown(stack);
                 break;
         default:
                 error = EINVAL;
@@ -2660,12 +2862,12 @@ tcp_icmp(mblk_t *mp)
         memcpy(&dport, th + 2, 2);
         seq = (uint32_t)th[4] << 24 | (uint32_t)th[5] << 16 |
             (uint32_t)th[6] << 8 | th[7];
-        for (struct tcb *tc = tcp_tcbs; tc != NULL; tc = tc->tc_next) {
+        for (struct tcb *tc = tcp4.st_tcbs; tc != NULL; tc = tc->tc_next) {
                 if (tc->tc_state <= TCPS_LISTEN ||
                     tc->tc_lport != sport || tc->tc_fport != dport ||
-                    tc->tc_faddr != ip->ip_dst ||
-                    (tc->tc_laddr != INADDR_ANY &&
-                    tc->tc_laddr != ip->ip_src))
+                    tc->tc_faddr.ta_ip.v4 != ip->ip_dst ||
+                    (tc->tc_laddr.ta_ip.v4 != INADDR_ANY &&
+                    tc->tc_laddr.ta_ip.v4 != ip->ip_src))
                         continue;
                 if (SEQ_LT(seq, tc->tc_snd_una) ||
                     SEQ_GEQ(seq, tc->tc_snd_max))
@@ -2697,18 +2899,31 @@ drop:
 static int
 tcp_lrput(queue_t *q, mblk_t *mp)
 {
+        struct tcp_stack *stack = q->q_qinfo == &tcp6_lrinit ? &tcp6 : &tcp4;
+
         switch (DB_TYPE(mp)) {
         case M_DATA:
-                if (WR(q) == tcp_lower)
-                        tcp_input(mp);
+                if (stack == &tcp4 && WR(q) == stack->st_lower)
+                        tcp_input(mp, stack, 0, 0);
                 else
                         freemsg(mp);
                 return 0;
         case M_CTL:
-                if (WR(q) == tcp_lower)
-                        tcp_icmp(mp);
-                else
+                if (WR(q) != stack->st_lower) {
                         freemsg(mp);
+                } else if (stack == &tcp4) {
+                        tcp_icmp(mp);
+                } else if (MBLKL(mp) >= sizeof(struct ip6_datagram) &&
+                    mp->b_cont != NULL) {
+                        struct ip6_datagram info;
+                        mblk_t *dp = mp->b_cont;
+
+                        memcpy(&info, mp->b_rptr, sizeof(info));
+                        freeb(mp);
+                        tcp_input(dp, stack, info.id_offset, info.id_scope);
+                } else {
+                        freemsg(mp);
+                }
                 return 0;
         case M_IOCNAK:
                 printf("tcp: IP refused protocol %d\n", IPPROTO_TCP);

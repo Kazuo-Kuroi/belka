@@ -13,7 +13,7 @@
 #define IP6_IFATTACH    (('I' << 8) | 12)
 #define IP6_ROUTEADD    (('I' << 8) | 13)
 #define IP6_ROUTEDEL    (('I' << 8) | 14)
-#define IP6_BINDPROTO   (('I' << 8) | 15)       /* int32_t, ICMPv6 or UDP. */
+#define IP6_BINDPROTO   (('I' << 8) | 15)       /* int32_t, ICMPv6, UDP or TCP. */
 #define IP6_IFAUTO      (('I' << 8) | 16)       /* int32_t muxid, link-local. */
 
 struct ip6_ifattach {
@@ -29,7 +29,7 @@ struct ip6_route {
         uint8_t         ir_gateway[16]; /* :: for a directly attached route. */
 };
 
-/* UDP passes an IPv6 datagram in b_cont, with the upper-layer offset. */
+/* UDP and TCP exchange IPv6 datagrams in b_cont under this M_CTL. */
 struct ip6_datagram {
         uint32_t        id_scope;       /* IPv6 link's muxid, or zero. */
         uint32_t        id_offset;

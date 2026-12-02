@@ -919,6 +919,35 @@ test_network(void)
         if (ready.fd >= 0)
                 close(ready.fd);
 
+        sin6.sin6_port = 0;
+        l = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        c = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        len = sizeof(sin6);
+        CHECK(l >= 0 && c >= 0 &&
+            bind(l, (struct sockaddr *)&sin6, sizeof(sin6)) == 0 &&
+            listen(l, 1) == 0 &&
+            getsockname(l, (struct sockaddr *)&sin6, &len) == 0);
+        if (l >= 0 && c >= 0) {
+                int connected = connect(c, (struct sockaddr *)&sin6, sizeof(sin6));
+
+                CHECK(connected == 0 || errno == EINPROGRESS);
+                ready = (struct pollfd){ l, POLLIN, 0 };
+                CHECK(poll(&ready, 1, 2000) == 1);
+                a = accept(l, NULL, NULL);
+                CHECK(a >= 0 && send(c, "tcp6", 4, MSG_NOSIGNAL) == 4);
+                if (a >= 0) {
+                        ready = (struct pollfd){ a, POLLIN, 0 };
+                        CHECK(poll(&ready, 1, 2000) == 1 &&
+                            recv(a, buf, sizeof(buf), MSG_DONTWAIT) == 4 &&
+                            memcmp(buf, "tcp6", 4) == 0);
+                        close(a);
+                }
+        }
+        if (c >= 0)
+                close(c);
+        if (l >= 0)
+                close(l);
+
         if ((pid = fork()) == 0) {
                 int null = open("/dev/null", O_WRONLY);
 
