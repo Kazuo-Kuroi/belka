@@ -336,3 +336,14 @@ qemu-system-x86_64 \
 - **A test says FAIL:** read its serial log. A line such as
   `boottest: 1071: <check>` names the check that failed, by its line in
   the test's source.
+
+## Audio tone test
+
+```sh
+make test-audio
+```
+
+This boots AC’97 and Intel HDA together. QEMU records the two outputs
+separately, and the test checks each stereo 1 kHz waveform. The WAV
+files and serial log are in the configuration's build directory.
+Use `make test-audio QEMU_HDA=intel-hda` for the ICH6 HDA model.

@@ -6177,3 +6177,26 @@ the console's colors and hold its text (`tools/fbcheck`), and shows the
 panic message at the bottom of the console's last screen. It is in
 `test-all`. `test-boot`, `test`, `test-console`, `test-fault`,
 `test-apfault` and the Clang `WERROR` build pass.
+
+## Intel AC’97 and HDA boot playback (2026-12-02)
+
+Intel ICH AC’97 and Intel HDA attach through the PCI driver table.
+AC’97 resets the primary link, identifies the codec through its native
+mixer ports and uses the PCM-out bus master. HDA detects codec addresses
+after link reset and uses immediate commands to identify codecs and
+find a stereo analog path from a line-out, speaker or headphone pin to
+a DAC. The route can pass through selectors or mixers.
+
+`audiotest` is a boot-time probe that runs after device configuration
+and halts after playback. Each device plays a 1 kHz tone for about a
+quarter of a second at 48 kHz with 16-bit stereo PCM. The drivers use
+a low DMA allocation for their own descriptor format and poll bounded
+completion waits. The controller stops and bus mastering is disabled
+before the buffer is reclaimed. Enumeration and the probe run serially
+during boot. The public audio interface remains a separate decision.
+
+`make test-audio` runs both controllers in QEMU and verifies that each
+WAV capture contains the expected frequency in both channels.
+`QEMU_HDA=intel-hda` selects the ICH6 model in place of the default ICH9.
+[ICH AC’97 data sheet](https://www.alsa-project.org/files/pub/datasheets/intel/29065503_801_AC97.pdf) and
+[Intel HDA specification](https://www.intel.com/content/dam/www/public/us/en/documents/product-specifications/high-definition-audio-specification.pdf).

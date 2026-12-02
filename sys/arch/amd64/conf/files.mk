@@ -142,6 +142,9 @@ MI_SRCS         := sys/kern/init_main.c \
                    sys/netinet/tcp.c \
                    sys/netinet/tpi_opt.c \
                    sys/netinet/udp.c \
+                   sys/dev/audio/audio.c \
+                   sys/dev/audio/ac97.c \
+                   sys/dev/audio/hda.c \
                    sys/dev/ic/ns16550.c \
                    sys/dev/ic/pckbd.c \
                    sys/dev/fb/fbcons.c

@@ -42,6 +42,7 @@
 #include <vm/pageout.h>
 #include <vm/pvn.h>
 
+#include "dev/audio/audio.h"
 #include "dev/pci/pcivar.h"
 
 static const char version[] = "Belka 0.1-CURRENT";
@@ -152,6 +153,12 @@ main(void)
         shutdown_init();
         blkdev_init();
         configure();
+        if (boot_option("audiotest")) {
+                failures = audio_test();
+                if (failures != 0)
+                        panic("%d audio checks failed", failures);
+                mdboot(AD_HALT, 0);
+        }
 
         pvn_sysinit();
         vn_sysinit();

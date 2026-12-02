@@ -97,6 +97,7 @@ STACK_ISO       := $(BUILD)/belka-stack.iso
 UAF_ISO         := $(BUILD)/belka-uaf.iso
 REBOOT_ISO      := $(BUILD)/belka-reboot.iso
 BOOT_ISO        := $(BUILD)/belka-boot.iso
+AUDIO_ISO       := $(BUILD)/belka-audio.iso
 
 INCLUDES        := -nostdinc -isystem $(CC_INCLUDE) \
                    -Isys -Isys/arch/$(ARCH)/include -Isys/external
@@ -140,7 +141,7 @@ KERNEL_END      := $(BUILD)/$(basename $(KERNEL_END_SRC)).o
 KERNEL_OBJS     := $(KERNEL_BEGIN) $(OBJS) $(KERNEL_END)
 
 .PHONY: FORCE mlibc mlibc-shared ext2-images user-progs all iso run test test-fault test-apfault test-stack test-uaf \
-	test-reboot test-boot test-console test-gpupanic test-all limine clean distclean
+	test-reboot test-boot test-console test-gpupanic test-audio test-all limine clean distclean
 
 all: $(KERNEL)
 
@@ -192,6 +193,9 @@ $(UAF_ISO): $(ISO_DEPS)
 $(REBOOT_ISO): $(ISO_DEPS)
 	sh tools/mkiso.sh $(KERNEL) $(LIMINE_DIR) 0 "selftest debugexit testreboot" $@
 
+$(AUDIO_ISO): $(KERNEL) $(LIMINE_DIR)/.stamp tools/mkiso.sh
+	sh tools/mkiso.sh $(KERNEL) $(LIMINE_DIR) 0 "audiotest debugexit" $@
+
 $(BOOT_ISO): $(ISO_DEPS)
 	sh tools/mkiso.sh $(KERNEL) $(LIMINE_DIR) 0 "debugexit pciuser=3:00.0" $@
 
@@ -236,6 +240,7 @@ $(DISK_GPT): $(MKDISK) $(MKGPT)
 # "max"); QEMU_CPU=qemu64 tests the clock-tick fallback.
 QEMU            ?= qemu-system-x86_64
 QEMU_CPU        ?= max,+invtsc
+QEMU_HDA        ?= ich9-intel-hda
 # An Intel IOMMU (VT-d DMA and interrupt remapping), first, before the
 # devices it remaps; QEMU_IOMMU= (empty) runs without one. Interrupt
 # remapping under KVM needs the I/O APIC in QEMU (a split irqchip).
@@ -727,8 +732,28 @@ test-gpupanic: $(ISO) $(ROOT_DEPS) $(CONDRIVE) $(FBCHECK) \
 	    -vga std -device pcie-root-port,id=rp4,chassis=4,slot=4 \
 	    -device ati-vga,model=rv100,bus=rp4,id=gpu
 
+AUDIOCHECK      := $(BUILD)/check-audio
+
+$(AUDIOCHECK): tools/check-audio.c
+	@mkdir -p $(dir $@)
+	$(HOSTCC) -std=c99 -O2 -Wall -Wextra -o $@ $<
+
+# Exercise both audio controllers without depending on a host sound server.
+test-audio: $(AUDIO_ISO) $(AUDIOCHECK)
+	rm -f $(BUILD)/test-ac97.wav $(BUILD)/test-hda.wav
+	QEMU_TIMEOUT="$(if $(QEMU_TIMEOUT),$(QEMU_TIMEOUT),60)" \
+	QEMU_EXPECT="ac97: tone complete$$(printf '\nhda: tone complete')" \
+	    sh tools/qemu-test.sh pass $(BUILD)/test-audio-serial.log \
+	    $(QEMU) $(QEMU_BASE) -display none -cdrom $(AUDIO_ISO) \
+	    -audiodev wav,id=ac97audio,path=$(BUILD)/test-ac97.wav,out.frequency=48000 \
+	    -device AC97,audiodev=ac97audio \
+	    -audiodev wav,id=hdaudio,path=$(BUILD)/test-hda.wav,out.frequency=48000 \
+	    -device $(QEMU_HDA),id=hda \
+	    -device hda-output,bus=hda.0,audiodev=hdaudio
+	$(AUDIOCHECK) $(BUILD)/test-ac97.wav $(BUILD)/test-hda.wav
+
 test-all: test test-fault test-apfault test-stack test-uaf test-reboot test-boot test-console \
-          test-gpupanic
+          test-gpupanic test-audio
 
 clean:
 	rm -rf $(BUILD)
