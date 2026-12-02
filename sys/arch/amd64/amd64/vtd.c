@@ -25,7 +25,8 @@
  * that the device reaches only loaded pages. Each leaf entry counts its
  * loads in bits the hardware ignores (52 to 61), so two buffers in one
  * page are loaded and unloaded independently. Unloading the last
- * invalidates the IOTLB before the page can be used again.
+ * invalidates the IOTLB before the page can be used again. User claims
+ * can also map scattered pages into a contiguous low IOVA range.
  *
  * Faults are polled, ten times a second, and reported (a few each
  * second): the device, the address, read or write, and the reason.
@@ -168,6 +169,7 @@
 #define SL_CNT_SHIFT    52
 #define SL_CNT_MASK     (UINT64_C(0x3ff) << SL_CNT_SHIFT)
 #define SL_CNT_MAX      0x3ff
+#define VTD_IOVA_END    UINT64_C(0xfee00000) /* below PCI interrupt writes */
 
 #define DMAR_DRHD       0
 #define DMAR_RMRR       1
@@ -722,6 +724,10 @@ pci_dma_load(struct pci_dev *pd, paddr_t pa, size_t len)
                 if ((*e & (SL_R | SL_W)) != 0) {
                         uint64_t n = (*e & SL_CNT_MASK) >> SL_CNT_SHIFT;
 
+                        if ((*e & SL_ADDR) != p) {
+                                error = EBUSY;
+                                break;
+                        }
                         if (n == SL_CNT_MAX)
                                 panic("iommu: page %#jx loaded too often",
                                     (uintmax_t)p);
@@ -752,7 +758,67 @@ pci_dma_load(struct pci_dev *pd, paddr_t pa, size_t len)
 }
 
 /*
- * Take back what pci_dma_load gave: once a page's last load goes, the
+ * Map pinned pages into one contiguous 32-bit device range, keeping
+ * page zero and the PCI interrupt window clear. Search downwards so
+ * allocations with a larger limit leave room for narrower devices.
+ */
+int
+pci_dma_iova(struct pci_dev *pd, const paddr_t *pas, size_t pages, uint64_t limit,
+    paddr_t *iova)
+{
+        struct vtd_domain *d = pd->pd_iommu;
+        struct vtd_unit *u;
+        paddr_t p, top = VTD_IOVA_END;
+        size_t free = 0, mapped = 0;
+        int s;
+
+        if (d == NULL)
+                return ENOTSUP;
+        if (limit != 0 && limit < top)
+                top = (limit + 1) & ~(paddr_t)PAGEOFFSET;
+        if (pages == 0 || top / PAGESIZE <= pages)
+                return ENOMEM;
+        u = d->vd_unit;
+        s = spin_lock(&d->vd_lock);
+        for (p = top - PAGESIZE; p != 0; p -= PAGESIZE) {
+                uint64_t *e = vtd_pte(d, p, 0);
+
+                if (e != NULL && (*e & (SL_R | SL_W)) != 0)
+                        free = 0;
+                else if (++free == pages)
+                        break;
+        }
+        if (p == 0) {
+                spin_unlock(&d->vd_lock, s);
+                return ENOMEM;
+        }
+        for (; mapped < pages; mapped++) {
+                uint64_t *e = vtd_pte(d, p + mapped * PAGESIZE, 1);
+
+                if (e == NULL)
+                        break;
+                *e = pas[mapped] | SL_R | SL_W |
+                    (UINT64_C(1) << SL_CNT_SHIFT);
+                d->vd_pages++;
+                vtd_flush(u, e, sizeof(*e));
+        }
+        spin_unlock(&d->vd_lock, s);
+        if (mapped != pages) {
+                pci_dma_unload(pd, p, mapped * PAGESIZE);
+                return ENOMEM;
+        }
+        if ((u->vu_cap & CAP_CM) != 0) {
+                s = spin_lock(&u->vu_lock);
+                vtd_wbf(u);
+                vtd_iotlb(u, d->vd_did, pages == 1 ? p : (paddr_t)-1);
+                spin_unlock(&u->vu_lock, s);
+        }
+        *iova = p;
+        return 0;
+}
+
+/*
+ * Take back a device range: once a page's last load goes, the
  * device can no longer reach it, by the time this returns.
  */
 void

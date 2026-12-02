@@ -30,10 +30,11 @@
  *     less if PCIIOC_PINLIMIT sets it), else ENOMEM; physically
  *     contiguous (up to 4 MB), or scattered pages (PCI_DMA_SG, up to
  *     256 MB, each one's address from PCIIOC_DMAPAGES, for the device's
- *     own page tables); below a limit the device can address, given to
- *     the device at its physical address (pd_dva), and mapped by the
- *     claimant, as one range, at PCI_MAP_DMA(id); PCIIOC_DMAEXPORT
- *     gives an allocation a descriptor of its own, to pass to other
+ *     own page tables); normally the device sees their physical addresses.
+ *     PCI_DMA_IOVA makes scattered pages contiguous in the IOMMU below
+ *     the requested device address limit, regardless of their physical
+ *     addresses. The claimant maps either kind as one range at
+ *     PCI_MAP_DMA(id); PCIIOC_DMAEXPORT gives an allocation a descriptor of its own, to pass to other
  *     processes, which map it from offset 0 (MAP_SHARED) and lose the
  *     mapping when the claim ends;
  *   - takes its interrupts (PCIIOC_IRQ: up to pq_want MSI-X vectors,
@@ -121,9 +122,9 @@ struct pci_iodma {
         uint32_t        pd_id;          /* out: for PCI_MAP_DMA, DMAFREE */
         uint32_t        pd_flags;       /* in: PCI_DMA_* */
 };
-#define PCI_DMA_SG      0x01            /* scattered pages (up to 256 MB):
-                                           pd_dva is the first's; each
-                                           one's by PCIIOC_DMAPAGES */
+#define PCI_DMA_SG      0x01            /* scattered pages (up to 256 MB) */
+#define PCI_DMA_IOVA    0x02            /* with SG: contiguous device range
+                                           below 4 GB, needs an IOMMU */
 
 struct pci_iopages {
         uint32_t        pp_id;          /* in: the allocation */

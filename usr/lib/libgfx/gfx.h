@@ -141,7 +141,8 @@ struct gfx_dma {
         uint64_t        *gdm_pages;     /* each page's device address */
 };
 
-#define GFX_DMA_SG      1               /* scattered pages, up to 256 MB */
+#define GFX_DMA_SG      PCI_DMA_SG
+#define GFX_DMA_IOVA    PCI_DMA_IOVA     /* with SG: contiguous device range */
 
 /*
  * size bytes for the device, below limit (0 for any), mapped: the

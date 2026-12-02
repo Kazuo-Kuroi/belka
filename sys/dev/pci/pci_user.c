@@ -90,6 +90,7 @@ struct pci_dmaobj {
         struct page     **dmo_pages;
         paddr_t         *dmo_pas;
         paddr_t         dmo_base;
+        paddr_t         dmo_iova;       /* contiguous device alias, or zero */
 };
 
 /* One of the claim's interrupt vectors. */
@@ -647,8 +648,11 @@ dmaobj_free(struct pciown *po, struct pci_dmaobj *o)
 
         devmap_revoke(o->dmo_dm);
         if (o->dmo_pages != NULL) {
+                if (o->dmo_iova != 0)
+                        pci_dma_unload(pd, o->dmo_iova, o->dmo_size);
                 for (size_t i = 0; i < o->dmo_npages; i++) {
-                        pci_dma_unload(pd, o->dmo_pas[i], PAGESIZE);
+                        if (o->dmo_iova == 0)
+                                pci_dma_unload(pd, o->dmo_pas[i], PAGESIZE);
                         page_free(o->dmo_pages[i], 0);
                 }
                 kmem_free(o->dmo_pages, o->dmo_npages * sizeof(*o->dmo_pages));
@@ -661,6 +665,23 @@ dmaobj_free(struct pciown *po, struct pci_dmaobj *o)
         po->po_pinned -= o->dmo_size;
         atomic_add_64(&pciu_pinned, -(int64_t)o->dmo_size);
         kmem_free(o, sizeof(*o));
+}
+
+/* po_lock held. */
+static int
+pciu_dmafree(struct pciown *po, uint32_t id)
+{
+        for (struct pci_dmaobj **link = &po->po_dma; *link != NULL;
+            link = &(*link)->dmo_next) {
+                struct pci_dmaobj *o = *link;
+
+                if (o->dmo_id == id) {
+                        *link = o->dmo_next;
+                        dmaobj_free(po, o);
+                        return 0;
+                }
+        }
+        return ENOENT;
 }
 
 /* The claim's end, as the comment at the top says. po_lock held. */
@@ -889,9 +910,13 @@ pciu_dmaalloc_sg(struct pciown *po, struct pci_iodma *io, size_t pages)
         struct pci_dev *pd = po->po_pd;
         struct pci_dmaobj *o;
         size_t size, got = 0;
+        int alias = (io->pd_flags & PCI_DMA_IOVA) != 0;
+        int error = ENOMEM;
 
         if (pages > PCI_DMASG_MAXPAGES)
                 return EINVAL;
+        if (alias && !pci_dma_remapped(pd))
+                return ENOTSUP;
         size = pages * PAGESIZE;
         if (po->po_pinned + size > pciu_pinlimit(po))
                 return ENOMEM;
@@ -905,29 +930,34 @@ pciu_dmaalloc_sg(struct pciown *po, struct pci_iodma *io, size_t pages)
         o->dmo_pages = kmem_zalloc(pages * sizeof(*o->dmo_pages), KM_SLEEP);
         o->dmo_pas = kmem_zalloc(pages * sizeof(*o->dmo_pas), KM_SLEEP);
         for (; got < pages; got++) {
-                struct page *pg = io->pd_limit != 0 ?
+                struct page *pg = !alias && io->pd_limit != 0 ?
                     page_alloc_below(0, PA_ZERO, (paddr_t)io->pd_limit) :
                     page_alloc(0, PA_ZERO);
 
                 if (pg == NULL)
                         break;
-                if (pci_dma_load(pd, page_to_pa(pg), PAGESIZE) != 0) {
+                if (!alias && pci_dma_load(pd, page_to_pa(pg), PAGESIZE) != 0) {
                         page_free(pg, 0);
                         break;
                 }
                 o->dmo_pages[got] = pg;
                 o->dmo_pas[got] = page_to_pa(pg);
         }
-        if (got < pages) {
-                while (got-- > 0) {
-                        pci_dma_unload(pd, o->dmo_pas[got], PAGESIZE);
+        if (got == pages)
+                error = alias ? pci_dma_iova(pd, o->dmo_pas, pages,
+                    io->pd_limit, &o->dmo_iova) : 0;
+        if (error != 0) {
+                while (got > 0) {
+                        got--;
+                        if (!alias)
+                                pci_dma_unload(pd, o->dmo_pas[got], PAGESIZE);
                         page_free(o->dmo_pages[got], 0);
                 }
                 kmem_free(o->dmo_pages, pages * sizeof(*o->dmo_pages));
                 kmem_free(o->dmo_pas, pages * sizeof(*o->dmo_pas));
                 kmem_free(o, sizeof(*o));
                 atomic_add_64(&pciu_pinned, -(int64_t)size);
-                return ENOMEM;
+                return error;
         }
         po->po_pinned += size;
         o->dmo_id = po->po_nextid++;
@@ -938,7 +968,7 @@ pciu_dmaalloc_sg(struct pciown *po, struct pci_iodma *io, size_t pages)
         o->dmo_dm->dm_npages = pages;
         o->dmo_next = po->po_dma;
         po->po_dma = o;
-        io->pd_dva = o->dmo_pas[0];     /* the first; PCIIOC_DMAPAGES, all */
+        io->pd_dva = alias ? o->dmo_iova : o->dmo_pas[0];
         io->pd_id = o->dmo_id;
         io->pd_size = size;
         return 0;
@@ -960,11 +990,17 @@ pciu_dmapages(struct pciown *po, struct pci_iopages *pp)
         if (n > pp->pp_count)
                 n = pp->pp_count;
         for (size_t i = 0; i < n; i++) {
-                uint64_t a = o->dmo_pas != NULL ? o->dmo_pas[i] :
-                    o->dmo_base + i * PAGESIZE;
-                int error = copyout(&a, (void *)(uintptr_t)(pp->pp_addrs +
-                    i * sizeof(a)), sizeof(a));
+                uint64_t a;
+                int error;
 
+                if (o->dmo_iova != 0)
+                        a = o->dmo_iova + i * PAGESIZE;
+                else if (o->dmo_pas != NULL)
+                        a = o->dmo_pas[i];
+                else
+                        a = o->dmo_base + i * PAGESIZE;
+                error = copyout(&a, (void *)(uintptr_t)(pp->pp_addrs +
+                    i * sizeof(a)), sizeof(a));
                 if (error != 0)
                         return error;
         }
@@ -976,20 +1012,23 @@ static int
 pciu_dmaalloc(struct pciown *po, struct pci_iodma *io)
 {
         struct pci_dev *pd = po->po_pd;
-        size_t pages = (size_t)((io->pd_size + PAGESIZE - 1) / PAGESIZE);
+        size_t pages, maxpages;
         unsigned int order = 0;
         struct pci_dmaobj *o;
         struct page *pg;
         size_t size;
 
-        if (pages == 0)
+        maxpages = (io->pd_flags & PCI_DMA_SG) != 0 ?
+            PCI_DMASG_MAXPAGES : (size_t)1 << PCI_DMAMAX_ORDER;
+        if ((io->pd_flags & ~(PCI_DMA_SG | PCI_DMA_IOVA)) != 0 ||
+            ((io->pd_flags & (PCI_DMA_SG | PCI_DMA_IOVA)) == PCI_DMA_IOVA) ||
+            io->pd_size == 0 || io->pd_size > maxpages * PAGESIZE)
                 return EINVAL;
+        pages = (size_t)((io->pd_size + PAGESIZE - 1) / PAGESIZE);
         if ((io->pd_flags & PCI_DMA_SG) != 0)
                 return pciu_dmaalloc_sg(po, io, pages);
         while (((size_t)1 << order) < pages)
                 order++;
-        if (order > PCI_DMAMAX_ORDER)
-                return EINVAL;
         /* Pinned for the device: within the claim's and the system's caps. */
         size = (size_t)PAGESIZE << order;
         if (po->po_pinned + size > pciu_pinlimit(po))
@@ -1098,7 +1137,13 @@ pciu_ioctl(struct pci_dev *pd, unsigned long cmd, uint64_t arg, int fflag,
                 if ((error = pciu_live(po, fflag)) == 0 &&
                     (error = pciu_dmaalloc(po, &io)) == 0) {
                         mutex_unlock(&po->po_lock);
-                        return copyout(&io, uarg, sizeof(io));
+                        error = copyout(&io, uarg, sizeof(io));
+                        if (error != 0) {
+                                mutex_lock(&po->po_lock);
+                                (void)pciu_dmafree(po, io.pd_id);
+                                mutex_unlock(&po->po_lock);
+                        }
+                        return error;
                 }
                 break;
         case PCIIOC_DMAFREE:
@@ -1108,18 +1153,7 @@ pciu_ioctl(struct pci_dev *pd, unsigned long cmd, uint64_t arg, int fflag,
                 mutex_lock(&po->po_lock);
                 if ((error = pciu_live(po, fflag)) != 0)
                         break;
-                error = ENOENT;
-                for (struct pci_dmaobj **op = &po->po_dma; *op != NULL;
-                    op = &(*op)->dmo_next) {
-                        if ((*op)->dmo_id == id) {
-                                struct pci_dmaobj *o = *op;
-
-                                *op = o->dmo_next;
-                                dmaobj_free(po, o);
-                                error = 0;
-                                break;
-                        }
-                }
+                error = pciu_dmafree(po, id);
                 break;
         case PCIIOC_IRQ:
                 mutex_unlock(&po->po_lock);

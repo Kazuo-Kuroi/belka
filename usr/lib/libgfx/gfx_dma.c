@@ -37,7 +37,7 @@ gfx_dma_alloc(struct gfx_dev *gd, size_t size, uint64_t limit, int flags)
         memset(&io, 0, sizeof(io));
         io.pd_size = size;
         io.pd_limit = limit;
-        io.pd_flags = (flags & GFX_DMA_SG) != 0 ? PCI_DMA_SG : 0;
+        io.pd_flags = (uint32_t)flags;
         if (ioctl(gd->gd_fd, PCIIOC_DMAALLOC, &io) != 0)
                 goto fail;
         dm->gdm_id = io.pd_id;

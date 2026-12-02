@@ -90,6 +90,8 @@ int pci_md_init(void);
  */
 void pci_md_iommu_init(void);
 int pci_dma_load(struct pci_dev *, paddr_t, size_t);
+/* Aliases for pinned pages. Unload the returned device range when done. */
+int pci_dma_iova(struct pci_dev *, const paddr_t *, size_t, uint64_t, paddr_t *);
 void pci_dma_unload(struct pci_dev *, paddr_t, size_t);
 int pci_dma_loaded(struct pci_dev *, paddr_t);
 int pci_dma_remapped(const struct pci_dev *);

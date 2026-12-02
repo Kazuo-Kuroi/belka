@@ -290,10 +290,13 @@ intx_test(const char *path)
  * claimant's one mapping of it all.
  */
 static void
-sg_test(const char *path)
+sg_test(const char *path, uint32_t flags)
 {
         static uint64_t addrs[2048];
         struct pci_iodma s;
+        struct pci_ioinfo pi;
+        uint64_t limit = (flags & PCI_DMA_IOVA) != 0 ?
+            (1u << 24) - 1 : (1u << 28) - 1;
         struct pci_iopages pp;
         size_t size = 8 * 1024 * 1024;
         volatile uint8_t *p;
@@ -307,9 +310,10 @@ sg_test(const char *path)
             (off_t)PCI_MAP_BAR(0));
         memset(&s, 0, sizeof(s));
         s.pd_size = size;
-        s.pd_limit = (1u << 28) - 1;
+        s.pd_limit = limit;
+        s.pd_flags = flags & ~PCI_DMA_SG;
         CHECK(ioctl(fd, PCIIOC_DMAALLOC, &s) < 0 && errno == EINVAL);
-        s.pd_flags = PCI_DMA_SG;
+        s.pd_flags = flags;
         CHECK(regs != MAP_FAILED && ioctl(fd, PCIIOC_DMAALLOC, &s) == 0 &&
             s.pd_size == size);
         memset(&pp, 0, sizeof(pp));
@@ -321,7 +325,9 @@ sg_test(const char *path)
         pp.pp_count = 2048;
         CHECK(ioctl(fd, PCIIOC_DMAPAGES, &pp) == 0 && pp.pp_count == 2048);
         for (int i = 0; i < 2048; i++) {
-                CHECK((addrs[i] & 4095) == 0 && addrs[i] < (1u << 28));
+                CHECK((addrs[i] & 4095) == 0 && addrs[i] <= limit);
+                if ((flags & PCI_DMA_IOVA) != 0)
+                        CHECK(addrs[i] == s.pd_dva + (uint64_t)i * 4096);
                 if (i > 0 && addrs[i] == addrs[i - 1])
                         sorted = 0;
         }
@@ -342,6 +348,17 @@ sg_test(const char *path)
                         }
         }
         CHECK(ioctl(fd, PCIIOC_DMAFREE, &s.pd_id) == 0);
+        if ((flags & PCI_DMA_IOVA) != 0) {
+                uint64_t base = s.pd_dva;
+
+                /* Failed placement still releases the pinned pages. */
+                s.pd_limit = size - 1;
+                CHECK(ioctl(fd, PCIIOC_DMAALLOC, &s) < 0 && errno == ENOMEM);
+                CHECK(ioctl(fd, PCIIOC_INFO, &pi) == 0 && pi.pi_pinned == 0);
+                s.pd_limit = limit;
+                CHECK(ioctl(fd, PCIIOC_DMAALLOC, &s) == 0 && s.pd_dva == base);
+                CHECK(ioctl(fd, PCIIOC_DMAFREE, &s.pd_id) == 0);
+        }
         close(fd);
 }
 
@@ -494,6 +511,7 @@ fault_test(const char *path)
             (off_t)PCI_MAP_BAR(0));
         memset(&a, 0, sizeof(a));
         a.pd_size = 4096;
+        a.pd_flags = PCI_DMA_SG | PCI_DMA_IOVA;
         a.pd_limit = (1u << 28) - 1;
         CHECK(regs != MAP_FAILED && ioctl(fd, PCIIOC_DMAALLOC, &a) == 0 &&
             ioctl(fd, PCIIOC_DMAFREE, &a.pd_id) == 0);
@@ -717,7 +735,8 @@ main(void)
         }
 
         pin_test(path);
-        sg_test(path);
+        sg_test(path, PCI_DMA_SG);
+        sg_test(path, PCI_DMA_SG | PCI_DMA_IOVA);
         intx_test(path);
         watchdog_test(path);
         export_test(path);
