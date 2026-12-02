@@ -343,7 +343,7 @@ qemu-system-x86_64 \
 make test-audio
 ```
 
-This boots AC’97 and Intel HDA together. QEMU records the two outputs
-separately, and the test checks each stereo 1 kHz waveform. The WAV
+This boots AC’97, Intel HDA and USB Audio Class 1 on xHCI. QEMU records
+each output separately, and the test checks each stereo 1 kHz waveform. The WAV
 files and serial log are in the configuration's build directory.
 Use `make test-audio QEMU_HDA=intel-hda` for the ICH6 HDA model.

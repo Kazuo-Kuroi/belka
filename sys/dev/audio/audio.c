@@ -21,13 +21,32 @@
 /* Registration and playback run serially during boot. */
 static struct audio_device *audio_devices;
 
+static unsigned int audio_tested;
+static int audio_failures;
+
+void
+audio_fill_tone(int16_t *samples, size_t frames)
+{
+        const unsigned int cycle = AUDIO_RATE / AUDIO_TONE_HZ;
+        const unsigned int fade = AUDIO_RATE / 100;
+
+        for (size_t i = 0; i < frames; i++) {
+                unsigned int phase = i % cycle;
+                int sample = (int)(phase < cycle / 2 ? phase : cycle - phase) *
+                    600 - 7200;
+                size_t edge = i < frames - 1 - i ? i : frames - 1 - i;
+
+                if (edge < fade)
+                        sample = sample * (int)edge / (int)fade;
+                samples[2 * i] = samples[2 * i + 1] = (int16_t)sample;
+        }
+}
+
 int
 audio_dma_alloc(struct pci_dev *pd, struct audio_dma *dma)
 {
         const size_t size = (1 + AUDIO_PERIODS) * PAGESIZE;
         const size_t frames = AUDIO_TONE_PERIODS * PAGESIZE / AUDIO_FRAME_BYTES;
-        const unsigned int cycle = AUDIO_RATE / AUDIO_TONE_HZ;
-        const unsigned int fade = AUDIO_RATE / 100;
         struct page *pages;
         int16_t *samples;
         int error;
@@ -44,16 +63,7 @@ audio_dma_alloc(struct pci_dev *pd, struct audio_dma *dma)
         dma->ad_pa = page_to_pa(pages);
         dma->ad_va = page_to_kva(pages);
         samples = (int16_t *)(dma->ad_va + PAGESIZE);
-        for (size_t i = 0; i < frames; i++) {
-                unsigned int phase = i % cycle;
-                int sample = (int)(phase < cycle / 2 ? phase : cycle - phase) *
-                    600 - 7200;
-                size_t edge = i < frames - 1 - i ? i : frames - 1 - i;
-
-                if (edge < fade)
-                        sample = sample * (int)edge / (int)fade;
-                samples[2 * i] = samples[2 * i + 1] = (int16_t)sample;
-        }
+        audio_fill_tone(samples, frames);
         return 0;
 }
 
@@ -85,25 +95,27 @@ audio_register(struct audio_device *dev)
         audio_devices = dev;
 }
 
+void
+audio_test_result(const char *name, int error)
+{
+        audio_tested++;
+        if (error != 0) {
+                printf("%s: tone failed (%d)\n", name, error);
+                audio_failures++;
+        } else {
+                printf("%s: tone complete\n", name);
+        }
+}
+
 int
 audio_test(void)
 {
-        int failures = 0;
-
-        if (audio_devices == NULL) {
+        for (struct audio_device *dev = audio_devices; dev != NULL;
+            dev = dev->au_next)
+                audio_test_result(dev->au_name, dev->au_tone(dev));
+        if (audio_tested == 0) {
                 printf("audio: no playback device\n");
                 return 1;
         }
-        for (struct audio_device *dev = audio_devices; dev != NULL;
-            dev = dev->au_next) {
-                int error = dev->au_tone(dev);
-
-                if (error != 0) {
-                        printf("%s: tone failed (%d)\n", dev->au_name, error);
-                        failures++;
-                } else {
-                        printf("%s: tone complete\n", dev->au_name);
-                }
-        }
-        return failures;
+        return audio_failures;
 }

@@ -6200,3 +6200,28 @@ WAV capture contains the expected frequency in both channels.
 `QEMU_HDA=intel-hda` selects the ICH6 model in place of the default ICH9.
 [ICH AC’97 data sheet](https://www.alsa-project.org/files/pub/datasheets/intel/29065503_801_AC97.pdf) and
 [Intel HDA specification](https://www.intel.com/content/dam/www/public/us/en/documents/product-specifications/high-definition-audio-specification.pdf).
+
+## USB Audio Class 1 boot playback (2026-12-02)
+
+USB Audio Streaming interfaces are examined for a full-speed, 48 kHz,
+16-bit stereo PCM OUT alternate setting. The driver accepts a single
+synchronous or adaptive endpoint with a 1 ms service interval. It sets
+the rate through the endpoint's sampling frequency control when the
+format advertises more than one rate. A normal boot reports the
+interface and leaves its zero-bandwidth setting selected.
+
+On an `audiotest` boot the xHCI initial scan configures the endpoint,
+selects the playback alternate and queues 250 isochronous OUT packets
+before starting the ring. The packets carry the shared 1 kHz tone and
+a silent tail. Each packet requests a transfer completion. The
+controller's probe owns the pipe until it stops and drops the endpoint
+and returns the interface to alternate zero. The ring and buffer stay
+pinned if endpoint removal is uncertain. A confirmed slot disable can
+then free them. Command completions are matched to their command TRBs.
+
+`make test-audio` checks the USB waveform alongside AC’97 and HDA.
+The test runs the QEMU USB audio device on xHCI and checks the captured
+1 kHz waveform in both channels.
+[USB Audio Class 1](https://www.usb.org/sites/default/files/audio10.pdf),
+[USB Audio Data Formats](https://www.usb.org/sites/default/files/frmts10.pdf)
+and [xHCI specification](https://cdrdv2-public.intel.com/625472/625472_xHCI_Rev1_2b.pdf).

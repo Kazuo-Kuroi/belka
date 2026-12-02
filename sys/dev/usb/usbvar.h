@@ -6,10 +6,8 @@
 
 /*
  * USB devices, as a host controller driver (xhci.c) offers them to the
- * class drivers (ukbd.c): the standard requests and descriptors, written
- * from the USB 2.0 specification, chapter 9, and the HID class's, and a
- * small interface: a control transfer, waited for, and an interrupt IN
- * pipe, whose data comes to a callback.
+ * class drivers: standard requests and descriptors, and control,
+ * interrupt IN, bulk and full-speed isochronous OUT transfers.
  */
 
 #ifndef _DEV_USB_USBVAR_H_
@@ -32,6 +30,7 @@
 #define UR_SET_FEATURE          3
 #define UR_GET_DESCRIPTOR       6
 #define UR_SET_CONFIGURATION    9
+#define UR_SET_INTERFACE        11
 
 /* Hub class requests, and port features (USB 2.0 11.24; USB 3.2 10.16). */
 #define UR_SET_HUB_DEPTH        12
@@ -105,6 +104,7 @@
 #define UED_MAXPACKET           4
 #define UED_INTERVAL            6
 #define UE_DIR_IN               0x80
+#define UE_ISOCHRONOUS          1
 #define UE_BULK                 2
 #define UE_INTERRUPT            3
 #define UDESC_SS_COMPANION      0x30    /* SuperSpeed endpoint companion */
@@ -169,6 +169,18 @@ int usb_bulk_xfer(struct usb_bulk *, void *buf, size_t len, size_t *done,
 /* A halted endpoint ready again: the controller's side and the device's. */
 int usb_bulk_clear(struct usb_bulk *);
 
+/*
+ * A full-speed OUT endpoint with one transaction per 1 ms frame.
+ * Only the controller's serialized class probe can open, send and
+ * close it. It sends at most one batch of equal-sized packets.
+ * The host owns its DMA memory through endpoint removal.
+ */
+struct usb_iso;
+struct usb_iso *usb_iso_open(struct usb_dev *, uint8_t, uint16_t);
+int usb_iso_send(struct usb_iso *, const void *, size_t, unsigned int);
+int usb_iso_close(struct usb_iso *);
+int usb_fullspeed(const struct usb_dev *);
+
 /* Whether the device has been unplugged. */
 int usb_gone(const struct usb_dev *);
 
@@ -182,5 +194,6 @@ const char *usb_name(const struct usb_dev *);
  */
 int ukbd_probe(struct usb_dev *, const uint8_t *, size_t);
 int umass_probe(struct usb_dev *, const uint8_t *, size_t);
+int uaudio_probe(struct usb_dev *, const uint8_t *, size_t, int);
 
 #endif /* _DEV_USB_USBVAR_H_ */

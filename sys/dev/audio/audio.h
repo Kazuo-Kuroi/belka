@@ -29,10 +29,12 @@ struct audio_device {
         int (*au_tone)(struct audio_device *);
 };
 
+void audio_fill_tone(int16_t *, size_t);
 int  audio_dma_alloc(struct pci_dev *, struct audio_dma *);
 void audio_dma_free(struct pci_dev *, struct audio_dma *);
 void audio_busmaster(const struct pci_dev *, int);
 void audio_register(struct audio_device *);
+void audio_test_result(const char *, int);
 int  audio_test(void);
 
 #endif /* _DEV_AUDIO_AUDIO_H_ */

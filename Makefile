@@ -241,6 +241,7 @@ $(DISK_GPT): $(MKDISK) $(MKGPT)
 QEMU            ?= qemu-system-x86_64
 QEMU_CPU        ?= max,+invtsc
 QEMU_HDA        ?= ich9-intel-hda
+QEMU_USB_AUDIO  ?= -device usb-audio,bus=audioxhci.0,audiodev=usbaudio
 # An Intel IOMMU (VT-d DMA and interrupt remapping), first, before the
 # devices it remaps; QEMU_IOMMU= (empty) runs without one. Interrupt
 # remapping under KVM needs the I/O APIC in QEMU (a split irqchip).
@@ -740,17 +741,20 @@ $(AUDIOCHECK): tools/check-audio.c
 
 # Exercise both audio controllers without depending on a host sound server.
 test-audio: $(AUDIO_ISO) $(AUDIOCHECK)
-	rm -f $(BUILD)/test-ac97.wav $(BUILD)/test-hda.wav
+	rm -f $(BUILD)/test-ac97.wav $(BUILD)/test-hda.wav $(BUILD)/test-usbaudio.wav
 	QEMU_TIMEOUT="$(if $(QEMU_TIMEOUT),$(QEMU_TIMEOUT),60)" \
-	QEMU_EXPECT="ac97: tone complete$$(printf '\nhda: tone complete')" \
+	QEMU_EXPECT="ac97: tone complete$$(printf '\nhda: tone complete\nuaudio: tone complete')" \
 	    sh tools/qemu-test.sh pass $(BUILD)/test-audio-serial.log \
 	    $(QEMU) $(QEMU_BASE) -display none -cdrom $(AUDIO_ISO) \
 	    -audiodev wav,id=ac97audio,path=$(BUILD)/test-ac97.wav,out.frequency=48000 \
 	    -device AC97,audiodev=ac97audio \
 	    -audiodev wav,id=hdaudio,path=$(BUILD)/test-hda.wav,out.frequency=48000 \
 	    -device $(QEMU_HDA),id=hda \
-	    -device hda-output,bus=hda.0,audiodev=hdaudio
-	$(AUDIOCHECK) $(BUILD)/test-ac97.wav $(BUILD)/test-hda.wav
+	    -device hda-output,bus=hda.0,audiodev=hdaudio \
+	    -audiodev wav,id=usbaudio,path=$(BUILD)/test-usbaudio.wav,out.frequency=48000 \
+	    -device qemu-xhci,id=audioxhci $(QEMU_USB_AUDIO)
+	$(AUDIOCHECK) $(BUILD)/test-ac97.wav $(BUILD)/test-hda.wav \
+	    $(BUILD)/test-usbaudio.wav
 
 test-all: test test-fault test-apfault test-stack test-uaf test-reboot test-boot test-console \
           test-gpupanic test-audio

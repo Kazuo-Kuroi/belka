@@ -34,7 +34,7 @@ make test-uaf           # write to freed kmem, expect it to be caught
 make test-reboot        # reboot through the ACPI reset register
 make test-boot          # boot the test root image: init, rc, getty, login
 make test-console       # type a session at the serial console, as a person
-make test-audio         # play and verify AC'97 and Intel HDA test tones
+make test-audio         # verify AC'97, Intel HDA and USB audio test tones
 make test-all           # every test above
 make live-image         # a USB stick image: write it with dd, boot it
 ```

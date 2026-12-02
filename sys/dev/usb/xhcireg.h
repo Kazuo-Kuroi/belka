@@ -111,6 +111,7 @@ struct xhci_trb {
 #define XHCI_TRB_IDT            (1u << 6)
 #define XHCI_TRB_TYPE(t)        ((uint32_t)(t) << 10)
 #define XHCI_TRB_GETTYPE(c)     (((c) >> 10) & 0x3f)
+#define XHCI_TRB_SIA            (1u << 31)      /* isochronous: start ASAP */
 #define XHCI_TRB_DIR_IN         (1u << 16)
 #define XHCI_TRB_TRT_OUT        (2u << 16)      /* setup: data stage out */
 #define XHCI_TRB_TRT_IN         (3u << 16)      /* setup: data stage in */
@@ -126,6 +127,7 @@ struct xhci_trb {
 #define XHCI_TRB_SETUP          2
 #define XHCI_TRB_DATA           3
 #define XHCI_TRB_STATUS         4
+#define XHCI_TRB_ISOCH          5
 #define XHCI_TRB_LINK           6
 #define XHCI_TRB_ENABLE_SLOT    9
 #define XHCI_TRB_DISABLE_SLOT   10
@@ -162,6 +164,7 @@ struct xhci_erst {
 #define XHCI_EP_DEQ_LO          2       /* the ring, its cycle in bit 0 */
 #define XHCI_EP_DEQ_HI          3
 #define XHCI_EP_AVG_LEN         4       /* average TRB length, max ESIT */
+#define XHCI_EP_ISOCH_OUT       1
 #define XHCI_EP_BULK_OUT        2       /* endpoint types */
 #define XHCI_EP_CONTROL         4
 #define XHCI_EP_BULK_IN         6
