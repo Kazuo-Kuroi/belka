@@ -206,6 +206,12 @@ $(SYS_OBJ)/netcfg.o: usr/sbin/netcfg/netcfg.c $(MLIBC)
 $(SYS_DIR)/netcfg: $(SYS_OBJ)/netcfg.o $(SYS_DEPS)
 	$(call SYS_LINK,$(SYS_OBJ)/netcfg.o)
 
+$(SYS_OBJ)/spfctl.o: usr/sbin/spfctl/spfctl.c sys/sys/spf.h sys/netinet/spf_rules.h $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/spfctl: $(SYS_OBJ)/spfctl.o $(SYS_DEPS)
+	$(call SYS_LINK,$(SYS_OBJ)/spfctl.o)
+
 $(SYS_OBJ)/uvnetd.o: usr/sbin/uvnetd/uvnetd.c sys/sys/pciio.h sys/sys/uether.h $(MLIBC)
 	@mkdir -p $(dir $@)
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
@@ -985,7 +991,7 @@ TERM_PROGS      := $(addprefix $(SYS_DIR)/,tic infocmp tput ed) \
                    $(SYS_DIR)/passwd $(SYS_DIR)/su $(TEXT_PROGS)
 
 SYS_PROGS       := $(addprefix $(SYS_DIR)/,init login getty reboot uadmin dmesg gpt mount rcorder \
-                   netcfg newfs_msdos fsck_msdos mksh tcsh accounts nologin syslogd swap \
+                   netcfg spfctl newfs_msdos fsck_msdos mksh tcsh accounts nologin syslogd swap \
                    uvnetd rv100d)
 
 sys-progs: $(SYS_PROGS)
@@ -1346,7 +1352,8 @@ ROOT_DEPS       := $(wildcard build/native-compiler-sdk/*.stamp \
                    usr/bin/xdig/xdig.1 usr/bin/dnstools/host.1 usr/bin/dnstools/dig.1 \
                    usr/bin/dnstools/host.sh usr/bin/dnstools/dig.sh \
                    contrib/zlib/README usr/bin/chsh/chsh.1 usr/sbin/accounts/accounts.8 \
-                   usr/sbin/netcfg/netcfg.8 usr/sbin/uvnetd/uvnetd.8 \
+                   usr/sbin/netcfg/netcfg.8 usr/sbin/spfctl/spfctl.8 \
+                   usr/sbin/uvnetd/uvnetd.8 \
                    usr/sbin/rv100d/rv100d.8 usr/sbin/uadmin/uadmin.8) \
                    contrib/ucspi-tcp/README.belka contrib/dropbear/README.belka \
                    contrib/dropbear/LICENSE $(wildcard contrib/dropbear/manpages/*) \

@@ -24,6 +24,25 @@ expect root
 send echo $((6 * 7))\r
 expect 42
 
+# S-PF starts disabled. Check and load a policy through its normal tool.
+send spfctl status\r
+expect \r\ndisabled\r\n
+send printf '%s\\n' 'default pass' 'block in on lo0 inet proto icmp icmp-type 8' > /tmp/spf.conf\r
+send spfctl check /tmp/spf.conf && spfctl load /tmp/spf.conf && spfctl status\r
+expect \r\ndefault pass, 1 rule,
+send ping -c 1 -w 2 127.0.0.1 > /dev/null || spfctl status\r
+expect \r\nrule 1: 1\r\n
+send echo 'pass keep state' >> /tmp/spf.conf\r
+send spfctl load /tmp/spf.conf\r
+expect \r\n/tmp/spf.conf:3: invalid rule
+send spfctl status\r
+expect \r\ndefault pass, 1 rule,
+send spfctl disable && spfctl status\r
+expect \r\ndisabled\r\n
+send ping -c 1 -w 2 127.0.0.1 > /dev/null && echo spf-loop-open\r
+expect \r\nspf-loop-open\r\n
+expect #\x20
+
 # stty saves and restores System V termios and reports the window size.
 send saved=$(stty -g)\r
 send stty -echo\r

@@ -32,6 +32,7 @@
 #include <netinet/in.h>
 #include <netinet/ip.h>
 #include <netinet/ip_var.h>
+#include <netinet/spf_var.h>
 
 #define ETHERTYPE_IP    0x0800
 #define ETHERTYPE_ARP   0x0806
@@ -466,6 +467,15 @@ ip_fragment(struct ip_if *ifp, int bcast, in_addr_t hop, mblk_t *mp)
         freemsg(mp);
 }
 
+static void
+ip_send_out(struct ip_if *ifp, int bcast, in_addr_t hop, mblk_t *mp)
+{
+        if (msgdsize(mp) > ifp->if_mtu)
+                ip_fragment(ifp, bcast, hop, mp);
+        else
+                ip_hop(ifp, bcast, hop, mp);
+}
+
 /*
  * A finished datagram (header contiguous, checksummed): out, in
  * fragments if it must be, or to us.
@@ -480,6 +490,10 @@ ip_output(mblk_t *mp)
         int ours = ip_ours(dst);
 
         if (ours == 1) {
+                if (!spf_ip4(mp, SPF_OUT, SPF_LOOPBACK)) {
+                        freemsg(mp);
+                        return;
+                }
                 ip_lo.if_opackets++;
                 ip_lo.if_ipackets++;
                 ip_local(mp, 0);
@@ -502,16 +516,21 @@ ip_output(mblk_t *mp)
                 }
                 ifp = rt->rt_if;
                 if ((ifp->if_flags & IPIF_LOOPBACK) != 0) {
-                        ip_local(mp, 0);
+                        if (spf_ip4(mp, SPF_OUT, SPF_LOOPBACK))
+                                ip_local(mp, 0);
+                        else
+                                freemsg(mp);
                         return;
                 }
                 if (rt->rt_gateway != 0)
                         hop = rt->rt_gateway;
         }
-        if (msgdsize(mp) > ifp->if_mtu)
-                ip_fragment(ifp, ours == 2, hop, mp);
-        else
-                ip_hop(ifp, ours == 2, hop, mp);
+        if (!spf_ip4(mp, SPF_OUT, SPF_EXTERNAL)) {
+                ifp->if_drops++;
+                freemsg(mp);
+                return;
+        }
+        ip_send_out(ifp, ours == 2, hop, mp);
 }
 
 /*
@@ -833,6 +852,11 @@ ip_forward(struct ip_if *inif, mblk_t *mp, int group)
         }
         out = rt->rt_if;
         hop = rt->rt_gateway != 0 ? rt->rt_gateway : dst;
+        if (!spf_ip4(mp, SPF_OUT, SPF_EXTERNAL)) {
+                out->if_drops++;
+                freemsg(mp);
+                return;
+        }
         if (msgdsize(mp) > out->if_mtu &&
             (ntohs(ip->ip_off) & IP_DF) != 0) {
                 icmp_error(mp, ICMP_UNREACH, ICMP_UNREACH_NEEDFRAG,
@@ -850,7 +874,7 @@ ip_forward(struct ip_if *inif, mblk_t *mp, int group)
         ip->ip_ttl--;
         ip->ip_sum = 0;
         ip->ip_sum = htons(in_cksum(mp, IP_HLEN(ip)));
-        ip_output(mp);
+        ip_send_out(out, 0, hop, mp);
 }
 
 /*
@@ -883,17 +907,25 @@ ip_input(struct ip_if *ifp, mblk_t *mp, int group)
             ip->ip_dst == (ifp->if_addr | ~ifp->if_mask))
                 ours = 2;
         if (ours == 0) {
-                if (ip_forwarding)
+                if (ip_forwarding && spf_ip4(mp, SPF_IN, SPF_EXTERNAL))
                         ip_forward(ifp, mp, group);
-                else
-                        freemsg(mp);    /* not a router */
+                else {
+                        if (ip_forwarding)
+                                ifp->if_drops++;
+                        freemsg(mp);
+                }
                 return;
         }
         bcast = ours == 2;
         if ((ntohs(ip->ip_off) & (IP_MF | IP_OFFMASK)) != 0 &&
             (mp = ip_reass(ifp, mp, &bcast)) == NULL)
                 return;         /* held, or dropped */
-        ip_local(mp, bcast);
+        if (spf_ip4(mp, SPF_IN, SPF_EXTERNAL))
+                ip_local(mp, bcast);
+        else {
+                ifp->if_drops++;
+                freemsg(mp);
+        }
         return;
 bad:
         ifp->if_ierrors++;
@@ -1336,6 +1368,27 @@ ip_ioctl(queue_t *q, mblk_t *mp)
                 return;
         }
         switch (ioc->ioc_cmd) {
+        case SPF_REPLACE:
+                if (!root)
+                        error = EPERM;
+                else if (ioc->ioc_count != sizeof(struct spf_config) ||
+                    (data = ip_iocdata(mp, sizeof(struct spf_config))) == NULL)
+                        error = EINVAL;
+                else
+                        error = spf_replace(data);
+                break;
+        case SPF_STATUS:
+                if (!root) {
+                        error = EPERM;
+                } else if (ioc->ioc_count != sizeof(struct spf_status) ||
+                    (data = ip_iocdata(mp, sizeof(struct spf_status))) == NULL) {
+                        error = EINVAL;
+                } else {
+                        spf_status(data);
+                        miocack(q, mp, sizeof(struct spf_status), 0);
+                        return;
+                }
+                break;
         case I_LINK:
         case I_PLINK: {
                 struct linkblk *lb = ip_iocdata(mp, sizeof(*lb));

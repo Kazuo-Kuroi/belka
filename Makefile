@@ -502,7 +502,8 @@ $(TEXTREL_OBJ): usr/tests/textrel_amd64.S
 	$(LIBC_CC) -c -o $@ $<
 
 $(LIBC_DBGDIR)/dyntest: usr/tests/dyntest.c $(TEXTREL_OBJ)
-$(LIBC_DBGDIR)/ip6test: usr/tests/ip6test.c sys/netinet/ip6_var.h
+$(LIBC_DBGDIR)/ip6test: usr/tests/ip6test.c sys/netinet/ip6_var.h sys/sys/spf.h
+$(LIBC_DBGDIR)/fwdtest: usr/tests/fwdtest.c sys/sys/spf.h
 
 $(LIBC_DBGBINS): $(LIBC_DBGDIR)/%: usr/tests/%.c $(LIBC_PROG_DEPS) \
                 $(TESTLIB)

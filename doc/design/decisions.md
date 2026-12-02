@@ -6225,3 +6225,37 @@ The test runs the QEMU USB audio device on xHCI and checks the captured
 [USB Audio Class 1](https://www.usb.org/sites/default/files/audio10.pdf),
 [USB Audio Data Formats](https://www.usb.org/sites/default/files/frmts10.pdf)
 and [xHCI specification](https://cdrdv2-public.intel.com/625472/625472_xHCI_Rev1_2b.pdf).
+
+## S-PF stateless packet filtering (2026-12-02)
+
+S-PF is an original MIT-licensed filter for the IPv4 and IPv6 STREAMS
+multiplexors. IPFilter 5.0.6 is a reference for STREAMS integration.
+The policy uses PF-style last-match rules with `quick` and follows
+NPF's split between userland rule parsing and kernel evaluation. One complete,
+versioned ruleset is installed by the superuser with `I_STR` on
+`/dev/ip`. `spfctl(8)` checks files, loads them, shows verdict counts,
+and disables the filter. Boot starts with filtering disabled.
+
+Ingress filters host datagrams after reassembly and IPv4 transit
+datagrams before forwarding. Egress filters before handing datagrams to
+ARP or Neighbor Discovery and before source fragmentation. Transit
+fragments need an explicit fragment pass on both hooks. Locally
+delivered traffic is evaluated for both directions against one
+ruleset. IPv6 control traffic sees the policy, including directly
+transmitted Neighbor Discovery packets. A queued datagram retains its
+admission verdict until it is sent or discarded by neighbor resolution.
+The link selector distinguishes local delivery from an external link.
+Per-interface rules need a stable identity available to both IP families.
+
+Readers pin immutable rules under the short `spf_lock`, evaluate
+outside it with bounded packet reads, and atomically count the decisive
+verdict. The two IP families can pin separate snapshots. Four static
+slots cover the published ruleset, up to two older readers, and a
+replacement. This keeps allocation and reclamation out of the packet
+path and makes replacement atomic for both families. A packet that
+traverses separate ingress and egress hooks can observe a policy
+replacement between them.
+
+Connection tracking and NAT are future stages. The first stateful
+stage needs bounded tables and timers, TCP state validation, and a
+defined policy for existing states at reload.

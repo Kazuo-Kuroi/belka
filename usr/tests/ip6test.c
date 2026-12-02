@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include "../../sys/netinet/ip6_var.h"
+#include "../../sys/sys/spf.h"
 
 #define ETHERTYPE_IPV6  0x86dd
 #define PKTLEN          53
@@ -1663,6 +1664,38 @@ out:
                 close(sender);
 }
 
+static void
+check_spf(int fd, const uint8_t *pkt, int control, struct spf_config *cfg)
+{
+        struct strioctl load = { SPF_REPLACE, 0, sizeof(*cfg), (char *)cfg };
+        struct spf_status st = { 0 };
+        struct strioctl status = { SPF_STATUS, 0, sizeof(st), (char *)&st };
+        struct spf_rule echo = { .sr_family = 6, .sr_proto = IPPROTO_ICMPV6,
+            .sr_link = SPF_EXTERNAL, .sr_action = SPF_PASS,
+            .sr_flags = SPF_ICMP_TYPE };
+
+        /* The active default-deny policy only admits IPv6 control traffic. */
+        CHECK(send_packet(fd, learned_mac, pkt, PKTLEN) == 0);
+        CHECK(wait_packet(fd, 150) == 0);
+
+        echo.sr_direction = SPF_IN;
+        echo.sr_icmp_type = 128;
+        cfg->sc_rules[cfg->sc_count++] = echo;
+        CHECK(ioctl(control, I_STR, &load) == 0);
+        CHECK(send_packet(fd, learned_mac, pkt, PKTLEN) == 0);
+        CHECK(wait_packet(fd, 150) == 0);
+        CHECK(ioctl(control, I_STR, &status) == 0 && st.ss_fallback >= 1 &&
+            st.ss_matches[cfg->sc_count - 1] == 1);
+
+        echo.sr_direction = SPF_OUT;
+        echo.sr_icmp_type = 129;
+        cfg->sc_rules[cfg->sc_count++] = echo;
+        load.ic_len = sizeof(*cfg);
+        CHECK(ioctl(control, I_STR, &load) == 0);
+        CHECK(send_packet(fd, learned_mac, pkt, PKTLEN) == 0);
+        check_reply(fd, pkt, peer_mac);
+}
+
 int
 main(void)
 {
@@ -1673,6 +1706,14 @@ main(void)
         };
         struct ip6_ifattach ia = { .ia_prefixlen = 97 };
         struct strioctl sio = { IP6_IFATTACH, 4, sizeof(ia), (char *)&ia };
+        struct spf_config policy = { .sc_version = SPF_VERSION,
+            .sc_default = SPF_BLOCK, .sc_count = 1,
+            .sc_rules = { { .sr_family = 6, .sr_proto = IPPROTO_ICMPV6,
+                .sr_direction = SPF_IN, .sr_action = SPF_PASS,
+                .sr_flags = SPF_ICMP_TYPE, .sr_icmp_type = 2 } } };
+        struct strioctl load = { SPF_REPLACE, 0, sizeof(policy),
+            (char *)&policy };
+        int control = open("/dev/ip", O_RDWR);
         int ipfd = open("/dev/ip6", O_RDWR);
         int lower = open("/dev/vionet1", O_RDWR);
         int fd = open("/dev/vionet2", O_RDWR);
@@ -1680,13 +1721,28 @@ main(void)
         int udpctl = open_ip6_transport("/dev/udp6");
         int tcpctl = open_ip6_transport("/dev/tcp6");
 
-        CHECK(ipfd >= 0 && lower >= 0 && fd >= 0 && rsfd >= 0 &&
+        CHECK(control >= 0 && ipfd >= 0 && lower >= 0 && fd >= 0 &&
+            rsfd >= 0 &&
             udpctl >= 0 && tcpctl >= 0);
         if (failures != 0)
                 return 1;
         check_loopback(ipfd);
         check_udp_loopback();
         check_tcp_loopback();
+        /* Preserve the ICMPv6 messages needed during interface bring-up. */
+        for (unsigned int type = 133; type <= 136; type++) {
+                struct spf_rule r = { .sr_family = 6, .sr_proto = IPPROTO_ICMPV6,
+                    .sr_action = SPF_PASS, .sr_flags = SPF_ICMP_TYPE,
+                    .sr_icmp_type = type };
+
+                policy.sc_rules[policy.sc_count++] = r;
+        }
+        /* The route checks below also exercise TCP and UDP over the link. */
+        policy.sc_rules[policy.sc_count++] = (struct spf_rule){
+            .sr_family = 6, .sr_proto = IPPROTO_TCP, .sr_action = SPF_PASS };
+        policy.sc_rules[policy.sc_count++] = (struct spf_rule){
+            .sr_family = 6, .sr_proto = IPPROTO_UDP, .sr_action = SPF_PASS };
+        CHECK(ioctl(control, I_STR, &load) == 0);
         CHECK(bind_peer(fd) == 0);
         CHECK(join_multicast(fd, group_mac) == 0);
         CHECK(bind_peer(rsfd) == 0);
@@ -1712,6 +1768,7 @@ main(void)
         memcpy(pkt + 8, peer, sizeof(peer));
         memcpy(pkt + 24, local, sizeof(local));
         set_checksum(pkt, PKTLEN);
+        check_spf(fd, pkt, control, &policy);
 
         check_router(fd, pkt);
         memcpy(pkt + 8, peer, 16);
@@ -1753,6 +1810,11 @@ main(void)
         check_cold_neighbor(fd, pkt);
         check_route(ipfd, ia.ia_muxid, fd, pkt);
         check_mtu(fd);
+        policy.sc_count = 0;
+        policy.sc_default = SPF_DISABLED;
+        load.ic_len = sizeof(policy);
+        CHECK(ioctl(control, I_STR, &load) == 0);
+        close(control);
         check_extension_headers(fd);
         check_reassembly(fd);
         check_fragmented_nd(fd);

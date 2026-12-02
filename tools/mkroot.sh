@@ -8,7 +8,7 @@
 #
 #   laid out as doc/design/hierarchy.md says:
 #   /sbin: init, reboot and halt, uadmin, dmesg, gpt, mount and umount, rcorder,
-#     netcfg, newfs_msdos and fsck_msdos, and copies of sh and ed, all
+#     netcfg, spfctl, newfs_msdos and fsck_msdos, and copies of sh and ed, all
 #     static, to start and recover the system
 #   /usr/bin/sh (mksh), mksh, tcsh, ls, cat, cp ... (ksenon-utils), ps
 #     (Belka's), and the rest; /bin a link to usr/bin
@@ -101,6 +101,7 @@ ln "$src/sbin/reboot" "$src/sbin/poweroff"
 install_prog mount sbin/mount
 install_prog rcorder sbin/rcorder
 install_prog netcfg sbin/netcfg
+install_prog spfctl sbin/spfctl
 install_prog newfs_msdos sbin/newfs_msdos
 install_prog fsck_msdos sbin/fsck_msdos
 ln "$src/sbin/mount" "$src/sbin/umount"
@@ -303,6 +304,7 @@ sed -e 's/@PACKAGE_VERSION@/6.24.16/g' \
     > "$src/usr/share/man/man1/tcsh.1"
 cp usr/sbin/accounts/accounts.8 "$src/usr/share/man/man8/useradd.8"
 cp usr/sbin/netcfg/netcfg.8 "$src/usr/share/man/man8/netcfg.8"
+cp usr/sbin/spfctl/spfctl.8 "$src/usr/share/man/man8/spfctl.8"
 cp usr/sbin/uvnetd/uvnetd.8 "$src/usr/share/man/man8/uvnetd.8"
 cp usr/sbin/rv100d/rv100d.8 "$src/usr/share/man/man8/rv100d.8"
 cp usr/sbin/uadmin/uadmin.8 "$src/usr/share/man/man8/uadmin.8"

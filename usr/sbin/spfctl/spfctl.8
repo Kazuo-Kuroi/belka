@@ -1,0 +1,104 @@
+.\" Copyright (c) 2026 Setsuna Software L.C.
+.\" Created: 2026-12-02
+.\" SPDX-License-Identifier: MIT
+.Dd December 2, 2026
+.Dt SPFCTL 8
+.Os Belka
+.Sh NAME
+.Nm spfctl
+.Nd manage the S-PF IP packet filter
+.Sh SYNOPSIS
+.Nm
+.Ic check
+.Ar file
+.Nm
+.Ic load
+.Ar file
+.Nm
+.Ic status
+.Nm
+.Ic disable
+.Sh DESCRIPTION
+S-PF filters IPv4 and IPv6 at the IP layer.
+It starts disabled.
+.Ic check
+validates a policy file.
+.Ic load
+validates the file and atomically replaces the active policy for both
+address families, resetting the counters.
+.Ic status
+shows the active default and how many verdicts were decided by each
+rule or by the fallback.
+Counters count evaluations, so a packet can contribute to both an
+ingress and an egress counter.
+.Ic disable
+removes the active policy.
+All operations that access the active policy require the superuser.
+.Sh RULES
+Use one directive per line.
+Blank lines and text from a
+.Sq #
+to the end of a line are ignored.
+The first directive must be
+.Ic default pass
+or
+.Ic default block .
+The file can then list up to 128 rules.
+The last matching rule decides, except that a matching
+.Ic quick
+rule decides immediately.
+Clauses appear in this order:
+.Bd -literal -offset indent
+pass|block [in|out] [quick] [on lo0|external] [inet|inet6]
+           [proto protocol] [from address [port number]]
+           [to address [port number]] [icmp-type number] [fragment]
+.Ed
+.Pp
+Each rule occupies a single line.
+An omitted direction, link, or family matches either.
+.Ic on lo0
+matches traffic the host sends to itself, including to its own
+interface addresses.
+Both the outbound and inbound verdict must pass.
+.Ic on external
+matches traffic through any physical or virtual network interface.
+IPv4 transit traffic must pass ingress and egress.
+IPv6 filtering covers the host path.
+ARP and raw link-layer traffic are outside the IP filter.
+.Pp
+Addresses are
+.Ic any
+or numeric IPv4 or IPv6 addresses with optional CIDR prefix lengths.
+Use
+.Ic proto tcp ,
+.Ic proto udp ,
+.Ic proto icmp ,
+.Ic proto icmp6 ,
+or an IP protocol number.
+Port matches require TCP or UDP.
+An ICMP type match requires the corresponding IP family and ICMP protocol.
+.Pp
+Host ingress checks fragments after IP reassembly.
+Unassembled IPv4 fragments, including transit fragments, require an
+explicit matching
+.Ic pass
+rule with
+.Ic fragment ,
+even with
+.Ic default pass .
+Such rules can only match IP fields.
+Egress checks locally generated datagrams before source fragmentation.
+Packets already queued for neighbor resolution retain their prior verdict.
+.Sh EXAMPLES
+The following policy blocks inbound TCP port 23 on external interfaces
+and uses a pass fallback for other traffic:
+.Bd -literal -offset indent
+default pass
+block in on external proto tcp to any port 23
+.Ed
+.Pp
+With
+.Ic default block ,
+include rules for loopback and the ICMPv6 control traffic needed by the
+host, including Neighbor Discovery and Packet Too Big.
+This version applies stateless rules, so each direction needs policy.

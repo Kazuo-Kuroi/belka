@@ -41,6 +41,8 @@
 #include <netinet/tcp.h>
 #include <unistd.h>
 
+#include "../../sys/sys/spf.h"
+
 #define ETHERTYPE_ARP   0x0806
 #define ETHERTYPE_IP    0x0800
 
@@ -219,7 +221,8 @@ next_ip(int ms)
 
 /* A UDP datagram from src to dst with ttl, sent from vionet2 to to. */
 static void
-host_send(const uint8_t *to, uint32_t src, uint32_t dst, uint8_t ttl)
+host_send_ip(const uint8_t *to, uint32_t src, uint32_t dst, uint8_t ttl,
+    int fragment)
 {
         uint8_t d[20 + 8 + 16];
 
@@ -228,6 +231,7 @@ host_send(const uint8_t *to, uint32_t src, uint32_t dst, uint8_t ttl)
         d[3] = sizeof(d);
         d[4] = 0x12;
         d[5] = ttl;                     /* the id: tells them apart */
+        d[6] = fragment ? 0x20 : 0;
         d[8] = ttl;
         d[9] = 17;
         put32(d + 12, src);
@@ -242,6 +246,12 @@ host_send(const uint8_t *to, uint32_t src, uint32_t dst, uint8_t ttl)
                 d[11] = (uint8_t)sum;
         }
         CHECK(dlsendto(hip, to, ETHERTYPE_IP, d, sizeof(d)) == 0);
+}
+
+static void
+host_send(const uint8_t *to, uint32_t src, uint32_t dst, uint8_t ttl)
+{
+        host_send_ip(to, src, dst, ttl, 0);
 }
 
 /* What came within ms: forwarded datagrams to dst, and ICMP of type. */
@@ -769,6 +779,79 @@ istr(int fd, int cmd, void *data, int len)
         return ioctl(fd, I_STR, &sio);
 }
 
+static void
+check_spf(int ipfd)
+{
+        struct spf_config cfg = { .sc_version = SPF_VERSION,
+            .sc_default = SPF_PASS, .sc_count = 2 };
+        struct spf_status st = { 0 };
+        struct spf_rule *r = cfg.sc_rules;
+        int fwd, icmp;
+
+        r[0].sr_action = SPF_PASS;
+        r[0].sr_proto = SPF_ANY_PROTO;
+        r[1].sr_action = SPF_BLOCK;
+        r[1].sr_family = 4;
+        r[1].sr_direction = SPF_IN;
+        r[1].sr_link = SPF_EXTERNAL;
+        r[1].sr_proto = IPPROTO_UDP;
+        r[1].sr_flags = SPF_DPORT;
+        r[1].sr_dport = 4001;
+        r[1].sr_dstbits = 16;
+        put32(r[1].sr_dst, FAR);
+        CHECK(istr(ipfd, SPF_REPLACE, &cfg, sizeof(cfg)) == 0);
+        host_send(ifmac, SENDER, FAR, 5);
+        watch(150, FAR, &fwd, 5, &icmp);
+        CHECK(fwd == 0 && icmp == 0);
+        CHECK(istr(ipfd, SPF_STATUS, &st, sizeof(st)) == 0 &&
+            st.ss_version == SPF_VERSION && st.ss_count == 2 &&
+            st.ss_matches[1] == 1);
+
+        /* A rejected replacement leaves the existing counters and rules. */
+        r[1].sr_dstbits = 33;
+        CHECK(istr(ipfd, SPF_REPLACE, &cfg, sizeof(cfg)) == -1 &&
+            errno == EINVAL);
+        CHECK(istr(ipfd, SPF_STATUS, &st, sizeof(st)) == 0 &&
+            st.ss_matches[1] == 1);
+        r[1].sr_dstbits = 16;
+
+        r[1].sr_direction = SPF_OUT;
+        CHECK(istr(ipfd, SPF_REPLACE, &cfg, sizeof(cfg)) == 0);
+        host_send(ifmac, SENDER, FAR, 5);
+        watch(150, FAR, &fwd, 5, &icmp);
+        CHECK(fwd == 0 && icmp == 0);
+        CHECK(istr(ipfd, SPF_STATUS, &st, sizeof(st)) == 0 &&
+            st.ss_matches[1] == 1);
+
+        /* Quick ends the scan before the later egress block. */
+        r[0].sr_flags = SPF_QUICK;
+        CHECK(istr(ipfd, SPF_REPLACE, &cfg, sizeof(cfg)) == 0);
+        host_send(ifmac, SENDER, FAR, 5);
+        watch(200, FAR, &fwd, 5, &icmp);
+        CHECK(fwd == 1 && icmp == 1);
+        CHECK(istr(ipfd, SPF_STATUS, &st, sizeof(st)) == 0 &&
+            st.ss_matches[0] >= 2 && st.ss_matches[1] == 0);
+
+        /* Even a quick pass and a pass fallback cannot admit a fragment. */
+        host_send_ip(ifmac, SENDER, FAR, 5, 1);
+        watch(150, FAR, &fwd, 5, &icmp);
+        CHECK(fwd == 0 && icmp == 0);
+        r[1].sr_action = SPF_PASS;
+        r[1].sr_direction = 0;
+        r[1].sr_flags = SPF_FRAGMENT;
+        r[1].sr_dport = 0;
+        CHECK(istr(ipfd, SPF_REPLACE, &cfg, sizeof(cfg)) == 0);
+        host_send_ip(ifmac, SENDER, FAR, 5, 1);
+        watch(200, FAR, &fwd, 5, &icmp);
+        CHECK(fwd == 1);
+        CHECK(istr(ipfd, SPF_STATUS, &st, sizeof(st)) == 0 &&
+            st.ss_matches[1] == 2);
+
+        cfg.sc_count = 0;
+        cfg.sc_default = SPF_DISABLED;
+        CHECK(istr(ipfd, SPF_REPLACE, &cfg, sizeof(cfg)) == 0);
+}
+
 int
 main(void)
 {
@@ -855,6 +938,7 @@ main(void)
                 }
         }
         CHECK(fwd == 1 && icmp == 1);
+        check_spf(ipfd);
 
         /* A TTL of 1: time exceeded, and not forwarded. */
         host_send(ifmac, SENDER, FAR, 1);
