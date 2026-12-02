@@ -6022,6 +6022,23 @@ procedures, including link state and pending configuration requests.
    fragments and checks their checksum, path isolation and MTU changes.
    [RFC 8201](https://datatracker.ietf.org/doc/html/rfc8201) and
    [RFC 8200](https://datatracker.ietf.org/doc/html/rfc8200#section-4.5).
+
+   Local ICMPv6 input walks bounded Hop-by-Hop, Destination Options and
+   Routing headers before validating the upper-layer checksum. The host
+   skips optional unknown options and reports Parameter Problem for
+   options that request it or an unsupported routing type with segments
+   remaining when it can identify the invoking ICMPv6 query.
+   Ethernet unicast reassembly keys queues by ingress link, source,
+   destination and identification. It permits out-of-order input and
+   uses the offset-zero fragment's header. Limits are 32 queues and
+   256 KiB of stored data across the stack, with 64 fragments per queue.
+   An overlap invalidates the set for its remaining 60-second lifetime.
+   Atomic fragments bypass the queues, and all fragmented Neighbor
+   Discovery is discarded. A rate-limited Time Exceeded message can
+   quote the first fragment of an expired ICMPv6 query.
+   [RFC 8200](https://datatracker.ietf.org/doc/html/rfc8200#section-4),
+   [RFC 6946](https://datatracker.ietf.org/doc/html/rfc6946) and
+   [RFC 6980](https://datatracker.ietf.org/doc/html/rfc6980).
 4. **IPv6 sockets.** Carry IPv6 addresses through TPI and sockfs, expose
    `AF_INET6` with scope IDs, and bring up UDP before TCP. Define
    `IPV6_V6ONLY` and IPv4-mapped address behavior with the socket ABI.

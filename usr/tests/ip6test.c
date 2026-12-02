@@ -661,6 +661,184 @@ check_mtu(int fd)
         (void)read_fragmented_echo(fd, req, 1320, wire);
 }
 
+static void
+check_parameter_problem(int fd, const uint8_t *invoking, size_t len,
+    uint8_t code, uint8_t pointer)
+{
+        uint8_t err[1280];
+
+        if (receive_packet(fd, err, 48 + len, peer_mac) != 0) {
+                CHECK(0 && "expected an ICMPv6 Parameter Problem");
+                return;
+        }
+        CHECK(err[6] == 58 && err[40] == 4 && err[41] == code);
+        CHECK(memcmp(err + 8, invoking + 24, 16) == 0);
+        CHECK(memcmp(err + 24, invoking + 8, 16) == 0);
+        CHECK(err[44] == 0 && err[45] == 0 && err[46] == 0 &&
+            err[47] == pointer);
+        CHECK(memcmp(err + 48, invoking, len) == 0);
+        CHECK(checksum(err, 48 + len) == 0);
+}
+
+static void
+check_extension_headers(int fd)
+{
+        uint8_t echo[PKTLEN] = { 0x60, [5] = PKTLEN - 40, [6] = 58,
+            [7] = 64, [40] = 128, [44] = 0x1e, [47] = 1, [52] = 'X' };
+        uint8_t wire[PKTLEN + 16];
+
+        memcpy(echo + 8, peer, 16);
+        memcpy(echo + 24, local, 16);
+        set_checksum(echo, sizeof(echo));
+        memcpy(wire, echo, 40);
+        wire[5] += 16;
+        wire[6] = 0;
+        memset(wire + 40, 0, 16);
+        wire[40] = 60;
+        wire[42] = 1;                   /* PadN of four bytes. */
+        wire[43] = 4;
+        wire[48] = 58;
+        wire[50] = 0x1e;                /* Unknown option with action 00. */
+        wire[51] = 4;
+        memcpy(wire + 56, echo + 40, PKTLEN - 40);
+        CHECK(send_packet(fd, learned_mac, wire, sizeof(wire)) == 0);
+        (void)check_reply(fd, echo, peer_mac);
+
+        wire[51] = 5;                   /* Option overruns its header. */
+        CHECK(send_packet(fd, learned_mac, wire, sizeof(wire)) == 0);
+        CHECK(wait_packet(fd, 125) == 0);
+        wire[51] = 4;
+        wire[50] = 0x5e;                /* Unknown option with action 01. */
+        CHECK(send_packet(fd, learned_mac, wire, sizeof(wire)) == 0);
+        CHECK(wait_packet(fd, 125) == 0);
+        wire[50] = 0x9e;                /* Unknown option with action 10. */
+        CHECK(send_packet(fd, learned_mac, wire, sizeof(wire)) == 0);
+        check_parameter_problem(fd, wire, sizeof(wire), 2, 50);
+
+        wire[40] = 43;
+        wire[50] = 253;                 /* Unknown routing type. */
+        wire[51] = 0;
+        CHECK(send_packet(fd, learned_mac, wire, sizeof(wire)) == 0);
+        (void)check_reply(fd, echo, peer_mac);
+        wire[51] = 1;                   /* Segments Left requires a route. */
+        CHECK(send_packet(fd, learned_mac, wire, sizeof(wire)) == 0);
+        check_parameter_problem(fd, wire, sizeof(wire), 0, 50);
+        wire[40] = 0;                   /* Hop-by-Hop in the wrong position. */
+        wire[50] = wire[51] = 0;
+        CHECK(send_packet(fd, learned_mac, wire, sizeof(wire)) == 0);
+        CHECK(wait_packet(fd, 125) == 0);
+}
+
+#define REASS_ECHO_LEN  69
+
+static void
+send_fragment(int fd, const uint8_t *packet, uint32_t id, size_t off,
+    size_t len, int more, int options)
+{
+        uint8_t wire[REASS_ECHO_LEN + 24] = { 0 };
+        uint8_t body[REASS_ECHO_LEN + 8 - 40] = { 0 };
+        size_t hlen = options ? 48 : 40;
+        size_t end = hlen + 8 + len;
+
+        memcpy(wire, packet, 40);
+        wire[5] = end - 40;
+        wire[6] = options ? 0 : 44;
+        if (options) {
+                wire[40] = 44;
+                body[0] = packet[6];     /* Destination Options after Fragment. */
+        }
+        wire[hlen] = options ? 60 : packet[6];
+        wire[hlen + 2] = off >> 8;
+        wire[hlen + 3] = (off & 0xff) | more;
+        put32(wire + hlen + 4, id);
+        memcpy(body + (options ? 8 : 0), packet + 40, packet[5]);
+        memcpy(wire + hlen + 8, body + off, len);
+        CHECK(send_packet(fd, learned_mac, wire, end) == 0);
+}
+
+static void
+check_reassembled_echo(int fd, const uint8_t *echo)
+{
+        uint8_t wire[REASS_ECHO_LEN];
+
+        if (receive_packet(fd, wire, sizeof(wire), peer_mac) != 0) {
+                CHECK(0 && "expected a reply to the reassembled echo");
+                return;
+        }
+        CHECK(wire[0] >> 4 == 6 && wire[6] == 58 && wire[7] > 0);
+        CHECK(wire[4] == 0 && wire[5] == REASS_ECHO_LEN - 40);
+        CHECK(memcmp(wire + 8, echo + 24, 16) == 0);
+        CHECK(memcmp(wire + 24, echo + 8, 16) == 0);
+        CHECK(wire[40] == 129 && checksum(wire, sizeof(wire)) == 0);
+        CHECK(memcmp(wire + 44, echo + 44, sizeof(wire) - 44) == 0);
+}
+
+static void
+check_reassembly(int fd)
+{
+        size_t body = REASS_ECHO_LEN - 40;
+        uint8_t echo[REASS_ECHO_LEN] = { 0x60, [5] = REASS_ECHO_LEN - 40,
+            [6] = 58, [7] = 64, [40] = 128, [44] = 0x2c, [47] = 1 };
+
+        memcpy(echo + 8, peer, 16);
+        memcpy(echo + 24, local, 16);
+        for (size_t i = 48; i < sizeof(echo); i++)
+                echo[i] = i;
+        set_checksum(echo, sizeof(echo));
+
+        /* Last fragment arrives first. Options straddle the Fragment header. */
+        send_fragment(fd, echo, 101, 16, body + 8 - 16, 0, 1);
+        CHECK(wait_packet(fd, 125) == 0);
+        send_fragment(fd, echo, 101, 0, 16, 1, 1);
+        check_reassembled_echo(fd, echo);
+
+        /* Atomic fragments are independent of real fragments with that ID. */
+        send_fragment(fd, echo, 102, 16, body - 16, 0, 0);
+        send_fragment(fd, echo, 102, 0, body, 0, 0);
+        check_reassembled_echo(fd, echo);
+        send_fragment(fd, echo, 102, 0, 16, 1, 0);
+        check_reassembled_echo(fd, echo);
+
+        send_fragment(fd, echo, 103, 0, 16, 1, 0);
+        send_fragment(fd, echo, 103, 8, body - 8, 0, 0);
+        send_fragment(fd, echo, 103, 0, 16, 1, 0);
+        send_fragment(fd, echo, 103, 16, body - 16, 0, 0);
+        CHECK(wait_packet(fd, 125) == 0);
+
+        /* The first fragment needs the complete upper-layer header. */
+        send_fragment(fd, echo, 104, 0, 8, 1, 1);
+        send_fragment(fd, echo, 104, 8, body, 0, 1);
+        CHECK(wait_packet(fd, 125) == 0);
+        send_fragment(fd, echo, 105, 0, 13, 1, 0);
+        send_fragment(fd, echo, 105, 16, body - 16, 0, 0);
+        CHECK(wait_packet(fd, 125) == 0);
+}
+
+static void
+check_fragmented_nd(int fd)
+{
+        uint8_t ra[RALEN] = { 0x60, [5] = RALEN - 40, [6] = 58,
+            [7] = 255, [40] = 134, [44] = 231 };
+        uint8_t echo[PKTLEN] = { 0x60, [5] = PKTLEN - 40, [6] = 58,
+            [7] = 64, [40] = 128, [44] = 0x4e, [47] = 1 };
+        int hops;
+
+        memcpy(echo + 8, peer, 16);
+        memcpy(echo + 24, local, 16);
+        set_checksum(echo, sizeof(echo));
+        CHECK(send_packet(fd, learned_mac, echo, sizeof(echo)) == 0);
+        hops = check_reply(fd, echo, peer_mac);
+
+        memcpy(ra + 8, peer, 16);
+        memcpy(ra + 24, local, 16);
+        set_checksum(ra, sizeof(ra));
+        send_fragment(fd, ra, 106, 0, 16, 0, 0);
+        send_fragment(fd, ra, 107, 0, 8, 1, 0);
+        send_fragment(fd, ra, 107, 8, 8, 0, 0);
+        CHECK(send_packet(fd, learned_mac, echo, sizeof(echo)) == 0);
+        CHECK(check_reply(fd, echo, peer_mac) == hops);
+}
+
 static int
 listen_multicast(int fd)
 {
@@ -994,6 +1172,9 @@ main(void)
         check_cold_neighbor(fd, pkt);
         check_route(ipfd, ia.ia_muxid, fd, pkt);
         check_mtu(fd);
+        check_extension_headers(fd);
+        check_reassembly(fd);
+        check_fragmented_nd(fd);
         CHECK(wait_packet(rsfd, 0) == 0);
         close(rsfd);
         int slaacfd = open("/dev/e1000g0", O_RDWR);
