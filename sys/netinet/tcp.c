@@ -618,6 +618,7 @@ tcp_clear(struct tcb *tc)
         tc->tc_ooocc = 0;
         tc->tc_rexmt = tc->tc_timer2 = tc->tc_rtt = tc->tc_delack = 0;
         tc->tc_flags = 0;
+        tc->tc_softerr = 0;
 }
 
 static void
@@ -781,8 +782,10 @@ tcp_xmit(struct tcp_stack *stack, const struct tcp_addr *src,
         if (stack == &tcp6) {
                 uint8_t *ip = hp->b_rptr;
                 size_t len = TCP_HLEN + optlen + msgdsize(data);
-                struct ip6_datagram info = { dst->ta_scope != 0 ?
-                    dst->ta_scope : src->ta_scope, IP6_BASELEN };
+                struct ip6_datagram info = {
+                    .id_scope = dst->ta_scope != 0 ?
+                    dst->ta_scope : src->ta_scope,
+                    .id_offset = IP6_BASELEN };
                 mblk_t *ctl;
 
                 if ((src->ta_scope != 0 && src->ta_scope != info.id_scope) ||
@@ -2896,6 +2899,50 @@ drop:
         freemsg(mp);
 }
 
+/* A short ICMPv6 quote still includes the ports and sequence number. */
+static void
+tcp6_icmp(mblk_t *mp, const struct ip6_datagram *info)
+{
+        struct tcp_addr src = tcp_unspec, dst = tcp_unspec;
+        size_t off = info->id_offset, len = msgdsize(mp);
+        in_port_t sport, dport;
+        const uint8_t *th;
+        uint32_t seq;
+
+        if (off < IP6_BASELEN || off > len || len - off < 8 ||
+            !pullupmsg(mp, off + 8))
+                goto out;
+        memcpy(&src.ta_ip.v6, mp->b_rptr + 8, 16);
+        memcpy(&dst.ta_ip.v6, mp->b_rptr + 24, 16);
+        if (in6_linklocal(&src.ta_ip.v6))
+                src.ta_scope = info->id_scope;
+        if (in6_linklocal(&dst.ta_ip.v6))
+                dst.ta_scope = info->id_scope;
+        th = mp->b_rptr + off;
+        memcpy(&sport, th, 2);
+        memcpy(&dport, th + 2, 2);
+        memcpy(&seq, th + 4, 4);
+        seq = ntohl(seq);
+
+        for (struct tcb *tc = tcp6.st_tcbs; tc != NULL; tc = tc->tc_next) {
+                if (tc->tc_state <= TCPS_LISTEN || tc->tc_lport != sport ||
+                    tc->tc_fport != dport ||
+                    !tcp_addr_equal(&tcp6, &tc->tc_faddr, &dst) ||
+                    (!tcp_addr_any(&tcp6, &tc->tc_laddr) &&
+                    !tcp_addr_equal(&tcp6, &tc->tc_laddr, &src)) ||
+                    SEQ_LT(seq, tc->tc_snd_una) || SEQ_GEQ(seq, tc->tc_snd_max))
+                        continue;
+                if (tc->tc_state == TCPS_SYN_SENT &&
+                    (info->id_error == ECONNREFUSED || info->id_error == EACCES))
+                        tcp_drop(tc, info->id_error, 0);
+                else
+                        tc->tc_softerr = info->id_error;
+                break;
+        }
+out:
+        freemsg(mp);
+}
+
 static int
 tcp_lrput(queue_t *q, mblk_t *mp)
 {
@@ -2913,14 +2960,19 @@ tcp_lrput(queue_t *q, mblk_t *mp)
                         freemsg(mp);
                 } else if (stack == &tcp4) {
                         tcp_icmp(mp);
-                } else if (MBLKL(mp) >= sizeof(struct ip6_datagram) &&
+                } else if (MBLKL(mp) == sizeof(struct ip6_datagram) &&
                     mp->b_cont != NULL) {
                         struct ip6_datagram info;
                         mblk_t *dp = mp->b_cont;
 
                         memcpy(&info, mp->b_rptr, sizeof(info));
                         freeb(mp);
-                        tcp_input(dp, stack, info.id_offset, info.id_scope);
+                        if (info.id_error > 0)
+                                tcp6_icmp(dp, &info);
+                        else if (info.id_error == 0)
+                                tcp_input(dp, stack, info.id_offset, info.id_scope);
+                        else
+                                freemsg(dp);
                 } else {
                         freemsg(mp);
                 }

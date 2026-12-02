@@ -29,10 +29,17 @@ struct ip6_route {
         uint8_t         ir_gateway[16]; /* :: for a directly attached route. */
 };
 
-/* UDP and TCP exchange IPv6 datagrams in b_cont under this M_CTL. */
+/*
+ * UDP and TCP exchange IPv6 packets in b_cont. A positive id_error
+ * accompanies the quoted packet of an incoming ICMPv6 error. A negative
+ * IP6_PORT_UNREACH asks IP to answer the invoking datagram.
+ */
+#define IP6_PORT_UNREACH (-1)
 struct ip6_datagram {
         uint32_t        id_scope;       /* IPv6 link's muxid, or zero. */
         uint32_t        id_offset;
+        int32_t         id_error;
+        uint32_t        id_local;       /* IP delivered it without Ethernet. */
 };
 
 #endif /* _NETINET_IP6_VAR_H_ */

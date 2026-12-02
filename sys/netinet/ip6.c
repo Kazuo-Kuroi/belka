@@ -25,6 +25,7 @@
 #define ETHERTYPE_IPV6  0x86dd
 #define IP6_ETHERMTU    1500
 #define IP6_LOMTU       (IP6_BASELEN + 65535)
+#define IP6_DST_UNREACH 1
 #define IP6_PKT_TOOBIG  2
 #define IP6_TIME_EXCEEDED 3
 #define IP6_PARAM_PROBLEM 4
@@ -1205,15 +1206,14 @@ ip6_check_icmp(const mblk_t *mp, size_t end, const struct ip6_walk *walk)
         size_t off = walk->iw_upper, len = end - off;
 
         return walk->iw_proto == IP6_NH_ICMP && len >= IP6_ECHO_HLEN &&
-            mp->b_rptr[off + 1] == 0 && ip6_upper_cksum(mp, off, len, IP6_NH_ICMP) == 0;
+            ip6_upper_cksum(mp, off, len, IP6_NH_ICMP) == 0;
 }
 
 /* A transport gets the parsed upper offset and the receiving link's scope. */
 static void
-ip6_transport_deliver(mblk_t *mp, size_t off, size_t end, uint32_t scope,
-    uint8_t proto)
+ip6_transport_deliver(mblk_t *mp, size_t end, uint8_t proto,
+    const struct ip6_datagram *info)
 {
-        struct ip6_datagram info = { scope, off };
         size_t padding = msgdsize(mp) - end;
 
         for (struct ip6_upper *iu = ip6_uppers; iu != NULL; iu = iu->iu_next) {
@@ -1221,7 +1221,7 @@ ip6_transport_deliver(mblk_t *mp, size_t off, size_t end, uint32_t scope,
 
                 if (iu->iu_proto != proto || !canputnext(iu->iu_rq))
                         continue;
-                ctl = allocb(sizeof(info), BPRI_MED);
+                ctl = allocb(sizeof(*info), BPRI_MED);
                 if (ctl == NULL)
                         continue;
                 ctl->b_cont = dupmsg(mp);
@@ -1234,8 +1234,8 @@ ip6_transport_deliver(mblk_t *mp, size_t off, size_t end, uint32_t scope,
                         continue;
                 }
                 DB_TYPE(ctl) = M_CTL;
-                memcpy(ctl->b_wptr, &info, sizeof(info));
-                ctl->b_wptr += sizeof(info);
+                memcpy(ctl->b_wptr, info, sizeof(*info));
+                ctl->b_wptr += sizeof(*info);
                 (void)putnext(iu->iu_rq, ctl);
         }
 }
@@ -1306,16 +1306,13 @@ ip6_address_link(struct ip6_link *scope, const uint8_t *addr)
 
 /* Choose the source and route before computing the transport checksum. */
 static void
-ip6_transport_output(queue_t *q, mblk_t *ctl)
+ip6_transport_output(int proto, mblk_t *ctl, struct ip6_datagram info)
 {
-        struct ip6_upper *iu = q->q_ptr;
-        struct ip6_datagram info;
         struct ip6_link *scope = NULL, *origin = NULL, *local = NULL;
         struct ip6_link *out = NULL;
         struct nd6_router *router = NULL;
         mblk_t *mp = ctl->b_cont;
         uint8_t *ip, *th;
-        int proto = iu->iu_proto;
         size_t check = proto == IPPROTO_UDP ? 6 : 16;
         const uint8_t *src, *dst, *hop = NULL;
         size_t len, end;
@@ -1323,11 +1320,8 @@ ip6_transport_output(queue_t *q, mblk_t *ctl)
         int loop, any;
 
         if ((proto != IPPROTO_UDP && proto != IPPROTO_TCP) ||
-            MBLKL(ctl) != sizeof(info) || mp == NULL ||
-            DB_TYPE(mp) != M_DATA || !pullupmsg(mp, IP6_BASELEN))
-                goto drop;
-        memcpy(&info, ctl->b_rptr, sizeof(info));
-        if (info.id_offset != IP6_BASELEN)
+            info.id_offset != IP6_BASELEN || info.id_error != 0 ||
+            mp == NULL || DB_TYPE(mp) != M_DATA || !pullupmsg(mp, IP6_BASELEN))
                 goto drop;
         if (info.id_scope != 0) {
                 scope = ip6_by_muxid(info.id_scope);
@@ -1393,8 +1387,9 @@ ip6_transport_output(queue_t *q, mblk_t *ctl)
         ctl->b_cont = NULL;
         freeb(ctl);
         if (loop || local != NULL) {
-                ip6_transport_deliver(mp, IP6_BASELEN, end,
-                    local != NULL ? local->il_muxid : 0, proto);
+                info.id_scope = local != NULL ? local->il_muxid : 0;
+                info.id_local = 1;
+                ip6_transport_deliver(mp, end, proto, &info);
                 freemsg(mp);
         } else {
                 nd6_output(out, hop, mp, router, origin);
@@ -1439,7 +1434,7 @@ ip6_loopback(queue_t *q, mblk_t *mp)
             walk.iw_error || !ip6_check_icmp(mp, end, &walk))
                 goto drop;
         icmp = ip + walk.iw_upper;
-        if (memcmp(ip + 8, ip6_loopaddr, 16) != 0 ||
+        if (icmp[1] != 0 || memcmp(ip + 8, ip6_loopaddr, 16) != 0 ||
             memcmp(ip + 24, ip6_loopaddr, 16) != 0)
                 goto drop;
         switch (icmp[0]) {
@@ -1540,6 +1535,95 @@ ip6_input_error(struct ip6_link *in, const uint8_t *ip, size_t end,
                 nd6_output(out, hop, mp, router, in);
 }
 
+/* UDP rejected a validated unicast datagram. */
+static void
+ip6_port_error(mblk_t *ctl, struct ip6_datagram info)
+{
+        mblk_t *mp = ctl->b_cont;
+        struct ip6_link *in;
+        size_t end;
+        const uint8_t *ip;
+
+        if (mp == NULL || msgdsize(mp) < IP6_BASELEN + IP6_UDP_HLEN ||
+            !pullupmsg(mp, -1))
+                goto out;
+        ip = mp->b_rptr;
+        end = IP6_BASELEN + ((size_t)ip[4] << 8 | ip[5]);
+        if ((ip[0] >> 4) != 6 || end > MBLKL(mp) ||
+            info.id_offset < IP6_BASELEN || info.id_offset > end ||
+            end - info.id_offset < IP6_UDP_HLEN)
+                goto out;
+        if (info.id_local) {
+                info.id_error = ECONNREFUSED;
+                ip6_transport_deliver(mp, end, IPPROTO_UDP, &info);
+        } else if ((in = ip6_by_muxid(info.id_scope)) != NULL &&
+            in->il_state == IP6_READY) {
+                ip6_input_error(in, ip, end, IP6_DST_UNREACH, 4, 0, 0);
+        }
+out:
+        freemsg(ctl);
+}
+
+/* The transport checks the quoted ports and, for TCP, the sequence. */
+static void
+ip6_transport_error(struct ip6_link *in, const uint8_t *ip, const uint8_t *icmp,
+    size_t len)
+{
+        const uint8_t *quote = icmp + 8;
+        struct ip6_datagram info = { .id_scope = in->il_muxid };
+        struct ip6_walk walk;
+        size_t end;
+        mblk_t *mp;
+
+        if (icmp[0] == IP6_DST_UNREACH) {
+                switch (icmp[1]) {
+                case 0:
+                case 6:
+                        info.id_error = ENETUNREACH;
+                        break;
+                case 1:
+                case 5:
+                        info.id_error = EACCES;
+                        break;
+                case 2:
+                case 3:
+                        info.id_error = EHOSTUNREACH;
+                        break;
+                case 4:
+                        info.id_error = ECONNREFUSED;
+                        break;
+                default:
+                        return;
+                }
+        } else if (icmp[0] == IP6_TIME_EXCEEDED && icmp[1] <= 1) {
+                info.id_error = EHOSTUNREACH;
+        } else if (icmp[0] == IP6_PARAM_PROBLEM && icmp[1] <= 2) {
+                info.id_error = EPROTO;
+        } else {
+                return;
+        }
+        if (len < 8 + IP6_BASELEN + 8 || !ip6_unicast(ip + 8) ||
+            (quote[0] >> 4) != 6 || memcmp(ip + 24, quote + 8, 16) != 0 ||
+            !ip6_unicast(quote + 24) ||
+            ip6_address_link(in, quote + 8) == NULL)
+                return;
+        end = IP6_BASELEN + ((size_t)quote[4] << 8 | quote[5]);
+        if (end > len - 8)
+                end = len - 8;
+        if (ip6_walk_headers(quote, end, &walk) == IP6_WALK_DROP ||
+            walk.iw_error || walk.iw_upper == 0 || end - walk.iw_upper < 8 ||
+            (walk.iw_proto != IPPROTO_UDP && walk.iw_proto != IPPROTO_TCP))
+                return;
+        info.id_offset = walk.iw_upper;
+        mp = allocb(end, BPRI_MED);
+        if (mp == NULL)
+                return;
+        memcpy(mp->b_wptr, quote, end);
+        mp->b_wptr += end;
+        ip6_transport_deliver(mp, end, walk.iw_proto, &info);
+        freemsg(mp);
+}
+
 static void
 ip6_reass_timeout(void *arg, const uint8_t *quote, size_t len)
 {
@@ -1637,20 +1721,30 @@ ip6_input(struct ip6_link *il, mblk_t *mp)
         }
         if (walk.iw_proto == IPPROTO_UDP || walk.iw_proto == IPPROTO_TCP) {
                 if (local && il->il_state == IP6_READY && ip6_unicast(ip + 8) &&
-                    ip6_transport_valid(dp, walk.iw_upper, end, walk.iw_proto))
-                        ip6_transport_deliver(dp, walk.iw_upper, end,
-                            il->il_muxid, walk.iw_proto);
+                    ip6_transport_valid(dp, walk.iw_upper, end, walk.iw_proto)) {
+                        struct ip6_datagram info = { .id_scope = il->il_muxid,
+                            .id_offset = walk.iw_upper };
+
+                        ip6_transport_deliver(dp, end, walk.iw_proto, &info);
+                }
                 goto out;
         }
         if (!ip6_check_icmp(dp, end, &walk))
                 goto out;
         icmp = ip + walk.iw_upper;
         len = end - walk.iw_upper;
-        if (fragmented && ip6_nd_type(icmp[0]))
+        if ((fragmented && ip6_nd_type(icmp[0])) ||
+            (icmp[0] >= 128 && icmp[1] != 0))
                 goto out;
         switch (icmp[0]) {
+        case IP6_DST_UNREACH:
+        case IP6_TIME_EXCEEDED:
+        case IP6_PARAM_PROBLEM:
+                if (local && il->il_state == IP6_READY)
+                        ip6_transport_error(il, ip, icmp, len);
+                break;
         case IP6_PKT_TOOBIG:
-                if (local)
+                if (local && icmp[1] == 0)
                         ip6_packet_too_big(il, ip, icmp, len);
                 break;
         case ND6_ROUTER_ADV:
@@ -1953,7 +2047,19 @@ ip6_uwput(queue_t *q, mblk_t *mp)
                 return 0;
         }
         if (DB_TYPE(mp) == M_CTL) {
-                ip6_transport_output(q, mp);
+                struct ip6_upper *iu = q->q_ptr;
+                struct ip6_datagram info;
+
+                if (MBLKL(mp) != sizeof(info)) {
+                        freemsg(mp);
+                        return 0;
+                }
+                memcpy(&info, mp->b_rptr, sizeof(info));
+                if (iu->iu_proto == IPPROTO_UDP &&
+                    info.id_error == IP6_PORT_UNREACH)
+                        ip6_port_error(mp, info);
+                else
+                        ip6_transport_output(iu->iu_proto, mp, info);
                 return 0;
         }
         if (DB_TYPE(mp) == M_FLUSH && MBLKL(mp) >= 1 &&

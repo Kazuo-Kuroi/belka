@@ -409,8 +409,9 @@ udp_output(struct udp_ep *ue, const union inet_sockaddr *dst, mblk_t *data)
         hp->b_cont = data;
         if (stack == &udp6) {
                 uint8_t *ip = hp->b_rptr;
-                struct ip6_datagram info = { dst->sin6.sin6_scope_id,
-                    IP6_BASELEN };
+                struct ip6_datagram info = {
+                    .id_scope = dst->sin6.sin6_scope_id,
+                    .id_offset = IP6_BASELEN };
                 uint32_t local_scope = ue->ue_local.sin6.sin6_scope_id;
 
                 if (info.id_scope == 0)
@@ -592,7 +593,8 @@ udp_tpi(queue_t *q, mblk_t *mp)
 /* The most specific receiver wins, connected before a local binding. */
 static void
 udp_deliver(struct udp_stack *stack, const union inet_sockaddr *src,
-    const union inet_sockaddr *dst, size_t hlen, mblk_t *mp, int bcast)
+    const union inet_sockaddr *dst, size_t hlen, mblk_t *mp, int bcast,
+    struct ip6_datagram *info)
 {
         struct udp_ep *best = NULL;
         struct T_unitdata_ind ind;
@@ -617,15 +619,21 @@ udp_deliver(struct udp_stack *stack, const union inet_sockaddr *src,
         if (best == NULL) {
                 mblk_t *cp;
                 struct ip_ctl ic = { IPCTL_UNREACH, ICMP_UNREACH_PORT, 0 };
+                size_t ctlsz = info != NULL ? sizeof(*info) : sizeof(ic);
 
-                if (stack != &udp4 || bcast || stack->us_lower == NULL ||
-                    (cp = allocb(sizeof(ic), BPRI_MED)) == NULL) {
+                if (bcast || stack->us_lower == NULL ||
+                    (cp = allocb(ctlsz, BPRI_MED)) == NULL) {
                         freemsg(mp);
                         return;
                 }
                 DB_TYPE(cp) = M_CTL;
-                memcpy(cp->b_wptr, &ic, sizeof(ic));
-                cp->b_wptr += sizeof(ic);
+                if (info != NULL) {
+                        info->id_error = IP6_PORT_UNREACH;
+                        memcpy(cp->b_wptr, info, ctlsz);
+                } else {
+                        memcpy(cp->b_wptr, &ic, ctlsz);
+                }
+                cp->b_wptr += ctlsz;
                 cp->b_cont = mp;
                 (void)putnext(stack->us_lower, cp);
                 return;
@@ -696,10 +704,44 @@ udp_input(mblk_t *mp)
         memcpy(&src.sin.sin_port, uh, 2);
         memcpy(&dst.sin.sin_port, uh + 2, 2);
         udp_deliver(&udp4, &src, &dst, hlen, mp,
-            ip->ip_dst == INADDR_BROADCAST);
+            ip->ip_dst == INADDR_BROADCAST, NULL);
         return;
 drop:
         freemsg(mp);
+}
+
+static void
+udp_error(struct udp_stack *stack, const union inet_sockaddr *src,
+    const union inet_sockaddr *dst, int error)
+{
+        size_t size = udp_addrsize(stack);
+
+        for (struct udp_ep *ue = stack->us_eps; ue != NULL; ue = ue->ue_next) {
+                struct T_uderror_ind ind;
+                mblk_t *ep;
+
+                if (ue->ue_state != TS_IDLE || !ue->ue_conn ||
+                    ue->ue_local.sin.sin_port != src->sin.sin_port ||
+                    ue->ue_peer.sin.sin_port != dst->sin.sin_port ||
+                    !udp_sameaddr(&ue->ue_peer, dst) ||
+                    (!udp_any(&ue->ue_local) &&
+                    !udp_sameaddr(&ue->ue_local, src)))
+                        continue;
+                if (!canputnext(ue->ue_rq) || (ep = allocb(sizeof(ind) + size,
+                    BPRI_MED)) == NULL)
+                        break;
+                memset(&ind, 0, sizeof(ind));
+                ind.PRIM_type = T_UDERROR_IND;
+                ind.DEST_length = size;
+                ind.DEST_offset = sizeof(ind);
+                ind.ERROR_type = error;
+                DB_TYPE(ep) = M_PROTO;
+                memcpy(ep->b_wptr, &ind, sizeof(ind));
+                memcpy(ep->b_wptr + sizeof(ind), dst, size);
+                ep->b_wptr += sizeof(ind) + size;
+                (void)putnext(ue->ue_rq, ep);
+                break;
+        }
 }
 
 static void
@@ -710,9 +752,9 @@ udp6_input(mblk_t *mp)
         struct ip6_datagram info;
         mblk_t *dp = mp->b_cont;
         const uint8_t *ip, *uh;
-        size_t hlen, len, ulen;
+        size_t hlen, len;
 
-        if (MBLKL(mp) < sizeof(info) || dp == NULL)
+        if (MBLKL(mp) != sizeof(info) || dp == NULL)
                 goto drop;
         memcpy(&info, mp->b_rptr, sizeof(info));
         hlen = info.id_offset;
@@ -722,11 +764,6 @@ udp6_input(mblk_t *mp)
                 goto drop;
         ip = dp->b_rptr;
         uh = ip + hlen;
-        ulen = (size_t)uh[4] << 8 | uh[5];
-        if (ulen < UDP_HLEN || ulen > len - hlen)
-                goto drop;
-        if (ulen < len - hlen)
-                (void)adjmsg(dp, -(ssize_t)(len - hlen - ulen));
         memcpy(src.sin6.sin6_addr.s6_addr, ip + 8, 16);
         memcpy(dst.sin6.sin6_addr.s6_addr, ip + 24, 16);
         memcpy(&src.sin6.sin6_port, uh, 2);
@@ -735,8 +772,13 @@ udp6_input(mblk_t *mp)
                 src.sin6.sin6_scope_id = info.id_scope;
         if (in6_linklocal(&dst.sin6.sin6_addr))
                 dst.sin6.sin6_scope_id = info.id_scope;
+        if (info.id_error != 0) {
+                if (info.id_error > 0)
+                        udp_error(&udp6, &src, &dst, info.id_error);
+                goto drop;
+        }
         freeb(mp);
-        udp_deliver(&udp6, &src, &dst, hlen, dp, 0);
+        udp_deliver(&udp6, &src, &dst, hlen, dp, 0, &info);
         return;
 drop:
         freemsg(mp);
@@ -909,7 +951,8 @@ udp_icmp(mblk_t *mp)
         mblk_t *dp = mp->b_cont;
         const struct ip *ip;
         const uint8_t *uh;
-        in_port_t sport, dport;
+        union inet_sockaddr src = { .sin.sin_family = AF_INET };
+        union inet_sockaddr dst = { .sin.sin_family = AF_INET };
         int error;
 
         if (MBLKL(mp) < sizeof(ic) || dp == NULL ||
@@ -936,38 +979,11 @@ udp_icmp(mblk_t *mp)
                 break;
         }
         uh = dp->b_rptr + IP_HLEN(ip);
-        memcpy(&sport, uh, 2);
-        memcpy(&dport, uh + 2, 2);
-        for (struct udp_ep *ue = udp4.us_eps; ue != NULL; ue = ue->ue_next) {
-                struct T_uderror_ind ind;
-                struct sockaddr_in sin;
-                mblk_t *ep;
-
-                if (ue->ue_state != TS_IDLE || !ue->ue_conn ||
-                    ue->ue_local.sin.sin_port != sport || ue->ue_peer.sin.sin_port != dport ||
-                    ue->ue_peer.sin.sin_addr.s_addr != ip->ip_dst ||
-                    (ue->ue_local.sin.sin_addr.s_addr != INADDR_ANY &&
-                    ue->ue_local.sin.sin_addr.s_addr != ip->ip_src))
-                        continue;
-                if (!canputnext(ue->ue_rq) || (ep = allocb(sizeof(ind) +
-                    sizeof(sin), BPRI_MED)) == NULL)
-                        break;
-                memset(&ind, 0, sizeof(ind));
-                ind.PRIM_type = T_UDERROR_IND;
-                ind.DEST_length = sizeof(sin);
-                ind.DEST_offset = sizeof(ind);
-                ind.ERROR_type = error;
-                memset(&sin, 0, sizeof(sin));
-                sin.sin_family = AF_INET;
-                sin.sin_port = dport;
-                sin.sin_addr.s_addr = ip->ip_dst;
-                ep->b_datap->db_type = M_PROTO;
-                memcpy(ep->b_wptr, &ind, sizeof(ind));
-                memcpy(ep->b_wptr + sizeof(ind), &sin, sizeof(sin));
-                ep->b_wptr += sizeof(ind) + sizeof(sin);
-                (void)putnext(ue->ue_rq, ep);
-                break;
-        }
+        memcpy(&src.sin.sin_port, uh, 2);
+        memcpy(&dst.sin.sin_port, uh + 2, 2);
+        src.sin.sin_addr.s_addr = ip->ip_src;
+        dst.sin.sin_addr.s_addr = ip->ip_dst;
+        udp_error(&udp4, &src, &dst, error);
 drop:
         freemsg(mp);
 }

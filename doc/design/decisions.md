@@ -6071,6 +6071,20 @@ procedures, including link state and pending configuration requests.
    segments within the IPv6 minimum MTU.
    [RFC 9293](https://datatracker.ietf.org/doc/html/rfc9293#section-3.7.1).
 
+   Closed UDPv6 ports return ICMPv6 Port Unreachable using the
+   existing IPv6 error rate limit. Local delivery reports the same error
+   directly to a connected sender. Incoming Destination Unreachable,
+   Time Exceeded and Parameter Problem messages must pass the ICMPv6
+   checksum and quote a packet sourced by the local address. The
+   transports match addresses, scope and ports. UDP reports the error
+   to connected sockets through `SO_ERROR` or receive. TCP also checks
+   that the quoted sequence is in flight. Refusal and policy errors can
+   fail an active open. Other TCP errors are recorded for retransmission
+   timeout, and successful acknowledgment clears them. Packet Too Big
+   continues to use IPv6's separate send-history checks.
+   [RFC 4443](https://www.rfc-editor.org/rfc/rfc4443.html#section-3) and
+   [RFC 9293](https://www.rfc-editor.org/rfc/rfc9293.html#section-3.9.2.2).
+
 5. **System integration.** Add interface, route and diagnostic tools,
    resolver and startup configuration. Test boot and operation on QEMU
    and physical Ethernet. IPv6 forwarding is a separate router-mode

@@ -828,6 +828,17 @@ open_ip6_transport(const char *device)
         return ctl;
 }
 
+static int
+socket_error(int fd)
+{
+        int error;
+        socklen_t len = sizeof(error);
+
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len) != 0)
+                return -1;
+        return error;
+}
+
 static void
 check_udp_loopback(void)
 {
@@ -886,6 +897,14 @@ check_udp_loopback(void)
         CHECK(recv(a, buf, sizeof(buf), MSG_DONTWAIT) == 0);
         CHECK(connect(b, &un, sizeof(un)) == 0);
         CHECK(send(b, msg, sizeof(msg), 0) == -1 && errno == EDESTADDRREQ);
+        close(a);
+        a = -1;
+        CHECK(connect(b, (struct sockaddr *)&to, sizeof(to)) == 0);
+        CHECK(send(b, msg, sizeof(msg), 0) == sizeof(msg));
+        CHECK(wait_packet(b, 2000) == 1);
+        CHECK(socket_error(b) == ECONNREFUSED);
+        CHECK(socket_error(b) == 0);
+
         to.sin6_addr.s6_addr[10] = to.sin6_addr.s6_addr[11] = 0xff;
         CHECK(sendto(b, msg, sizeof(msg), 0, (struct sockaddr *)&to,
             sizeof(to)) == -1 && errno == EAFNOSUPPORT);
@@ -1194,6 +1213,121 @@ check_tcp_wire(int fd, const uint8_t *addr, uint32_t scope,
         return;
 out:
         CHECK(setsockopt(sock, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)) == 0);
+        close(sock);
+}
+
+/* The peer returns a short quote starting at the original IPv6 header. */
+static void
+send_transport_error(int fd, const uint8_t *quote, uint8_t code, int badsum)
+{
+        enum { QUOTE_LEN = 48 };
+        uint8_t pkt[48 + QUOTE_LEN] = { 0x60, [5] = 8 + QUOTE_LEN,
+            [6] = 58, [7] = 64, [40] = 1, [41] = code };
+
+        memcpy(pkt + 8, peer, 16);
+        memcpy(pkt + 24, local, 16);
+        memcpy(pkt + 48, quote, QUOTE_LEN);
+        set_checksum(pkt, sizeof(pkt));
+        if (badsum)
+                pkt[43] ^= 1;
+        CHECK(send_packet(fd, learned_mac, pkt, sizeof(pkt)) == 0);
+}
+
+static void
+check_udp_errors(int fd, uint32_t scope)
+{
+        static const char text[] = "UDPv6 error quote";
+        struct sockaddr_in6 to = socket_address6(peer, 37851, scope);
+        struct sockaddr_in6 closed = socket_address6(local, 0, 0);
+        socklen_t len = sizeof(closed);
+        uint8_t sent[48 + sizeof(text)], reply[48 + sizeof(sent)];
+        int sock = socket(AF_INET6, SOCK_DGRAM, 0);
+        int reserve = socket(AF_INET6, SOCK_DGRAM, 0);
+        uint16_t sum;
+
+        CHECK(sock >= 0 && reserve >= 0);
+        if (sock < 0 || reserve < 0)
+                goto out;
+        CHECK(bind(reserve, (struct sockaddr *)&closed, sizeof(closed)) == 0);
+        CHECK(getsockname(reserve, (struct sockaddr *)&closed, &len) == 0 &&
+            closed.sin6_port != 0);
+        close(reserve);
+        reserve = -1;
+        advertise(fd, peer, peer_mac, 0);
+        CHECK(connect(sock, (struct sockaddr *)&to, sizeof(to)) == 0);
+        CHECK(send(sock, text, sizeof(text), 0) == sizeof(text));
+        if (receive_packet(fd, sent, sizeof(sent), peer_mac) != 0) {
+                CHECK(0 && "expected connected UDPv6 datagram");
+                goto out;
+        }
+        send_transport_error(fd, sent, 4, 1);
+        CHECK(wait_packet(sock, 125) == 0);
+        sent[23] ^= 1;                  /* Quote claims a different source. */
+        send_transport_error(fd, sent, 4, 0);
+        CHECK(wait_packet(sock, 125) == 0);
+        sent[23] ^= 1;
+        send_transport_error(fd, sent, 4, 0);
+        CHECK(wait_packet(sock, 2000) == 1);
+        CHECK(socket_error(sock) == ECONNREFUSED);
+        CHECK(socket_error(sock) == 0);
+        send_transport_error(fd, sent, 0, 0);
+        CHECK(wait_packet(sock, 2000) == 1);
+        CHECK(socket_error(sock) == ENETUNREACH);
+
+        /* Reverse the datagram and send it to a closed local UDP port. */
+        memcpy(sent + 8, peer, 16);
+        memcpy(sent + 24, local, 16);
+        memcpy(sent + 42, &closed.sin6_port, 2);
+        sent[46] = sent[47] = 0;
+        sum = checksum_proto(sent, sizeof(sent), IPPROTO_UDP);
+        if (sum == 0)
+                sum = 0xffff;
+        sent[46] = sum >> 8;
+        sent[47] = sum & 0xff;
+        CHECK(send_packet(fd, learned_mac, sent, sizeof(sent)) == 0);
+        if (receive_packet(fd, reply, sizeof(reply), peer_mac) != 0) {
+                CHECK(0 && "expected ICMPv6 Port Unreachable");
+                goto out;
+        }
+        CHECK(reply[6] == 58 && reply[40] == 1 && reply[41] == 4 &&
+            checksum(reply, sizeof(reply)) == 0 &&
+            memcmp(reply + 8, local, 16) == 0 &&
+            memcmp(reply + 24, peer, 16) == 0 &&
+            memcmp(reply + 48, sent, sizeof(sent)) == 0);
+out:
+        if (reserve >= 0)
+                close(reserve);
+        if (sock >= 0)
+                close(sock);
+}
+
+static void
+check_tcp_errors(int fd, uint32_t scope)
+{
+        struct sockaddr_in6 to = socket_address6(peer, 37252, scope);
+        int sock = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        struct pollfd p = { sock, POLLOUT, 0 };
+        uint8_t syn[68];
+
+        CHECK(sock >= 0);
+        if (sock < 0)
+                return;
+        CHECK(connect(sock, (struct sockaddr *)&to, sizeof(to)) == -1 &&
+            errno == EINPROGRESS);
+        if (receive_tcp(fd, syn, sizeof(syn), peer_mac) != 0) {
+                CHECK(0 && "expected TCPv6 SYN for the ICMPv6 quote");
+                goto out;
+        }
+        syn[47] ^= 1;                   /* Sequence outside the send window. */
+        send_transport_error(fd, syn, 4, 0);
+        CHECK(poll(&p, 1, 125) == 0 && socket_error(sock) == 0);
+        syn[47] ^= 1;
+        send_transport_error(fd, syn, 0, 0);
+        CHECK(poll(&p, 1, 125) == 0 && socket_error(sock) == 0);
+        send_transport_error(fd, syn, 4, 0);
+        CHECK(poll(&p, 1, 2000) == 1);
+        CHECK(socket_error(sock) == ECONNREFUSED);
+out:
         close(sock);
 }
 
@@ -1631,7 +1765,9 @@ main(void)
                 check_slaac(slaacfd);
                 close(slaacfd);
         }
+        check_udp_errors(fd, ia.ia_muxid);
         check_tcp_wire(fd, peer, ia.ia_muxid, peer_mac);
+        check_tcp_errors(fd, ia.ia_muxid);
         CHECK(ioctl(ipfd, I_UNLINK, ia.ia_muxid) == 0);
         close(fd);
         check_addressless_attach(ipfd);
