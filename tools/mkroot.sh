@@ -414,7 +414,7 @@ if [ $test -eq 1 ]; then
         cp usr/tests/exectest.c "$src/usr/tests/"
         cp usr/tests/utiltest.sh usr/tests/compiler.sh usr/tests/buildtools.sh \
             usr/tests/fattest.sh usr/tests/partest.sh "$src/usr/tests/"
-        # ksenon-utils' own suite, over a directory of just its 45
+        # ksenon-utils' own suite, over a directory of just its 50
         # utilities and their links, as its tests/run.sh expects (../cmd).
         mkdir -p "$src/usr/tests/xn/cmd" "$src/usr/tests/xn/tests"
         cp contrib/ksenon-utils/tests/run.sh "$src/usr/tests/xn/tests/run.sh"

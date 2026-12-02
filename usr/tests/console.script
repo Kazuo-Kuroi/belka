@@ -24,6 +24,12 @@ expect root
 send echo $((6 * 7))\r
 expect 42
 
+# logname consults the terminal's login record.
+send LOGNAME=other /usr/bin/logname\r
+expect \r\nroot\r\n
+send /usr/bin/logname </dev/null || echo logname-no-terminal\r
+expect \r\nlogname-no-terminal\r\n
+
 # S-PF starts disabled. Check and load a policy through its normal tool.
 send spfctl status\r
 expect \r\ndisabled\r\n

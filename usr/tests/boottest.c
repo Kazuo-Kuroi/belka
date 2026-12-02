@@ -475,7 +475,7 @@ test_fat(void)
 }
 
 /*
- * ksenon-utils' own suite (/usr/tests/xn/tests/run.sh, over the 45
+ * ksenon-utils' own suite (/usr/tests/xn/tests/run.sh, over the 50
  * utilities in /usr/tests/xn/cmd), as on GNU/Linux: it prints each
  * failed check and "N passed, M failed", and must find no failures.
  */

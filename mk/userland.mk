@@ -998,7 +998,7 @@ sys-progs: $(SYS_PROGS)
 
 .PHONY: sys-progs
 
-# ksenon-utils, the 45 System V-style utilities (contrib/ksenon-utils,
+# ksenon-utils, the 50 System V-style utilities (contrib/ksenon-utils,
 # its belka branch): built with their own flags (strict POSIX-2001/XSI)
 # and their own library, libxn, with lib/plat_belka.c, against mlibc
 # alone, without the compat library (see below for linking). cp and ln
@@ -1012,10 +1012,11 @@ XN_CFLAGS       := -std=c99 -pedantic -D_POSIX_C_SOURCE=200112L \
                    -isystem $(SYSROOT)/usr/include -isystem $(CC_INCLUDE) \
                    -fno-stack-protector -fno-pic -fno-pie -I$(XN)/include
 XN_LIBSRCS      := getopt mode util walk plat_belka
-XN_PROGS        := basename cat chmod chown cmp comm cut date dd df dirname \
-                   du echo env expr false head id ls mkdir mkfifo mv nice \
-                   od paste printf pwd rm rmdir sleep sort tail tee test \
-                   touch tr true tty uname uniq wc who
+XN_PROGS        := basename cat chmod chown cksum cmp comm cut date dd df \
+                   dirname du echo env expr false head id link logname ls \
+                   mkdir mkfifo mv nice od paste pathchk printf pwd rm rmdir \
+                   sleep sort tail tee test touch tr true tty uname uniq \
+                   unlink wc who
 XN_LIB          := $(XN_DIR)/libxn.a
 XN_BINS         := $(addprefix $(XN_DIR)/,$(XN_PROGS))
 

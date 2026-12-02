@@ -6292,3 +6292,20 @@ lookup for unassembled fragments. NAT remains a separate stage.
 [RFC 9293](https://www.rfc-editor.org/rfc/rfc9293.html),
 [RFC 7323](https://www.rfc-editor.org/rfc/rfc7323.html),
 and [RFC 5961](https://www.rfc-editor.org/rfc/rfc5961.html).
+
+## Ksenon Issue 6 utility additions (2026-12-02)
+
+Ksenon supplies `cksum`, `pathchk`, `logname`, `link`, and `unlink`
+in both its Linux build and Belka's root image. This updates the
+[small-utility decision](#cron-and-the-small-utilities-2026-11-29):
+the checksum implementation is original MIT-licensed code using
+the Issue 6 CRC and length encoding.
+
+`pathchk -p` uses the portable filename character set and minimum
+limits. Its default checks use pathname lookup and the containing
+directory's name limit. For a missing suffix, the last available
+directory limit applies. `logname` uses mlibc's login lookup.
+`link` and `unlink` invoke their namesake interfaces directly.
+
+[Issue 6 cksum](https://www.gaertner.de/~neitzel/susv3/utilities/cksum.html)
+and [Issue 6 pathchk](https://www.cs.york.ac.uk/rts/docs/posix1-2003-version/c033.pdf#page=735).
