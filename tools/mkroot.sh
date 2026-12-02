@@ -7,7 +7,7 @@
 # Build a root file system image (ext2) that boots to init and logins:
 #
 #   laid out as doc/design/hierarchy.md says:
-#   /sbin: init, reboot and halt, dmesg, gpt, mount and umount, rcorder,
+#   /sbin: init, reboot and halt, uadmin, dmesg, gpt, mount and umount, rcorder,
 #     netcfg, newfs_msdos and fsck_msdos, and copies of sh and ed, all
 #     static, to start and recover the system
 #   /usr/bin/sh (mksh), mksh, tcsh, ls, cat, cp ... (ksenon-utils), ps
@@ -89,6 +89,7 @@ for name in usermod userdel groupadd groupmod groupdel acctrecover; do
 done
 install_prog init sbin/init
 install_prog reboot sbin/reboot
+install_prog uadmin sbin/uadmin
 install_prog dmesg sbin/dmesg
 install_prog syslogd usr/sbin/syslogd
 install_prog swap usr/sbin/swap
@@ -304,6 +305,7 @@ cp usr/sbin/accounts/accounts.8 "$src/usr/share/man/man8/useradd.8"
 cp usr/sbin/netcfg/netcfg.8 "$src/usr/share/man/man8/netcfg.8"
 cp usr/sbin/uvnetd/uvnetd.8 "$src/usr/share/man/man8/uvnetd.8"
 cp usr/sbin/rv100d/rv100d.8 "$src/usr/share/man/man8/rv100d.8"
+cp usr/sbin/uadmin/uadmin.8 "$src/usr/share/man/man8/uadmin.8"
 cp contrib/netbsd/sbin/ping/ping.8 "$src/usr/share/man/man8/ping.8"
 for page in usr.bin/logger/logger.1 usr.bin/cal/cal.1 usr.bin/nohup/nohup.1 \
     usr.bin/split/split.1 usr.bin/fold/fold.1 bin/kill/kill.1 \

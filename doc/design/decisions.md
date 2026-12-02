@@ -6119,3 +6119,61 @@ that DMA faults after free. `rv100d -t` checks the PTEs and pin
 accounting in QEMU. GPU translation itself requires a physical PCI
 Radeon because QEMU's RV100 has no GART.
 [Linux R100 PCI GART reference](https://code.googlesource.com/linux/torvalds/linux/%2B/4bf54e47525dcacd4c6cdd97fb5902592414dd7a/drivers/gpu/drm/radeon/r100.c#645).
+
+## The kernel console on a lent display, and panics shown there (2026-12-01)
+
+**Context:** with graphics driven from user mode, the kernel console
+had the boot framebuffer only until a driver claimed the device behind
+it (`fbcons_release`), and nothing after: a panic on a machine whose one
+display a driver owns could not be read. The kernel knows no chip, so
+it cannot set a mode or flip a buffer itself.
+
+**Decision:** the driver lends the console a display, and tells the
+kernel how to show it.
+- **`PCIIOC_CONSOLE`** (`struct pci_iocons`, `<sys/pciio.h>`): a 32-bit
+  framebuffer in one of the claim's memory BARs (offset, width, height,
+  pitch, the shifts of red, green and blue), and up to eight register
+  writes (`struct pci_ioreg`: BAR, offset, value, and a mask for a
+  read-modify-write) that put it on the screen. Checked against the
+  BARs, and only while the function decodes memory. One claim has the
+  console at a time (`EBUSY`, by compare-and-swap); a width of 0 takes
+  it back, and so does the claim's end, first, before decoding goes
+  off and the function is reset. `PCI_CONS_SHOW` makes the writes at
+  once too.
+- **`fbcons`** keeps two displays, the boot one and the lent one, and
+  draws on the lent one while there is one. Its character grid is in
+  RAM, so a change of display is every cell drawn again, under the
+  print lock (`cons_locked`, which replaces `cons_unmirror`). Taken
+  back, the console returns to the boot display if it still has it.
+- **At a panic**, `cnpanic` (after the other processors stop) asks each
+  console device to show itself: `fbcons` makes the lender's register
+  writes through an uncached kernel mapping, taking no lock. The panic
+  message is drawn as any other output.
+- **`uadmin(A_DUMP)`** (5, System V's number), for the superuser, panics,
+  and `/sbin/uadmin cmd fcn` makes the call: a way to see the panic path
+  on purpose. `A_DUMP` is in mlibc's `<sys/uadmin.h>` and abicheck.
+- **`rv100d`** lays out a third buffer of the mode for the console
+  (before the cursor's image) and lends it once the display is up. Its
+  writes: `CRTC_OFFSET` to that buffer (taken at the next vertical
+  sync), and the display's blanking, sync-disable, request-disable and
+  cursor-enable bits cleared. It takes the buffer back before it puts
+  the CRTC back. libgfx has `gfx_console_lend` and
+  `gfx_console_reclaim`.
+
+Lock order: `po_lock`, then `hat_klock` (mapping the display) and
+`prf_lock` (changing it), as `lock-order.md` says.
+
+**Testing:**
+`rv100d -t` lends its third buffer with `PCI_CONS_SHOW` and checks the
+CRTC then shows it (its offset, the display on, the cursor off), that
+the kernel has drawn the console there (no pixel of a mark it left, text
+from a line written to `/dev/console`), that a second lend is `EBUSY`,
+and that once taken back the buffer is not drawn on. `make
+test-gpupanic` boots the normal image with QEMU's RV100 beside the
+standard VGA, logs in on the serial console (`tools/condrive`, which
+gains `detach` to leave a halted guest running), starts `rv100d`, and
+panics with `uadmin 5 0`; QEMU's `screendump` of the RV100 then must be
+the console's colors and hold its text (`tools/fbcheck`), and shows the
+panic message at the bottom of the console's last screen. It is in
+`test-all`. `test-boot`, `test`, `test-console`, `test-fault`,
+`test-apfault` and the Clang `WERROR` build pass.

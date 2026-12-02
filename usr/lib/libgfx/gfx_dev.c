@@ -147,3 +147,18 @@ gfx_pet(struct gfx_dev *gd)
 {
         return ioctl(gd->gd_fd, PCIIOC_PET, 0);
 }
+
+int
+gfx_console_lend(struct gfx_dev *gd, const struct pci_iocons *pc)
+{
+        return ioctl(gd->gd_fd, PCIIOC_CONSOLE, pc);
+}
+
+int
+gfx_console_reclaim(struct gfx_dev *gd)
+{
+        struct pci_iocons pc;
+
+        memset(&pc, 0, sizeof(pc));
+        return ioctl(gd->gd_fd, PCIIOC_CONSOLE, &pc);
+}

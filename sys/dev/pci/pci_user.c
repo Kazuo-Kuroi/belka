@@ -20,8 +20,14 @@
  * IOMMU the function is never let master the bus. Its MSI counts
  * interrupts, which read() returns.
  *
+ * A claim may lend the console a framebuffer in its BARs
+ * (PCIIOC_CONSOLE): mapped into the kernel write-combining, with the
+ * few registers that show it mapped uncached, for fbcons to draw on and
+ * for a panic to write (cnpanic). One claim has it at a time.
+ *
  * The claim ends at its file's close, or the superuser's PCIIOC_REVOKE.
- * In order: bus mastering and decoding off (no DMA, no MSI, no register
+ * In order: the console's display taken back, if it lent one, bus
+ * mastering and decoding off (no DMA, no MSI, no register
  * access), its DMA blocked at the IOMMU whatever it has mapped (until a
  * new claim enables it), the interrupt let go (its remapping entry with
  * it), the BARs unmapped everywhere, the function reset (FLR, its
@@ -64,6 +70,7 @@
 #include <machine/param.h>
 
 #include <vm/hat.h>
+#include <vm/kva.h>
 #include <vm/page.h>
 #include <vm/seg_dev.h>
 
@@ -684,12 +691,150 @@ pciu_dmafree(struct pciown *po, uint32_t id)
         return ENOENT;
 }
 
+/*
+ * The console's display, lent by one claim (pciu_cons_po, taken by
+ * compare-and-swap): its framebuffer, write-combining, and the
+ * registers that put it on the screen, uncached, mapped into the
+ * kernel. Only the lender changes it, with its po_lock held; a panic
+ * reads it as it is.
+ */
+struct pciu_show {
+        volatile uint32_t *ps_reg;
+        uint32_t        ps_value, ps_mask;
+};
+
+static struct pciown *volatile pciu_cons_po;
+static volatile uint32_t *pciu_cons_fb;
+static size_t pciu_cons_fblen;
+static unsigned int pciu_cons_nshow;
+static struct pciu_show pciu_cons_show[PCI_CONS_MAXSHOW];
+
+/* The writes that show the lent display: at a panic, or when asked. */
+static void
+pciu_cons_on_show(void *arg __unused)
+{
+        for (unsigned int i = 0; i < pciu_cons_nshow; i++) {
+                struct pciu_show *ps = &pciu_cons_show[i];
+                uint32_t v = ps->ps_value & ps->ps_mask;
+
+                if (ps->ps_mask != 0xffffffffU)
+                        v |= *ps->ps_reg & ~ps->ps_mask;
+                *ps->ps_reg = v;
+        }
+}
+
+static void
+pciu_cons_unmap(void)
+{
+        for (unsigned int i = 0; i < pciu_cons_nshow; i++)
+                kva_unmap_phys((void *)(uintptr_t)pciu_cons_show[i].ps_reg,
+                    sizeof(uint32_t));
+        pciu_cons_nshow = 0;
+        if (pciu_cons_fb != NULL)
+                kva_unmap_phys((void *)(uintptr_t)pciu_cons_fb,
+                    pciu_cons_fblen);
+        pciu_cons_fb = NULL;
+        pciu_cons_fblen = 0;
+}
+
+/* The console's display taken back from the claim, if it lent it. */
+static void
+pciu_cons_end(struct pciown *po)
+{
+        if (pciu_cons_po != po)
+                return;
+        fbcons_reclaim();               /* not drawn on, from here */
+        pciu_cons_unmap();
+        membar_sync();
+        pciu_cons_po = NULL;
+}
+
+/* Whether [off, off + len) lies within memory BAR n. */
+static int
+pciu_bar_holds(const struct pci_dev *pd, uint32_t n, uint64_t off,
+    uint64_t len)
+{
+        const struct pci_bar *pb;
+
+        if (n >= PCI_NBARS)
+                return 0;
+        pb = &pd->pd_bar[n];
+        return pb->pb_addr != 0 && !pb->pb_io && len <= pb->pb_size &&
+            off <= pb->pb_size - len;
+}
+
+/* PCIIOC_CONSOLE. po_lock held. */
+static int
+pciu_console(struct pciown *po, const struct pci_iocons *pc)
+{
+        struct pci_dev *pd = po->po_pd;
+        unsigned int shift[3];
+        uint64_t len;
+        int error;
+
+        if (pc->pc_width == 0) {
+                if (pciu_cons_po != po)
+                        return EINVAL;
+                pciu_cons_end(po);
+                return 0;
+        }
+        len = (uint64_t)pc->pc_pitch * pc->pc_height;
+        if (pc->pc_height == 0 || pc->pc_nshow > PCI_CONS_MAXSHOW ||
+            (uint64_t)pc->pc_width * 4 > pc->pc_pitch ||
+            !pciu_bar_holds(pd, pc->pc_bar, pc->pc_offset, len))
+                return EINVAL;
+        for (int i = 0; i < 3; i++) {
+                if (pc->pc_shift[i] > 24)
+                        return EINVAL;
+                shift[i] = pc->pc_shift[i];
+        }
+        for (uint32_t i = 0; i < pc->pc_nshow; i++)
+                if (pc->pc_show[i].pr_offset % 4 != 0 ||
+                    !pciu_bar_holds(pd, pc->pc_show[i].pr_bar,
+                    pc->pc_show[i].pr_offset, 4))
+                        return EINVAL;
+        /* Drawn on and shown only while it decodes its memory. */
+        if ((pci_conf_read(pd, PCI_COMMAND_STATUS_REG, 2) &
+            PCI_COMMAND_MEM) == 0)
+                return EINVAL;
+        if (atomic_cas_ptr(&pciu_cons_po, NULL, po) != NULL)
+                return EBUSY;
+
+        pciu_cons_fblen = (size_t)len;
+        pciu_cons_fb = kva_map_phys(pd->pd_bar[pc->pc_bar].pb_addr +
+            pc->pc_offset, pciu_cons_fblen, HAT_WRITE | HAT_WCOMBINE);
+        for (uint32_t i = 0; i < pc->pc_nshow; i++) {
+                const struct pci_ioreg *pr = &pc->pc_show[i];
+
+                pciu_cons_show[i].ps_reg = kva_map_phys(
+                    pd->pd_bar[pr->pr_bar].pb_addr + pr->pr_offset,
+                    sizeof(uint32_t), HAT_WRITE | HAT_NOCACHE);
+                pciu_cons_show[i].ps_value = pr->pr_value;
+                pciu_cons_show[i].ps_mask = pr->pr_mask;
+                pciu_cons_nshow = i + 1;
+        }
+        error = fbcons_lend(pciu_cons_fb, pc->pc_width, pc->pc_height,
+            pc->pc_pitch, shift, pciu_cons_on_show, NULL);
+        if (error != 0) {
+                pciu_cons_unmap();
+                pciu_cons_po = NULL;
+                return error;
+        }
+        printf("pci %u:%02u.%u: lends the console a display, %ux%u\n",
+            pd->pd_bus, pd->pd_dev, pd->pd_fn, pc->pc_width, pc->pc_height);
+        if ((pc->pc_flags & PCI_CONS_SHOW) != 0)
+                pciu_cons_on_show(NULL);
+        return 0;
+}
+
 /* The claim's end, as the comment at the top says. po_lock held. */
 static void
 pciu_teardown(struct pciown *po)
 {
         struct pci_dev *pd = po->po_pd;
         int s;
+
+        pciu_cons_end(po);              /* before it stops decoding */
 
         pciu_cmd(po, 0, PCI_COMMAND_MASTER | PCI_COMMAND_MEM |
             PCI_COMMAND_IO);
@@ -1079,6 +1224,7 @@ pciu_ioctl(struct pci_dev *pd, unsigned long cmd, uint64_t arg, int fflag,
         uint32_t id;
         uint64_t lim;
         struct pci_iopages pp;
+        struct pci_iocons pcn;
         int error;
 
         switch (cmd) {
@@ -1195,6 +1341,14 @@ pciu_ioctl(struct pci_dev *pd, unsigned long cmd, uint64_t arg, int fflag,
                         mutex_unlock(&po->po_lock);
                         return copyout(&pp, uarg, sizeof(pp));
                 }
+                break;
+        case PCIIOC_CONSOLE:
+                mutex_unlock(&po->po_lock);
+                if ((error = copyin(uarg, &pcn, sizeof(pcn))) != 0)
+                        return error;
+                mutex_lock(&po->po_lock);
+                if ((error = pciu_live(po, fflag)) == 0)
+                        error = pciu_console(po, &pcn);
                 break;
         case PCIIOC_IRQUNMASK: {
                 int s;

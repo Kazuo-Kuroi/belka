@@ -11,7 +11,8 @@
  *   - the device: found by its IDs or class, claimed (taken from a
  *     kernel driver, and from the console, if they had it), its
  *     configuration space read, enabled for DMA, its BARs mapped, its
- *     watchdog set and petted (gfx_dev.c);
+ *     watchdog set and petted, the kernel console lent a display
+ *     (gfx_dev.c);
  *   - DMA memory: contiguous or scattered, each page's device address,
  *     a descriptor for it to pass on, and the pinned-memory cap
  *     (gfx_dma.c);
@@ -129,6 +130,14 @@ gfx_wc_flush(void)
 /* The claimant's watchdog: ms (0: off), and a pet within each period. */
 int gfx_watchdog(struct gfx_dev *, unsigned int);
 int gfx_pet(struct gfx_dev *);
+
+/*
+ * The kernel console lent a display in the device's memory, and the
+ * register writes that show it when the system panics (PCIIOC_CONSOLE
+ * in <sys/pciio.h>); and taken back, as closing the claim does too.
+ */
+int gfx_console_lend(struct gfx_dev *, const struct pci_iocons *);
+int gfx_console_reclaim(struct gfx_dev *);
 
 /* --- DMA memory. --- */
 

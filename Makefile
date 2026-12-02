@@ -140,7 +140,7 @@ KERNEL_END      := $(BUILD)/$(basename $(KERNEL_END_SRC)).o
 KERNEL_OBJS     := $(KERNEL_BEGIN) $(OBJS) $(KERNEL_END)
 
 .PHONY: FORCE mlibc mlibc-shared ext2-images user-progs all iso run test test-fault test-apfault test-stack test-uaf \
-	test-reboot test-all limine clean distclean
+	test-reboot test-boot test-console test-gpupanic test-all limine clean distclean
 
 all: $(KERNEL)
 
@@ -703,7 +703,32 @@ test-console: $(BOOT_ISO) $(ROOT_DEPS) $(CONDRIVE) usr/tests/console.script \
 	    $(QEMU) $(call QEMU_ROOT_FLAGS,$(ROOT_CON_IMG)) -cdrom $(BOOT_ISO)
 	$(E2FSCK) -fn $(ROOT_CON_IMG)
 
-test-all: test test-fault test-apfault test-stack test-uaf test-reboot test-boot test-console
+# A panic shown on a display a user-mode driver lent the console: the
+# normal root image, booted from the normal ISO (no debugexit, so the
+# kernel stays halted after it), with QEMU's RV100 beside the standard
+# VGA; usr/tests/gpupanic.script logs in, starts rv100d and panics with
+# uadmin A_DUMP, and tools/gpupanic-test.sh takes a picture of the
+# RV100's screen (1280x800, its display's preferred mode), which
+# tools/fbcheck finds the console on.
+FBCHECK         := build/tools/fbcheck
+ROOT_GPU_IMG    := build/root-gpupanic-$(TOOLCHAIN)$(LDSUFFIX).img
+
+$(FBCHECK): tools/fbcheck.c
+	@mkdir -p $(dir $@)
+	$(HOSTCC) -O2 -Wall -o $@ tools/fbcheck.c
+
+test-gpupanic: $(ISO) $(ROOT_DEPS) $(CONDRIVE) $(FBCHECK) \
+                usr/tests/gpupanic.script tools/gpupanic-test.sh
+	sh tools/mkroot.sh $(ROOT_GPU_IMG) $(SYS_DIR) $(LIBC_SODIR)
+	sh tools/gpupanic-test.sh $(CONDRIVE) $(FBCHECK) \
+	    usr/tests/gpupanic.script $(BUILD)/test-gpupanic-serial.log \
+	    $(BUILD)/test-gpupanic.ppm 1280 800 \
+	    $(QEMU) $(call QEMU_ROOT_FLAGS,$(ROOT_GPU_IMG)) -cdrom $(ISO) \
+	    -vga std -device pcie-root-port,id=rp4,chassis=4,slot=4 \
+	    -device ati-vga,model=rv100,bus=rp4,id=gpu
+
+test-all: test test-fault test-apfault test-stack test-uaf test-reboot test-boot test-console \
+          test-gpupanic
 
 clean:
 	rm -rf $(BUILD)

@@ -1,0 +1,24 @@
+# Copyright (c) 2026 Setsuna Software L.C.
+# Created: 2026-12-01
+# SPDX-License-Identifier: MIT
+#
+# The panic shown on a display a user-mode driver lent the console, for
+# tools/condrive (make test-gpupanic): log in as root on the serial
+# console, start rv100d on QEMU's RV100, which lends the console its
+# third buffer, and panic with uadmin A_DUMP. tools/gpupanic-test.sh
+# then takes a picture of the RV100's screen.
+
+expect login:\x20 60000
+send root\r
+expect #\x20 15000
+
+send /usr/sbin/rv100d -P /tmp/rv100d.pid && echo rv100d-$((6 * 7))\r
+expect lends the console a display 20000
+expect rv100d-42 20000
+send echo shown-on-the-rv100\r
+expect shown-on-the-rv100
+send sleep 2; /sbin/uadmin 5 0\r
+expect panic: uadmin: A_DUMP, by the superuser 30000
+# A vertical sync, for the new offset to be taken.
+sleep 1000
+detach

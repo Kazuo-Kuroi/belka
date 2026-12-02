@@ -8,6 +8,7 @@
 #
 #   /sbin/init          NetBSD's (contrib/netbsd/sbin/init)
 #   /sbin/reboot, halt  Belka's (usr/sbin/reboot), through uadmin
+#   /sbin/uadmin        Belka's (usr/sbin/uadmin): the call as it is
 #   /sbin/dmesg        Belka's (usr/sbin/dmesg), from /dev/msgbuf
 #   /usr/sbin/syslogd   Belka's (usr/sbin/syslogd), over the log driver
 #   /usr/sbin/swap      Belka's (usr/sbin/swap), System V's, over swapctl
@@ -162,6 +163,12 @@ $(SYS_OBJ)/reboot.o: usr/sbin/reboot/reboot.c $(MLIBC)
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
 $(SYS_DIR)/reboot: $(SYS_OBJ)/reboot.o $(SYS_DEPS)
 	$(call SYS_LINK,$(SYS_OBJ)/reboot.o)
+
+$(SYS_OBJ)/uadmin.o: usr/sbin/uadmin/uadmin.c $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/uadmin: $(SYS_OBJ)/uadmin.o $(SYS_DEPS)
+	$(call SYS_LINK,$(SYS_OBJ)/uadmin.o)
 
 $(SYS_OBJ)/dmesg.o: usr/sbin/dmesg/dmesg.c $(MLIBC)
 	@mkdir -p $(dir $@)
@@ -977,7 +984,7 @@ TEXT_PROGS      := $(addprefix $(SYS_DIR)/,sed grep awk vi $(FILE_TOOLS) \
 TERM_PROGS      := $(addprefix $(SYS_DIR)/,tic infocmp tput ed) \
                    $(SYS_DIR)/passwd $(SYS_DIR)/su $(TEXT_PROGS)
 
-SYS_PROGS       := $(addprefix $(SYS_DIR)/,init login getty reboot dmesg gpt mount rcorder \
+SYS_PROGS       := $(addprefix $(SYS_DIR)/,init login getty reboot uadmin dmesg gpt mount rcorder \
                    netcfg newfs_msdos fsck_msdos mksh tcsh accounts nologin syslogd swap \
                    uvnetd rv100d)
 
@@ -1340,7 +1347,7 @@ ROOT_DEPS       := $(wildcard build/native-compiler-sdk/*.stamp \
                    usr/bin/dnstools/host.sh usr/bin/dnstools/dig.sh \
                    contrib/zlib/README usr/bin/chsh/chsh.1 usr/sbin/accounts/accounts.8 \
                    usr/sbin/netcfg/netcfg.8 usr/sbin/uvnetd/uvnetd.8 \
-                   usr/sbin/rv100d/rv100d.8) \
+                   usr/sbin/rv100d/rv100d.8 usr/sbin/uadmin/uadmin.8) \
                    contrib/ucspi-tcp/README.belka contrib/dropbear/README.belka \
                    contrib/dropbear/LICENSE $(wildcard contrib/dropbear/manpages/*) \
                    $(wildcard etc/* etc/defaults/* etc/rc.d/* etc/routed/* etc/dnscache/* etc/dnscache/root/*/* \

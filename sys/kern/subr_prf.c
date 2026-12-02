@@ -466,6 +466,7 @@ panic(const char *fmt, ...)
         }
         panicstr = fmt;
         cpu_halt_others();
+        cnpanic();                      /* a lent display on show */
 
         printf("\npanic: ");
         va_start(ap, fmt);
@@ -526,14 +527,14 @@ msgbuf_read(uint64_t *pos, char *buf, size_t len)
 }
 
 /*
- * The console's mirror (the framebuffer) goes, under the lock its
- * writers hold, so none is drawing on it once this returns.
+ * fn(arg) under the lock the console's writers hold, so that none is
+ * writing while it runs (cons.h).
  */
 void
-cons_unmirror(void)
+cons_locked(void (*fn)(void *), void *arg)
 {
         int s = spin_lock(&prf_lock);
 
-        cnmirror(NULL);
+        fn(arg);
         spin_unlock(&prf_lock, s);
 }

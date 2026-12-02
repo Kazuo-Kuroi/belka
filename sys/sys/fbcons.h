@@ -32,6 +32,22 @@ int fbcons_within(uint64_t, uint64_t);
  */
 void fbcons_release(void);
 
+/*
+ * A driver lends the console its display: width by height pixels of
+ * 32 bits, pitch bytes apart, red, green and blue at the shifts. The
+ * console draws on it from now on, in place of the boot display, and
+ * show (with arg), if not NULL, puts it on the screen when the system
+ * panics. 0, or EBUSY (one is lent already) or EINVAL (too small).
+ */
+int fbcons_lend(volatile uint32_t *, size_t, size_t, size_t,
+    const unsigned int *, void (*)(void *), void *);
+
+/*
+ * The lent display taken back: the console draws on it no more, and
+ * goes back to the boot display if it still has that.
+ */
+void fbcons_reclaim(void);
+
 /* The terminal's self-test, on a terminal of its own; its failures. */
 int fbcons_selftest(void);
 

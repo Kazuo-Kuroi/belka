@@ -18,6 +18,7 @@
 
 #include <errno.h>
 #include <stddef.h>
+#include <string.h>
 
 #include "rv100.h"
 
@@ -145,7 +146,7 @@ int
 rv_mode_fits(const struct rv100 *r, const struct gfx_mode *m)
 {
         uint32_t pitch = ALIGN((uint32_t)m->gm_hdisplay * BPP, PITCH_ALIGN);
-        uint64_t need = 2 * (uint64_t)ALIGN(pitch * m->gm_vdisplay, 4096) +
+        uint64_t need = 3 * (uint64_t)ALIGN(pitch * m->gm_vdisplay, 4096) +
             4096;
         uint32_t fb, code;
 
@@ -173,7 +174,8 @@ rv_mode_set(struct rv100 *r, const struct gfx_mode *m)
         size = ALIGN(r->r_pitch * m->gm_vdisplay, 4096);
         r->r_buf[0] = 0;
         r->r_buf[1] = size;
-        r->r_cursor = 2 * size;
+        r->r_cons = 2 * size;
+        r->r_cursor = 3 * size;
         r->r_free = r->r_cursor + 4096;
         r->r_front = 0;
         crtc_regs(m, r->r_pitch, &c);
@@ -238,6 +240,51 @@ int
 rv_flip_pending(const struct rv100 *r)
 {
         return (rv_rd(r, RV_CRTC_OFFSET) & RV_CRTC_OFFSET_GUI_TRIG) != 0;
+}
+
+/*
+ * The kernel console lent the third buffer, which nothing else draws
+ * on, and told how to show it should the system panic: the buffer
+ * taken at the next vertical sync, the display on, the cursor off.
+ * With show, it is shown now, too.
+ */
+int
+rv_cons_lend(struct rv100 *r, int show)
+{
+        struct pci_iocons pc;
+
+        memset(&pc, 0, sizeof(pc));
+        pc.pc_bar = RV_BAR_FB;
+        pc.pc_flags = show ? PCI_CONS_SHOW : 0;
+        pc.pc_offset = r->r_cons;
+        pc.pc_width = r->r_mode.gm_hdisplay;
+        pc.pc_height = r->r_mode.gm_vdisplay;
+        pc.pc_pitch = r->r_pitch;
+        pc.pc_shift[0] = 16;
+        pc.pc_shift[1] = 8;
+        pc.pc_shift[2] = 0;
+        pc.pc_show[0] = (struct pci_ioreg){ RV_BAR_MMIO, RV_CRTC_OFFSET,
+            r->r_cons, 0xffffffffU };
+        pc.pc_show[1] = (struct pci_ioreg){ RV_BAR_MMIO, RV_CRTC_EXT_CNTL,
+            0, RV_CRTC_DISPLAY_DIS | RV_CRTC_HSYNC_DIS | RV_CRTC_VSYNC_DIS };
+        pc.pc_show[2] = (struct pci_ioreg){ RV_BAR_MMIO, RV_CRTC_GEN_CNTL,
+            0, RV_CRTC_DISP_REQ_EN_B | RV_CRTC_CUR_EN };
+        pc.pc_nshow = 3;
+        gfx_wc_flush();
+        if (gfx_console_lend(r->r_gd, &pc) != 0)
+                return -1;
+        r->r_cons_lent = 1;
+        return 0;
+}
+
+/* The console's display taken back. */
+int
+rv_cons_reclaim(struct rv100 *r)
+{
+        if (!r->r_cons_lent)
+                return 0;
+        r->r_cons_lent = 0;
+        return gfx_console_reclaim(r->r_gd);
 }
 
 /*

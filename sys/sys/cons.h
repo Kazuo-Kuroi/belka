@@ -6,7 +6,8 @@
 
 /*
  * The system console. Machine-dependent code installs a polled device
- * and can add an output mirror before secondary CPUs start.
+ * and can add an output mirror before secondary CPUs start, or after
+ * under cons_locked().
  */
 
 #ifndef _SYS_CONS_H_
@@ -19,14 +20,20 @@ struct consdev {
         void    (*cn_flush)(struct consdev *);  /* may be NULL */
         void    *cn_private;
         const char *cn_name;
+        void    (*cn_panic)(struct consdev *);  /* may be NULL */
 };
 
 void cninit(struct consdev *);
 void cnmirror(struct consdev *);
-/* No mirror from now on, with printf's lock held (subr_prf.c). */
-void cons_unmirror(void);
+/*
+ * fn(arg) with printf's lock held (subr_prf.c), so that no one is
+ * writing to the console meanwhile: to change its mirror.
+ */
+void cons_locked(void (*)(void *), void *);
 void cnputc(int);
 void cnflush(void);
+/* The system is panicking: each device may put itself on show. */
+void cnpanic(void);
 void cnputc_raw(int);
 void cnwrite(const char *, size_t);
 void cons_input(int);

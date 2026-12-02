@@ -1,0 +1,49 @@
+.\" Copyright (c) 2026 Setsuna Software L.C.
+.\" Created: 2026-12-01
+.\" SPDX-License-Identifier: MIT
+.Dd December 1, 2026
+.Dt UADMIN 8
+.Os Belka
+.Sh NAME
+.Nm uadmin
+.Nd administrative control of the system
+.Sh SYNOPSIS
+.Nm
+.Ar cmd fcn
+.Sh DESCRIPTION
+.Nm
+makes the
+.Fn uadmin
+system call with
+.Ar cmd
+and
+.Ar fcn ,
+given as numbers, and is for the superuser.
+The commands are:
+.Bl -tag -width Ds
+.It 1 Pq Dv A_REBOOT
+Stop at once, without ending processes or writing back the file
+systems; then
+.Ar fcn
+says what follows: 0 a halt, 1 or 2 a reboot, 6 power off.
+.It 2 Pq Dv A_SHUTDOWN
+Kill every process and unmount the file systems first; then as
+.Dv A_REBOOT .
+.It 5 Pq Dv A_DUMP
+Panic: the system stops at once, showing why on the console (and on a
+display a driver has lent it), as it would for an error of its own.
+.El
+.Pp
+.Xr reboot 8
+and
+.Xr halt 8
+stop the system with more care: use them, and
+.Nm
+for
+.Dv A_DUMP .
+.Sh EXIT STATUS
+1 if the call fails, 2 for a usage error; with
+.Dv A_DUMP ,
+it does not return.
+.Sh SEE ALSO
+.Xr reboot 8

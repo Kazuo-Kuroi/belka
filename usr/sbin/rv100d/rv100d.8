@@ -27,14 +27,20 @@ It reads the display's EDID over the chip's DDC lines, trying each
 pair the chip has, and sets a mode: the one asked for, else the
 display's preferred mode, else the largest it lists that fits, else a
 standard mode.
-Each mode is 32 bits a pixel, with two buffers of it in video memory.
+Each mode is 32 bits a pixel, with three buffers of it in video memory:
+two to show, and one it lends the kernel console.
 It programs the pixel clock, the CRTC's timings, the DAC and its
 palette, draws a test pattern in each buffer with the 2D engine, and
 shows the hardware cursor.
 Then, until it is told to stop, it takes the vertical blank interrupt
 on the chip's interrupt line, moves the cursor at each, and flips to
 the other buffer every 60.
-Stopped, it puts the CRTC back as it found it.
+The console draws on the lent buffer from then on, in place of the boot
+display; should the system panic, the kernel shows that buffer, with
+the display on and the cursor off, so that the panic can be read.
+Stopped, it takes the console's buffer back, and the console goes back
+to the boot display if there is one; then it puts the CRTC back as it
+found it.
 It pets the claim's watchdog as it runs; should it stop doing so, the
 kernel takes the chip back.
 .Pp
@@ -71,7 +77,9 @@ It checks the EDID read, the clock's dividers, that the CRTC's
 registers hold the mode, fills and copies by the 2D engine (overlapping
 copies each way, and more writes than its FIFO holds) against video
 memory, the cursor's image and registers, a second of vertical blank
-interrupts, ten page flips each done at a vertical blank, and the CRTC
+interrupts, ten page flips each done at a vertical blank, the console
+lent its buffer, drawn on there by the kernel and shown, one lender at
+a time, and the buffer not drawn on once taken back; and the CRTC
 put back as it was found.
 It also checks each entry of the PCI GART page table and releases its DMA
 allocations.
@@ -83,6 +91,7 @@ Say which chip and mode it has.
 .Fl t
 when every test passed; 1 otherwise.
 .Sh SEE ALSO
+.Xr uadmin 8 ,
 .Xr uvnetd 8
 .Sh BUGS
 Only the first CRTC and its analogue output (the DAC) are driven.

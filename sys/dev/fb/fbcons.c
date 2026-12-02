@@ -33,6 +33,7 @@
  */
 
 #include <sys/cons.h>
+#include <sys/errno.h>
 #include <sys/fbcons.h>
 #include <sys/systm.h>
 
@@ -104,11 +105,28 @@ struct fbterm {
 };
 
 static struct fbterm fb;
+static int fb_started;                  /* fb's grid set up */
 
-/* The display's physical range, and the mapping of it; 0 once let go. */
+/*
+ * The displays: the boot framebuffer (fb_boot), and one a driver has
+ * lent (fb_lent); fd_pixels is NULL for none. The console draws on the
+ * lent one if there is one, else on the boot one. Changed under the
+ * print lock.
+ */
+struct fbdisp {
+        volatile uint32_t *fd_pixels;
+        size_t          fd_width, fd_height;
+        size_t          fd_stride;      /* pixels between scanlines */
+        unsigned int    fd_shift[3];    /* red, green, blue */
+        void            (*fd_show)(void *);
+        void            *fd_arg;
+};
+
+static struct fbdisp fb_boot, fb_lent;
+
+/* The boot display's physical range, and its length; 0 once let go. */
 static uint64_t fb_pa;
 static size_t fb_len;
-static volatile uint32_t *fb_pixels;
 
 /* The graphics set's characters: line pieces, or an ASCII stand-in. */
 static unsigned int
@@ -738,53 +756,111 @@ fb_rgb(const unsigned int *shift, unsigned int r, unsigned int g,
             (uint32_t)b << shift[2];
 }
 
-void
-fbcons_init(volatile uint32_t *pixels, size_t width, size_t height,
-    size_t pitch, unsigned int rshift, unsigned int gshift,
-    unsigned int bshift, uint64_t pa, size_t len)
+/* The grid's place and colors on display d: centred, doubled if it fits. */
+static void
+fb_geometry(struct fbterm *t, const struct fbdisp *d)
 {
-        static struct consdev dev = { fb_putc, NULL, NULL, "framebuffer" };
         static const uint8_t ansi[8][3] = {
                 { 0x00, 0x00, 0x00 }, { 0xcd, 0x31, 0x31 },
                 { 0x0d, 0xbc, 0x79 }, { 0xe5, 0xe5, 0x10 },
                 { 0x24, 0x72, 0xc8 }, { 0xbc, 0x3f, 0xbc },
                 { 0x11, 0xa8, 0xcd }, { 0xe5, 0xe5, 0xe5 },
         };
-        const unsigned int shift[3] = { rshift, gshift, bshift };
+        const unsigned int *shift = d->fd_shift;
         size_t x, y;
 
-        fb.stride = pitch / sizeof(*pixels);
-        fb.scale = width >= 2 * FB_COLS * CELL_WIDTH &&
-            height >= 2 * FB_ROWS * CELL_HEIGHT ? 2 : 1;
-        x = (width - FB_COLS * CELL_WIDTH * fb.scale) / 2;
-        y = (height - FB_ROWS * CELL_HEIGHT * fb.scale) / 2;
-        fb.origin = pixels + y * fb.stride + x;
-        fb.palette[0][0] = fb_rgb(shift, 0xd8, 0xe5, 0xf0);
-        fb.palette[1][0] = fb_rgb(shift, 0xff, 0xff, 0xff);
-        fb.background[0] = fb_rgb(shift, 0x10, 0x18, 0x20);
+        t->stride = d->fd_stride;
+        t->scale = d->fd_width >= 2 * FB_COLS * CELL_WIDTH &&
+            d->fd_height >= 2 * FB_ROWS * CELL_HEIGHT ? 2 : 1;
+        x = (d->fd_width - FB_COLS * CELL_WIDTH * t->scale) / 2;
+        y = (d->fd_height - FB_ROWS * CELL_HEIGHT * t->scale) / 2;
+        t->palette[0][0] = fb_rgb(shift, 0xd8, 0xe5, 0xf0);
+        t->palette[1][0] = fb_rgb(shift, 0xff, 0xff, 0xff);
+        t->background[0] = fb_rgb(shift, 0x10, 0x18, 0x20);
         for (unsigned int i = 0; i < 8; i++) {
                 unsigned int r = ansi[i][0], g = ansi[i][1], b = ansi[i][2];
 
-                fb.palette[0][i + 1] = fb_rgb(shift, r, g, b);
-                fb.palette[1][i + 1] = fb_rgb(shift, r + (255 - r) / 3,
+                t->palette[0][i + 1] = fb_rgb(shift, r, g, b);
+                t->palette[1][i + 1] = fb_rgb(shift, r + (255 - r) / 3,
                     g + (255 - g) / 3, b + (255 - b) / 3);
-                fb.background[i + 1] = fb.palette[0][i + 1];
+                t->background[i + 1] = t->palette[0][i + 1];
         }
-        for (size_t row = 0; row < height; row++)
-                for (size_t col = 0; col < width; col++)
-                        pixels[row * fb.stride + col] = fb.background[0];
-        /* Every cell drawn once: cells differ from what fb_erase sets. */
-        for (unsigned int r = 0; r < FB_ROWS; r++)
-                for (unsigned int c = 0; c < FB_COLS; c++)
-                        fb.cells[r][c].c = 0xff;
-        fb_pa = pa;
-        fb_len = len;
-        fb_pixels = pixels;
-        fb.publish = 1;
-        fb_reset(&fb);
+        t->origin = d->fd_pixels + y * t->stride + x;
+}
+
+/* All of display d in the background color. */
+static void
+fb_clear(const struct fbdisp *d)
+{
+        uint32_t bg = fb_rgb(d->fd_shift, 0x10, 0x18, 0x20);
+
+        for (size_t row = 0; row < d->fd_height; row++)
+                for (size_t col = 0; col < d->fd_width; col++)
+                        d->fd_pixels[row * d->fd_stride + col] = bg;
+}
+
+static void
+fb_panic(struct consdev *cp __unused)
+{
+        if (fb_lent.fd_pixels != NULL && fb_lent.fd_show != NULL)
+                fb_lent.fd_show(fb_lent.fd_arg);
+}
+
+static struct consdev fb_dev = {
+        fb_putc, NULL, NULL, "framebuffer", fb_panic
+};
+
+/*
+ * The console onto whichever display it has now (the print lock held,
+ * or before there are other processors): every cell drawn again, or
+ * no mirror if it has none.
+ */
+static void
+fb_switch(void *arg __unused)
+{
+        const struct fbdisp *d = fb_lent.fd_pixels != NULL ? &fb_lent :
+            fb_boot.fd_pixels != NULL ? &fb_boot : NULL;
+
+        if (d == NULL) {
+                fb.origin = NULL;
+                cnmirror(NULL);
+                return;
+        }
+        fb_geometry(&fb, d);
+        if (!fb_started) {
+                /* Every cell drawn once: they differ from fb_erase's. */
+                for (unsigned int r = 0; r < FB_ROWS; r++)
+                        for (unsigned int c = 0; c < FB_COLS; c++)
+                                fb.cells[r][c].c = 0xff;
+                fb.publish = 1;
+                fb_reset(&fb);
+                fb_started = 1;
+        } else {
+                for (unsigned int r = 0; r < FB_ROWS; r++)
+                        for (unsigned int c = 0; c < FB_COLS; c++)
+                                fb_draw(&fb, r, c);
+        }
         fb_showcursor(&fb, 1);
         membar_sync();
-        cnmirror(&dev);
+        cnmirror(&fb_dev);
+}
+
+void
+fbcons_init(volatile uint32_t *pixels, size_t width, size_t height,
+    size_t pitch, unsigned int rshift, unsigned int gshift,
+    unsigned int bshift, uint64_t pa, size_t len)
+{
+        fb_boot.fd_pixels = pixels;
+        fb_boot.fd_width = width;
+        fb_boot.fd_height = height;
+        fb_boot.fd_stride = pitch / sizeof(*pixels);
+        fb_boot.fd_shift[0] = rshift;
+        fb_boot.fd_shift[1] = gshift;
+        fb_boot.fd_shift[2] = bshift;
+        fb_clear(&fb_boot);
+        fb_pa = pa;
+        fb_len = len;
+        fb_switch(NULL);                /* one processor yet */
 }
 
 int
@@ -793,20 +869,74 @@ fbcons_within(uint64_t base, uint64_t size)
         return fb_len != 0 && base < fb_pa + fb_len && fb_pa < base + size;
 }
 
+static void
+fb_drop_boot(void *arg __unused)
+{
+        fb_boot.fd_pixels = NULL;
+        if (fb_lent.fd_pixels == NULL)
+                fb_switch(NULL);
+}
+
 void
 fbcons_release(void)
 {
+        volatile uint32_t *pixels = fb_boot.fd_pixels;
         size_t len = fb_len;
 
         if (len == 0)
                 return;
-        cons_unmirror();                /* no one is drawing, from here */
+        cons_locked(fb_drop_boot, NULL);  /* not drawn on, from here */
         fb_len = 0;
-        fb.origin = NULL;
-        kva_unmap_phys((void *)(uintptr_t)fb_pixels, len);
-        fb_pixels = NULL;
+        kva_unmap_phys((void *)(uintptr_t)pixels, len);
         printf("fbcons: the display is taken; the console goes on "
             "without it\n");
+}
+
+static void
+fb_take_lent(void *arg)
+{
+        fb_lent = *(const struct fbdisp *)arg;
+        fb_switch(NULL);
+}
+
+int
+fbcons_lend(volatile uint32_t *pixels, size_t width, size_t height,
+    size_t pitch, const unsigned int *shift, void (*show)(void *),
+    void *arg)
+{
+        struct fbdisp d;
+
+        if (fb_lent.fd_pixels != NULL)
+                return EBUSY;
+        if (width < FB_COLS * CELL_WIDTH || height < FB_ROWS * CELL_HEIGHT ||
+            pitch < width * sizeof(*pixels) || pitch % sizeof(*pixels) != 0)
+                return EINVAL;
+        d.fd_pixels = pixels;
+        d.fd_width = width;
+        d.fd_height = height;
+        d.fd_stride = pitch / sizeof(*pixels);
+        for (int i = 0; i < 3; i++)
+                d.fd_shift[i] = shift[i];
+        d.fd_show = show;
+        d.fd_arg = arg;
+        fb_clear(&d);                   /* no one draws on it yet */
+        cons_locked(fb_take_lent, &d);
+        return 0;
+}
+
+static void
+fb_drop_lent(void *arg __unused)
+{
+        fb_lent.fd_pixels = NULL;
+        fb_lent.fd_show = NULL;
+        fb_switch(NULL);
+}
+
+void
+fbcons_reclaim(void)
+{
+        if (fb_lent.fd_pixels != NULL)
+                cons_locked(fb_drop_lent, NULL);
 }
 
 /* --- The self-test: a terminal of its own, drawing nothing. --- */

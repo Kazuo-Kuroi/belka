@@ -108,11 +108,13 @@ sys_uadmin(const uint64_t *args, uint64_t *rv)
                 return swapctl(fcn, (void *)(uintptr_t)args[2], rv);
         if (!CRED_ISROOT(CRED()))
                 return EPERM;
-        if (cmd != A_REBOOT && cmd != A_SHUTDOWN)
+        if (cmd != A_REBOOT && cmd != A_SHUTDOWN && cmd != A_DUMP)
                 return EINVAL;
         if (fcn != AD_HALT && fcn != AD_BOOT && fcn != AD_IBOOT &&
             fcn != AD_POWEROFF)
                 return EINVAL;
+        if (cmd == A_DUMP)
+                panic("uadmin: A_DUMP, by the superuser");
         shutdown_now(cmd, fcn);
         return 0;
 }

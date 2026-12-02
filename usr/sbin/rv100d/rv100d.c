@@ -492,6 +492,81 @@ test_restore(struct rv100 *r)
                     reg, got, want);
 }
 
+#define CONS_MARK       0x00ff00ffU     /* in no color the console uses */
+#define CONS_BG         0x00101820U     /* its background, and text */
+#define CONS_FG         0x00d8e5f0U
+
+/* The console's buffer: every pixel the mark. */
+static void
+cons_mark(struct rv100 *r)
+{
+        for (uint32_t y = 0; y < r->r_mode.gm_vdisplay; y++)
+                for (uint32_t x = 0; x < r->r_mode.gm_hdisplay; x++)
+                        *rv_pixel(r, r->r_cons, x, y) = CONS_MARK;
+        gfx_wc_flush();
+}
+
+/* Its pixels of the mark, the background and the text. */
+static void
+cons_count(struct rv100 *r, size_t *mark, size_t *bg, size_t *fg)
+{
+        *mark = *bg = *fg = 0;
+        for (uint32_t y = 0; y < r->r_mode.gm_vdisplay; y++) {
+                for (uint32_t x = 0; x < r->r_mode.gm_hdisplay; x++) {
+                        uint32_t p = *rv_pixel(r, r->r_cons, x, y) & 0xffffff;
+
+                        *mark += p == CONS_MARK;
+                        *bg += p == CONS_BG;
+                        *fg += p == CONS_FG;
+                }
+        }
+}
+
+static void
+cons_say(const char *s)
+{
+        FILE *f = fopen("/dev/console", "w");
+
+        if (f != NULL) {
+                fputs(s, f);
+                fclose(f);
+        }
+        nanosleep(&(struct timespec){ 0, 100000000 }, NULL);
+}
+
+static void
+test_console(struct rv100 *r)
+{
+        size_t mark, bg, fg, all = (size_t)r->r_mode.gm_hdisplay *
+            r->r_mode.gm_vdisplay;
+        uint32_t gen;
+        int lent;
+
+        cons_mark(r);
+        lent = rv_cons_lend(r, 1) == 0;
+        gen = rv_rd(r, RV_CRTC_GEN_CNTL);
+        check(lent && (rv_rd(r, RV_CRTC_OFFSET) & 0x07ffffff) == r->r_cons &&
+            (gen & RV_CRTC_CUR_EN) == 0 &&
+            (gen & RV_CRTC_EXT_DISP_EN) != 0 &&
+            (rv_rd(r, RV_CRTC_EXT_CNTL) & RV_CRTC_DISPLAY_DIS) == 0,
+            "console: lent the third buffer, and shown");
+        cons_say("rv100d: this line is on the console's display\n");
+        cons_count(r, &mark, &bg, &fg);
+        check(lent && mark == 0 && fg > 0 && bg + fg > all / 2,
+            "console: drawn on by the kernel (%zu text pixels)", fg);
+        check(lent && rv_cons_lend(r, 0) == -1 && errno == EBUSY,
+            "console: one lender at a time");
+        check(rv_cons_reclaim(r) == 0 &&
+            gfx_console_reclaim(r->r_gd) == -1 && errno == EINVAL,
+            "console: taken back");
+        cons_mark(r);
+        cons_say("rv100d: this line is not\n");
+        cons_count(r, &mark, &bg, &fg);
+        check(mark == all, "console: not drawn on once taken back");
+        rv_flip(r, r->r_front);
+        rv_cursor_show(r, 1);
+}
+
 static void
 test_gart(struct rv100 *r)
 {
@@ -550,6 +625,7 @@ self_test(struct rv100 *r, const char *want)
         test_2d(r);
         test_cursor(r);
         test_vblank(r);
+        test_console(r);
         (void)gfx_pet(r->r_gd);
         test_restore(r);
         check(r->r_gd->gd_info.pi_faults == 0, "IOMMU: no faults");
@@ -651,6 +727,9 @@ main(int argc, char **argv)
                 die("%s: no interrupt", path);
         }
         rv_vblank_enable(&r, 1);
+        if (rv_cons_lend(&r, 0) != 0 && r.r_verbose)
+                fprintf(stderr, "%s: the console keeps its display: %s\n",
+                    prog, strerror(errno));
         if (r.r_verbose) {
                 printf("%s: %s, %zu MB of VRAM, at %s\n", prog, r.r_chip,
                     r.r_vram >> 20, path);
@@ -694,6 +773,7 @@ main(int argc, char **argv)
                 if (r.r_vblanks % 60 == 0)
                         rv_flip(&r, !r.r_front);
         }
+        (void)rv_cons_reclaim(&r);
         int gart_error = rv_gart_fini(&r) != 0;
 
         rv_restore(&r);

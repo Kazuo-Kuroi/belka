@@ -64,6 +64,8 @@ struct rv100 {
         uint32_t        r_pitch;        /* bytes a line, both buffers */
         uint32_t        r_buf[2];       /* the scanout buffers (VRAM offsets) */
         int             r_front;        /* which is shown */
+        uint32_t        r_cons;         /* the display lent the console */
+        int             r_cons_lent;
         uint32_t        r_cursor;       /* the cursor's image */
         uint32_t        r_free;         /* VRAM past all of that */
         uint32_t        r_pll_fb, r_pll_post, r_pll_ref;
@@ -118,6 +120,8 @@ uint32_t rv_restore_check(const struct rv100 *, uint32_t *, uint32_t *);
 int rv_mode_fits(const struct rv100 *, const struct gfx_mode *);
 int rv_mode_set(struct rv100 *, const struct gfx_mode *);
 int rv_mode_check(const struct rv100 *);
+int rv_cons_lend(struct rv100 *, int);
+int rv_cons_reclaim(struct rv100 *);
 void rv_flip(struct rv100 *, int);
 int rv_flip_pending(const struct rv100 *);
 void rv_cursor_image(struct rv100 *, const uint8_t *, const uint8_t *);

@@ -996,6 +996,7 @@ SIZE(struct trace_ids, struct trace_ids)
 OFF(struct trace_ids, ti_level, struct trace_ids, ti_level)
 
 /* Swap (<sys/swap.h>) and uadmin (<sys/uadmin.h>). */
+CONST(A_DUMP)
 CONST(A_SWAPCTL)
 CONST(SC_ADD)
 CONST(SC_LIST)

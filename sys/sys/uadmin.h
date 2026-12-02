@@ -16,9 +16,10 @@
 #define A_REBOOT        1
 #define A_SHUTDOWN      2
 #define A_REMOUNT       4
+#define A_DUMP          5       /* panic: the system stops at once */
 #define A_SWAPCTL       16      /* swapctl(fcn, mdep): <sys/swap.h> */
 
-/* Functions for A_REBOOT and A_SHUTDOWN. */
+/* Functions for A_REBOOT, A_SHUTDOWN and A_DUMP. */
 #define AD_HALT         0       /* halt the processors */
 #define AD_BOOT         1       /* reboot */
 #define AD_IBOOT        2       /* reboot, asking for a boot program */

@@ -7,8 +7,9 @@
 /*
  * Console output switch. Output before cninit() is discarded.
  *
- * The device pointers are set before secondary CPUs start. The print
- * lock serializes output, except on panic and halt paths.
+ * The device pointers are set before secondary CPUs start, or later
+ * under the print lock (cons_locked), which serializes output, except
+ * on panic and halt paths.
  *
  * Processes reach the console through cons_vnode(), a private vnode
  * outside any file system that proc_spawn() opens on descriptors 0 to 2
@@ -91,6 +92,15 @@ cnflush(void)
 {
         if (cn_tab != NULL && cn_tab->cn_flush != NULL)
                 cn_tab->cn_flush(cn_tab);
+}
+
+void
+cnpanic(void)
+{
+        if (cn_tab != NULL && cn_tab->cn_panic != NULL)
+                cn_tab->cn_panic(cn_tab);
+        if (cn_mirror != NULL && cn_mirror->cn_panic != NULL)
+                cn_mirror->cn_panic(cn_mirror);
 }
 
 /* --- The console as a vnode. --- */

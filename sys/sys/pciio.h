@@ -45,7 +45,14 @@
  *     interrupts since the last read (a uint64_t each, as many as fit),
  *     waiting for one; poll() reports POLLIN when there are some. A
  *     vector with PCI_IRQ_STORM unread is masked until the next read,
- *     and counted in pi_storms.
+ *     and counted in pi_storms;
+ *   - lends the kernel console a display (PCIIOC_CONSOLE): a 32-bit
+ *     framebuffer in one of its memory BARs, which the console draws on
+ *     from then on in place of any other, and up to PCI_CONS_MAXSHOW
+ *     register writes that put it on the screen, which the kernel makes
+ *     when it panics (and at once, with PCI_CONS_SHOW). One claim at a
+ *     time has it (else EBUSY); a width of 0 takes it back, as the end
+ *     of the claim does, before the function is reset.
  *
  * The claim ends when its file is closed, when the superuser revokes
  * it (PCIIOC_REVOKE, through any open of the node), or after
@@ -144,6 +151,36 @@ struct pci_ioexport {
         uint64_t        pe_size;        /* out: its size in bytes */
 };
 
+/* A register write: (what it reads & ~pr_mask) | (pr_value & pr_mask). */
+struct pci_ioreg {
+        uint32_t        pr_bar;         /* a memory BAR */
+        uint32_t        pr_offset;      /* into it; 4-byte aligned */
+        uint32_t        pr_value;
+        uint32_t        pr_mask;        /* 0xffffffff: written whole */
+};
+
+#define PCI_CONS_MAXSHOW 8
+#define PCI_CONS_SHOW   0x01            /* the writes, now, too */
+
+/*
+ * A display for the console: pc_width by pc_height pixels of 32 bits,
+ * pc_pitch bytes apart, at pc_offset into memory BAR pc_bar; red,
+ * green and blue 8 bits each, at those shifts.
+ */
+struct pci_iocons {
+        uint32_t        pc_bar;
+        uint32_t        pc_flags;       /* PCI_CONS_* */
+        uint64_t        pc_offset;
+        uint32_t        pc_width;       /* 0: the console taken back */
+        uint32_t        pc_height;
+        uint32_t        pc_pitch;
+        uint8_t         pc_shift[3];    /* red, green, blue */
+        uint8_t         pc_pad;
+        uint32_t        pc_nshow;
+        uint32_t        pc_pad2;
+        struct pci_ioreg pc_show[PCI_CONS_MAXSHOW];
+};
+
 #define PCI_IRQ_MSIX    0x01            /* out: MSI-X (else MSI) */
 #define PCI_IRQ_INTX    0x02            /* in: the line, please; out: it */
 #define PCI_IRQ_MAXVEC  32
@@ -165,6 +202,7 @@ struct pci_ioexport {
 #define PCIIOC_PINLIMIT (PCIIOC | 12)   /* uint64_t: bytes, 0 for the most */
 #define PCIIOC_DMAPAGES (PCIIOC | 13)   /* struct pci_iopages */
 #define PCIIOC_IRQUNMASK (PCIIOC | 14)  /* the line again, its cause cleared */
+#define PCIIOC_CONSOLE  (PCIIOC | 15)   /* struct pci_iocons */
 
 /* mmap offsets: a BAR, or a DMA allocation, from its start. */
 #define PCI_MAP_SHIFT   40

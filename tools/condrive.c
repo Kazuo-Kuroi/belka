@@ -13,6 +13,8 @@
  *                      TEXT has been written since the last match
  *   send TEXT          write TEXT; \r, \n, \t, \\, \e and \xHH work
  *   sleep MS           wait, still reading
+ *   detach             stop here, leaving the guest running (else, at
+ *                      the end, what it writes is copied till it stops)
  *   # ...              a comment; blank lines are skipped
  *
  * TEXT runs to the end of the line, but for a trailing " MS" on expect;
@@ -213,6 +215,8 @@ main(int argc, char **argv)
                                 }
                                 (void)pump(5);
                         }
+                } else if (strcmp(line, "detach") == 0) {
+                        return 0;
                 } else if (strncmp(line, "sleep ", 6) == 0) {
                         long end = now_ms() + atol(arg);
 
