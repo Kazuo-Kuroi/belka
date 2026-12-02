@@ -139,17 +139,19 @@ ntoa(uint32_t addr, char *buf)
 static int
 cmd_plumb(void)
 {
-        static const char *const transports[] = { "udp", "tcp" };
+        static const struct {
+                const char *transport;
+                const char *ip;
+        } pairs[] = { { "udp", "ip" }, { "tcp", "ip" }, { "udp6", "ip6" } };
         int failed = 0;
 
-        for (size_t i = 0; i < sizeof(transports) / sizeof(transports[0]);
-            i++) {
-                int t = open_dev(transports[i]), ip = open_dev("ip");
+        for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); i++) {
+                int t = open_dev(pairs[i].transport), ip = open_dev(pairs[i].ip);
 
                 if (t < 0 || ip < 0) {
                         failed = 1;
                 } else if (ioctl(t, I_PLINK, ip) < 0 && errno != EBUSY) {
-                        warnerr(transports[i], errno);
+                        warnerr(pairs[i].transport, errno);
                         failed = 1;
                 }
                 if (ip >= 0)

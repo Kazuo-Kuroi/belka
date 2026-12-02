@@ -11,6 +11,7 @@
 #include <sys/systm.h>
 
 #include <netinet/ip6_ext.h>
+#include <netinet/in.h>
 
 #define IP6_NH_HOP      0
 #define IP6_NH_ROUTE    43
@@ -41,6 +42,7 @@ struct ip6_frag_queue {
         size_t           iq_previous;
         uint8_t          iq_proto;
         uint8_t          iq_icmp;
+        uint8_t          iq_upper;
         size_t           iq_end;
         size_t           iq_right;
         size_t           iq_have;
@@ -91,8 +93,8 @@ ip6_options(const uint8_t *ip, size_t off, size_t end, struct ip6_walk *walk)
 
 /*
  * The packet has a checked base header and a contiguous declared length.
- * A first fragment must carry the complete chain through the ICMPv6
- * header. For a later fragment, bytes after Fragment are opaque.
+ * A first fragment must carry the complete chain through the supported
+ * upper-layer header. For a later fragment, bytes after Fragment are opaque.
  */
 enum ip6_walk_result
 ip6_walk_headers(const uint8_t *ip, size_t end, struct ip6_walk *walk)
@@ -142,7 +144,8 @@ ip6_walk_headers(const uint8_t *ip, size_t end, struct ip6_walk *walk)
                         return IP6_WALK_DROP;
                 default:
                         if (result == IP6_WALK_FRAGMENT &&
-                            (proto != IP6_NH_ICMP || end - off < IP6_ICMP_HLEN))
+                            ((proto != IP6_NH_ICMP && proto != IPPROTO_UDP) ||
+                            end - off < IP6_ICMP_HLEN))
                                 return IP6_WALK_DROP;
                         walk->iw_proto = proto;
                         walk->iw_upper = off;
@@ -193,7 +196,8 @@ ip6_reass_timeout(const struct ip6_frag_queue *q, ip6_reass_timeout_fn notify,
         uint8_t quote[IP6_ERROR_QUOTE];
         size_t hlen, len;
 
-        if (q->iq_header == NULL || q->iq_icmp < 128)
+        if (q->iq_header == NULL ||
+            (q->iq_upper == IP6_NH_ICMP && q->iq_icmp < 128))
                 return;
         hlen = q->iq_hlen + IP6_FRAGLEN;
         if (hlen >= sizeof(quote)) {
@@ -320,6 +324,7 @@ ip6_reass_input(struct ip6_reassembly *ir, const uint8_t *ip, size_t end,
                 q->iq_hlen = hlen;
                 q->iq_previous = walk->iw_previous;
                 q->iq_proto = frag[0];
+                q->iq_upper = walk->iw_proto;
                 q->iq_icmp = ip[walk->iw_upper];
         }
         p->ip_off = off;

@@ -32,6 +32,7 @@
 #define IP6_ECHO_REQ    128
 #define IP6_ECHO_REPLY  129
 #define IP6_ECHO_HLEN   8
+#define IP6_UDP_HLEN    8
 #define ND6_ROUTER_SOL  133
 #define ND6_ROUTER_ADV  134
 #define ND6_RS_HLEN     8
@@ -166,6 +167,7 @@ static const uint8_t ip6_allnodes[16] = { 0xff, 0x02, [15] = 1 };
 static const uint8_t ip6_allrouters[16] = { 0xff, 0x02, [15] = 2 };
 static uint64_t nd6_router_order;
 
+static struct ip6_link *ip6_by_muxid(int);
 static void ip6_attach_done(struct ip6_link *, enum ip6_state, int);
 static struct nd6_entry *nd6_find(struct ip6_link *, const uint8_t *);
 static int ip6_enable_group(struct ip6_link *, const uint8_t *);
@@ -182,10 +184,10 @@ ip6_unicast(const uint8_t *addr)
 }
 
 static uint16_t
-ip6_icmp_cksum(const mblk_t *mp, size_t off, size_t len)
+ip6_upper_cksum(const mblk_t *mp, size_t off, size_t len, uint8_t proto)
 {
         /* Address pair at offsets 8–39, then length and next header. */
-        uint32_t sum = in_sum(mp, 8, 32, (uint32_t)len + IP6_NH_ICMP);
+        uint32_t sum = in_sum(mp, 8, 32, (uint32_t)len + proto);
 
         return in_fold(in_sum(mp, off, len, sum));
 }
@@ -240,7 +242,7 @@ ip6_make_icmp(const uint8_t *src, const uint8_t *dst, unsigned int hops,
         ip[IP6_BASELEN] = type;
         ip[IP6_BASELEN + 2] = ip[IP6_BASELEN + 3] = 0;
         dp->b_wptr += IP6_BASELEN + len;
-        sum = ip6_icmp_cksum(dp, IP6_BASELEN, len);
+        sum = ip6_upper_cksum(dp, IP6_BASELEN, len, IP6_NH_ICMP);
         ip[IP6_BASELEN + 2] = sum >> 8;
         ip[IP6_BASELEN + 3] = sum & 0xff;
         return dp;
@@ -1203,7 +1205,180 @@ ip6_check_icmp(const mblk_t *mp, size_t end, const struct ip6_walk *walk)
         size_t off = walk->iw_upper, len = end - off;
 
         return walk->iw_proto == IP6_NH_ICMP && len >= IP6_ECHO_HLEN &&
-            mp->b_rptr[off + 1] == 0 && ip6_icmp_cksum(mp, off, len) == 0;
+            mp->b_rptr[off + 1] == 0 && ip6_upper_cksum(mp, off, len, IP6_NH_ICMP) == 0;
+}
+
+/* A transport gets the parsed upper offset and the receiving link's scope. */
+static void
+ip6_udp_deliver(mblk_t *mp, size_t off, uint32_t scope)
+{
+        struct ip6_datagram info = { scope, off };
+
+        for (struct ip6_upper *iu = ip6_uppers; iu != NULL; iu = iu->iu_next) {
+                mblk_t *ctl;
+
+                if (iu->iu_proto != IPPROTO_UDP || !canputnext(iu->iu_rq))
+                        continue;
+                ctl = allocb(sizeof(info), BPRI_MED);
+                if (ctl == NULL)
+                        continue;
+                ctl->b_cont = dupmsg(mp);
+                if (ctl->b_cont == NULL) {
+                        freeb(ctl);
+                        continue;
+                }
+                DB_TYPE(ctl) = M_CTL;
+                memcpy(ctl->b_wptr, &info, sizeof(info));
+                ctl->b_wptr += sizeof(info);
+                (void)putnext(iu->iu_rq, ctl);
+        }
+}
+
+static int
+ip6_udp_valid(const mblk_t *mp, size_t off, size_t end)
+{
+        const uint8_t *uh = mp->b_rptr + off;
+        size_t len = end - off;
+
+        return len >= IP6_UDP_HLEN && ((size_t)uh[4] << 8 | uh[5]) == len &&
+            (uh[6] != 0 || uh[7] != 0) &&
+            ip6_upper_cksum(mp, off, len, IPPROTO_UDP) == 0;
+}
+
+/* Prefer an address of the destination's scope, then an on-link match. */
+static const uint8_t *
+ip6_select_source(const struct ip6_link *il, const uint8_t *dst)
+{
+        const uint8_t *best = il->il_addr;
+        int score;
+        uint64_t now = lbolt;
+
+        if (ip6_linklocal(dst))
+                return best;
+        score = ip6_linklocal(best) ? 0 :
+            3 + ip6_prefix_match(best, dst, il->il_prefixlen);
+        for (size_t i = 0; i < SLAAC_MAXADDRS; i++) {
+                const struct slaac_addr *sa = &il->il_auto[i];
+                int s;
+
+                if (sa->sa_state != SLAAC_READY || sa->sa_valid <= now)
+                        continue;
+                s = (sa->sa_preferred > now ? 3 : 1) +
+                    ip6_prefix_match(sa->sa_addr, dst, 64);
+                if (s > score) {
+                        score = s;
+                        best = sa->sa_addr;
+                }
+        }
+        return best;
+}
+
+static struct ip6_link *
+ip6_address_link(struct ip6_link *scope, const uint8_t *addr)
+{
+        if (scope != NULL)
+                return ip6_assigned(scope, addr) ? scope : NULL;
+        for (struct ip6_link *il = ip6_links; il != NULL; il = il->il_next)
+                if (ip6_assigned(il, addr))
+                        return il;
+        return NULL;
+}
+
+/* Choose the source and route before computing the mandatory UDP checksum. */
+static void
+ip6_udp_output(queue_t *q, mblk_t *ctl)
+{
+        struct ip6_upper *iu = q->q_ptr;
+        struct ip6_datagram info;
+        struct ip6_link *scope = NULL, *origin = NULL, *local = NULL;
+        struct ip6_link *out = NULL;
+        struct nd6_router *router = NULL;
+        mblk_t *mp = ctl->b_cont;
+        uint8_t *ip, *uh;
+        const uint8_t *src, *dst, *hop = NULL;
+        size_t len, end;
+        uint16_t sum;
+        int loop, any;
+
+        if (iu->iu_proto != IPPROTO_UDP || MBLKL(ctl) != sizeof(info) ||
+            mp == NULL || DB_TYPE(mp) != M_DATA ||
+            !pullupmsg(mp, IP6_BASELEN + IP6_UDP_HLEN))
+                goto drop;
+        memcpy(&info, ctl->b_rptr, sizeof(info));
+        if (info.id_offset != IP6_BASELEN)
+                goto drop;
+        if (info.id_scope != 0) {
+                scope = ip6_by_muxid(info.id_scope);
+                if (scope == NULL || scope->il_state != IP6_READY)
+                        goto drop;
+        }
+        ip = mp->b_rptr;
+        len = (size_t)ip[4] << 8 | ip[5];
+        end = IP6_BASELEN + len;
+        if ((ip[0] >> 4) != 6 || ip[6] != IPPROTO_UDP ||
+            len < IP6_UDP_HLEN || msgdsize(mp) != end || !pullupmsg(mp, end))
+                goto drop;
+        ip = mp->b_rptr;
+        uh = ip + IP6_BASELEN;
+        if (((size_t)uh[4] << 8 | uh[5]) != len ||
+            (uh[0] == 0 && uh[1] == 0) || (uh[2] == 0 && uh[3] == 0))
+                goto drop;
+        src = ip + 8;
+        dst = ip + 24;
+        any = memcmp(src, ip6_unspecified, 16) == 0;
+        loop = memcmp(dst, ip6_loopaddr, 16) == 0;
+        if (loop) {
+                if (scope != NULL || (!any && memcmp(src, ip6_loopaddr, 16) != 0))
+                        goto drop;
+                src = ip6_loopaddr;
+                ip[7] = 64;
+        } else {
+                if (!ip6_unicast(dst) || (ip6_linklocal(dst) && scope == NULL))
+                        goto drop;
+                if (!any) {
+                        origin = ip6_address_link(ip6_linklocal(src) ? scope :
+                            NULL, src);
+                        if (origin == NULL || (ip6_linklocal(src) && scope == NULL))
+                                goto drop;
+                }
+                local = ip6_address_link(scope, dst);
+                if (local != NULL) {
+                        if (any)
+                                src = ip6_select_source(local, dst);
+                        ip[7] = local->il_hlim;
+                } else {
+                        out = ip6_route_lookup(scope != NULL ? scope : origin,
+                            src, dst, &hop, &router);
+                        if (out == NULL || (scope != NULL && out != scope))
+                                goto drop;
+                        if (any) {
+                                src = ip6_select_source(out, dst);
+                                origin = out;
+                        }
+                        if (ip6_linklocal(src) && memcmp(hop, dst, 16) != 0)
+                                goto drop;
+                        ip[7] = out->il_hlim;
+                }
+        }
+        if (src != ip + 8)
+                memcpy(ip + 8, src, 16);
+        uh[6] = uh[7] = 0;
+        sum = ip6_upper_cksum(mp, IP6_BASELEN, len, IPPROTO_UDP);
+        if (sum == 0)
+                sum = 0xffff;
+        uh[6] = sum >> 8;
+        uh[7] = sum & 0xff;
+        ctl->b_cont = NULL;
+        freeb(ctl);
+        if (loop || local != NULL) {
+                ip6_udp_deliver(mp, IP6_BASELEN, local != NULL ? local->il_muxid : 0);
+                freemsg(mp);
+        } else {
+                nd6_output(out, hop, mp, router, origin);
+        }
+        return;
+drop:
+        freemsg(ctl);
 }
 
 /* Deliver a local datagram to each stream bound to its protocol. */
@@ -1304,7 +1479,7 @@ ip6_nd_type(uint8_t type)
         return type >= ND6_ROUTER_SOL && type <= ND6_REDIRECT;
 }
 
-/* The caller has established that the invoking packet is an ICMPv6 query. */
+/* The caller has excluded invoking ICMPv6 errors. */
 static void
 ip6_input_error(struct ip6_link *in, const uint8_t *ip, size_t end,
     uint8_t type, uint8_t code, uint32_t pointer, int multicast)
@@ -1418,8 +1593,8 @@ ip6_input(struct ip6_link *il, mblk_t *mp)
         }
         if (result == IP6_WALK_FRAGMENT) {
                 if (!local || il->il_state != IP6_READY ||
-                    !ip6_unicast(ip + 8) || (walk.iw_upper != 0 &&
-                    ip6_nd_type(ip[walk.iw_upper])))
+                    !ip6_unicast(ip + 8) || (walk.iw_proto == IP6_NH_ICMP &&
+                    walk.iw_upper != 0 && ip6_nd_type(ip[walk.iw_upper])))
                         return;
                 if (il->il_reass_timer == 0)
                         il->il_reass_timer = qtimeout(RD(il->il_wq),
@@ -1436,6 +1611,12 @@ ip6_input(struct ip6_link *il, mblk_t *mp)
                 if (ip6_walk_headers(ip, end, &walk) != IP6_WALK_UPPER ||
                     walk.iw_error)
                         goto out;
+        }
+        if (walk.iw_proto == IPPROTO_UDP) {
+                if (local && il->il_state == IP6_READY && ip6_unicast(ip + 8) &&
+                    ip6_udp_valid(dp, walk.iw_upper, end))
+                        ip6_udp_deliver(dp, walk.iw_upper, il->il_muxid);
+                goto out;
         }
         if (!ip6_check_icmp(dp, end, &walk))
                 goto out;
@@ -1747,6 +1928,10 @@ ip6_uwput(queue_t *q, mblk_t *mp)
                 ip6_loopback(q, mp);
                 return 0;
         }
+        if (DB_TYPE(mp) == M_CTL) {
+                ip6_udp_output(q, mp);
+                return 0;
+        }
         if (DB_TYPE(mp) == M_FLUSH && MBLKL(mp) >= 1 &&
             (*mp->b_rptr & FLUSHR) != 0) {
                 *mp->b_rptr &= ~FLUSHW;
@@ -1814,7 +1999,7 @@ ip6_uwput(queue_t *q, mblk_t *mp)
                                 error = EPERM;
                         } else if (len >= sizeof(proto)) {
                                 memcpy(&proto, data, sizeof(proto));
-                                if (proto == IP6_NH_ICMP) {
+                                if (proto == IP6_NH_ICMP || proto == IPPROTO_UDP) {
                                         iu->iu_proto = proto;
                                         error = 0;
                                 } else {

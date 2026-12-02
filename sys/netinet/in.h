@@ -32,10 +32,56 @@ struct sockaddr_in {
         uint8_t         sin_zero[8];
 };
 
+struct in6_addr {
+        union {
+                uint8_t  ia_bytes[16];
+                uint32_t ia_words[4];
+        } ia_union;
+};
+#define s6_addr ia_union.ia_bytes
+
+struct sockaddr_in6 {
+        uint16_t        sin6_family;
+        in_port_t       sin6_port;
+        uint32_t        sin6_flowinfo;
+        struct in6_addr sin6_addr;
+        uint32_t        sin6_scope_id;
+};
+
+#ifdef _KERNEL
+union inet_sockaddr {
+        struct sockaddr_in  sin;
+        struct sockaddr_in6 sin6;
+};
+
+static inline int
+in6_unspecified(const struct in6_addr *addr)
+{
+        return (addr->ia_union.ia_words[0] | addr->ia_union.ia_words[1] |
+            addr->ia_union.ia_words[2] | addr->ia_union.ia_words[3]) == 0;
+}
+
+static inline int
+in6_linklocal(const struct in6_addr *addr)
+{
+        return addr->s6_addr[0] == 0xfe && (addr->s6_addr[1] & 0xc0) == 0x80;
+}
+
+static inline int
+in6_v4mapped(const struct in6_addr *addr)
+{
+        return (addr->ia_union.ia_words[0] | addr->ia_union.ia_words[1]) == 0 &&
+            addr->s6_addr[8] == 0 && addr->s6_addr[9] == 0 &&
+            addr->s6_addr[10] == 0xff && addr->s6_addr[11] == 0xff;
+}
+#endif
+
 #define IPPROTO_IP      0
 #define IPPROTO_ICMP    1
 #define IPPROTO_TCP     6
 #define IPPROTO_UDP     17
+#define IPPROTO_IPV6    41
+#define IPV6_V6ONLY     26
 #define IPPROTO_RAW     255
 
 /* Options, at level IPPROTO_IP (numbered as Linux numbers them). */

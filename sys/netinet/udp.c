@@ -35,9 +35,12 @@
 #include <netinet/in.h>
 #include <netinet/ip.h>
 #include <netinet/ip_var.h>
+#include <netinet/ip6_ext.h>
+#include <netinet/ip6_var.h>
 
 #define UDP_HLEN        8
 #define UDP_MAXDGRAM    (65535 - IP_MINHLEN - UDP_HLEN)
+#define UDP6_MAXDGRAM   (65535 - UDP_HLEN)
 #define UDP_PORT_FIRST  49152   /* the ephemeral ports, host order */
 #define UDP_PORT_LAST   65535
 #define UDP_REPLYSZ     64      /* replies fit in a block this big */
@@ -46,26 +49,36 @@
 #define UDP_MINBUF      2048
 #define UDP_MAXBUF      262144
 
+struct udp_stack;
+
 struct udp_ep {
         struct udp_ep   *ue_next;
         queue_t         *ue_rq;
+        struct udp_stack *ue_stack;
         int             ue_state;       /* TS_UNBND, TS_IDLE */
-        int             ue_conn;        /* ue_faddr, ue_fport are the peer */
+        int             ue_conn;        /* ue_peer is in use */
         int             ue_priv;        /* may bind below 1024 */
-        in_addr_t       ue_laddr;
-        in_port_t       ue_lport;       /* network order, as the rest */
-        in_addr_t       ue_faddr;
-        in_port_t       ue_fport;
+        union inet_sockaddr ue_local;
+        union inet_sockaddr ue_peer;
         int             ue_reuse;       /* SO_REUSEADDR */
         int             ue_broadcast;   /* SO_BROADCAST */
         uint32_t        ue_sndbuf;      /* SO_SNDBUF: kept, and reported */
         uint32_t        ue_rcvbuf;      /* SO_RCVBUF */
 };
 
-static struct udp_ep *udp_eps;
-static queue_t *udp_lower;              /* the IP stream's l_qbot */
-static int udp_muxid;
-static uint16_t udp_nextport = UDP_PORT_FIRST;
+/* Each family has its own module syncq and port space. */
+struct udp_stack {
+        int             us_family;
+        struct udp_ep   *us_eps;
+        queue_t         *us_lower;
+        int             us_muxid;
+        uint16_t        us_nextport;
+};
+
+static struct udp_stack udp4 = { .us_family = AF_INET,
+    .us_nextport = UDP_PORT_FIRST };
+static struct udp_stack udp6 = { .us_family = AF_INET6,
+    .us_nextport = UDP_PORT_FIRST };
 
 static int udp_open(queue_t *, dev_t *, int, int, struct cred *);
 static int udp_close(queue_t *, int, struct cred *);
@@ -92,6 +105,55 @@ static struct qinit udp_lwinit = {
 struct streamtab udpinfo = {
         &udp_urinit, &udp_uwinit, &udp_lrinit, &udp_lwinit
 };
+
+static struct module_info udp6_minfo = {
+        0x5546, "udp6", 0, INFPSZ, 65536, 8192
+};
+static struct qinit udp6_urinit = {
+        NULL, NULL, udp_open, udp_close, NULL, &udp6_minfo, NULL
+};
+static struct qinit udp6_uwinit = {
+        udp_uwput, NULL, NULL, NULL, NULL, &udp6_minfo, NULL
+};
+static struct qinit udp6_lrinit = {
+        udp_lrput, NULL, NULL, NULL, NULL, &udp6_minfo, NULL
+};
+static struct qinit udp6_lwinit = {
+        udp_lwput, NULL, NULL, NULL, NULL, &udp6_minfo, NULL
+};
+struct streamtab udp6info = {
+        &udp6_urinit, &udp6_uwinit, &udp6_lrinit, &udp6_lwinit
+};
+
+static size_t
+udp_addrsize(const struct udp_stack *stack)
+{
+        return stack == &udp6 ? sizeof(struct sockaddr_in6) :
+            sizeof(struct sockaddr_in);
+}
+
+static size_t
+udp_maxdgram(const struct udp_stack *stack)
+{
+        return stack == &udp6 ? UDP6_MAXDGRAM : UDP_MAXDGRAM;
+}
+
+static int
+udp_any(const union inet_sockaddr *addr)
+{
+        return addr->sin.sin_family == AF_INET6 ?
+            in6_unspecified(&addr->sin6.sin6_addr) :
+            addr->sin.sin_addr.s_addr == INADDR_ANY;
+}
+
+static int
+udp_sameaddr(const union inet_sockaddr *a, const union inet_sockaddr *b)
+{
+        if (a->sin.sin_family == AF_INET6)
+                return a->sin6.sin6_scope_id == b->sin6.sin6_scope_id &&
+                    memcmp(&a->sin6.sin6_addr, &b->sin6.sin6_addr, 16) == 0;
+        return a->sin.sin_addr.s_addr == b->sin.sin_addr.s_addr;
+}
 
 /* --- TPI replies. --- */
 
@@ -146,42 +208,46 @@ udp_okack(queue_t *q, mblk_t *mp, t_scalar_t prim)
         qreply(q, mp);
 }
 
-/*
- * The address of a request: len bytes at off in its first block, an
- * AF_INET sockaddr_in (no more than the family, port and address need
- * be there). 0, or a TLI error.
- */
+/* Read a family's wire-format TPI address from the request. */
 static int
-udp_addr(const mblk_t *mp, t_scalar_t len, t_scalar_t off,
-    struct sockaddr_in *sin)
+udp_addr(const struct udp_stack *stack, const mblk_t *mp, t_scalar_t len,
+    t_scalar_t off, union inet_sockaddr *addr)
 {
-        size_t have = MBLKL(mp);
+        size_t have = MBLKL(mp), size = udp_addrsize(stack);
+        size_t min = stack == &udp6 ? size :
+            offsetof(struct sockaddr_in, sin_zero);
 
-        memset(sin, 0, sizeof(*sin));
-        if (len < (t_scalar_t)offsetof(struct sockaddr_in, sin_zero) ||
-            off < 0 || (size_t)off > have || (size_t)len > have - (size_t)off)
+        memset(addr, 0, sizeof(*addr));
+        if (len < (t_scalar_t)min || off < 0 || (size_t)off > have ||
+            (size_t)len > have - (size_t)off)
                 return TBADADDR;
-        memcpy(sin, mp->b_rptr + off, (size_t)len < sizeof(*sin) ?
-            (size_t)len : sizeof(*sin));
-        if (sin->sin_family != AF_INET)
+        memcpy(addr, mp->b_rptr + off, (size_t)len < size ? (size_t)len : size);
+        if (addr->sin.sin_family != stack->us_family)
                 return TBADADDR;
+        if (stack == &udp6) {
+                const struct in6_addr *in6 = &addr->sin6.sin6_addr;
+
+                if (in6_v4mapped(in6) || in6->s6_addr[0] == 0xff ||
+                    addr->sin6.sin6_scope_id > INT32_MAX ||
+                    in6_linklocal(in6) != (addr->sin6.sin6_scope_id != 0))
+                        return TBADADDR;
+                addr->sin6.sin6_flowinfo = 0;
+        } else {
+                memset(addr->sin.sin_zero, 0, sizeof(addr->sin.sin_zero));
+        }
         return 0;
 }
 
-/* --- Binding. --- */
-
-/*
- * Whether the port (network order) at laddr would clash with a binding:
- * not if both have SO_REUSEADDR (reuse is the binder's).
- */
+/* A wildcard conflicts with any address in the same family's port space. */
 static int
-udp_inuse(in_addr_t laddr, in_port_t port, int reuse)
+udp_inuse(const struct udp_stack *stack, const union inet_sockaddr *addr,
+    in_port_t port, int reuse)
 {
-        for (struct udp_ep *ue = udp_eps; ue != NULL; ue = ue->ue_next)
-                if (ue->ue_state == TS_IDLE && ue->ue_lport == port &&
+        for (struct udp_ep *ue = stack->us_eps; ue != NULL; ue = ue->ue_next)
+                if (ue->ue_state == TS_IDLE && ue->ue_local.sin.sin_port == port &&
                     !(reuse && ue->ue_reuse) &&
-                    (ue->ue_laddr == INADDR_ANY || laddr == INADDR_ANY ||
-                    ue->ue_laddr == laddr))
+                    (udp_any(&ue->ue_local) || udp_any(addr) ||
+                    udp_sameaddr(&ue->ue_local, addr)))
                         return 1;
         return 0;
 }
@@ -192,7 +258,9 @@ udp_bind(queue_t *q, mblk_t *mp)
         struct udp_ep *ue = q->q_ptr;
         struct T_bind_req br;
         struct T_bind_ack ba;
-        struct sockaddr_in sin;
+        union inet_sockaddr sin;
+        struct udp_stack *stack = ue->ue_stack;
+        size_t size = udp_addrsize(stack);
         int error;
 
         if (MBLKL(mp) < sizeof(br)) {
@@ -206,51 +274,48 @@ udp_bind(queue_t *q, mblk_t *mp)
         }
         if (br.ADDR_length == 0) {
                 memset(&sin, 0, sizeof(sin));
-                sin.sin_family = AF_INET;
-        } else if ((error = udp_addr(mp, br.ADDR_length, br.ADDR_offset,
+                sin.sin.sin_family = stack->us_family;
+        } else if ((error = udp_addr(stack, mp, br.ADDR_length, br.ADDR_offset,
             &sin)) != 0) {
                 udp_errack(q, mp, T_BIND_REQ, error, 0);
                 return;
         }
-        if (sin.sin_port == 0) {
+        if (sin.sin.sin_port == 0) {
                 /* An ephemeral port: the next free one, round the range. */
                 int span = UDP_PORT_LAST - UDP_PORT_FIRST + 1;
 
-                for (int i = 0; i < span && sin.sin_port == 0; i++) {
-                        in_port_t p = htons(udp_nextport);
+                for (int i = 0; i < span && sin.sin.sin_port == 0; i++) {
+                        in_port_t p = htons(stack->us_nextport);
 
-                        udp_nextport = udp_nextport == UDP_PORT_LAST ?
-                            UDP_PORT_FIRST : udp_nextport + 1;
-                        if (!udp_inuse(sin.sin_addr.s_addr, p, 0))
-                                sin.sin_port = p;
+                        stack->us_nextport = stack->us_nextport == UDP_PORT_LAST ?
+                            UDP_PORT_FIRST : stack->us_nextport + 1;
+                        if (!udp_inuse(stack, &sin, p, 0))
+                                sin.sin.sin_port = p;
                 }
-                if (sin.sin_port == 0) {
+                if (sin.sin.sin_port == 0) {
                         udp_errack(q, mp, T_BIND_REQ, TNOADDR, 0);
                         return;
                 }
-        } else if (ntohs(sin.sin_port) < 1024 && !ue->ue_priv) {
+        } else if (ntohs(sin.sin.sin_port) < 1024 && !ue->ue_priv) {
                 udp_errack(q, mp, T_BIND_REQ, TACCES, 0);
                 return;
-        } else if (udp_inuse(sin.sin_addr.s_addr, sin.sin_port,
+        } else if (udp_inuse(stack, &sin, sin.sin.sin_port,
             ue->ue_reuse)) {
                 udp_errack(q, mp, T_BIND_REQ, TADDRBUSY, 0);
                 return;
         }
-        ue->ue_laddr = sin.sin_addr.s_addr;
-        ue->ue_lport = sin.sin_port;
-        ue->ue_state = TS_IDLE;
-        ue->ue_conn = 0;
-
         memset(&ba, 0, sizeof(ba));
         ba.PRIM_type = T_BIND_ACK;
-        ba.ADDR_length = sizeof(sin);
+        ba.ADDR_length = size;
         ba.ADDR_offset = sizeof(ba);
-        if ((mp = udp_reply(mp, sizeof(ba) + sizeof(sin), M_PCPROTO)) ==
+        if ((mp = udp_reply(mp, sizeof(ba) + size, M_PCPROTO)) ==
             NULL)
                 return;
-        memset(sin.sin_zero, 0, sizeof(sin.sin_zero));
+        ue->ue_local = sin;
+        ue->ue_state = TS_IDLE;
+        ue->ue_conn = 0;
         memcpy(mp->b_rptr, &ba, sizeof(ba));
-        memcpy(mp->b_rptr + sizeof(ba), &sin, sizeof(sin));
+        memcpy(mp->b_rptr + sizeof(ba), &sin, size);
         qreply(q, mp);
 }
 
@@ -262,13 +327,13 @@ udp_info(queue_t *q, mblk_t *mp)
 
         memset(&ia, 0, sizeof(ia));
         ia.PRIM_type = T_INFO_ACK;
-        ia.TSDU_size = UDP_MAXDGRAM;
+        ia.TSDU_size = udp_maxdgram(ue->ue_stack);
         ia.ETSDU_size = T_INVALID;
         ia.CDATA_size = T_INVALID;
         ia.DDATA_size = T_INVALID;
-        ia.ADDR_size = sizeof(struct sockaddr_in);
+        ia.ADDR_size = udp_addrsize(ue->ue_stack);
         ia.OPT_size = UDP_REPLYSZ;
-        ia.TIDU_size = UDP_MAXDGRAM;
+        ia.TIDU_size = ia.TSDU_size;
         ia.SERV_type = T_CLTS;
         ia.CURRENT_state = ue->ue_state;
         ia.PROVIDER_flag = SENDZERO;
@@ -288,7 +353,7 @@ udp_connect(queue_t *q, mblk_t *mp)
 {
         struct udp_ep *ue = q->q_ptr;
         struct T_conn_req cr;
-        struct sockaddr_in sin;
+        union inet_sockaddr sin;
         int error;
 
         if (MBLKL(mp) < sizeof(cr)) {
@@ -300,54 +365,81 @@ udp_connect(queue_t *q, mblk_t *mp)
                 udp_errack(q, mp, T_CONN_REQ, TOUTSTATE, 0);
                 return;
         }
-        if ((error = udp_addr(mp, cr.DEST_length, cr.DEST_offset,
-            &sin)) != 0 || sin.sin_port == 0 ||
-            sin.sin_addr.s_addr == INADDR_ANY) {
+        if ((error = udp_addr(ue->ue_stack, mp, cr.DEST_length, cr.DEST_offset,
+            &sin)) != 0 || sin.sin.sin_port == 0 ||
+            udp_any(&sin)) {
                 udp_errack(q, mp, T_CONN_REQ, TBADADDR, 0);
                 return;
         }
-        if (sin.sin_addr.s_addr == INADDR_BROADCAST && !ue->ue_broadcast) {
+        if (ue->ue_stack == &udp4 &&
+            sin.sin.sin_addr.s_addr == INADDR_BROADCAST && !ue->ue_broadcast) {
                 udp_errack(q, mp, T_CONN_REQ, TACCES, 0);
                 return;
         }
-        ue->ue_faddr = sin.sin_addr.s_addr;
-        ue->ue_fport = sin.sin_port;
+        ue->ue_peer = sin;
         ue->ue_conn = 1;
         udp_okack(q, mp, T_CONN_REQ);
 }
 
 /* --- Datagrams. --- */
 
-/* data (freed) to dst:dport from ue, by way of IP. */
+/* Send the UDP header and data on the family's IP stream. */
 static void
-udp_output(struct udp_ep *ue, in_addr_t dst, in_port_t dport, mblk_t *data)
+udp_output(struct udp_ep *ue, const union inet_sockaddr *dst, mblk_t *data)
 {
+        struct udp_stack *stack = ue->ue_stack;
         size_t len = data != NULL ? msgdsize(data) : 0;
-        struct ip *ip;
+        size_t hlen = stack == &udp6 ? IP6_BASELEN : IP_MINHLEN;
         uint8_t *uh;
-        mblk_t *hp;
+        mblk_t *hp, *ctl;
 
-        if (udp_lower == NULL || len > UDP_MAXDGRAM ||
-            !canputnext(udp_lower) ||
-            (hp = allocb(IP_MINHLEN + UDP_HLEN, BPRI_MED)) == NULL) {
-                if (data != NULL)
-                        freemsg(data);  /* no way out: dropped */
+        if (stack->us_lower == NULL || len > udp_maxdgram(stack) ||
+            !canputnext(stack->us_lower) ||
+            (hp = allocb(hlen + UDP_HLEN, BPRI_MED)) == NULL) {
+                freemsg(data);
                 return;
         }
-        memset(hp->b_wptr, 0, IP_MINHLEN + UDP_HLEN);
-        ip = (struct ip *)hp->b_wptr;
-        ip->ip_vhl = 0x45;
-        ip->ip_p = IPPROTO_UDP;
-        ip->ip_src = ue->ue_laddr;      /* IP's choice, if INADDR_ANY */
-        ip->ip_dst = dst;
-        uh = hp->b_wptr + IP_MINHLEN;
-        memcpy(uh, &ue->ue_lport, 2);
-        memcpy(uh + 2, &dport, 2);
+        memset(hp->b_wptr, 0, hlen + UDP_HLEN);
+        uh = hp->b_wptr + hlen;
+        memcpy(uh, &ue->ue_local.sin.sin_port, 2);
+        memcpy(uh + 2, &dst->sin.sin_port, 2);
         uh[4] = (uint8_t)((UDP_HLEN + len) >> 8);
         uh[5] = (uint8_t)(UDP_HLEN + len);
-        hp->b_wptr += IP_MINHLEN + UDP_HLEN;
+        hp->b_wptr += hlen + UDP_HLEN;
         hp->b_cont = data;
-        (void)putnext(udp_lower, hp);
+        if (stack == &udp6) {
+                uint8_t *ip = hp->b_rptr;
+                struct ip6_datagram info = { dst->sin6.sin6_scope_id,
+                    IP6_BASELEN };
+                uint32_t local_scope = ue->ue_local.sin6.sin6_scope_id;
+
+                if (info.id_scope == 0)
+                        info.id_scope = local_scope;
+                if ((local_scope != 0 && local_scope != info.id_scope) ||
+                    (ctl = allocb(sizeof(info), BPRI_MED)) == NULL) {
+                        freemsg(hp);
+                        return;
+                }
+                ip[0] = 0x60;
+                ip[4] = uh[4];
+                ip[5] = uh[5];
+                ip[6] = IPPROTO_UDP;
+                memcpy(ip + 8, &ue->ue_local.sin6.sin6_addr, 16);
+                memcpy(ip + 24, &dst->sin6.sin6_addr, 16);
+                DB_TYPE(ctl) = M_CTL;
+                memcpy(ctl->b_wptr, &info, sizeof(info));
+                ctl->b_wptr += sizeof(info);
+                ctl->b_cont = hp;
+                hp = ctl;
+        } else {
+                struct ip *ip = (struct ip *)hp->b_rptr;
+
+                ip->ip_vhl = 0x45;
+                ip->ip_p = IPPROTO_UDP;
+                ip->ip_src = ue->ue_local.sin.sin_addr.s_addr;
+                ip->ip_dst = dst->sin.sin_addr.s_addr;
+        }
+        (void)putnext(stack->us_lower, hp);
 }
 
 static void
@@ -355,7 +447,7 @@ udp_unitdata(queue_t *q, mblk_t *mp)
 {
         struct udp_ep *ue = q->q_ptr;
         struct T_unitdata_req ur;
-        struct sockaddr_in sin;
+        union inet_sockaddr sin;
         mblk_t *data;
 
         if (MBLKL(mp) < sizeof(ur) || ue->ue_state != TS_IDLE) {
@@ -364,8 +456,9 @@ udp_unitdata(queue_t *q, mblk_t *mp)
         }
         memcpy(&ur, mp->b_rptr, sizeof(ur));
         /* A broadcast only with SO_BROADCAST (the socket says EACCES). */
-        if (udp_addr(mp, ur.DEST_length, ur.DEST_offset, &sin) != 0 ||
-            sin.sin_port == 0 || (sin.sin_addr.s_addr == INADDR_BROADCAST &&
+        if (udp_addr(ue->ue_stack, mp, ur.DEST_length, ur.DEST_offset, &sin) != 0 ||
+            sin.sin.sin_port == 0 || (ue->ue_stack == &udp4 &&
+            sin.sin.sin_addr.s_addr == INADDR_BROADCAST &&
             !ue->ue_broadcast)) {
                 freemsg(mp);
                 return;
@@ -373,7 +466,7 @@ udp_unitdata(queue_t *q, mblk_t *mp)
         data = mp->b_cont;
         mp->b_cont = NULL;
         freeb(mp);
-        udp_output(ue, sin.sin_addr.s_addr, sin.sin_port, data);
+        udp_output(ue, &sin, data);
 }
 
 /* The stream head's high-water mark: what SO_RCVBUF says. */
@@ -402,6 +495,13 @@ udp_optfn(void *arg, int mgmt, int level, int name, const void *val,
         struct udp_ep *ue = arg;
         int set = mgmt == T_NEGOTIATE, v = 0;
 
+        if (ue->ue_stack == &udp6 && level == IPPROTO_IPV6 &&
+            name == IPV6_V6ONLY) {
+                if (set && (tpi_optint(val, len, &v) != 0 || v == 0))
+                        return T_FAILURE;
+                tpi_optout(1, out, outlen);
+                return T_SUCCESS;
+        }
         if (level != SOL_SOCKET)
                 return T_NOTSUPPORT;
         if (set && tpi_optint(val, len, &v) != 0 && (name == SO_REUSEADDR ||
@@ -489,19 +589,89 @@ udp_tpi(queue_t *q, mblk_t *mp)
         }
 }
 
-/* A datagram from IP, its IP header first. Frees mp. */
+/* The most specific receiver wins, connected before a local binding. */
 static void
-udp_input(mblk_t *mp)
+udp_deliver(struct udp_stack *stack, const union inet_sockaddr *src,
+    const union inet_sockaddr *dst, size_t hlen, mblk_t *mp, int bcast)
 {
         struct udp_ep *best = NULL;
         struct T_unitdata_ind ind;
-        struct sockaddr_in sin;
-        in_addr_t src, dst;
-        in_port_t sport, dport;
+        size_t size = udp_addrsize(stack);
+        int score = -1;
+
+        for (struct udp_ep *ue = stack->us_eps; ue != NULL; ue = ue->ue_next) {
+                int match;
+
+                if (ue->ue_state != TS_IDLE ||
+                    ue->ue_local.sin.sin_port != dst->sin.sin_port ||
+                    (!udp_any(&ue->ue_local) && !udp_sameaddr(&ue->ue_local, dst)) ||
+                    (ue->ue_conn && (!udp_sameaddr(&ue->ue_peer, src) ||
+                    ue->ue_peer.sin.sin_port != src->sin.sin_port)))
+                        continue;
+                match = !udp_any(&ue->ue_local) + 2 * ue->ue_conn;
+                if (match > score) {
+                        score = match;
+                        best = ue;
+                }
+        }
+        if (best == NULL) {
+                mblk_t *cp;
+                struct ip_ctl ic = { IPCTL_UNREACH, ICMP_UNREACH_PORT, 0 };
+
+                if (stack != &udp4 || bcast || stack->us_lower == NULL ||
+                    (cp = allocb(sizeof(ic), BPRI_MED)) == NULL) {
+                        freemsg(mp);
+                        return;
+                }
+                DB_TYPE(cp) = M_CTL;
+                memcpy(cp->b_wptr, &ic, sizeof(ic));
+                cp->b_wptr += sizeof(ic);
+                cp->b_cont = mp;
+                (void)putnext(stack->us_lower, cp);
+                return;
+        }
+        memset(&ind, 0, sizeof(ind));
+        ind.PRIM_type = T_UNITDATA_IND;
+        ind.SRC_length = size;
+        ind.SRC_offset = sizeof(ind);
+        mp->b_rptr += hlen + UDP_HLEN;
+
+        for (struct udp_ep *ue = bcast ? stack->us_eps : best; ue != NULL;
+            ue = bcast ? ue->ue_next : NULL) {
+                mblk_t *imp, *dp;
+
+                if (bcast && (ue->ue_state != TS_IDLE ||
+                    ue->ue_local.sin.sin_port != dst->sin.sin_port ||
+                    !udp_any(&ue->ue_local) || (ue->ue_conn &&
+                    (!udp_sameaddr(&ue->ue_peer, src) ||
+                    ue->ue_peer.sin.sin_port != src->sin.sin_port))))
+                        continue;
+                if (!canputnext(ue->ue_rq) ||
+                    (imp = allocb(sizeof(ind) + size, BPRI_MED)) == NULL)
+                        continue;
+                if ((dp = dupmsg(mp)) == NULL) {
+                        freeb(imp);
+                        continue;
+                }
+                DB_TYPE(imp) = M_PROTO;
+                memcpy(imp->b_wptr, &ind, sizeof(ind));
+                memcpy(imp->b_wptr + sizeof(ind), src, size);
+                imp->b_wptr += sizeof(ind) + size;
+                imp->b_cont = dp;
+                (void)putnext(ue->ue_rq, imp);
+        }
+        freemsg(mp);
+}
+
+/* A datagram from IPv4, its IP header first. */
+static void
+udp_input(mblk_t *mp)
+{
+        union inet_sockaddr src = { .sin.sin_family = AF_INET };
+        union inet_sockaddr dst = { .sin.sin_family = AF_INET };
         size_t hlen, len, ulen;
         struct ip *ip;
         uint8_t *uh;
-        int score = -1, bcast;
 
         if (!pullupmsg(mp, IP_MINHLEN))
                 goto drop;
@@ -518,82 +688,56 @@ udp_input(mblk_t *mp)
                 goto drop;
         if (ulen < len - hlen)
                 (void)adjmsg(mp, -(ssize_t)(len - hlen - ulen));
-        src = ip->ip_src;
-        dst = ip->ip_dst;
+        src.sin.sin_addr.s_addr = ip->ip_src;
+        dst.sin.sin_addr.s_addr = ip->ip_dst;
         if ((uh[6] != 0 || uh[7] != 0) && in_fold(in_sum(mp, hlen, ulen,
-            in_pseudo(src, dst, IPPROTO_UDP, ulen))) != 0)
+            in_pseudo(ip->ip_src, ip->ip_dst, IPPROTO_UDP, ulen))) != 0)
                 goto drop;
-        memcpy(&sport, uh, 2);
-        memcpy(&dport, uh + 2, 2);
-        bcast = dst == INADDR_BROADCAST;
+        memcpy(&src.sin.sin_port, uh, 2);
+        memcpy(&dst.sin.sin_port, uh + 2, 2);
+        udp_deliver(&udp4, &src, &dst, hlen, mp,
+            ip->ip_dst == INADDR_BROADCAST);
+        return;
+drop:
+        freemsg(mp);
+}
 
-        /* The most specific endpoint: connected, then bound to dst. */
-        for (struct udp_ep *ue = udp_eps; ue != NULL; ue = ue->ue_next) {
-                int s;
+static void
+udp6_input(mblk_t *mp)
+{
+        union inet_sockaddr src = { .sin6.sin6_family = AF_INET6 };
+        union inet_sockaddr dst = { .sin6.sin6_family = AF_INET6 };
+        struct ip6_datagram info;
+        mblk_t *dp = mp->b_cont;
+        const uint8_t *ip, *uh;
+        size_t hlen, len, ulen;
 
-                if (ue->ue_state != TS_IDLE || ue->ue_lport != dport ||
-                    (ue->ue_laddr != INADDR_ANY && ue->ue_laddr != dst) ||
-                    (ue->ue_conn && (ue->ue_faddr != src ||
-                    ue->ue_fport != sport)))
-                        continue;
-                s = (ue->ue_laddr != INADDR_ANY) + 2 * ue->ue_conn;
-                if (s > score) {
-                        score = s;
-                        best = ue;
-                }
-        }
-        if (best == NULL) {
-                mblk_t *cp;
-                struct ip_ctl ic = { IPCTL_UNREACH, ICMP_UNREACH_PORT, 0 };
-
-                /* IP sends no answer to a broadcast. */
-                if (bcast || udp_lower == NULL ||
-                    (cp = allocb(sizeof(ic), BPRI_MED)) == NULL)
-                        goto drop;
-                cp->b_datap->db_type = M_CTL;
-                memcpy(cp->b_wptr, &ic, sizeof(ic));
-                cp->b_wptr += sizeof(ic);
-                cp->b_cont = mp;
-                (void)putnext(udp_lower, cp);
-                return;
-        }
-
-        memset(&ind, 0, sizeof(ind));
-        ind.PRIM_type = T_UNITDATA_IND;
-        ind.SRC_length = sizeof(sin);
-        ind.SRC_offset = sizeof(ind);
-        memset(&sin, 0, sizeof(sin));
-        sin.sin_family = AF_INET;
-        sin.sin_port = sport;
-        sin.sin_addr.s_addr = src;
-        mp->b_rptr += hlen + UDP_HLEN;
-
-        /* A broadcast goes to every endpoint it would match. */
-        for (struct udp_ep *ue = bcast ? udp_eps : best; ue != NULL;
-            ue = bcast ? ue->ue_next : NULL) {
-                mblk_t *imp, *dp;
-
-                if (bcast && (ue->ue_state != TS_IDLE ||
-                    ue->ue_lport != dport || ue->ue_laddr != INADDR_ANY ||
-                    (ue->ue_conn && (ue->ue_faddr != src ||
-                    ue->ue_fport != sport))))
-                        continue;
-                if (!canputnext(ue->ue_rq))
-                        continue;       /* full: dropped */
-                if ((imp = allocb(sizeof(ind) + sizeof(sin), BPRI_MED)) ==
-                    NULL)
-                        continue;
-                if ((dp = dupmsg(mp)) == NULL) {
-                        freeb(imp);
-                        continue;
-                }
-                imp->b_datap->db_type = M_PROTO;
-                memcpy(imp->b_wptr, &ind, sizeof(ind));
-                memcpy(imp->b_wptr + sizeof(ind), &sin, sizeof(sin));
-                imp->b_wptr += sizeof(ind) + sizeof(sin);
-                imp->b_cont = dp;
-                (void)putnext(ue->ue_rq, imp);
-        }
+        if (MBLKL(mp) < sizeof(info) || dp == NULL)
+                goto drop;
+        memcpy(&info, mp->b_rptr, sizeof(info));
+        hlen = info.id_offset;
+        len = msgdsize(dp);
+        if (hlen < IP6_BASELEN || hlen > len || len - hlen < UDP_HLEN ||
+            !pullupmsg(dp, hlen + UDP_HLEN))
+                goto drop;
+        ip = dp->b_rptr;
+        uh = ip + hlen;
+        ulen = (size_t)uh[4] << 8 | uh[5];
+        if (ulen < UDP_HLEN || ulen > len - hlen)
+                goto drop;
+        if (ulen < len - hlen)
+                (void)adjmsg(dp, -(ssize_t)(len - hlen - ulen));
+        memcpy(src.sin6.sin6_addr.s6_addr, ip + 8, 16);
+        memcpy(dst.sin6.sin6_addr.s6_addr, ip + 24, 16);
+        memcpy(&src.sin6.sin6_port, uh, 2);
+        memcpy(&dst.sin6.sin6_port, uh + 2, 2);
+        if (in6_linklocal(&src.sin6.sin6_addr))
+                src.sin6.sin6_scope_id = info.id_scope;
+        if (in6_linklocal(&dst.sin6.sin6_addr))
+                dst.sin6.sin6_scope_id = info.id_scope;
+        freeb(mp);
+        udp_deliver(&udp6, &src, &dst, hlen, dp, 0);
+        return;
 drop:
         freemsg(mp);
 }
@@ -614,8 +758,9 @@ udp_open(queue_t *q, dev_t *devp __unused, int flag __unused, int sflag,
         ue->ue_priv = CRED_ISROOT(cr);
         ue->ue_sndbuf = UDP_SNDBUF;
         ue->ue_rcvbuf = UDP_RCVBUF;
-        ue->ue_next = udp_eps;
-        udp_eps = ue;
+        ue->ue_stack = q->q_qinfo == &udp6_urinit ? &udp6 : &udp4;
+        ue->ue_next = ue->ue_stack->us_eps;
+        ue->ue_stack->us_eps = ue;
         q->q_ptr = WR(q)->q_ptr = ue;
         udp_sethiwat(ue);
         return 0;
@@ -626,7 +771,7 @@ udp_close(queue_t *q, int flag __unused, struct cred *cr __unused)
 {
         struct udp_ep *ue = q->q_ptr, **link;
 
-        for (link = &udp_eps; *link != NULL; link = &(*link)->ue_next)
+        for (link = &ue->ue_stack->us_eps; *link != NULL; link = &(*link)->ue_next)
                 if (*link == ue) {
                         *link = ue->ue_next;
                         break;
@@ -638,7 +783,7 @@ udp_close(queue_t *q, int flag __unused, struct cred *cr __unused)
 
 /* Ask the IP stream just linked for the datagrams of protocol 17. */
 static void
-udp_bindproto(void)
+udp_bindproto(struct udp_stack *stack)
 {
         struct iocblk *ioc;
         int32_t proto = IPPROTO_UDP;
@@ -653,19 +798,21 @@ udp_bindproto(void)
         mp->b_datap->db_type = M_IOCTL;
         ioc = (struct iocblk *)mp->b_wptr;
         memset(ioc, 0, sizeof(*ioc));
-        ioc->ioc_cmd = IP_BINDPROTO;
+        ioc->ioc_cmd = stack == &udp6 ? IP6_BINDPROTO : IP_BINDPROTO;
         ioc->ioc_cr = kcred;
         ioc->ioc_count = sizeof(proto);
         mp->b_wptr += sizeof(*ioc);
         memcpy(dp->b_wptr, &proto, sizeof(proto));
         dp->b_wptr += sizeof(proto);
         mp->b_cont = dp;
-        (void)putnext(udp_lower, mp);
+        (void)putnext(stack->us_lower, mp);
 }
 
 static void
 udp_ioctl(queue_t *q, mblk_t *mp)
 {
+        struct udp_ep *ue = q->q_ptr;
+        struct udp_stack *stack = ue->ue_stack;
         struct iocblk *ioc = (struct iocblk *)mp->b_rptr;
         struct linkblk *lb = NULL;
         int error = 0;
@@ -680,20 +827,20 @@ udp_ioctl(queue_t *q, mblk_t *mp)
                         error = EINVAL;
                 else if (ioc->ioc_cr == NULL || !CRED_ISROOT(ioc->ioc_cr))
                         error = EPERM;
-                else if (udp_lower != NULL)
+                else if (stack->us_lower != NULL)
                         error = EBUSY;          /* one IP stream */
                 if (error != 0)
                         break;
-                udp_lower = lb->l_qbot;
-                udp_muxid = lb->l_index;
-                udp_bindproto();
+                stack->us_lower = lb->l_qbot;
+                stack->us_muxid = lb->l_index;
+                udp_bindproto(stack);
                 break;
         case I_UNLINK:
         case I_PUNLINK:
                 if (lb == NULL)
                         error = EINVAL;
-                else if (udp_lower != NULL && lb->l_index == udp_muxid)
-                        udp_lower = NULL;
+                else if (stack->us_lower != NULL && lb->l_index == stack->us_muxid)
+                        stack->us_lower = NULL;
                 break;
         default:
                 error = EINVAL;
@@ -723,7 +870,7 @@ udp_uwput(queue_t *q, mblk_t *mp)
         case M_DATA:
                 /* write(2): to the peer, if there is one. */
                 if (ue->ue_state == TS_IDLE && ue->ue_conn)
-                        udp_output(ue, ue->ue_faddr, ue->ue_fport, mp);
+                        udp_output(ue, &ue->ue_peer, mp);
                 else
                         freemsg(mp);
                 return 0;
@@ -791,16 +938,16 @@ udp_icmp(mblk_t *mp)
         uh = dp->b_rptr + IP_HLEN(ip);
         memcpy(&sport, uh, 2);
         memcpy(&dport, uh + 2, 2);
-        for (struct udp_ep *ue = udp_eps; ue != NULL; ue = ue->ue_next) {
+        for (struct udp_ep *ue = udp4.us_eps; ue != NULL; ue = ue->ue_next) {
                 struct T_uderror_ind ind;
                 struct sockaddr_in sin;
                 mblk_t *ep;
 
                 if (ue->ue_state != TS_IDLE || !ue->ue_conn ||
-                    ue->ue_lport != sport || ue->ue_fport != dport ||
-                    ue->ue_faddr != ip->ip_dst ||
-                    (ue->ue_laddr != INADDR_ANY &&
-                    ue->ue_laddr != ip->ip_src))
+                    ue->ue_local.sin.sin_port != sport || ue->ue_peer.sin.sin_port != dport ||
+                    ue->ue_peer.sin.sin_addr.s_addr != ip->ip_dst ||
+                    (ue->ue_local.sin.sin_addr.s_addr != INADDR_ANY &&
+                    ue->ue_local.sin.sin_addr.s_addr != ip->ip_src))
                         continue;
                 if (!canputnext(ue->ue_rq) || (ep = allocb(sizeof(ind) +
                     sizeof(sin), BPRI_MED)) == NULL)
@@ -829,18 +976,22 @@ drop:
 static int
 udp_lrput(queue_t *q, mblk_t *mp)
 {
+        struct udp_stack *stack = q->q_qinfo == &udp6_lrinit ? &udp6 : &udp4;
+
         switch (DB_TYPE(mp)) {
         case M_DATA:
-                if (WR(q) == udp_lower)
+                if (stack == &udp4 && WR(q) == stack->us_lower)
                         udp_input(mp);
                 else
                         freemsg(mp);
                 return 0;
         case M_CTL:
-                if (WR(q) == udp_lower)
-                        udp_icmp(mp);
-                else
+                if (WR(q) != stack->us_lower)
                         freemsg(mp);
+                else if (stack == &udp6)
+                        udp6_input(mp);
+                else
+                        udp_icmp(mp);
                 return 0;
         case M_IOCNAK:
                 printf("udp: IP refused protocol %d\n", IPPROTO_UDP);

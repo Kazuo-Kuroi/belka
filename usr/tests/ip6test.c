@@ -16,6 +16,8 @@
 #include <string.h>
 #include <stropts.h>
 #include <sys/dlpi.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
 #include <unistd.h>
 
 #include "../../sys/netinet/ip6_var.h"
@@ -66,14 +68,20 @@ checksum_words(const uint8_t *p, size_t len, uint32_t sum)
 }
 
 static uint16_t
-checksum(const uint8_t *pkt, size_t len)
+checksum_proto(const uint8_t *pkt, size_t len, unsigned int proto)
 {
-        uint32_t sum = checksum_words(pkt + 8, 32, len - 40 + 58);
+        uint32_t sum = checksum_words(pkt + 8, 32, len - 40 + proto);
 
         sum = checksum_words(pkt + 40, len - 40, sum);
         while (sum > 0xffff)
                 sum = (sum & 0xffff) + (sum >> 16);
         return (uint16_t)~sum;
+}
+
+static uint16_t
+checksum(const uint8_t *pkt, size_t len)
+{
+        return checksum_proto(pkt, len, 58);
 }
 
 static void
@@ -354,6 +362,44 @@ route_ioctl(int ipfd, int cmd, struct ip6_route *rt)
         return ioctl(ipfd, I_STR, &sio);
 }
 
+static struct sockaddr_in6
+udp_address(const uint8_t *addr, unsigned int port, uint32_t scope)
+{
+        struct sockaddr_in6 sin = { .sin6_family = AF_INET6,
+            .sin6_port = htons(port), .sin6_scope_id = scope };
+
+        memcpy(&sin.sin6_addr, addr, 16);
+        return sin;
+}
+
+static void
+check_udp_wire(int fd, const uint8_t *dst, uint32_t scope,
+    const uint8_t *mac)
+{
+        static const char text[] = "routed UDPv6";
+        struct sockaddr_in6 to = udp_address(dst, 37851, scope);
+        int sock = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+        uint8_t pkt[48 + sizeof(text)];
+
+        CHECK(sock >= 0);
+        if (sock < 0)
+                return;
+        CHECK(sendto(sock, text, sizeof(text), 0,
+            (const struct sockaddr *)&to, sizeof(to)) == sizeof(text));
+        if (receive_packet(fd, pkt, sizeof(pkt), mac) != 0) {
+                CHECK(0 && "expected UDPv6 on Ethernet");
+                close(sock);
+                return;
+        }
+        CHECK(pkt[0] >> 4 == 6 && pkt[6] == 17 && pkt[7] > 0);
+        CHECK(memcmp(pkt + 8, local, 16) == 0 && memcmp(pkt + 24, dst, 16) == 0);
+        CHECK(pkt[42] == (37851 >> 8) && pkt[43] == (37851 & 0xff));
+        CHECK((pkt[46] != 0 || pkt[47] != 0) &&
+            checksum_proto(pkt, sizeof(pkt), 17) == 0);
+        CHECK(memcmp(pkt + 48, text, sizeof(text)) == 0);
+        close(sock);
+}
+
 static void
 check_route(int ipfd, int muxid, int peerfd, uint8_t *echo)
 {
@@ -390,6 +436,7 @@ check_route(int ipfd, int muxid, int peerfd, uint8_t *echo)
         advertise(fd, gateway, gateway_mac, 1);
         check_reply(fd, echo, gateway_mac);
         CHECK(wait_packet(peerfd, 100) == 0);
+        check_udp_wire(fd, remote, 0, gateway_mac);
 
         CHECK(route_ioctl(ipfd, IP6_ROUTEDEL, &fallback) == 0);
         CHECK(route_ioctl(ipfd, IP6_ROUTEDEL, &subnet) == 0);
@@ -735,8 +782,8 @@ static void
 send_fragment(int fd, const uint8_t *packet, uint32_t id, size_t off,
     size_t len, int more, int options)
 {
-        uint8_t wire[REASS_ECHO_LEN + 24] = { 0 };
-        uint8_t body[REASS_ECHO_LEN + 8 - 40] = { 0 };
+        uint8_t wire[128] = { 0 };
+        uint8_t body[80] = { 0 };
         size_t hlen = options ? 48 : 40;
         size_t end = hlen + 8 + len;
 
@@ -754,6 +801,148 @@ send_fragment(int fd, const uint8_t *packet, uint32_t id, size_t off,
         memcpy(body + (options ? 8 : 0), packet + 40, packet[5]);
         memcpy(wire + hlen + 8, body + off, len);
         CHECK(send_packet(fd, learned_mac, wire, end) == 0);
+}
+
+static int
+open_udp6(void)
+{
+        int ctl = open("/dev/udp6", O_RDWR);
+        int ip = open("/dev/ip6", O_RDWR);
+
+        if (ctl < 0 || ip < 0 || ioctl(ctl, I_LINK, ip) < 0) {
+                if (ctl >= 0)
+                        close(ctl);
+                ctl = -1;
+        }
+        if (ip >= 0)
+                close(ip);
+        return ctl;
+}
+
+static void
+check_udp_loopback(void)
+{
+        struct sockaddr_in6 to = udp_address(loopaddr, 0, 0), from, bound;
+        struct sockaddr_in v4 = { .sin_family = AF_INET };
+        struct sockaddr un = { .sa_family = AF_UNSPEC };
+        socklen_t len;
+        int a = socket(AF_INET6, SOCK_DGRAM, 0);
+        int b = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+        int v = socket(AF_INET, SOCK_DGRAM, 0);
+        int opt;
+        char msg[] = "loopback UDPv6", buf[sizeof(msg)];
+
+        CHECK(a >= 0 && b >= 0 && v >= 0);
+        if (a < 0 || b < 0 || v < 0)
+                goto out;
+        len = sizeof(opt);
+        CHECK(getsockopt(a, IPPROTO_IPV6, IPV6_V6ONLY, &opt, &len) == 0 &&
+            opt == 1);
+        opt = 0;
+        CHECK(setsockopt(a, IPPROTO_IPV6, IPV6_V6ONLY, &opt, sizeof(opt)) == -1 &&
+            errno == EINVAL);
+        CHECK(bind(a, (struct sockaddr *)&to, sizeof(to)) == 0);
+        len = sizeof(to);
+        CHECK(getsockname(a, (struct sockaddr *)&to, &len) == 0 &&
+            len == sizeof(to) && to.sin6_family == AF_INET6 && to.sin6_port != 0);
+        v4.sin_port = to.sin6_port;
+        CHECK(bind(v, (struct sockaddr *)&v4, sizeof(v4)) == 0);
+        CHECK(bind(b, (struct sockaddr *)&to, sizeof(to)) == -1 &&
+            errno == EADDRINUSE);
+
+        CHECK(connect(b, (struct sockaddr *)&to, sizeof(to)) == 0);
+        len = sizeof(bound);
+        CHECK(getpeername(b, (struct sockaddr *)&bound, &len) == 0 &&
+            len == sizeof(bound) && bound.sin6_port == to.sin6_port &&
+            memcmp(&bound.sin6_addr, loopaddr, 16) == 0);
+        CHECK(send(b, msg, sizeof(msg), 0) == sizeof(msg));
+        if (wait_packet(a, 2000) != 1) {
+                CHECK(0 && "expected UDPv6 on loopback");
+                goto out;
+        }
+        len = sizeof(from);
+        CHECK(recvfrom(a, buf, 1, MSG_PEEK | MSG_TRUNC,
+            (struct sockaddr *)&from, &len) == sizeof(msg));
+        CHECK(len == sizeof(from) && from.sin6_family == AF_INET6 &&
+            from.sin6_scope_id == 0 && from.sin6_port != 0 &&
+            memcmp(&from.sin6_addr, loopaddr, 16) == 0);
+        CHECK(recv(a, buf, sizeof(buf), MSG_DONTWAIT) == sizeof(buf) &&
+            memcmp(msg, buf, sizeof(msg)) == 0);
+        CHECK(sendto(a, msg, sizeof(msg), 0, (struct sockaddr *)&from,
+            sizeof(from)) == sizeof(msg));
+        CHECK(wait_packet(b, 2000) == 1);
+        CHECK(recv(b, buf, sizeof(buf), MSG_DONTWAIT) == sizeof(buf));
+        CHECK(send(b, "", 0, 0) == 0);
+        CHECK(wait_packet(a, 2000) == 1);
+        CHECK(recv(a, buf, sizeof(buf), MSG_DONTWAIT) == 0);
+        CHECK(connect(b, &un, sizeof(un)) == 0);
+        CHECK(send(b, msg, sizeof(msg), 0) == -1 && errno == EDESTADDRREQ);
+        to.sin6_addr.s6_addr[10] = to.sin6_addr.s6_addr[11] = 0xff;
+        CHECK(sendto(b, msg, sizeof(msg), 0, (struct sockaddr *)&to,
+            sizeof(to)) == -1 && errno == EAFNOSUPPORT);
+out:
+        if (v >= 0)
+                close(v);
+        if (b >= 0)
+                close(b);
+        if (a >= 0)
+                close(a);
+}
+
+static void
+check_udp_link(int fd, uint32_t scope)
+{
+        static const char text[] = "fragmented UDPv6 data";
+        uint8_t pkt[48 + sizeof(text)] = { 0x60, [5] = 8 + sizeof(text),
+            [6] = 17, [7] = 64, [40] = 0x51, [41] = 0x22,
+            [45] = 8 + sizeof(text) };
+        struct sockaddr_in6 to = udp_address(unspecified, 0, 0), from;
+        int sock = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
+        socklen_t len;
+        uint16_t sum;
+        char data[sizeof(text)] = { 0 };
+
+        CHECK(sock >= 0);
+        if (sock < 0)
+                return;
+        CHECK(bind(sock, (struct sockaddr *)&to, sizeof(to)) == 0);
+        len = sizeof(to);
+        CHECK(getsockname(sock, (struct sockaddr *)&to, &len) == 0);
+        memcpy(pkt + 8, peer, 16);
+        memcpy(pkt + 24, local, 16);
+        memcpy(pkt + 42, &to.sin6_port, 2);
+        memcpy(pkt + 48, text, sizeof(text));
+
+        CHECK(send_packet(fd, learned_mac, pkt, sizeof(pkt)) == 0);
+        CHECK(wait_packet(sock, 125) == 0);     /* Zero checksum. */
+        sum = checksum_proto(pkt, sizeof(pkt), 17);
+        if (sum == 0)
+                sum = 0xffff;
+        pkt[46] = sum >> 8;
+        pkt[47] = (uint8_t)sum ^ 1;
+        CHECK(send_packet(fd, learned_mac, pkt, sizeof(pkt)) == 0);
+        CHECK(wait_packet(sock, 125) == 0);
+        pkt[47] ^= 1;
+
+        /* The offset includes the Destination Options header. */
+        send_fragment(fd, pkt, 201, 16, pkt[5] + 8 - 16, 0, 1);
+        send_fragment(fd, pkt, 201, 0, 16, 1, 1);
+        len = sizeof(from);
+        if (wait_packet(sock, 2000) == 1) {
+                CHECK(recvfrom(sock, data, sizeof(data), MSG_DONTWAIT,
+                    (struct sockaddr *)&from, &len) == sizeof(data));
+                CHECK(memcmp(data, text, sizeof(data)) == 0);
+                CHECK(len == sizeof(from) && from.sin6_family == AF_INET6 &&
+                    from.sin6_scope_id == scope &&
+                    memcmp(&from.sin6_addr, peer, 16) == 0);
+        } else {
+                CHECK(0 && "expected reassembled UDPv6 on the scoped link");
+        }
+        to = udp_address(peer, 37851, 0);
+        CHECK(sendto(sock, text, sizeof(text), 0, (struct sockaddr *)&to,
+            sizeof(to)) == -1 && errno == EINVAL);
+        close(sock);
+        check_udp_wire(fd, peer, scope, peer_mac);
 }
 
 static void
@@ -1035,7 +1224,8 @@ check_loopback(int control)
         CHECK(sender >= 0 && monitor >= 0);
         if (sender < 0 || monitor < 0)
                 goto out;
-        CHECK(bind_loopback(monitor, 17) == -1 && errno == EPROTONOSUPPORT);
+        CHECK(bind_loopback(monitor, IPPROTO_TCP) == -1 &&
+            errno == EPROTONOSUPPORT);
         CHECK(bind_loopback(monitor, 58) == 0);
         request[4] = (LOOPLEN - 40) >> 8;
         request[5] = (LOOPLEN - 40) & 0xff;
@@ -1101,11 +1291,13 @@ main(void)
         int lower = open("/dev/vionet1", O_RDWR);
         int fd = open("/dev/vionet2", O_RDWR);
         int rsfd = open("/dev/e1000g1", O_RDWR);
+        int udpctl = open_udp6();
 
-        CHECK(ipfd >= 0 && lower >= 0 && fd >= 0 && rsfd >= 0);
+        CHECK(ipfd >= 0 && lower >= 0 && fd >= 0 && rsfd >= 0 && udpctl >= 0);
         if (failures != 0)
                 return 1;
         check_loopback(ipfd);
+        check_udp_loopback();
         CHECK(bind_peer(fd) == 0);
         CHECK(join_multicast(fd, group_mac) == 0);
         CHECK(bind_peer(rsfd) == 0);
@@ -1175,6 +1367,7 @@ main(void)
         check_extension_headers(fd);
         check_reassembly(fd);
         check_fragmented_nd(fd);
+        check_udp_link(fd, ia.ia_muxid);
         CHECK(wait_packet(rsfd, 0) == 0);
         close(rsfd);
         int slaacfd = open("/dev/e1000g0", O_RDWR);
@@ -1186,6 +1379,7 @@ main(void)
         CHECK(ioctl(ipfd, I_UNLINK, ia.ia_muxid) == 0);
         close(fd);
         check_addressless_attach(ipfd);
+        close(udpctl);
         close(ipfd);
         printf("ip6test: %d failures\n", failures);
         return failures != 0;

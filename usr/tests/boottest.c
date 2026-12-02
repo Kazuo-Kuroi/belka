@@ -902,6 +902,23 @@ test_network(void)
             sizeof(sin)) == 5 && recv(u, buf, sizeof(buf), 0) == 5);
         close(u);
 
+        /* IPv6 loopback also relies on the boot-time transport plumbing. */
+        struct sockaddr_in6 sin6 = { .sin6_family = AF_INET6,
+            .sin6_addr = IN6ADDR_LOOPBACK_INIT };
+        struct pollfd ready = { socket(AF_INET6, SOCK_DGRAM, 0), POLLIN, 0 };
+
+        len = sizeof(sin6);
+        CHECK(ready.fd >= 0 &&
+            bind(ready.fd, (struct sockaddr *)&sin6, sizeof(sin6)) == 0 &&
+            getsockname(ready.fd, (struct sockaddr *)&sin6, &len) == 0 &&
+            len == sizeof(sin6) &&
+            sendto(ready.fd, "udp6", 4, 0, (struct sockaddr *)&sin6,
+            sizeof(sin6)) == 4 && poll(&ready, 1, 2000) == 1 &&
+            recv(ready.fd, buf, sizeof(buf), MSG_DONTWAIT) == 4 &&
+            memcmp(buf, "udp6", 4) == 0);
+        if (ready.fd >= 0)
+                close(ready.fd);
+
         if ((pid = fork()) == 0) {
                 int null = open("/dev/null", O_WRONLY);
 

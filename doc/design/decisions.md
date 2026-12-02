@@ -6045,6 +6045,18 @@ procedures, including link state and pending configuration requests.
    Verify loopback, on-link and routed traffic, plus dual-stack binding
    and IPv4 regressions.
    [RFC 3493](https://www.rfc-editor.org/rfc/rfc3493).
+
+   `AF_INET6` datagram sockets use `/dev/udp6`, with an IPv6 stream
+   linked below it by `netcfg plumb`. The IPv4 and IPv6 providers share
+   the UDP endpoint and TPI code and have separate port spaces and
+   module syncqs. IPv6 binds and transmits unicast addresses.
+   `IPV6_V6ONLY` is enabled and disabling it returns `EINVAL`.
+   Link-local socket addresses carry the Ethernet link's IPv6
+   multiplexor ID as their scope. The IP layer handles local delivery,
+   source selection, routing, neighbor resolution and fragmentation.
+   It validates the UDP length and mandatory checksum before delivering
+   incoming datagrams. The TPI address layout uses mlibc's existing
+   `sockaddr_in6` and is checked by the ABI audit.
 5. **System integration.** Add interface, route and diagnostic tools,
    resolver and startup configuration. Test boot and operation on QEMU
    and physical Ethernet. IPv6 forwarding is a separate router-mode
