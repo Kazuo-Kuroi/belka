@@ -6089,3 +6089,33 @@ procedures, including link state and pending configuration requests.
    resolver and startup configuration. Test boot and operation on QEMU
    and physical Ethernet. IPv6 forwarding is a separate router-mode
    milestone.
+
+## PCI claim IOVAs and the RV100 PCI GART (2026-12-01)
+
+`PCI_DMA_IOVA` adds a contiguous I/O virtual address range to a
+`PCI_DMA_SG` allocation. VT-d selects a free page-aligned range in
+the function's domain below the inclusive device limit, capped below
+the PCI interrupt aperture. The backing pages can come from anywhere
+in managed RAM. `PCIIOC_DMAPAGES` reports device addresses, while CPU
+and exported mappings still use the backing page list. Identity DMA
+allocations keep their device addresses. VT-d checks for overlap with
+existing translations, and identity loads cannot overwrite an alias.
+An allocation is pinned until its IOVA is unmapped and the IOTLB is
+invalidated. Failed allocation and failed ioctl copyout release the
+range and page charges.
+
+`rv100d -g` programs a PCI GART aperture of 4 MiB outside the GPU's
+VRAM range. Both the page table and its backing store are pinned in
+the claim's VT-d domain. The GPU table holds one little-endian 32-bit
+IOVA per 4 KiB page and stays fixed while enabled. The driver saves the
+GART registers, checks enable by reading them back, and disables
+translation before freeing either allocation. If the hardware cannot
+be quiesced, closing the claim blocks DMA before the kernel frees it.
+AGP programming and GPU command submission are outside this stage.
+
+`pcitest` uses the QEMU EDU device for real DMA through the aliased
+range, checks address limits, failure rollback and reuse, and verifies
+that DMA faults after free. `rv100d -t` checks the PTEs and pin
+accounting in QEMU. GPU translation itself requires a physical PCI
+Radeon because QEMU's RV100 has no GART.
+[Linux R100 PCI GART reference](https://code.googlesource.com/linux/torvalds/linux/%2B/4bf54e47525dcacd4c6cdd97fb5902592414dd7a/drivers/gpu/drm/radeon/r100.c#645).

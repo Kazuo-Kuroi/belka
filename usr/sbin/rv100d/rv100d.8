@@ -9,7 +9,7 @@
 .Nd an RV100 display driver in user mode
 .Sh SYNOPSIS
 .Nm
-.Op Fl ftv
+.Op Fl fgtv
 .Op Fl m Ar W Ns Cm x Ns Ar H Ns Op Cm @ Ns Ar Hz
 .Op Fl P Ar pidfile
 .Op Ar /dev/pci/B:DD.F
@@ -45,6 +45,17 @@ Stay in the foreground.
 Without it,
 .Nm
 detaches once the display is up, and exits 1 if it does not come up.
+.It Fl g
+Enable the PCI GART on a physical PCI Radeon.
+The driver builds a 4 MiB GPU aperture backed by pinned pages that
+the IOMMU maps into the device's address space.
+This option requires PCI GART registers and an idle engine.
+AGP cards use a different aperture.
+With
+.Fl t ,
+also program the GART registers and check their readback.
+Normal QEMU tests check the table in memory because its RV100 model
+does not implement GART translation.
 .It Fl m Ar W Ns Cm x Ns Ar H Ns Op Cm @ Ns Ar Hz
 Set this mode, from the display's list or the standard (VESA DMT)
 modes, at 60 Hz if no rate is given.
@@ -62,6 +73,8 @@ copies each way, and more writes than its FIFO holds) against video
 memory, the cursor's image and registers, a second of vertical blank
 interrupts, ten page flips each done at a vertical blank, and the CRTC
 put back as it was found.
+It also checks each entry of the PCI GART page table and releases its DMA
+allocations.
 .It Fl v
 Say which chip and mode it has.
 .El
@@ -75,4 +88,4 @@ when every test passed; 1 otherwise.
 Only the first CRTC and its analogue output (the DAC) are driven.
 The PLL's reference clock and range are the usual ones, not read from
 the board's video BIOS.
-The command processor, the GART and 3D are not used.
+The command processor and 3D are not used.

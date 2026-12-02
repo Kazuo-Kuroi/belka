@@ -99,6 +99,14 @@
 #define RV_CONFIG_MEMSIZE       0x00f8
 #define RV_MC_FB_LOCATION       0x0148          /* VRAM's GPU range, 64K units */
 
+/* PCI GART. Aperture addresses are GPU addresses; the table base is PCI. */
+#define RV_AIC_CNTL             0x01d0
+#define   RV_AIC_TRANSLATE      (1u << 0)
+#define   RV_AIC_DIS_OUTSIDE    (1u << 1)
+#define RV_AIC_PT_BASE          0x01d8
+#define RV_AIC_LO_ADDR          0x01dc
+#define RV_AIC_HI_ADDR          0x01e0
+
 /* The CRTC's timings, scanout and pitch. */
 #define RV_CRTC_H_TOTAL_DISP    0x0200
 #define RV_CRTC_H_SYNC_STRT_WID 0x0204

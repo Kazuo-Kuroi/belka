@@ -7,7 +7,7 @@
 /*
  * rv100d: drives an RV100 (or R100) from user mode.
  *
- *      rv100d [-ftv] [-m WxH[@Hz]] [-P pidfile] [/dev/pci/B:DD.F]
+ *      rv100d [-fgtv] [-m WxH[@Hz]] [-P pidfile] [/dev/pci/B:DD.F]
  *
  * It claims the chip (the first it finds, if none is named), reads the
  * display's EDID, sets a mode, and shows a test pattern, flipping
@@ -100,7 +100,7 @@ on_signal(int sig)
 static void
 usage(void)
 {
-        fprintf(stderr, "usage: %s [-ftv] [-m WxH[@Hz]] [-P pidfile] "
+        fprintf(stderr, "usage: %s [-fgtv] [-m WxH[@Hz]] [-P pidfile] "
             "[/dev/pci/B:DD.F]\n", prog);
         exit(2);
 }
@@ -492,6 +492,32 @@ test_restore(struct rv100 *r)
                     reg, got, want);
 }
 
+static void
+test_gart(struct rv100 *r)
+{
+        struct rv_gart *g = &r->r_gart;
+        const size_t pages = RV_GART_SIZE / RV_GART_PAGE;
+        uint64_t pinned, limit;
+        int valid = rv_gart_prepare(r) == 0;
+
+        if (valid) {
+                valid = g->rg_table->gdm_npages == 1 &&
+                    g->rg_store->gdm_npages == pages &&
+                    g->rg_store->gdm_dva + RV_GART_SIZE - 1 <= UINT32_MAX;
+                for (size_t i = 0; valid && i < pages; i++) {
+                        volatile const uint8_t *e = g->rg_table->gdm_va + i * 4;
+                        uint32_t pte = (uint32_t)e[0] | (uint32_t)e[1] << 8 |
+                            (uint32_t)e[2] << 16 | (uint32_t)e[3] << 24;
+
+                        valid = pte == g->rg_store->gdm_dva + i * RV_GART_PAGE;
+                }
+        }
+        check(valid, "GART: page table contains the pinned buffer's IOVAs");
+        check(rv_gart_fini(r) == 0 &&
+            gfx_dma_usage(r->r_gd, &pinned, &limit) == 0 && pinned == 0,
+            "GART: released the aperture and its DMA");
+}
+
 static int
 self_test(struct rv100 *r, const char *want)
 {
@@ -503,6 +529,7 @@ self_test(struct rv100 *r, const char *want)
         check(r->r_vram >= 4u << 20, "chip: %s, %zu MB of VRAM", r->r_chip,
             r->r_vram >> 20);
 
+        test_gart(r);
         n = rv_ddc_read(r, edid);
         check(n == 0, "DDC: the display's EDID (%s %s)",
             r->r_has_edid ? r->r_edid.ge_vendor : "-",
@@ -539,13 +566,17 @@ main(int argc, char **argv)
         uint8_t edid[GFX_EDID_LEN];
         struct gfx_mode m;
         char ready = 'r';
-        int foreground = 0, test = 0, readyfd = -1, c, x = 0, dx = 3;
+        int foreground = 0, gart = 0, test = 0, readyfd = -1;
+        int c, x = 0, dx = 3;
 
         memset(&r, 0, sizeof(r));
-        while ((c = getopt(argc, argv, "fm:tvP:")) != -1) {
+        while ((c = getopt(argc, argv, "fgm:tvP:")) != -1) {
                 switch (c) {
                 case 'f':
                         foreground = 1;
+                        break;
+                case 'g':
+                        gart = 1;
                         break;
                 case 'm':
                         want = optarg;
@@ -571,6 +602,8 @@ main(int argc, char **argv)
                 path = probe(optind < argc ? argv[optind] : NULL, &r);
                 attach(&r, path);
                 rv_save(&r);
+                if (gart && rv_gart_enable(&r) != 0)
+                        die("%s: cannot enable PCI GART", path);
                 c = self_test(&r, want);
                 gfx_close(r.r_gd);
                 return c == 0 ? 0 : 1;
@@ -602,6 +635,10 @@ main(int argc, char **argv)
                 rv_restore(&r);
                 die("no mode fits%s%s", want != NULL ? ": " : "",
                     want != NULL ? want : "");
+        }
+        if (gart && rv_gart_enable(&r) != 0) {
+                rv_restore(&r);
+                die("%s: cannot enable PCI GART", path);
         }
         rv_2d_init(&r);
         draw_scene(&r, 0);
@@ -657,9 +694,11 @@ main(int argc, char **argv)
                 if (r.r_vblanks % 60 == 0)
                         rv_flip(&r, !r.r_front);
         }
+        int gart_error = rv_gart_fini(&r) != 0;
+
         rv_restore(&r);
         gfx_close(r.r_gd);
         if (pidfile != NULL)
                 (void)unlink(pidfile);
-        return 0;
+        return gart_error ? 1 : 0;
 }

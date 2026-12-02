@@ -15,6 +15,7 @@
  *      rv100_crtc.c    the mode, scanout, page flips, the cursor,
  *                      vertical blank's interrupt, what was there before
  *      rv100_2d.c      the 2D engine: fills and copies
+ *      rv100_gart.c    the PCI aperture and its page table
  */
 
 #ifndef _RV100_H_
@@ -32,6 +33,17 @@
 struct rv_save {
         uint32_t        s_mmio[24];
         uint32_t        s_pll[6];
+};
+
+#define RV_GART_PAGE    4096u
+#define RV_GART_SIZE    (4u * 1024 * 1024)
+
+struct rv_gart {
+        struct gfx_dma  *rg_table;
+        struct gfx_dma  *rg_store;
+        uint32_t        rg_base;       /* GPU address of the aperture */
+        uint32_t        rg_ctl, rg_lo, rg_hi, rg_pt;
+        int             rg_active;
 };
 
 struct rv100 {
@@ -59,6 +71,7 @@ struct rv100 {
         uint64_t        r_vblanks;      /* interrupts taken */
         struct rv_save  r_save;
         int             r_saved;
+        struct rv_gart  r_gart;
 };
 
 static inline uint32_t
@@ -121,5 +134,10 @@ int rv_2d_fill(struct rv100 *, uint32_t, unsigned int, unsigned int,
 int rv_2d_copy(struct rv100 *, uint32_t, unsigned int, unsigned int,
     uint32_t, unsigned int, unsigned int, unsigned int, unsigned int);
 int rv_2d_idle(struct rv100 *);
+
+/* rv100_gart.c */
+int rv_gart_prepare(struct rv100 *);
+int rv_gart_enable(struct rv100 *);
+int rv_gart_fini(struct rv100 *);
 
 #endif /* _RV100_H_ */
