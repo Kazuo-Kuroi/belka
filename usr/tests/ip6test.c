@@ -407,7 +407,8 @@ check_udp_wire(int fd, const uint8_t *dst, uint32_t scope,
         close(sock);
 }
 
-static void check_tcp_wire(int, const uint8_t *, uint32_t, const uint8_t *);
+static void check_tcp_wire(int, const uint8_t *, uint32_t, const uint8_t *,
+    int);
 
 static void
 check_route(int ipfd, int muxid, int peerfd, uint8_t *echo)
@@ -446,7 +447,7 @@ check_route(int ipfd, int muxid, int peerfd, uint8_t *echo)
         check_reply(fd, echo, gateway_mac);
         CHECK(wait_packet(peerfd, 100) == 0);
         check_udp_wire(fd, remote, 0, gateway_mac);
-        check_tcp_wire(fd, remote, 0, gateway_mac);
+        check_tcp_wire(fd, remote, 0, gateway_mac, 0);
 
         CHECK(route_ioctl(ipfd, IP6_ROUTEDEL, &fallback) == 0);
         CHECK(route_ioctl(ipfd, IP6_ROUTEDEL, &subnet) == 0);
@@ -1130,7 +1131,7 @@ receive_tcp_ack(int fd, uint32_t expected, const uint8_t *mac)
 
 static void
 check_tcp_wire(int fd, const uint8_t *addr, uint32_t scope,
-    const uint8_t *mac)
+    const uint8_t *mac, int stateful)
 {
         enum { TCP_BASE = 60, TCP_SYN = 68 };
         const char request[] = "TCPv6", response[] = "reply";
@@ -1143,7 +1144,8 @@ check_tcp_wire(int fd, const uint8_t *addr, uint32_t scope,
         struct linger reset = { 1, 0 };
         socklen_t len = sizeof(name);
         int sock = socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP);
-        uint32_t seq;
+        uint32_t seq, peer_isn = stateful ? UINT32_MAX - 3 : 4000;
+        size_t synack = stateful ? TCP_BASE + 4 : TCP_BASE;
         int result;
         char data[sizeof(response)];
 
@@ -1167,10 +1169,28 @@ check_tcp_wire(int fd, const uint8_t *addr, uint32_t scope,
         memcpy(reply + 24, local, 16);
         memcpy(reply + 40, syn + 42, 2);
         memcpy(reply + 42, syn + 40, 2);
-        put32(reply + 44, 4000);
+        if (stateful) {
+                /* Bad checksum, then bad ACK, each with a different ISN. */
+                reply[5] = synack - 40;
+                reply[52] = 0x60;
+                reply[60] = 1;
+                reply[61] = 3;
+                reply[62] = 3;
+                reply[63] = 4;
+                put32(reply + 44, 2000);
+                put32(reply + 48, seq);
+                tcp_checksum(reply, synack);
+                reply[56] ^= 1;
+                CHECK(send_packet(fd, learned_mac, reply, synack) == 0);
+                put32(reply + 44, 3000);
+                put32(reply + 48, seq + 10);
+                tcp_checksum(reply, synack);
+                CHECK(send_packet(fd, learned_mac, reply, synack) == 0);
+        }
+        put32(reply + 44, peer_isn);
         put32(reply + 48, seq);
-        tcp_checksum(reply, TCP_BASE);
-        CHECK(send_packet(fd, learned_mac, reply, TCP_BASE) == 0);
+        tcp_checksum(reply, synack);
+        CHECK(send_packet(fd, learned_mac, reply, synack) == 0);
         if (receive_tcp(fd, ack, sizeof(ack), mac) != 0) {
                 CHECK(0 && "expected TCPv6 handshake ACK");
                 goto out;
@@ -1189,8 +1209,9 @@ check_tcp_wire(int fd, const uint8_t *addr, uint32_t scope,
         CHECK(checksum_proto(sent, sizeof(sent), IPPROTO_TCP) == 0 &&
             memcmp(sent + TCP_BASE, request, sizeof(request)) == 0);
         reply[5] = sizeof(reply) - 40;
+        reply[52] = 0x50;
         reply[53] = 0x18;
-        put32(reply + 44, 4001);
+        put32(reply + 44, peer_isn + 1);
         put32(reply + 48, seq + sizeof(request));
         memcpy(reply + TCP_BASE, response, sizeof(response));
         tcp_checksum(reply, sizeof(reply));
@@ -1205,7 +1226,7 @@ check_tcp_wire(int fd, const uint8_t *addr, uint32_t scope,
         CHECK(wait_packet(sock, 2000) == 1 &&
             recv(sock, data, sizeof(data), MSG_DONTWAIT) == sizeof(data) &&
             memcmp(data, response, sizeof(data)) == 0);
-        CHECK(receive_tcp_ack(fd, 4001 + sizeof(response), mac) == 0);
+        CHECK(receive_tcp_ack(fd, peer_isn + 1 + (uint32_t)sizeof(response), mac) == 0);
         CHECK(setsockopt(sock, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)) == 0);
         close(sock);
         CHECK(receive_tcp(fd, ack, sizeof(ack), mac) == 0);
@@ -1728,7 +1749,13 @@ main(void)
                 return 1;
         check_loopback(ipfd);
         check_udp_loopback();
+        policy.sc_rules[policy.sc_count++] = (struct spf_rule){
+            .sr_family = 6, .sr_proto = IPPROTO_TCP, .sr_action = SPF_PASS,
+            .sr_link = SPF_LOOPBACK, .sr_flags = SPF_KEEP_STATE };
+        CHECK(ioctl(control, I_STR, &load) == 0);
         check_tcp_loopback();
+        policy.sc_count--;
+        load.ic_len = sizeof(policy);
         /* Preserve the ICMPv6 messages needed during interface bring-up. */
         for (unsigned int type = 133; type <= 136; type++) {
                 struct spf_rule r = { .sr_family = 6, .sr_proto = IPPROTO_ICMPV6,
@@ -1814,7 +1841,6 @@ main(void)
         policy.sc_default = SPF_DISABLED;
         load.ic_len = sizeof(policy);
         CHECK(ioctl(control, I_STR, &load) == 0);
-        close(control);
         check_extension_headers(fd);
         check_reassembly(fd);
         check_fragmented_nd(fd);
@@ -1828,7 +1854,22 @@ main(void)
                 close(slaacfd);
         }
         check_udp_errors(fd, ia.ia_muxid);
-        check_tcp_wire(fd, peer, ia.ia_muxid, peer_mac);
+        policy.sc_default = SPF_BLOCK;
+        policy.sc_count = 2;
+        policy.sc_rules[0] = (struct spf_rule){ .sr_family = 6,
+            .sr_proto = IPPROTO_ICMPV6, .sr_action = SPF_PASS };
+        policy.sc_rules[1] = (struct spf_rule){ .sr_family = 6,
+            .sr_proto = IPPROTO_TCP, .sr_action = SPF_PASS,
+            .sr_direction = SPF_OUT, .sr_dport = 37251,
+            .sr_flags = SPF_DPORT | SPF_KEEP_STATE };
+        load.ic_len = sizeof(policy);
+        CHECK(ioctl(control, I_STR, &load) == 0);
+        check_tcp_wire(fd, peer, ia.ia_muxid, peer_mac, 1);
+        policy.sc_default = SPF_DISABLED;
+        policy.sc_count = 0;
+        load.ic_len = sizeof(policy);
+        CHECK(ioctl(control, I_STR, &load) == 0);
+        close(control);
         check_tcp_errors(fd, ia.ia_muxid);
         CHECK(ioctl(ipfd, I_UNLINK, ia.ia_muxid) == 0);
         close(fd);

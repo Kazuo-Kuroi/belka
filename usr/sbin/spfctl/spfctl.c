@@ -165,6 +165,12 @@ parse_rule(char **word, struct spf_rule *r)
                 r->sr_flags |= SPF_FRAGMENT;
                 word++;
         }
+        if (strcmp(*word, "keep") == 0) {
+                if (strcmp(*++word, "state") != 0)
+                        return 0;
+                r->sr_flags |= SPF_KEEP_STATE;
+                word++;
+        }
         return **word == '\0' && spf_rule_valid(r);
 }
 

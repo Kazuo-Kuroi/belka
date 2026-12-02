@@ -6256,6 +6256,39 @@ path and makes replacement atomic for both families. A packet that
 traverses separate ingress and egress hooks can observe a policy
 replacement between them.
 
-Connection tracking and NAT are future stages. The first stateful
-stage needs bounded tables and timers, TCP state validation, and a
-defined policy for existing states at reload.
+See [S-PF connection tracking](#s-pf-connection-tracking-2026-12-02)
+for the extension to stateful rules and combined path evaluation.
+
+## S-PF connection tracking (2026-12-02)
+
+`pass ... keep state` opts a TCP or UDP rule into state. Track full
+unicast endpoint pairs with each endpoint's IP attachment identity,
+using the current multiplexor ID or zero for local delivery. The
+reverse flow uses the reverse attachment pair. Asymmetric routing
+therefore needs independent policy. The state records which hooks
+requested it, authorizing the reverse traffic at the corresponding
+reverse hooks. Complete IPv4 transit and loopback paths evaluate both
+directions against one snapshot and commit state only if both pass.
+A routed packet too large for its outgoing MTU with DF set can
+elicit an ICMP error if policy allows it and leaves state untouched.
+
+Each policy slot has one 128-set, four-way table for each address
+family. SipHash keys the set selection. Packet readers examine at
+most four entries. They recycle expired entries on lookup and leave
+live entries in place when a set fills. A full set drops new packets
+that require a state. The family's IP syncq serializes that table.
+A writer initializes both tables only in a reserved, unpublished slot,
+after dropping `spf_lock`. A valid reload or disable therefore
+retires all previous states. An invalid load preserves the active
+configuration and its states.
+
+UDP validates datagram length and checksum, including IPv4's optional
+zero checksum. TCP validates lengths and checksums, follows the
+three-way handshake, bounds sequence numbers and acknowledgments by
+observed traffic and advertised windows, and tracks SYN window scale,
+FIN and RST. TCP simultaneous open and data-bearing SYNs require
+ordinary pass rules. ICMP errors still use policy. There is no state
+lookup for unassembled fragments. NAT remains a separate stage.
+[RFC 9293](https://www.rfc-editor.org/rfc/rfc9293.html),
+[RFC 7323](https://www.rfc-editor.org/rfc/rfc7323.html),
+and [RFC 5961](https://www.rfc-editor.org/rfc/rfc5961.html).

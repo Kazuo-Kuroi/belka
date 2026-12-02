@@ -27,7 +27,8 @@
 #define SPF_SPORT       0x04
 #define SPF_DPORT       0x08
 #define SPF_ICMP_TYPE   0x10
-#define SPF_FLAGS       0x1f
+#define SPF_KEEP_STATE  0x20
+#define SPF_FLAGS       0x3f
 #define SPF_ANY_PROTO   256
 
 struct spf_rule {

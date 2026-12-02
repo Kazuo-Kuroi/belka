@@ -52,6 +52,7 @@ Clauses appear in this order:
 pass|block [in|out] [quick] [on lo0|external] [inet|inet6]
            [proto protocol] [from address [port number]]
            [to address [port number]] [icmp-type number] [fragment]
+           [keep state]
 .Ed
 .Pp
 Each rule occupies a single line.
@@ -89,6 +90,32 @@ even with
 Such rules can only match IP fields.
 Egress checks locally generated datagrams before source fragmentation.
 Packets already queued for neighbor resolution retain their prior verdict.
+.Sh CONNECTION STATE
+Add
+.Ic keep state
+to a TCP or UDP
+.Ic pass
+rule to track valid unicast flows.
+A state is bound to the IP attachments on the opening path.
+It admits traffic in both directions at the hooks that requested state.
+Other hooks still require a matching policy.
+Loopback and routed packets install or update state after passing both
+hooks.
+Packets accepted using state are counted against its opening rules.
+.Pp
+TCP state starts with a SYN and tracks the handshake, sequence and
+acknowledgment windows, FINs, and resets.
+Simultaneous open and data in SYN segments are outside this ruleset's
+stateful TCP support.
+UDP entries expire after 60 seconds of inactivity.
+TCP entries expire after 30 seconds during the handshake, 24 hours
+once established, 15 minutes after one FIN, and two minutes after both.
+A valid reset expires the entry immediately.
+The state table has bounded capacity and a new flow requiring state is
+dropped if its set is full of active entries.
+A successful load or disable clears state.
+Reloading a policy can therefore interrupt existing connections.
+Related ICMP errors require explicit policy.
 .Sh EXAMPLES
 The following policy blocks inbound TCP port 23 on external interfaces
 and uses a pass fallback for other traffic:
@@ -101,4 +128,7 @@ With
 .Ic default block ,
 include rules for loopback and the ICMPv6 control traffic needed by the
 host, including Neighbor Discovery and Packet Too Big.
-This version applies stateless rules, so each direction needs policy.
+For example, to track locally initiated external HTTPS connections, add:
+.Bd -literal -offset indent
+pass out on external proto tcp to any port 443 keep state
+.Ed

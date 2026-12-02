@@ -157,7 +157,8 @@ says, and `/etc/rc.d/staticroute` adds the routes in
 chrooted, as the resolver `/etc/resolv.conf` names (resolving from the
 root servers, or forwarding to the ones the leases offer), which
 `boottest` checks through fake servers of its own.
-S-PF filters IPv4 and IPv6 and starts disabled. Use
+S-PF filters IPv4 and IPv6, supports opt-in TCP and UDP connection
+tracking, and starts disabled. Use
 [`spfctl(8)`](usr/sbin/spfctl/spfctl.8) to check, load, or inspect its
 policy. The self-tests exercise IPv4 transit filtering and run IPv6
 Neighbor Discovery and path MTU checks with an active policy.

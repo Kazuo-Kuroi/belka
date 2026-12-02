@@ -41,6 +41,11 @@ send spfctl disable && spfctl status\r
 expect \r\ndisabled\r\n
 send ping -c 1 -w 2 127.0.0.1 > /dev/null && echo spf-loop-open\r
 expect \r\nspf-loop-open\r\n
+send printf '%s\\n' 'default block' 'pass on lo0 proto tcp keep state' > /tmp/spf.conf\r
+send spfctl check /tmp/spf.conf && spfctl load /tmp/spf.conf && spfctl status\r
+expect \r\ndefault block, 1 rule,
+send spfctl disable && spfctl status\r
+expect \r\ndisabled\r\n
 expect #\x20
 
 # stty saves and restores System V termios and reports the window size.

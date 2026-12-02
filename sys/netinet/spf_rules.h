@@ -33,6 +33,11 @@ spf_rule_valid(const struct spf_rule *r)
         if ((r->sr_flags & (SPF_SPORT | SPF_DPORT)) != 0 &&
             r->sr_proto != IPPROTO_TCP && r->sr_proto != IPPROTO_UDP)
                 return 0;
+        if ((r->sr_flags & SPF_KEEP_STATE) != 0 &&
+            (r->sr_action != SPF_PASS ||
+            (r->sr_proto != IPPROTO_TCP && r->sr_proto != IPPROTO_UDP) ||
+            (r->sr_flags & SPF_FRAGMENT) != 0))
+                return 0;
         if ((r->sr_flags & SPF_ICMP_TYPE) != 0 &&
             !((r->sr_family == 4 && r->sr_proto == IPPROTO_ICMP) ||
               (r->sr_family == 6 && r->sr_proto == 58))) /* ICMPv6 */

@@ -15,8 +15,10 @@
 
 int spf_replace(const struct spf_config *);
 void spf_status(struct spf_status *);
-int spf_ip4(const mblk_t *, unsigned int, unsigned int);
-int spf_ip6(const mblk_t *, unsigned int, unsigned int, size_t, size_t,
+/* Positive link IDs are attachments, zero is local, -1 excludes state. */
+int spf_ip4(const mblk_t *, unsigned int, int);
+int spf_ip4_forward(const mblk_t *, int, int, int);
+int spf_ip6(const mblk_t *, unsigned int, int, size_t, size_t,
     uint8_t);
 
 #endif /* _NETINET_SPF_VAR_H_ */

@@ -138,6 +138,7 @@ MI_SRCS         := sys/kern/init_main.c \
                    sys/netinet/ip.c \
                    sys/netinet/ip6.c \
                    sys/netinet/spf.c \
+                   sys/netinet/spf_state.c \
                    sys/netinet/ip6_ext.c \
                    sys/netinet/ip6_pmtu.c \
                    sys/netinet/ip_reass.c \
