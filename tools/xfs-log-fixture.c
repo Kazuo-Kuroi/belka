@@ -14,8 +14,9 @@
 
 #define RING_BLOCKS     32
 #define IMAGE_BLOCKS    8
+#define UNLINKED_BLOCKS 24
 
-static unsigned char image[IMAGE_BLOCKS * XFS_BLOCK_SIZE];
+static unsigned char image[UNLINKED_BLOCKS * XFS_BLOCK_SIZE];
 static unsigned char *const ring = image + XFS_BLOCK_SIZE;
 static const unsigned char uuid[16] = { 'x', 'f', 's', '-', 't', 'e', 's', 't' };
 
@@ -373,10 +374,79 @@ inode_checkpoint(const char *kind)
         record(0, 1, 0, 1, data, (unsigned)(p - data), nops);
 }
 
+static void
+unlinked_image(const char *kind)
+{
+        unsigned char data[512] = { 0 }, sector_chunk[128];
+        unsigned char *agi = image + 2 * XFS_LOG_BASIC;
+        unsigned char *short_agi = agi + 16 * XFS_BLOCK_SIZE;
+        unsigned char *root = image + 5 * XFS_BLOCK_SIZE;
+        unsigned char *leaf = image + 6 * XFS_BLOCK_SIZE;
+        unsigned char *first = image + 112 * 256;
+        unsigned char *last = image + 176 * 256;
+        unsigned char *p = checkpoint(data, 1, 2);
+        unsigned bucket_off = XFS_AGI_UNLINK + (112 % XFS_AGI_BUCKETS) * 4;
+
+        put32(image + 12, UNLINKED_BLOCKS);
+        put32(image + 84, 16);
+        put32(image + 88, 2);
+        image[104] = 1;
+        image[123] = 4;
+        image[124] = 4;
+        put32(agi, XFS_AGI_MAGIC);
+        put32(agi + 4, 1);
+        put32(agi + 12, 16);
+        put32(agi + 16, 128);
+        put32(agi + 20, 5);
+        put32(agi + 24, 2);
+        memset(agi + XFS_AGI_UNLINK, 0xff, XFS_AGI_BUCKETS * 4);
+        memcpy(short_agi, agi, XFS_LOG_BASIC);
+        put32(short_agi + 8, 1);
+        put32(short_agi + 12, 8);
+        memset(short_agi + 16, 0, 16);
+
+        put32(root, XFS_IBT_MAGIC);
+        put32(root + 4, (1u << 16) | 1);
+        put32(root + 16, 64);
+        put32(root + 16 + ((XFS_BLOCK_SIZE - 16) / 8) * 4, 6);
+        put32(leaf, XFS_IBT_MAGIC);
+        put32(leaf + 4, 2);
+        put32(leaf + 16, 64);
+        put32(leaf + 32, 128);
+        memcpy(first, "IN", 2);
+        memcpy(last, "IN", 2);
+        first[2] = last[2] = 0x81;
+        first[4] = last[4] = 2;
+        put32(first + XFS_DINODE_CORE, 176);
+        put32(last + XFS_DINODE_CORE, UINT32_MAX);
+
+        if (strcmp(kind, "unlinked-cycle") == 0)
+                put32(last + XFS_DINODE_CORE, 112);
+        else if (strcmp(kind, "unlinked-bucket") == 0)
+                put32(first + XFS_DINODE_CORE, 177);
+        else if (strcmp(kind, "unlinked-free") == 0) {
+                put32(leaf + 36, 1);
+                put32(leaf + 40, 1u << (176 - 128 - 32));
+                put32(agi + 28, 1);
+        } else if (strcmp(kind, "unlinked-linked") == 0)
+                put32(last + 16, 1);
+        else if (strcmp(kind, "unlinked-short-ag") == 0)
+                put32(short_agi + XFS_AGI_UNLINK, 128);
+
+        /* The checkpoint publishes the bucket head into the second AGI chunk. */
+        memcpy(sector_chunk, agi + 128, sizeof(sector_chunk));
+        put32(sector_chunk + bucket_off - 128, 112);
+        p = buffer_format(p, 1, 2, 2, 0x3800, 2);
+        p = op(p, 1, 0, sector_chunk, sizeof(sector_chunk));
+        p = op(p, 1, XFS_LOG_COMMIT, NULL, 0);
+        record(0, 1, 0, 1, data, (unsigned)(p - data), 5);
+}
+
 int
 main(int argc, char **argv)
 {
         FILE *out;
+        unsigned image_blocks = IMAGE_BLOCKS;
 
         if (argc != 3)
                 errx(1, "usage: xfs-log-fixture output fixture");
@@ -412,6 +482,14 @@ main(int argc, char **argv)
                 cancellation();
         } else if (strcmp(argv[2], "scatter") == 0) {
                 scatter();
+        } else if (strcmp(argv[2], "unlinked") == 0 ||
+            strcmp(argv[2], "unlinked-cycle") == 0 ||
+            strcmp(argv[2], "unlinked-bucket") == 0 ||
+            strcmp(argv[2], "unlinked-free") == 0 ||
+            strcmp(argv[2], "unlinked-linked") == 0 ||
+            strcmp(argv[2], "unlinked-short-ag") == 0) {
+                unlinked_image(argv[2]);
+                image_blocks = UNLINKED_BLOCKS;
         } else if (strcmp(argv[2], "inode-links") == 0 ||
             strcmp(argv[2], "inode-links-cancel") == 0 ||
             strcmp(argv[2], "inode-links-home") == 0 ||
@@ -436,7 +514,8 @@ main(int argc, char **argv)
                 errx(1, "unknown fixture %s", argv[2]);
         }
         out = fopen(argv[1], "wb");
-        if (out == NULL || fwrite(image, sizeof(image), 1, out) != 1 ||
+        if (out == NULL || fwrite(image, XFS_BLOCK_SIZE, image_blocks, out) !=
+            image_blocks ||
             fclose(out) != 0)
                 err(1, "%s", argv[1]);
         return 0;

@@ -386,7 +386,12 @@ main(int argc, char **argv)
         unsigned char *image;
         const char *path, *output = NULL;
         int fd, prot = PROT_READ;
+        int check_unlinked = argc > 1 && strcmp(argv[1], "--check-unlinked") == 0;
 
+        if (check_unlinked) {
+                argc--;
+                argv++;
+        }
         if (argc == 4 && strcmp(argv[1], "--replay") == 0) {
                 output = argv[2];
                 path = argv[3];
@@ -395,7 +400,7 @@ main(int argc, char **argv)
         } else if (argc == 2) {
                 path = argv[1];
         } else {
-                errx(1, "usage: xfs-logcheck [--replay output-image] image");
+                errx(1, "usage: xfs-logcheck [--check-unlinked] [--replay output-image] image");
         }
         fd = open(path, O_RDONLY);
         if (fd < 0 || fstat(fd, &st) != 0)
@@ -407,11 +412,14 @@ main(int argc, char **argv)
         if (image == MAP_FAILED)
                 err(1, "%s", path);
         close(fd);
-        read_geometry(&j, rp, image, (uint64_t)st.st_size);
+        read_geometry(&j, check_unlinked ? &replay : rp, image,
+            (uint64_t)st.st_size);
         inspect(&j, rp);
-        if (rp != NULL) {
+        if (rp != NULL)
                 xfs_replay_apply(rp, image);
+        if (check_unlinked)
+                xfs_replay_check_unlinked(&replay, image);
+        if (rp != NULL)
                 xfs_replay_save(output, image, (size_t)st.st_size);
-        }
         return 0;
 }

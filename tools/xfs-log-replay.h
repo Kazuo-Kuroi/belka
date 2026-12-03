@@ -27,6 +27,7 @@ struct xfs_replay {
 void xfs_replay_commit(struct xfs_replay *, uint32_t,
     const struct xfs_log_region *);
 void xfs_replay_apply(struct xfs_replay *, unsigned char *);
+void xfs_replay_check_unlinked(const struct xfs_replay *, const unsigned char *);
 void xfs_replay_save(const char *, const unsigned char *, size_t);
 
 #endif

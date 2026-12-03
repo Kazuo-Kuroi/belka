@@ -244,13 +244,22 @@ byte-for-byte. A separate stock checkpoint restored the allocation
 group's unlinked bucket head and the link between two open, unlinked
 inodes. Linux also reclaimed those inodes during mount recovery.
 
+Use `build/tools/xfs-logcheck --check-unlinked image` to walk the
+unlinked chains in the image's home metadata. With
+`--check-unlinked --replay output.img input.img`, the tool checks the
+replayed metadata before publishing the copy. The check validates the
+AGI headers and bucket membership, confirms that every chain member is
+an allocated V2 inode with zero links, and detects cycles. It reports
+the number of nonempty chains and member inodes without reclaiming them.
+
 The replay subset rejects special inode types, extent intents, and quota
-records. Walking and reclaiming the unlinked chains, intent replay,
-writing a clean journal, and kernel media ordering remain Stage 2 work.
+records. Reclaiming unlinked inodes, intent replay, writing a clean
+journal, and kernel media ordering remain Stage 2 work.
 [XFS inode item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Inode_Log_Item)
 [XFS extent B+tree layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/data_extents.asciidoc)
 [XFS V2 flush-counter semantics](https://kernel.googlesource.com/pub/scm/linux/kernel/git/stable/linux-stable/+/141b97433d77e39ac3ac111a7b3852192035259c/fs/xfs/xfs_log_recover.c)
 [XFS inode buffer ordering and replay](https://kernel.googlesource.com/pub/scm/linux/kernel/git/stable/linux-stable/+/141b97433d77e39ac3ac111a7b3852192035259c/fs/xfs/xfs_log_recover.c#1639)
+[XFS allocation-group inode information](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/728d229c0c67ee41f8ac9e67ec7356d0235d8d0a/design/XFS_Filesystem_Structure/allocation_groups.asciidoc#Inode_Information)
 [XFS buffer item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Buffer_Log_Item)
 [XFS cancellation ordering](https://kernel.googlesource.com/pub/scm/linux/kernel/git/iommu/linux/+/702a47ce6dde72f6e247b3c3c00a0fc521f9b1c6/fs/xfs/xfs_buf_item_recover.c)
 

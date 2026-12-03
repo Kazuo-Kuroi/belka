@@ -15,8 +15,6 @@
 #include "fs/xfs/xfs.h"
 
 #define XFS_SB_MAGIC    0x58465342
-#define XFS_AGI_MAGIC   0x58414749
-#define XFS_IBT_MAGIC   0x49414254
 #define XFS_BMAP_MAGIC  0x424d4150
 
 /* Old superblock feature words, limited to features this reader understands. */
@@ -187,51 +185,21 @@ inode_allocated(struct xfs_mount *xm, uint64_t ag, uint32_t agino)
         if (depth == 0 || depth > 8)
                 return EIO;
         while (depth-- != 0) {
-                unsigned count, max, choice = 0;
-                uint32_t previous = 0;
+                enum xfs_inobt_result result;
 
                 if (block == 0 || block >= maxblock)
                         return EIO;
                 if ((error = read_ag_block(xm, base | block, &bp)) != 0)
                         return error;
-                p = bp->b_data;
-                count = xfs_be16(p + 6);
-                max = (XFS_BLOCK_SIZE - 16) / (depth == 0 ? 16 : 8);
-                if (xfs_be32(p) != XFS_IBT_MAGIC ||
-                    xfs_be16(p + 4) != depth || count == 0 || count > max) {
-                        brelse(bp);
-                        return EIO;
-                }
-                for (unsigned i = 0; i < count; i++) {
-                        const unsigned char *r = p + 16 + i * (depth ? 4 : 16);
-                        uint32_t key = xfs_be32(r);
-
-                        if ((i && key <= previous) ||
-                            (key >> xm->inop_shift) >= maxblock) {
-                                brelse(bp);
-                                return EIO;
-                        }
-                        previous = key;
-                        if (key <= agino)
-                                choice = i + 1;
-                }
-                if (choice == 0) {
-                        brelse(bp);
-                        return EIO;
-                }
-                --choice;
-                if (depth == 0) {
-                        const unsigned char *r = p + 16 + choice * 16;
-                        uint32_t slot = agino - xfs_be32(r);
-
-                        error = slot < 64 &&
-                            !(xfs_be64(r + 8) & (UINT64_C(1) << slot)) ? 0 : EIO;
-                } else {
-                        block = xfs_be32(p + 16 + (max + choice) * 4);
-                }
+                result = xfs_inobt_lookup(bp->b_data, depth, xm->inop_shift,
+                    (uint32_t)maxblock, agino, &block);
                 brelse(bp);
+                if (result == XFS_INOBT_ALLOCATED)
+                        return 0;
+                if (result == XFS_INOBT_INVALID)
+                        return EIO;
         }
-        return error;
+        return EIO;
 }
 
 static int

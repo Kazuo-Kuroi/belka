@@ -12,6 +12,10 @@
 #define XFS_BLOCK_SIZE  4096
 #define XFS_DINODE_CORE 96
 #define XFS_INODE_CORE  100
+#define XFS_AGI_MAGIC   0x58414749u
+#define XFS_AGI_UNLINK  40
+#define XFS_AGI_BUCKETS 64
+#define XFS_IBT_MAGIC   0x49414254u
 #define XFS_LOG_BASIC   512
 #define XFS_LOG_MAGIC   0xfeedbabeu
 #define XFS_LOG_MAXDATA  (256 * 1024)
@@ -48,6 +52,48 @@ static inline uint64_t
 xfs_be64(const unsigned char *p)
 {
         return (uint64_t)xfs_be32(p) << 32 | xfs_be32(p + 4);
+}
+
+enum xfs_inobt_result {
+        XFS_INOBT_INVALID,
+        XFS_INOBT_ALLOCATED,
+        XFS_INOBT_CHILD
+};
+
+/* Decode one V4 inode B+tree block for a lookup of an AG inode number. */
+static inline enum xfs_inobt_result
+xfs_inobt_lookup(const unsigned char *p, unsigned level, unsigned inop_shift,
+    uint32_t agblocks, uint32_t agino, uint32_t *child)
+{
+        unsigned stride = level == 0 ? 16 : 4;
+        unsigned max = (XFS_BLOCK_SIZE - 16) / (level == 0 ? 16 : 8);
+        unsigned count = xfs_be16(p + 6), choice = 0;
+        uint32_t previous = 0;
+
+        if (xfs_be32(p) != XFS_IBT_MAGIC || xfs_be16(p + 4) != level ||
+            count == 0 || count > max)
+                return XFS_INOBT_INVALID;
+        for (unsigned i = 0; i < count; i++) {
+                uint32_t key = xfs_be32(p + 16 + i * stride);
+
+                if ((i != 0 && key <= previous) || (key >> inop_shift) >= agblocks)
+                        return XFS_INOBT_INVALID;
+                previous = key;
+                if (key <= agino)
+                        choice = i + 1;
+        }
+        if (choice == 0)
+                return XFS_INOBT_INVALID;
+        if (level == 0) {
+                const unsigned char *record = p + 16 + (choice - 1) * stride;
+                uint32_t slot = agino - xfs_be32(record);
+
+                if (slot < 64 && (xfs_be64(record + 8) & (UINT64_C(1) << slot)) == 0)
+                        return XFS_INOBT_ALLOCATED;
+                return XFS_INOBT_INVALID;
+        }
+        *child = xfs_be32(p + 16 + (max + choice - 1) * 4);
+        return XFS_INOBT_CHILD;
 }
 
 static inline uint16_t

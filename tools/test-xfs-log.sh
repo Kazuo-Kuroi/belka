@@ -180,3 +180,28 @@ cmp "$tmp/expected.img" "$tmp/links-replayed.img"
 "$check" --replay "$tmp/links-cancel-replayed.img" "$tmp/links-cancel.img" > "$tmp/out"
 grep -Fx 'replay: applied=0 suppressed=1' "$tmp/out"
 cmp "$tmp/links-cancel.img" "$tmp/links-cancel-replayed.img"
+
+"$fixture" "$tmp/unlinked.img" unlinked
+"$check" --check-unlinked "$tmp/unlinked.img" > "$tmp/out"
+grep -Fx 'unlinked: chains=0 inodes=0' "$tmp/out"
+"$check" --check-unlinked --replay "$tmp/unlinked-replayed.img" "$tmp/unlinked.img" > "$tmp/out"
+grep -Fx 'unlinked: chains=1 inodes=2' "$tmp/out"
+"$check" --check-unlinked "$tmp/unlinked-replayed.img" > "$tmp/out"
+grep -Fx 'unlinked: chains=1 inodes=2' "$tmp/out"
+
+for kind in unlinked-cycle unlinked-bucket unlinked-free unlinked-linked unlinked-short-ag; do
+        case $kind in
+        unlinked-cycle) pattern='cycle in unlinked chain in AG 0 bucket 48' ;;
+        unlinked-bucket) pattern='invalid unlinked inode 177 in AG 0 bucket 48' ;;
+        unlinked-free) pattern='inode B+tree does not allocate unlinked inode 176 in AG 0' ;;
+        unlinked-linked) pattern='invalid unlinked inode core for inode 176 in AG 0' ;;
+        unlinked-short-ag) pattern='invalid unlinked inode 128 in AG 1 bucket 0' ;;
+        esac
+        "$fixture" "$tmp/$kind.img" "$kind"
+        if "$check" --check-unlinked --replay "$tmp/rejected.img" "$tmp/$kind.img" > "$tmp/out" 2> "$tmp/err"; then
+                echo "unlinked check accepted $kind" >&2
+                exit 1
+        fi
+        grep -F "$pattern" "$tmp/err"
+        test ! -e "$tmp/rejected.img"
+done
