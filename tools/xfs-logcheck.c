@@ -283,23 +283,6 @@ free_transaction(struct transaction *tx)
         free(tx);
 }
 
-static int
-valid_efi_extent(const struct xfs_replay *rp, uint64_t fsb, uint32_t blocks)
-{
-        uint64_t ag = fsb >> rp->ag_shift;
-        uint64_t agb = fsb & ((UINT64_C(1) << rp->ag_shift) - 1);
-        unsigned sectors = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
-        uint64_t first, length = (uint64_t)blocks * sectors;
-
-        if (ag >= rp->ag_count || agb >= rp->ag_blocks || blocks == 0 ||
-            blocks > rp->ag_blocks - agb || agb * sectors < 4 * rp->sector_step)
-                return 0;
-        first = (ag * rp->ag_blocks + agb) * sectors;
-        return first < rp->fs_sectors && length <= rp->fs_sectors - first &&
-            (first + length <= rp->log_sector ||
-                first >= rp->log_sector + rp->log_sectors);
-}
-
 static void
 extent_intent_item(const struct scan *scan, uint32_t tid,
     const struct xfs_log_region *r, unsigned type)
@@ -363,7 +346,7 @@ extent_intent_item(const struct scan *scan, uint32_t tid,
                 uint64_t fsb = xfs_le64(p);
                 uint32_t blocks = xfs_le32(p + 8);
 
-                if (!valid_efi_extent(scan->geometry, fsb, blocks))
+                if (!xfs_valid_extent(scan->geometry, fsb, blocks))
                         errx(1, "invalid extent in EFI %#" PRIx64 " in checkpoint %"
                             PRIx32, id, tid);
                 item->extents[i].fsb = fsb;
@@ -563,11 +546,13 @@ main(int argc, char **argv)
         unsigned char *image;
         const char *path, *output = NULL;
         int fd, prot = PROT_READ;
-        int check_unlinked = 0, check_intents = 0, apply_intents = 0;
+        int reclaim = 0, check_unlinked = 0, check_intents = 0, apply_intents = 0;
 
         while (argc > 1) {
                 if (strcmp(argv[1], "--check-unlinked") == 0)
                         check_unlinked = 1;
+                else if (strcmp(argv[1], "--reclaim-unlinked") == 0)
+                        reclaim = 1;
                 else if (strcmp(argv[1], "--check-intents") == 0)
                         check_intents = 1;
                 else if (strcmp(argv[1], "--apply-intents") == 0)
@@ -582,11 +567,11 @@ main(int argc, char **argv)
                 path = argv[3];
                 rp = &replay;
                 prot |= PROT_WRITE;
-        } else if (argc == 2 && !apply_intents) {
+        } else if (argc == 2 && !apply_intents && !reclaim) {
                 path = argv[1];
         } else {
                 errx(1, "usage: xfs-logcheck [--check-unlinked] [--check-intents] "
-                    "[[--apply-intents] --replay output-image] image");
+                    "[[--apply-intents] [--reclaim-unlinked] --replay output-image] image");
         }
         fd = open(path, O_RDONLY);
         if (fd < 0 || fstat(fd, &st) != 0)
@@ -609,8 +594,10 @@ main(int argc, char **argv)
         if (rp != NULL)
                 xfs_replay_apply(rp, image);
         finish_intents(&intents, &replay, apply_intents ? image : NULL);
+        if (reclaim)
+                xfs_replay_unlinked(&replay, image, 1);
         if (check_unlinked)
-                xfs_replay_check_unlinked(&replay, image);
+                xfs_replay_unlinked(&replay, image, 0);
         if (rp != NULL)
                 xfs_replay_save(output, image, (size_t)st.st_size);
         return 0;

@@ -100,12 +100,15 @@ read_be32()
         echo "$(($1 * 16777216 + $2 * 65536 + $3 * 256 + $4))"
 }
 
-for kind in free-root-split free-tree-grow free-tree-merge free-tree-prune free-root-round-trip; do
+for kind in free-root-split free-root-refill free-tree-singleton free-tree-grow \
+    free-tree-merge free-tree-prune free-root-round-trip; do
         "$fixture" "$tmp/$kind.img" "$kind"
         outimg="$tmp/$kind-replayed.img"
         "$check" --apply-intents --replay "$outimg" "$tmp/$kind.img" > "$tmp/out"
         case $kind in
         free-root-split) roots='17 19'; depth=2; freelist='2 1 0'; blocks=4 ;;
+        free-root-refill) roots='1051 1053'; depth=2; freelist='2 1 0'; blocks=4 ;;
+        free-tree-singleton) roots='5 6'; depth=2; freelist='126 126 1'; blocks=4 ;;
         free-tree-grow) roots='5 6'; depth=2; freelist='0 1 2'; blocks=6 ;;
         free-tree-merge) roots='8 10'; depth=1; freelist='126 1 4'; blocks=0 ;;
         free-tree-prune) roots='5 6'; depth=2; freelist='126 127 2'; blocks=4 ;;
@@ -121,6 +124,12 @@ test "$(read_be32 "$tmp/free-root-split-replayed.img" $((17 * 4096 + 4)))" = 655
 test "$(read_be32 "$tmp/free-root-split-replayed.img" $((17 * 4096 + 2736)))" = 5
 test "$(read_be32 "$tmp/free-root-split-replayed.img" $((17 * 4096 + 2740)))" = 16
 test "$(read_be32 "$tmp/free-root-split-replayed.img" $((16 * 4096 + 8)))" = 5
+test "$(read_be32 "$tmp/free-root-refill-replayed.img" 148)" = 582
+test "$(read_be32 "$tmp/free-root-refill-replayed.img" 564)" = 578
+test "$(read_be32 "$tmp/free-root-refill-replayed.img" 568)" = 64
+test "$(read_be32 "$tmp/free-root-refill-replayed.img" $((1052 * 4096 + 16 + 254 * 8)))" = 1200
+test "$(read_be32 "$tmp/free-tree-singleton-replayed.img" 564)" = 1020
+test "$(read_be32 "$tmp/free-tree-singleton-replayed.img" $((1536 + 126 * 4)))" = 32
 test "$(read_be32 "$tmp/free-tree-grow-replayed.img" $((5 * 4096 + 4)))" = 65539
 test "$(read_be32 "$tmp/free-tree-merge-replayed.img" $((8 * 4096 + 4)))" = 509
 test "$(read_be32 "$tmp/free-tree-merge-replayed.img" $((1536 + 126 * 4)))" = 9
@@ -130,14 +139,51 @@ test "$(read_be32 "$tmp/free-root-round-trip-replayed.img" $((5 * 4096 + 4)))" =
 test "$(read_be32 "$tmp/free-root-round-trip-replayed.img" $((5 * 4096 + 16)))" = 30
 test "$(read_be32 "$tmp/free-root-round-trip-replayed.img" $((5 * 4096 + 20)))" = 5
 
+# Keep the sparse AGs on the build filesystem. Some tmpfs mounts
+# allocate pages even when replay reads holes.
+(
+        tmp=$(mktemp -d "$(dirname "$fixture")/xfs-deep.XXXXXX")
+        trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+        for kind in free-deep-grow free-deep-shrink; do
+                "$fixture" "$tmp/$kind.img" "$kind"
+                outimg="$tmp/$kind-replayed.img"
+                "$check" --apply-intents --replay "$outimg" "$tmp/$kind.img" > "$tmp/out"
+                grep -Fx 'extent-free replay: intents=1 extents=2 blocks=2' "$tmp/out"
+                case $kind in
+                free-deep-grow)
+                        roots='350899 350902'; depth=3; freelist='4 3 0'
+                        free_blocks=173406; tree_blocks=686; total=174092
+                        test "$(read_be32 "$outimg" $((350899 * 4096 + 4)))" = 131074
+                        test "$(read_be32 "$outimg" $((350899 * 4096 + 2736)))" = 5
+                        test "$(read_be32 "$outimg" $((350899 * 4096 + 2740)))" = 17
+                        test "$(read_be32 "$outimg" $((5 * 4096 + 12)))" = 17
+                        ;;
+                free-deep-shrink)
+                        roots='8 10'; depth=2; freelist='126 3 6'
+                        free_blocks=86702; tree_blocks=678; total=87386
+                        test "$(read_be32 "$outimg" $((8 * 4096 + 4)))" = 65875
+                        test "$(read_be32 "$outimg" $((1536 + 126 * 4)))" = 371
+                        test "$(read_be32 "$outimg" $((1536 + 127 * 4)))" = 9
+                        test "$(read_be32 "$outimg" 1536)" = 5
+                        ;;
+                esac
+                test "$(read_be32 "$outimg" 528) $(read_be32 "$outimg" 532)" = "$roots"
+                test "$(read_be32 "$outimg" 540) $(read_be32 "$outimg" 544)" = "$depth $depth"
+                test "$(read_be32 "$outimg" 552) $(read_be32 "$outimg" 556) $(read_be32 "$outimg" 560)" = "$freelist"
+                test "$(read_be32 "$outimg" 564)" = "$free_blocks"
+                test "$(read_be32 "$outimg" 572)" = "$tree_blocks"
+                test "$(read_be32 "$outimg" 148)" = "$total"
+                rm "$outimg" "$tmp/$kind.img"
+        done
+)
+
 for kind in free-overlap free-reserved free-bad-tree free-tree-full-agfl \
-    free-tree-split free-tree-reserved free-tree-key free-tree-sibling; do
+    free-tree-reserved free-tree-key free-tree-sibling; do
         case $kind in
         free-overlap) pattern='pending extent overlaps existing free space' ;;
         free-reserved) pattern='pending extent touches reserved space' ;;
         free-bad-tree) pattern='free-space trees disagree' ;;
-        free-tree-full-agfl) pattern='AGFL has no room for a released free-space tree block' ;;
-        free-tree-split) pattern='AGFL has too few blocks for a free-space tree split' ;;
+        free-tree-full-agfl) pattern='AGFL has no room for another block' ;;
         free-tree-reserved) pattern='pending extent overlaps free-space tree blocks' ;;
         free-tree-key) pattern='incorrect free-space tree key' ;;
         free-tree-sibling) pattern='invalid free-space sibling chain' ;;
@@ -325,6 +371,38 @@ grep -Fx 'unlinked: chains=0 inodes=0' "$tmp/out"
 grep -Fx 'unlinked: chains=1 inodes=2' "$tmp/out"
 "$check" --check-unlinked "$tmp/unlinked-replayed.img" > "$tmp/out"
 grep -Fx 'unlinked: chains=1 inodes=2' "$tmp/out"
+
+# Compare every byte of an eager-counter two-inode reclaim.
+cp "$tmp/unlinked-replayed.img" "$tmp/expected.img"
+write_bytes() {
+        printf '%b' "$2" | dd of="$tmp/expected.img" bs=1 seek="$1" conv=notrunc status=none
+}
+for ino in 112 176; do
+        write_bytes $((ino * 256 + 2)) '\000\000'
+        write_bytes $((ino * 256 + 31)) '\001'
+        write_bytes $((ino * 256 + 95)) '\001'
+        write_bytes $((ino * 256 + 96)) '\377\377\377\377'
+done
+for rec in 16 32; do
+        write_bytes $((6 * 4096 + rec + 7)) '\001'
+        write_bytes $((6 * 4096 + rec + 9)) '\001'
+done
+write_bytes 143 '\002'
+write_bytes $((1024 + 31)) '\002'
+write_bytes $((1024 + 40 + 48 * 4)) '\377\377\377\377'
+"$check" --reclaim-unlinked --check-unlinked --replay "$tmp/reclaimed.img" "$tmp/unlinked.img" > "$tmp/out"
+grep -Fx 'reclaimed: chains=1 inodes=2' "$tmp/out"
+grep -Fx 'unlinked: chains=0 inodes=0' "$tmp/out"
+cmp "$tmp/expected.img" "$tmp/reclaimed.img"
+
+# An unsupported second orphan must prevent publication of the first reclaim.
+cp "$tmp/unlinked.img" "$tmp/bad-fork.img"
+printf '\003' | dd of="$tmp/bad-fork.img" bs=1 seek=$((176 * 256 + 5)) conv=notrunc status=none
+if "$check" --reclaim-unlinked --replay "$tmp/rejected.img" "$tmp/bad-fork.img" > "$tmp/out" 2> "$tmp/err"; then
+        exit 1
+fi
+grep -F 'unsupported unlinked inode forks or flags' "$tmp/err"
+test ! -e "$tmp/rejected.img"
 
 for kind in unlinked-cycle unlinked-bucket unlinked-free unlinked-linked unlinked-short-ag; do
         case $kind in

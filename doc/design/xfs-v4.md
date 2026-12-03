@@ -271,13 +271,17 @@ links, the AGF counters, and the active AGFL entries. It coalesces adjacent
 free ranges, distributes the ordered records across existing leaves, and
 updates ancestor keys and AGF counters. It also updates the primary
 superblock free-block count on volumes with eager counters. The on-disk
-lazy counter is left for clean-unmount accounting. When a root leaf
-fills, the tool can allocate a new root and sibling from the AGFL. It
-can also grow or shrink the leaf set beneath a single internal root and
-collapse that root when only one leaf remains. Each tree block moved
-between a tree and the AGFL updates the AGF accounting. Updates that
-need more AGFL blocks or slots than are available, a resize above the
-leaf parents, or overlaps with free or reserved space prevent
+lazy counter is left for clean-unmount accounting. When the record count
+requires a resize, the tool plans the block count at each level from
+the leaves up. It preserves existing blocks where their occupancy
+allows and can add or collapse a root. Each tree block moved between
+a tree and the AGFL updates the AGF accounting. If a split
+needs more blocks than the AGFL holds, replay takes them from the edge
+of a previously free extent. It updates both free-space trees and
+counts the transfer in the AGF. Moving an entire free extent can
+reduce the record count enough to avoid the split. Running out of
+eligible reserve blocks or slots, exceeding the supported tree depth,
+or overlapping free or reserved space prevents
 publication. The output retains the journal and is an intermediate
 recovery fixture.
 
@@ -288,13 +292,34 @@ Two further stock crash cuts exercised root splitting. The recovered
 inode mappings and the union of free extents, AGFL entries, and
 free-space tree blocks matched Linux. Linux also rebalances the AGFL
 before freeing extents, so individual counters and tree shapes can
-differ. Synthetic fixtures cover root collapse, leaf growth and
-contraction, and AGFL capacity failures.
+differ. A prepared stock fixture with the logged AGFL reduced to one
+entry verified that on-demand replenishment preserved the recovered
+inode mapping and the same allocator-managed blocks. Synthetic fixtures
+cover root collapse, leaf growth and contraction, AGFL capacity failures,
+and replenishment with an empty reserve. Sparse fixtures exercise a full
+two-level tree growing a third level and a three-level tree collapsing
+to two levels. Each fixture reopens the resized tree to apply a second
+extent free.
 
-The replay subset rejects special inode types and quota records.
-Resizing deeper free-space trees, replenishing the AGFL, reclaiming
-unlinked inodes, writing a clean journal, and kernel media ordering
-remain Stage 2 work.
+Use `xfs-logcheck --reclaim-unlinked --check-unlinked --replay output.img input.img`
+to reclaim unlinked V2 regular files with inline extent lists. Add
+`--apply-intents` when the journal also contains pending extent frees.
+Reclaim runs after extent-intent completion. It returns each mapped
+extent to its allocation group, frees the inode in the inode allocation
+tree, advances the inode generation, empties the AGI bucket and updates
+the AG and eager superblock free-inode counts. A failure anywhere in
+the chain prevents publication. The journal remains dirty on a dirty
+input, so the output is still an intermediate recovery fixture.
+
+For a stock crash image with two open files in one unlink bucket,
+the resulting inode slots, AGI, allocation tree roots and free extent
+list matched Linux recovery. A synthetic image also checks eager
+counter updates and rejection of an unsupported second inode.
+
+Orphan reclaim for other inode types, external extent trees, populated
+attribute forks, flagged inodes, quota accounting and freeing the last
+allocated inode in a chunk remain open. Writing a clean journal and
+kernel media ordering also remain Stage 2 work.
 [XFS inode item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Inode_Log_Item)
 [XFS extent B+tree layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/data_extents.asciidoc)
 [XFS V2 flush-counter semantics](https://kernel.googlesource.com/pub/scm/linux/kernel/git/stable/linux-stable/+/141b97433d77e39ac3ac111a7b3852192035259c/fs/xfs/xfs_log_recover.c)

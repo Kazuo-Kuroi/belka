@@ -9,6 +9,26 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "fs/xfs/xfs_format.h"
+
+static inline void
+store_be32(unsigned char *p, uint32_t value)
+{
+        if (xfs_be32(p) == value)
+                return;
+        p[0] = (unsigned char)(value >> 24);
+        p[1] = (unsigned char)(value >> 16);
+        p[2] = (unsigned char)(value >> 8);
+        p[3] = (unsigned char)value;
+}
+
+static inline int
+xfs_lazy_counts(const unsigned char *image)
+{
+        return (xfs_be16(image + 100) & 0x8000u) != 0 &&
+            ((xfs_be32(image + 200) | xfs_be32(image + 204)) & 2u) != 0;
+}
+
 struct xfs_log_region {
         struct xfs_log_region *next;
         unsigned char *bytes;
@@ -29,7 +49,8 @@ void xfs_replay_commit(struct xfs_replay *, uint32_t,
 void xfs_replay_apply(struct xfs_replay *, unsigned char *);
 void xfs_replay_free_extent(const struct xfs_replay *, unsigned char *,
     uint64_t, uint32_t);
-void xfs_replay_check_unlinked(const struct xfs_replay *, const unsigned char *);
+int xfs_valid_extent(const struct xfs_replay *, uint64_t, uint32_t);
+void xfs_replay_unlinked(const struct xfs_replay *, unsigned char *, int);
 void xfs_replay_save(const char *, const unsigned char *, size_t);
 
 #endif

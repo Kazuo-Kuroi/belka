@@ -62,10 +62,10 @@ enum xfs_inobt_result {
         XFS_INOBT_CHILD
 };
 
-/* Decode one V4 inode B+tree block for a lookup of an AG inode number. */
+/* Return the next child block or the allocated record offset in a leaf. */
 static inline enum xfs_inobt_result
 xfs_inobt_lookup(const unsigned char *p, unsigned level, unsigned inop_shift,
-    uint32_t agblocks, uint32_t agino, uint32_t *child)
+    uint32_t agblocks, uint32_t agino, uint32_t *position)
 {
         unsigned stride = level == 0 ? 16 : 4;
         unsigned max = (XFS_BLOCK_SIZE - 16) / (level == 0 ? 16 : 8);
@@ -90,11 +90,13 @@ xfs_inobt_lookup(const unsigned char *p, unsigned level, unsigned inop_shift,
                 const unsigned char *record = p + 16 + (choice - 1) * stride;
                 uint32_t slot = agino - xfs_be32(record);
 
-                if (slot < 64 && (xfs_be64(record + 8) & (UINT64_C(1) << slot)) == 0)
+                if (slot < 64 && (xfs_be64(record + 8) & (UINT64_C(1) << slot)) == 0) {
+                        *position = (uint32_t)(record - p);
                         return XFS_INOBT_ALLOCATED;
+                }
                 return XFS_INOBT_INVALID;
         }
-        *child = xfs_be32(p + 16 + (max + choice - 1) * 4);
+        *position = xfs_be32(p + 16 + (max + choice - 1) * 4);
         return XFS_INOBT_CHILD;
 }
 

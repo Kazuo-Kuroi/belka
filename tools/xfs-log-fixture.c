@@ -4,11 +4,15 @@
  * SPDX-License-Identifier: MIT
  */
 
-/* Small synthetic rings for the host journal scanner. */
+/* Synthetic images for the host journal scanner. */
+#define _POSIX_C_SOURCE 200809L
+
 #include <err.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include "fs/xfs/xfs_format.h"
 
@@ -17,8 +21,9 @@
 #define LARGE_IMAGE_BLOCKS 24
 #define TREE_IMAGE_BLOCKS  2112
 
-static unsigned char image[TREE_IMAGE_BLOCKS * XFS_BLOCK_SIZE];
-static unsigned char *const ring = image + XFS_BLOCK_SIZE;
+static unsigned char small_image[TREE_IMAGE_BLOCKS * XFS_BLOCK_SIZE];
+static unsigned char *image = small_image;
+static unsigned char *ring = small_image + XFS_BLOCK_SIZE;
 static const unsigned char uuid[16] = { 'x', 'f', 's', '-', 't', 'e', 's', 't' };
 
 static void
@@ -533,22 +538,27 @@ free_multilevel_image(const char *kind)
         unsigned char *agi = agf + XFS_LOG_BASIC;
         unsigned char *agfl = agi + XFS_LOG_BASIC;
         unsigned char *p = checkpoint(data, 1, 1);
+        int refill = strcmp(kind, "free-root-refill") == 0;
         int round_trip = strcmp(kind, "free-root-round-trip") == 0;
-        unsigned leaves = strcmp(kind, "free-root-split") == 0 || round_trip ? 1 : 2;
-        unsigned count = leaves == 1 || strcmp(kind, "free-tree-split") == 0 ||
+        unsigned leaves = strcmp(kind, "free-root-split") == 0 || round_trip ||
+            refill ? 1 : 2;
+        unsigned count = leaves == 1 || strcmp(kind, "free-tree-singleton") == 0 ||
             strcmp(kind, "free-tree-grow") == 0 ? 510 : 255;
-        unsigned start = 30, flcount = 0, tree_blocks;
+        unsigned start = refill ? 1200 : 30;
+        unsigned blocks = refill ? 64 : 1;
+        unsigned flcount = 0, tree_blocks, free_blocks;
 
-        if (leaves == 1 || strcmp(kind, "free-tree-grow") == 0)
+        if ((leaves == 1 && !refill) || strcmp(kind, "free-tree-grow") == 0)
                 flcount = 4;
         if (strcmp(kind, "free-tree-full-agfl") == 0)
                 flcount = 128;
         if (strcmp(kind, "free-tree-prune") == 0)
                 leaves = 3;
         tree_blocks = leaves == 1 ? 0 : 2 * leaves;
+        free_blocks = leaves * count + (refill ? 8 : 0);
         put32(image + 12, TREE_IMAGE_BLOCKS);
         put32(image + 84, TREE_IMAGE_BLOCKS);
-        put32(image + 148, leaves * count + flcount + tree_blocks);
+        put32(image + 148, free_blocks + flcount + tree_blocks);
         image[124] = 12;
         memcpy(agf, "XAGF", 4);
         put32(agf + 4, 1);
@@ -560,8 +570,8 @@ free_multilevel_image(const char *kind)
         put32(agf + 40, 126);
         put32(agf + 44, (125 + flcount) % 128);
         put32(agf + 48, flcount);
-        put32(agf + 52, leaves * count);
-        put32(agf + 56, 1);
+        put32(agf + 52, free_blocks);
+        put32(agf + 56, refill ? 9 : 1);
         put32(agf + 60, tree_blocks);
         put32(agi, XFS_AGI_MAGIC);
         put32(agi + 4, 1);
@@ -569,6 +579,10 @@ free_multilevel_image(const char *kind)
         put32(agi + 20, 7);
         free_space_tree(5, 8, "ABTB", leaves, count);
         free_space_tree(6, 8 + leaves, "ABTC", leaves, count);
+        if (refill) {
+                put32(image + 5 * XFS_BLOCK_SIZE + 20 + (count - 1) * 8, 9);
+                put32(image + 6 * XFS_BLOCK_SIZE + 20 + (count - 1) * 8, 9);
+        }
         for (unsigned i = 0; i < flcount; i++)
                 put32(agfl + ((126 + i) % 128) * 4, 16 + i + (flcount == 128 ? 1560 : 0));
         if (strcmp(kind, "free-tree-merge") == 0 ||
@@ -586,7 +600,7 @@ free_multilevel_image(const char *kind)
         putle32(efi + 4, round_trip ? 3 : 1);
         putle32(efi + 8, 7);
         putle32(efi + 16, start);
-        putle32(efi + 24, 1);
+        putle32(efi + 24, blocks);
         if (round_trip) {
                 putle32(efi + 32, 31);
                 putle32(efi + 40, 1);
@@ -641,6 +655,8 @@ unlinked_image(const char *kind)
         memcpy(last, "IN", 2);
         first[2] = last[2] = 0x81;
         first[4] = last[4] = 2;
+        first[5] = last[5] = 2;
+        put32(image + 132, 128);
         put32(first + XFS_DINODE_CORE, 176);
         put32(last + XFS_DINODE_CORE, UINT32_MAX);
 
@@ -666,6 +682,144 @@ unlinked_image(const char *kind)
         record(0, 1, 0, 1, data, (unsigned)(p - data), 5);
 }
 
+static void
+fixture_superblock(unsigned blocks)
+{
+        memcpy(image, "XFSB", 4);
+        put32(image + 4, XFS_BLOCK_SIZE);
+        put32(image + 12, blocks);
+        memcpy(image + 32, uuid, sizeof(uuid));
+        put32(image + 52, 1);
+        put32(image + 84, blocks);
+        put32(image + 88, 1);
+        put32(image + 96, RING_BLOCKS * XFS_LOG_BASIC / XFS_BLOCK_SIZE);
+        image[100] = 4;
+        image[101] = 4;
+        image[102] = 2;
+        image[124] = 3;
+}
+
+static void
+deep_header(unsigned char *p, const char *magic, unsigned level, unsigned count,
+    uint32_t left, uint32_t right)
+{
+        memcpy(p, magic, 4);
+        put32(p + 4, (uint32_t)level << 16 | count);
+        put32(p + 8, left);
+        put32(p + 12, right);
+}
+
+static void
+deep_key(unsigned char *p, unsigned i, unsigned start, unsigned child)
+{
+        put32(p + 16 + i * 8, start);
+        put32(p + 20 + i * 8, 1);
+        put32(p + 2736 + i * 4, child);
+}
+
+static void
+deep_space_tree(unsigned root, unsigned internal, unsigned first_leaf,
+    const char *magic, int shrink)
+{
+        unsigned per_leaf = shrink ? 255 : 510;
+        unsigned char *top = image + root * XFS_BLOCK_SIZE;
+
+        deep_header(top, magic, shrink ? 2 : 1, shrink ? 2 : 340,
+            UINT32_MAX, UINT32_MAX);
+        if (shrink) {
+                for (unsigned i = 0; i < 2; i++) {
+                        unsigned char *node = image + (internal + i) * XFS_BLOCK_SIZE;
+
+                        deep_header(node, magic, 1, 170,
+                            i == 0 ? UINT32_MAX : internal,
+                            i == 0 ? internal + 1 : UINT32_MAX);
+                        deep_key(top, i, 4096 + i * 170 * per_leaf * 2, internal + i);
+                }
+        }
+        for (unsigned i = 0; i < 340; i++) {
+                unsigned agb = first_leaf + i;
+                unsigned start = 4096 + i * per_leaf * 2;
+                unsigned char *leaf = image + agb * XFS_BLOCK_SIZE;
+
+                if (shrink)
+                        deep_key(image + (internal + i / 170) * XFS_BLOCK_SIZE,
+                            i % 170, start, agb);
+                else
+                        deep_key(top, i, start, agb);
+                deep_header(leaf, magic, 0, per_leaf, i == 0 ? UINT32_MAX : agb - 1,
+                    i == 339 ? UINT32_MAX : agb + 1);
+                for (unsigned j = 0; j < per_leaf; j++) {
+                        put32(leaf + 16 + j * 8, start + j * 2);
+                        put32(leaf + 20 + j * 8, !shrink && i == 339 &&
+                            j + 1 == per_leaf ? 9 : 1);
+                }
+        }
+}
+
+/* Sparse backing keeps the third-level occupancy tests small on the host. */
+static void
+free_deep_image(const char *path, int shrink)
+{
+        enum { AG_BLOCKS = 352000 };
+        size_t size = (size_t)AG_BLOCKS * XFS_BLOCK_SIZE;
+        unsigned char data[512] = { 0 }, efi[48] = { 0 };
+        unsigned char *agf, *agi, *agfl, *p;
+        unsigned count = shrink ? 340 * 255 : 340 * 510 + 8;
+        unsigned flcount = shrink ? 0 : 2;
+        unsigned tree_blocks = shrink ? 684 : 680;
+        FILE *file = fopen(path, "w+b");
+
+        if (file == NULL || ftruncate(fileno(file), (off_t)size) != 0)
+                err(1, "%s", path);
+        image = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fileno(file), 0);
+        if (image == MAP_FAILED)
+                err(1, "%s", path);
+        ring = image + XFS_BLOCK_SIZE;
+        fixture_superblock(AG_BLOCKS);
+        image[124] = 19;
+        put32(image + 148, count + flcount + tree_blocks);
+        agf = image + XFS_LOG_BASIC;
+        agi = agf + XFS_LOG_BASIC;
+        agfl = agi + XFS_LOG_BASIC;
+        memcpy(agf, "XAGF", 4);
+        put32(agf + 4, 1);
+        put32(agf + 12, AG_BLOCKS);
+        put32(agf + 16, 5);
+        put32(agf + 20, 6);
+        put32(agf + 28, shrink ? 3 : 2);
+        put32(agf + 32, shrink ? 3 : 2);
+        put32(agf + 40, 126);
+        put32(agf + 44, 125 + flcount);
+        put32(agf + 48, flcount);
+        put32(agf + 52, count);
+        put32(agf + 56, shrink ? 1 : 9);
+        put32(agf + 60, tree_blocks);
+        if (!shrink) {
+                put32(agfl + 126 * 4, 16);
+                put32(agfl + 127 * 4, 17);
+        }
+        put32(agi, XFS_AGI_MAGIC);
+        put32(agi + 4, 1);
+        put32(agi + 12, AG_BLOCKS);
+        put32(agi + 20, 7);
+        deep_space_tree(5, 8, 32, "ABTB", shrink);
+        deep_space_tree(6, 10, 512, "ABTC", shrink);
+
+        putle32(efi, XFS_LI_EFI | (1u << 16));
+        putle32(efi + 4, 2);
+        putle32(efi + 8, 7);
+        putle32(efi + 16, shrink ? 4097 : 4094);
+        putle32(efi + 24, 1);
+        putle32(efi + 32, shrink ? 4099 : 4095);
+        putle32(efi + 40, 1);
+        p = checkpoint(data, 1, 1);
+        p = op(p, 1, 0, efi, sizeof(efi));
+        p = op(p, 1, XFS_LOG_COMMIT, NULL, 0);
+        record(0, 1, 0, 1, data, (unsigned)(p - data), 4);
+        if (munmap(image, size) != 0 || fclose(file) != 0)
+                err(1, "%s", path);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -674,18 +828,12 @@ main(int argc, char **argv)
 
         if (argc != 3)
                 errx(1, "usage: xfs-log-fixture output fixture");
-        memcpy(image, "XFSB", 4);
-        put32(image + 4, XFS_BLOCK_SIZE);
-        put32(image + 12, IMAGE_BLOCKS);
-        memcpy(image + 32, uuid, sizeof(uuid));
-        put32(image + 52, 1);
-        put32(image + 84, IMAGE_BLOCKS);
-        put32(image + 88, 1);
-        put32(image + 96, RING_BLOCKS * XFS_LOG_BASIC / XFS_BLOCK_SIZE);
-        image[100] = 4;
-        image[101] = 4;
-        image[102] = 2;
-        image[124] = 3;
+        if (strcmp(argv[2], "free-deep-grow") == 0 ||
+            strcmp(argv[2], "free-deep-shrink") == 0) {
+                free_deep_image(argv[1], strcmp(argv[2], "free-deep-shrink") == 0);
+                return 0;
+        }
+        fixture_superblock(image_blocks);
 
         if (strcmp(argv[2], "clean") == 0) {
                 unsigned char payload[20] = { [8] = XFS_LOG_CLIENT,
@@ -715,12 +863,13 @@ main(int argc, char **argv)
                 image_blocks = LARGE_IMAGE_BLOCKS;
         } else if (strcmp(argv[2], "free-multilevel") == 0 ||
             strcmp(argv[2], "free-root-split") == 0 ||
+            strcmp(argv[2], "free-root-refill") == 0 ||
             strcmp(argv[2], "free-root-round-trip") == 0 ||
             strcmp(argv[2], "free-tree-merge") == 0 ||
             strcmp(argv[2], "free-tree-prune") == 0 ||
             strcmp(argv[2], "free-tree-grow") == 0 ||
             strcmp(argv[2], "free-tree-full-agfl") == 0 ||
-            strcmp(argv[2], "free-tree-split") == 0 ||
+            strcmp(argv[2], "free-tree-singleton") == 0 ||
             strcmp(argv[2], "free-tree-reserved") == 0 ||
             strcmp(argv[2], "free-tree-key") == 0 ||
             strcmp(argv[2], "free-tree-sibling") == 0) {
