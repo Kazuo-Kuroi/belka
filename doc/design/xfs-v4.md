@@ -328,17 +328,19 @@ Linux recovery retained the AGI last-allocation hint after deleting the
 chunk. Offline replay preserves that hint. The recovered AGI, inode
 tree records, AGF fields and free extents matched Linux.
 
-Multi-level inode trees also support chunk removal when the leaf can
-lose a record without underflow. Replay validates the tree, compacts
-the leaf and updates affected ancestor keys. When deletion underfills a leaf, replay can borrow one boundary record
-from an adjacent leaf under the same parent and update both child keys.
-If neither adjacent child can donate, replay merges two leaves, repairs
-the sibling chain, and returns the removed block to the free-space trees.
-A two-child root collapses to the surviving leaf. Merges that would
-underfill a non-root internal node remain open. Orphan reclaim for other
-inode types, external extent trees, populated attribute forks, flagged
-inodes and quota accounting remains open. Writing a clean journal and
-kernel media ordering also remain Stage 2 work.
+For multi-level inode trees, replay validates the tree, compacts the leaf
+and updates affected ancestor keys. An underfull node borrows a boundary
+entry from an adjacent child under the same parent when one can spare
+an entry. Otherwise replay merges the nodes and repairs the sibling links.
+An internal-node merge can propagate to the root. If the root is left
+with one child, replay promotes the child. Removed tree blocks return to
+the free-space trees. Sparse three-level fixtures exercised internal
+redistribution in both directions and a cascading merge that collapsed
+the root.
+
+Orphan reclaim for other inode types, external extent trees, populated
+attribute forks, flagged inodes and quota accounting remains open.
+Writing a clean journal and kernel media ordering also remain Stage 2 work.
 [XFS inode item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Inode_Log_Item)
 [XFS extent B+tree layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/data_extents.asciidoc)
 [XFS V2 flush-counter semantics](https://kernel.googlesource.com/pub/scm/linux/kernel/git/stable/linux-stable/+/141b97433d77e39ac3ac111a7b3852192035259c/fs/xfs/xfs_log_recover.c)

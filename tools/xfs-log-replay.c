@@ -713,8 +713,8 @@ struct inode_tree_scan {
         const struct replay_ag *ag;
         const struct xfs_replay *rp;
         unsigned char *image, *record, *leaf, *keys[8];
-        unsigned char *parent;
-        unsigned slot;
+        unsigned char *nodes[8];
+        unsigned slots[8];
         uint32_t prev[8], right[8], first, chunk_block, chunk_blocks;
         uint64_t end, count, avail;
 };
@@ -744,11 +744,12 @@ scan_inode_tree(struct inode_tree_scan *scan, uint32_t block, unsigned level,
                 if (level) {
                         uint32_t child = xfs_be32(p + 16 + (max + i) * 4);
 
+                        int found = scan->leaf != NULL;
+
                         scan_inode_tree(scan, child, level - 1, p + 16 + i * 4);
-                        if (level == 1 && scan->leaf ==
-                            ag_block(scan->rp, scan->ag, scan->image, child)) {
-                                scan->parent = p;
-                                scan->slot = i;
+                        if (!found && scan->leaf) {
+                                scan->nodes[level] = p;
+                                scan->slots[level - 1] = i;
                         }
                         continue;
                 }
@@ -769,58 +770,39 @@ scan_inode_tree(struct inode_tree_scan *scan, uint32_t block, unsigned level,
         }
 }
 
-/* Keep the left leaf and unlink the right leaf from the sibling chain. */
-static void
-merge_inode_leaves(struct inode_tree_scan *scan, unsigned char *ptrs)
+static unsigned char *
+inode_node_ptrs(unsigned char *node)
 {
-        unsigned char *p = scan->parent;
-        unsigned children = xfs_be16(p + 6), depth = xfs_be32(scan->ag->agi + 24);
-        unsigned min_children = (XFS_BLOCK_SIZE - 16) / 8 / 2;
-        unsigned right = scan->slot ? scan->slot : 1;
-        uint64_t base = (uint64_t)xfs_be32(scan->ag->agi + 8) << scan->rp->ag_shift;
-
-        if (children < 2 || (depth > 2 && children <= min_children))
-                errx(1, "inode leaf merge requires internal node rebalancing");
-        uint32_t left_block = xfs_be32(ptrs + (right - 1) * 4);
-        uint32_t right_block = xfs_be32(ptrs + right * 4);
-        unsigned char *left = ag_block(scan->rp, scan->ag, scan->image, left_block);
-        unsigned char *removed = ag_block(scan->rp, scan->ag, scan->image, right_block);
-        unsigned count = xfs_be16(left + 6), moved = xfs_be16(removed + 6);
-        uint32_t next = xfs_be32(removed + 12);
-
-        memcpy(left + 16 + count * 16, removed + 16, moved * 16);
-        store_be32(left + 4, count + moved);
-        store_be32(left + 12, next);
-        if (next != UINT32_MAX) {
-                unsigned char *neighbor = ag_block(scan->rp, scan->ag, scan->image, next);
-
-                store_be32(neighbor + 8, left_block);
-        }
-        if (depth == 2 && children == 2) {
-                uint32_t old_root = xfs_be32(scan->ag->agi + 20);
-
-                store_be32(scan->ag->agi + 20, left_block);
-                store_be32(scan->ag->agi + 24, 1);
-                xfs_replay_free_extent(scan->rp, scan->image, base | old_root, 1);
-        } else {
-                size_t tail = (children - right - 1) * 4;
-
-                memmove(p + 16 + right * 4, p + 20 + right * 4, tail);
-                memmove(ptrs + right * 4, ptrs + (right + 1) * 4, tail);
-                store_be32(p + 4, (1u << 16) | (children - 1));
-        }
-        xfs_replay_free_extent(scan->rp, scan->image, base | right_block, 1);
+        return node + 16 + ((XFS_BLOCK_SIZE - 16) / 8) * 4;
 }
 
-/* Borrow one boundary record from an adjacent child of the same parent. */
+/* A leaf carries records, while internal nodes carry separate key and pointer arrays. */
 static void
-refill_inode_leaf(struct inode_tree_scan *scan, unsigned n)
+move_inode_entries(unsigned char *dst, unsigned to, unsigned char *src,
+    unsigned from, unsigned n, unsigned level)
 {
-        unsigned char *leaf = scan->leaf, *parent = scan->parent;
-        unsigned slot = scan->slot, children = xfs_be16(parent + 6);
-        unsigned char *ptrs = parent + 16 + ((XFS_BLOCK_SIZE - 16) / 8) * 4;
-        unsigned minimum = (XFS_BLOCK_SIZE - 16) / 16 / 2;
+        unsigned width = level ? 4 : 16;
 
+        memmove(dst + 16 + to * width, src + 16 + from * width, n * width);
+        if (level)
+                memmove(inode_node_ptrs(dst) + to * 4,
+                    inode_node_ptrs(src) + from * 4, n * 4);
+}
+
+static void
+refill_inode_node(struct inode_tree_scan *scan, unsigned level, unsigned depth)
+{
+        unsigned char *node = scan->nodes[level], *parent;
+        unsigned n = xfs_be16(node + 6);
+        unsigned minimum = (XFS_BLOCK_SIZE - 16) / (level ? 8 : 16) / 2;
+        unsigned slot = scan->slots[level], children;
+        unsigned char *ptrs;
+
+        if (level + 1 == depth || n >= minimum)
+                return;
+        parent = scan->nodes[level + 1];
+        children = xfs_be16(parent + 6);
+        ptrs = inode_node_ptrs(parent);
         for (int direction = -1; direction <= 1; direction += 2) {
                 if ((direction < 0 && slot == 0) ||
                     (direction > 0 && slot + 1 == children))
@@ -833,19 +815,51 @@ refill_inode_leaf(struct inode_tree_scan *scan, unsigned n)
                 if (count <= minimum)
                         continue;
                 if (direction < 0) {
-                        memmove(leaf + 32, leaf + 16, n * 16);
-                        memcpy(leaf + 16, donor + count * 16, 16);
-                        store_be32(parent + 16 + slot * 4, xfs_be32(leaf + 16));
+                        move_inode_entries(node, 1, node, 0, n, level);
+                        move_inode_entries(node, 0, donor, count - 1, 1, level);
+                        store_be32(parent + 16 + slot * 4, xfs_be32(node + 16));
                 } else {
-                        memcpy(leaf + 16 + n * 16, donor + 16, 16);
-                        memmove(donor + 16, donor + 32, (count - 1) * 16);
+                        move_inode_entries(node, n, donor, 0, 1, level);
+                        move_inode_entries(donor, 0, donor, 1, count - 1, level);
                         store_be32(parent + 16 + adjacent * 4, xfs_be32(donor + 16));
                 }
-                store_be32(donor + 4, count - 1);
-                store_be32(leaf + 4, n + 1);
+                store_be32(donor + 4, level << 16 | (count - 1));
+                store_be32(node + 4, level << 16 | (n + 1));
                 return;
         }
-        merge_inode_leaves(scan, ptrs);
+
+        if (children < 2)
+                errx(1, "underfull inode tree node has no sibling under its parent");
+        unsigned right = slot ? slot : 1;
+        uint32_t left_block = xfs_be32(ptrs + (right - 1) * 4);
+        uint32_t right_block = xfs_be32(ptrs + right * 4);
+        unsigned char *left = ag_block(scan->rp, scan->ag, scan->image, left_block);
+        unsigned char *removed = ag_block(scan->rp, scan->ag, scan->image, right_block);
+        unsigned count = xfs_be16(left + 6), moved = xfs_be16(removed + 6);
+        uint32_t next = xfs_be32(removed + 12);
+        uint64_t base = (uint64_t)xfs_be32(scan->ag->agi + 8) << scan->rp->ag_shift;
+
+        move_inode_entries(left, count, removed, 0, moved, level);
+        store_be32(left + 4, level << 16 | (count + moved));
+        store_be32(left + 12, next);
+        if (next != UINT32_MAX) {
+                unsigned char *neighbor = ag_block(scan->rp, scan->ag, scan->image, next);
+
+                store_be32(neighbor + 8, left_block);
+        }
+        if (level + 2 == depth && children == 2) {
+                uint32_t old_root = xfs_be32(scan->ag->agi + 20);
+
+                store_be32(scan->ag->agi + 20, left_block);
+                store_be32(scan->ag->agi + 24, depth - 1);
+                xfs_replay_free_extent(scan->rp, scan->image, base | old_root, 1);
+        } else {
+                move_inode_entries(parent, right, parent, right + 1,
+                    children - right - 1, level + 1);
+                store_be32(parent + 4, (level + 1) << 16 | (children - 1));
+                refill_inode_node(scan, level + 1, depth);
+        }
+        xfs_replay_free_extent(scan->rp, scan->image, base | right_block, 1);
 }
 
 static void
@@ -879,8 +893,8 @@ release_chunk(const struct xfs_replay *rp, const struct replay_ag *ag,
         for (unsigned level = 0; level < depth; level++)
                 if (scan.keys[level])
                         store_be32(scan.keys[level], xfs_be32(root + 16));
-        if (scan.parent && n - 1 < (XFS_BLOCK_SIZE - 16) / 16 / 2)
-                refill_inode_leaf(&scan, n - 1);
+        scan.nodes[0] = scan.leaf;
+        refill_inode_node(&scan, 0, depth);
         xfs_replay_free_extent(rp, image, fsb, scan.chunk_blocks);
 }
 
