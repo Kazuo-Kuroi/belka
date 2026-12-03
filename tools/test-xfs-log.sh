@@ -422,9 +422,33 @@ fi
 grep -F 'internal inode in reclaimable chunk' "$tmp/err"
 test ! -e "$tmp/rejected.img"
 
+"$fixture" "$tmp/bmap-orphan.img" unlinked-bmap
+"$check" --reclaim-unlinked --check-unlinked --replay "$tmp/bmap-orphan-out.img" "$tmp/bmap-orphan.img" > "$tmp/out"
+grep -Fx 'reclaimed: chains=1 inodes=2' "$tmp/out"
+grep -Fx 'unlinked: chains=0 inodes=0' "$tmp/out"
+for tree in 6 7; do
+        actual=$(od -An -v -tx1 -j $((tree * 4096 + 16)) -N 8 "$tmp/bmap-orphan-out.img" | tr -d ' ')
+        test "$actual" = 0000000800000010
+done
+for kind in sibling overlap; do
+        cp "$tmp/bmap-orphan.img" "$tmp/bmap-bad.img"
+        if [ "$kind" = sibling ]; then
+                printf '\000' | dd of="$tmp/bmap-bad.img" bs=1 seek=$((8 * 4096 + 23)) conv=notrunc status=none
+                pattern='unterminated unlinked inode B+tree sibling chain'
+        else
+                printf '\001\000\000\001' | dd of="$tmp/bmap-bad.img" bs=1 seek=$((8 * 4096 + 36)) conv=notrunc status=none
+                pattern='overlapping unlinked inode blocks'
+        fi
+        if "$check" --reclaim-unlinked --replay "$tmp/rejected.img" "$tmp/bmap-bad.img" > "$tmp/out" 2> "$tmp/err"; then
+                exit 1
+        fi
+        grep -F "$pattern" "$tmp/err"
+        test ! -e "$tmp/rejected.img"
+done
+
 # An unsupported second orphan must prevent publication of the first reclaim.
 cp "$tmp/unlinked.img" "$tmp/bad-fork.img"
-printf '\003' | dd of="$tmp/bad-fork.img" bs=1 seek=$((176 * 256 + 5)) conv=notrunc status=none
+printf '\004' | dd of="$tmp/bad-fork.img" bs=1 seek=$((176 * 256 + 5)) conv=notrunc status=none
 if "$check" --reclaim-unlinked --replay "$tmp/rejected.img" "$tmp/bad-fork.img" > "$tmp/out" 2> "$tmp/err"; then
         exit 1
 fi

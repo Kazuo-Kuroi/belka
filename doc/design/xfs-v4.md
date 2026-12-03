@@ -302,7 +302,7 @@ to two levels. Each fixture reopens the resized tree to apply a second
 extent free.
 
 Use `xfs-logcheck --reclaim-unlinked --check-unlinked --replay output.img input.img`
-to reclaim unlinked V2 regular files with inline extent lists. Add
+to reclaim unlinked V2 regular files with inline or B+tree extent maps. Add
 `--apply-intents` when the journal also contains pending extent frees.
 Reclaim runs after extent-intent completion. It returns each mapped
 extent to its allocation group, frees the inode in the inode allocation
@@ -338,8 +338,15 @@ the free-space trees. Sparse three-level fixtures exercised internal
 redistribution in both directions and a cascading merge that collapsed
 the root.
 
-Orphan reclaim for other inode types, external extent trees, populated
-attribute forks, flagged inodes and quota accounting remains open.
+For B+tree extent maps, replay validates the node levels, keys, sibling
+chains and inode block counts before returning data and tree blocks to
+free space. It rejects overlapping runs, including overlaps with the
+inode's own chunk. On a stock crash image with 33 extents and one
+extent-tree block, the freed inode core, AGI counts and free extent
+list matched Linux recovery.
+
+Orphan reclaim for other inode types, populated attribute forks, flagged
+inodes and quota accounting remains open.
 Writing a clean journal and kernel media ordering also remain Stage 2 work.
 [XFS inode item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Inode_Log_Item)
 [XFS extent B+tree layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/data_extents.asciidoc)

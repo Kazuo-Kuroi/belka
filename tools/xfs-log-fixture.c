@@ -683,7 +683,7 @@ unlinked_image(const char *kind)
 }
 
 static void
-unlinked_chunks(void)
+unlinked_chunks(int bmap)
 {
         unsigned char data[512] = { 0 }, chunk[128];
         unsigned char *agi = image + 2 * XFS_LOG_BASIC, *agf = image + XFS_LOG_BASIC;
@@ -739,6 +739,28 @@ unlinked_chunks(void)
                 memset(tree + 8, 0xff, 8);
                 put32(tree + 16, 17);
                 put32(tree + 20, 7);
+        }
+        if (bmap) {
+                unsigned char *inode = image + 144 * 256;
+                unsigned char *fork = inode + XFS_INODE_CORE;
+                unsigned char *node = image + 8 * XFS_BLOCK_SIZE;
+
+                inode[5] = 3;
+                put32(inode + 68, 2);
+                put32(inode + 76, 1);
+                put32(fork, (1u << 16) | 1);
+                put32(fork + 4 + 9 * 8 + 4, 8);
+                memcpy(node, "BMAP", 4);
+                put32(node + 4, 1);
+                memset(node + 8, 0xff, 16);
+                put32(node + 36, (17u << 21) | 1);
+                put32(image + 148, 6);
+                put32(agf + 52, 6);
+                put32(agf + 56, 6);
+                for (unsigned i = 6; i <= 7; i++) {
+                        put32(image + i * XFS_BLOCK_SIZE + 16, 18);
+                        put32(image + i * XFS_BLOCK_SIZE + 20, 6);
+                }
         }
         memcpy(chunk, agi, sizeof(chunk));
         put32(chunk + XFS_AGI_UNLINK + 16 * 4, 144);
@@ -949,8 +971,9 @@ main(int argc, char **argv)
             strcmp(argv[2], "efi-size") == 0 ||
             strcmp(argv[2], "efi-reuse") == 0) {
                 extent_intents(argv[2]);
-        } else if (strcmp(argv[2], "unlinked-chunks") == 0) {
-                unlinked_chunks();
+        } else if (strcmp(argv[2], "unlinked-chunks") == 0 ||
+            strcmp(argv[2], "unlinked-bmap") == 0) {
+                unlinked_chunks(strcmp(argv[2], "unlinked-bmap") == 0);
                 image_blocks = LARGE_IMAGE_BLOCKS;
         } else if (strcmp(argv[2], "unlinked") == 0 ||
             strcmp(argv[2], "unlinked-cycle") == 0 ||
