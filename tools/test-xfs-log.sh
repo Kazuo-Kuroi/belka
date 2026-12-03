@@ -79,12 +79,31 @@ for kind in free-eager free-lazy; do
         cmp "$tmp/expected.img" "$tmp/$kind-replayed.img"
 done
 
-for kind in free-overlap free-reserved free-bad-tree free-multilevel; do
+"$fixture" "$tmp/free-multilevel.img" free-multilevel
+"$check" --apply-intents --replay "$tmp/free-multilevel-replayed.img" "$tmp/free-multilevel.img" > "$tmp/out"
+grep -Fx 'extent-free replay: intents=1 extents=1 blocks=1' "$tmp/out"
+# Both root keys follow their first leaf records after redistribution.
+for block in 5 6; do
+        printf '\000\000\000\036\000\000\000\001\000\000\002\034\000\000\000\001' > "$tmp/keys"
+        dd if="$tmp/free-multilevel-replayed.img" bs=1 skip=$((block * 4096 + 16)) count=16 status=none |
+            cmp "$tmp/keys" -
+done
+for block in 9 11; do
+        printf '\001\000' > "$tmp/count"
+        dd if="$tmp/free-multilevel-replayed.img" bs=1 skip=$((block * 4096 + 6)) count=2 status=none |
+            cmp "$tmp/count" -
+done
+
+for kind in free-overlap free-reserved free-bad-tree free-tree-merge \
+    free-tree-split free-tree-reserved free-tree-key free-tree-sibling; do
         case $kind in
         free-overlap) pattern='pending extent overlaps existing free space' ;;
         free-reserved) pattern='pending extent touches reserved space' ;;
         free-bad-tree) pattern='free-space trees disagree' ;;
-        free-multilevel) pattern='extent free requires single-level free-space trees' ;;
+        free-tree-merge|free-tree-split) pattern='extent free requires a free-space tree split or merge' ;;
+        free-tree-reserved) pattern='pending extent overlaps free-space tree blocks' ;;
+        free-tree-key) pattern='incorrect free-space tree key' ;;
+        free-tree-sibling) pattern='invalid free-space sibling chain' ;;
         esac
         "$fixture" "$tmp/$kind.img" "$kind"
         if "$check" --apply-intents --replay "$tmp/rejected.img" "$tmp/$kind.img" > "$tmp/out" 2> "$tmp/err"; then

@@ -265,21 +265,24 @@ Cutting the test copy of that journal between an EFI and its EFD left
 one pending intent covering two extents.
 
 Use `build/tools/xfs-logcheck --apply-intents --replay output.img input.img`
-to complete pending frees when both free-space trees in every affected
-allocation group fit in their root leaves. After metadata replay, the
-tool checks both trees, AGF counters, and the active AGFL entries.
-It coalesces adjacent free ranges, updates both tree orders and AGF
-counters, and updates the primary superblock free-block count on volumes
-with eager counters. It leaves the on-disk lazy counter for clean-unmount
-accounting. Overlaps with existing free space or reserved blocks, a
-multi-level free-space tree, or a required leaf split prevent publication.
-The output retains the journal and is an intermediate recovery fixture.
-On a stock V4 fixture with one pending EFI covering two extents, the two
-free-space trees, AGF counters, and inode mapping matched Linux recovery.
+to complete pending frees in the existing free-space tree blocks. After
+metadata replay, the tool checks both trees, their keys and sibling
+links, the AGF counters, and the active AGFL entries. It coalesces adjacent
+free ranges, distributes the ordered records across existing leaves, and
+updates ancestor keys and AGF counters. It also updates the primary
+superblock free-block count on volumes with eager counters. The on-disk
+lazy counter is left for clean-unmount accounting. Overlaps with existing
+free space or reserved blocks and updates that require splitting or
+merging tree blocks prevent publication. The output retains the journal
+and is an intermediate recovery fixture.
+
+Root-leaf and two-level stock V4 fixtures matched Linux recovery for
+free-space records, AGF counters, and inode mappings. The two-level
+fixture contained 946 free-space records in each tree after recovery.
 
 The replay subset rejects special inode types and quota records.
-Updating multi-level free-space trees, reclaiming unlinked inodes,
-writing a clean journal, and kernel media ordering remain Stage 2 work.
+Allocating and releasing free-space tree blocks, reclaiming unlinked
+inodes, writing a clean journal, and kernel media ordering remain Stage 2 work.
 [XFS inode item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Inode_Log_Item)
 [XFS extent B+tree layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/data_extents.asciidoc)
 [XFS V2 flush-counter semantics](https://kernel.googlesource.com/pub/scm/linux/kernel/git/stable/linux-stable/+/141b97433d77e39ac3ac111a7b3852192035259c/fs/xfs/xfs_log_recover.c)
