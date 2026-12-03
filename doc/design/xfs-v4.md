@@ -202,9 +202,26 @@ data regions. [XFS checkpoint header writer](https://kernel.googlesource.com/pub
 Run `make test-xfs-log` for the host-only format tests. Use
 `build/tools/xfs-logcheck path/to/image` to compare head, tail, and
 item counts against `xfs_logprint -t`. The inspector requires a
-complete final journal record. The next recovery step is to turn
-validated, committed regions into ordered writes to a test backing
-store, including cancellation and inode-specific replay.
+complete final journal record.
+
+Use `build/tools/xfs-logcheck --replay output.img input.img` to apply
+ordinary metadata buffer items to a disposable copy of an offline image.
+Replay validates destinations and 128-byte dirty bitmap runs and assembles
+all committed checkpoints before publishing an output. It matches
+cancellations by starting block and length. A committed cancellation
+suppresses writes from its checkpoint and from earlier checkpoints.
+A later checkpoint may reuse that range. Incomplete checkpoints have
+no effect. The destination must be a new pathname. The tool keeps the
+source read-only and retains the original journal bytes in the test
+copy so they can be compared or inspected.
+
+The replay subset rejects checkpoints with inode items, extent intents,
+quota records, or buffers requiring inode-specific recovery. This
+keeps the test copy limited to a fully supported set of committed items.
+Inode and intent replay, writing a clean journal, and kernel media
+ordering are separate Stage 2 work.
+[XFS buffer item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Buffer_Log_Item)
+[XFS cancellation ordering](https://kernel.googlesource.com/pub/scm/linux/kernel/git/iommu/linux/+/702a47ce6dde72f6e247b3c3c00a0fc521f9b1c6/fs/xfs/xfs_buf_item_recover.c)
 
 ## Integration stages
 

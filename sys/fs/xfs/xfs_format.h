@@ -27,6 +27,9 @@
 #define XFS_LOG_END      0x10
 #define XFS_LOG_UNMOUNT  0x20
 
+#define XFS_LI_INODE     0x123bu
+#define XFS_LI_BUF       0x123cu
+
 static inline uint16_t
 xfs_be16(const unsigned char *p)
 {

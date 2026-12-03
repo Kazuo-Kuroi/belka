@@ -95,7 +95,7 @@ transactions(unsigned at, unsigned cycle, int invalid)
                 'N','A','R','T', 40,0,0,0, 0,0,0,0, 2,0,0,0
         };
         unsigned char buffer[24] = { 0x3c,0x12, 2,0, 0,0, 1,0,
-                0,0,0,0,0,0,0,0, 1,0,0,0, 1,0,0,0 };
+                48,0,0,0,0,0,0,0, 1,0,0,0, 1,0,0,0 };
         const unsigned char update[64] = { 'r', 'e', 'd', 'o' };
         unsigned char data[XFS_LOG_BASIC] = { 0 };
         unsigned char *p;
@@ -116,13 +116,107 @@ transactions(unsigned at, unsigned cycle, int invalid)
             at, cycle, data, (unsigned)(p - data), 4);
 }
 
+static unsigned char *
+checkpoint(unsigned char *p, unsigned tid, unsigned vectors)
+{
+        unsigned char header[16] = {
+                'N','A','R','T', 40,0,0,0
+        };
+
+        putle32(header + 12, vectors);
+        p = op(p, tid, XFS_LOG_START, NULL, 0);
+        return op(p, tid, 0, header, sizeof(header));
+}
+
+static unsigned char *
+buffer_format(unsigned char *p, unsigned tid, unsigned block,
+    unsigned vectors, unsigned flags, unsigned bitmap)
+{
+        unsigned char header[24] = { 0x3c,0x12, 0,0, 0,0, 1,0,
+                0,0,0,0,0,0,0,0, 1,0,0,0 };
+        header[2] = (unsigned char)vectors;
+        header[4] = (unsigned char)flags;
+        putle32(header + 8, block);
+        putle32(header + 20, bitmap);
+        return op(p, tid, 0, header, sizeof(header));
+}
+
+static void
+cancellation(void)
+{
+        unsigned char data[512], bytes[128];
+        unsigned char *p;
+
+        memset(data, 0, sizeof(data));
+        memset(bytes, 'X', sizeof(bytes));
+        p = checkpoint(data, 1, 3);
+        p = buffer_format(p, 1, 48, 3, 0, 5);
+        p = op(p, 1, 0, bytes, sizeof(bytes));
+        p = op(p, 1, 0, bytes, sizeof(bytes));
+        p = op(p, 1, XFS_LOG_COMMIT, NULL, 0);
+        record(0, 1, 0, 1, data, (unsigned)(p - data), 6);
+
+        memset(data, 0, sizeof(data));
+        p = checkpoint(data, 2, 3);
+        p = buffer_format(p, 2, 48, 2, 0, 8);
+        p = op(p, 2, 0, bytes, sizeof(bytes));
+        p = buffer_format(p, 2, 48, 1, 2, 0);
+        p = op(p, 2, XFS_LOG_COMMIT, NULL, 0);
+        record(2, 1, 0, 1, data, (unsigned)(p - data), 6);
+
+        memset(data, 0, sizeof(data));
+        memset(bytes, 'R', sizeof(bytes));
+        p = checkpoint(data, 3, 2);
+        p = buffer_format(p, 3, 48, 2, 0, 2);
+        p = op(p, 3, 0, bytes, sizeof(bytes));
+        p = op(p, 3, XFS_LOG_COMMIT, NULL, 0);
+        record(4, 1, 0, 1, data, (unsigned)(p - data), 5);
+
+        /* This checkpoint never committed. Its cancellation has no effect. */
+        memset(data, 0, sizeof(data));
+        p = checkpoint(data, 4, 1);
+        p = buffer_format(p, 4, 48, 1, 2, 0);
+        record(6, 1, 0, 1, data, (unsigned)(p - data), 3);
+}
+
+static void
+scatter(void)
+{
+        unsigned char data[512] = { 0 }, bytes[128];
+        unsigned char *p = checkpoint(data, 1, 3);
+
+        p = buffer_format(p, 1, 48, 3, 0, 5);
+        memset(bytes, 'A', sizeof(bytes));
+        p = op(p, 1, 0, bytes, sizeof(bytes));
+        memset(bytes, 'B', sizeof(bytes));
+        p = op(p, 1, 0, bytes, sizeof(bytes));
+        p = op(p, 1, XFS_LOG_COMMIT, NULL, 0);
+        record(0, 1, 0, 1, data, (unsigned)(p - data), 6);
+}
+
+static void
+invalid_buffer(const char *kind)
+{
+        unsigned char data[512] = { 0 }, bytes[256] = { 1 };
+        unsigned char *p = checkpoint(data, 1, 2);
+        unsigned char *format = p + 12;
+        unsigned block = strcmp(kind, "target") == 0 ? 8 : 48;
+
+        p = buffer_format(p, 1, block, 2, 0, 5);
+        if (strcmp(kind, "unsupported") == 0)
+                format[0] = 0x3b;
+        p = op(p, 1, 0, bytes, sizeof(bytes));
+        p = op(p, 1, XFS_LOG_COMMIT, NULL, 0);
+        record(0, 1, 0, 1, data, (unsigned)(p - data), 5);
+}
+
 int
 main(int argc, char **argv)
 {
         FILE *out;
 
         if (argc != 3)
-                errx(1, "usage: xfs-log-fixture output {clean,dirty,wrap,crc,sequence}");
+                errx(1, "usage: xfs-log-fixture output fixture");
         memcpy(image, "XFSB", 4);
         put32(image + 4, XFS_BLOCK_SIZE);
         put32(image + 12, IMAGE_BLOCKS);
@@ -151,6 +245,14 @@ main(int argc, char **argv)
                 ring[3 * XFS_LOG_BASIC + 24] ^= 1;
         } else if (strcmp(argv[2], "sequence") == 0) {
                 transactions(0, 1, 1);
+        } else if (strcmp(argv[2], "cancel") == 0) {
+                cancellation();
+        } else if (strcmp(argv[2], "scatter") == 0) {
+                scatter();
+        } else if (strcmp(argv[2], "bitmap") == 0 ||
+            strcmp(argv[2], "target") == 0 ||
+            strcmp(argv[2], "unsupported") == 0) {
+                invalid_buffer(argv[2]);
         } else {
                 errx(1, "unknown fixture %s", argv[2]);
         }

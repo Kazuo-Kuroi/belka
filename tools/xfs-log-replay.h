@@ -1,0 +1,31 @@
+/*
+ * Copyright (c) 2026 Setsuna Software L.C.
+ * Created: 2026-12-03
+ * SPDX-License-Identifier: MIT
+ */
+#ifndef XFS_LOG_REPLAY_H
+#define XFS_LOG_REPLAY_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+struct xfs_log_region {
+        struct xfs_log_region *next;
+        unsigned char *bytes;
+        size_t length;
+};
+
+struct xfs_replay_tx;
+
+struct xfs_replay {
+        struct xfs_replay_tx *committed;
+        uint64_t fs_sectors, log_sector, log_sectors;
+        unsigned sector_step;
+};
+
+void xfs_replay_commit(struct xfs_replay *, uint32_t,
+    const struct xfs_log_region *);
+void xfs_replay_apply(struct xfs_replay *, unsigned char *);
+void xfs_replay_save(const char *, const unsigned char *, size_t);
+
+#endif

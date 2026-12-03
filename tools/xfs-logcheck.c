@@ -18,11 +18,10 @@
 #include <unistd.h>
 
 #include "fs/xfs/xfs_format.h"
+#include "xfs-log-replay.h"
 
 #define XFS_TRANS_MAGIC 0x5452414eu
 #define XFS_CHECKPOINT  40
-#define XFS_LI_INODE    0x123bu
-#define XFS_LI_BUF      0x123cu
 
 /* Journal position in basic blocks, counted through the cycle boundary. */
 struct journal {
@@ -39,10 +38,14 @@ struct transaction {
         int header, split;
         size_t region_length;
         unsigned char prefix[16];
+        unsigned char *region_data;
+        size_t region_capacity;
+        struct xfs_log_region *first, **last;
 };
 
 struct scan {
         struct transaction *active;
+        struct xfs_replay *replay;
         uint64_t committed, buffers, inodes;
 };
 
@@ -59,7 +62,8 @@ sector(const struct journal *j, uint64_t at)
 }
 
 static void
-read_geometry(struct journal *j, const unsigned char *sb, uint64_t size)
+read_geometry(struct journal *j, struct xfs_replay *replay,
+    const unsigned char *sb, uint64_t size)
 {
         uint16_t version = xfs_be16(sb + 100);
         unsigned shift = sb[124], alignment = xfs_be16(sb + 102);
@@ -94,6 +98,12 @@ read_geometry(struct journal *j, const unsigned char *sb, uint64_t size)
         j->uuid = sb + 32;
         j->blocks = (uint32_t)(logblocks * (XFS_BLOCK_SIZE / XFS_LOG_BASIC));
         j->alignment = alignment;
+        if (replay != NULL) {
+                replay->fs_sectors = blocks * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
+                replay->log_sector = disk * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
+                replay->log_sectors = j->blocks;
+                replay->sector_step = alignment / XFS_LOG_BASIC;
+        }
 }
 
 /* Require a contiguous current cycle and a complete final record. */
@@ -151,7 +161,7 @@ unpack(struct journal *j, uint64_t at, const struct xfs_log_record *rec)
 }
 
 static void
-append_region(struct transaction *tx, const struct xfs_log_op *op)
+append_region(struct transaction *tx, const struct xfs_log_op *op, int save)
 {
         size_t copied = tx->region_length;
 
@@ -164,10 +174,26 @@ append_region(struct transaction *tx, const struct xfs_log_op *op)
                 memcpy(tx->prefix + copied, op->data, n);
         }
         tx->region_length += op->length;
+        if (save) {
+                if (tx->region_length > tx->region_capacity) {
+                        size_t cap = tx->region_length;
+                        unsigned char *data;
+
+                        if (tx->region_capacity <= SIZE_MAX / 2 &&
+                            tx->region_capacity * 2 > cap)
+                                cap = tx->region_capacity * 2;
+                        data = realloc(tx->region_data, cap);
+                        if (data == NULL)
+                                err(1, "allocate log region");
+                        tx->region_data = data;
+                        tx->region_capacity = cap;
+                }
+                memcpy(tx->region_data + copied, op->data, op->length);
+        }
 }
 
 static void
-finish_region(struct transaction *tx)
+finish_region(struct transaction *tx, int save)
 {
         const unsigned char *p = tx->prefix;
 
@@ -199,13 +225,41 @@ finish_region(struct transaction *tx)
                         tx->inodes += type == XFS_LI_INODE;
                 }
         }
+        if (save) {
+                struct xfs_log_region *region = malloc(sizeof(*region));
+
+                if (region == NULL)
+                        err(1, "allocate region descriptor");
+                region->next = NULL;
+                region->bytes = tx->region_data;
+                region->length = tx->region_length;
+                *tx->last = region;
+                tx->last = &region->next;
+                tx->region_data = NULL;
+                tx->region_capacity = 0;
+        }
         tx->region_length = 0;
+}
+
+static void
+free_transaction(struct transaction *tx)
+{
+        while (tx->first != NULL) {
+                struct xfs_log_region *region = tx->first;
+
+                tx->first = region->next;
+                free(region->bytes);
+                free(region);
+        }
+        free(tx->region_data);
+        free(tx);
 }
 
 static void
 transaction_op(struct scan *scan, const struct xfs_log_op *op)
 {
         struct transaction **link = &scan->active, *tx;
+        int save;
 
         if (op->client != XFS_LOG_TRANS)
                 errx(1, "unexpected log client %#x", op->client);
@@ -220,6 +274,7 @@ transaction_op(struct scan *scan, const struct xfs_log_op *op)
                 if (tx == NULL)
                         err(1, "calloc");
                 tx->tid = op->tid;
+                tx->last = &tx->first;
                 *link = tx;
                 return;
         }
@@ -229,11 +284,13 @@ transaction_op(struct scan *scan, const struct xfs_log_op *op)
                 if (!tx->header || tx->regions != tx->promised ||
                     tx->regions_left != 0 || tx->split || op->length != 0)
                         errx(1, "incomplete committed transaction %" PRIx32, tx->tid);
+                if (scan->replay != NULL)
+                        xfs_replay_commit(scan->replay, tx->tid, tx->first);
                 scan->committed++;
                 scan->buffers += tx->buffers;
                 scan->inodes += tx->inodes;
                 *link = tx->next;
-                free(tx);
+                free_transaction(tx);
                 return;
         }
         switch (op->flags) {
@@ -250,21 +307,22 @@ transaction_op(struct scan *scan, const struct xfs_log_op *op)
         default:
                 errx(1, "unexpected operation flags %#x", op->flags);
         }
-        append_region(tx, op);
+        save = scan->replay != NULL && tx->header;
+        append_region(tx, op, save);
         tx->split = (op->flags & XFS_LOG_CONTINUE) != 0;
         if (!tx->split)
-                finish_region(tx);
+                finish_region(tx, save);
 }
 
 static void
-inspect(struct journal *j)
+inspect(struct journal *j, struct xfs_replay *replay)
 {
         struct xfs_log_record last;
         uint64_t head = log_head(j, &last);
         uint64_t at = position(j, last.tail);
         unsigned incomplete = 0;
         uint32_t previous = UINT32_MAX;
-        struct scan scan = { 0 };
+        struct scan scan = { .replay = replay };
 
         unpack(j, position(j, last.lsn), &last);
         if (last.operations == 1 &&
@@ -304,7 +362,7 @@ inspect(struct journal *j)
         while (scan.active != NULL) {
                 struct transaction *next = scan.active->next;
 
-                free(scan.active);
+                free_transaction(scan.active);
                 scan.active = next;
                 incomplete++;
         }
@@ -318,22 +376,37 @@ main(int argc, char **argv)
 {
         static struct journal j;
         struct stat st;
-        const unsigned char *image;
-        int fd;
+        struct xfs_replay replay = { 0 };
+        struct xfs_replay *rp = NULL;
+        unsigned char *image;
+        const char *path, *output = NULL;
+        int fd, prot = PROT_READ;
 
-        if (argc != 2)
-                errx(1, "usage: xfs-logcheck image");
-        fd = open(argv[1], O_RDONLY);
+        if (argc == 4 && strcmp(argv[1], "--replay") == 0) {
+                output = argv[2];
+                path = argv[3];
+                rp = &replay;
+                prot |= PROT_WRITE;
+        } else if (argc == 2) {
+                path = argv[1];
+        } else {
+                errx(1, "usage: xfs-logcheck [--replay output-image] image");
+        }
+        fd = open(path, O_RDONLY);
         if (fd < 0 || fstat(fd, &st) != 0)
-                err(1, "%s", argv[1]);
+                err(1, "%s", path);
         if (!S_ISREG(st.st_mode) || st.st_size < XFS_BLOCK_SIZE ||
             (uint64_t)st.st_size > SIZE_MAX)
-                errx(1, "%s: expected an offline filesystem image", argv[1]);
-        image = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+                errx(1, "%s: expected an offline filesystem image", path);
+        image = mmap(NULL, (size_t)st.st_size, prot, MAP_PRIVATE, fd, 0);
         if (image == MAP_FAILED)
-                err(1, "%s", argv[1]);
+                err(1, "%s", path);
         close(fd);
-        read_geometry(&j, image, (uint64_t)st.st_size);
-        inspect(&j);
+        read_geometry(&j, rp, image, (uint64_t)st.st_size);
+        inspect(&j, rp);
+        if (rp != NULL) {
+                xfs_replay_apply(rp, image);
+                xfs_replay_save(output, image, (size_t)st.st_size);
+        }
         return 0;
 }
