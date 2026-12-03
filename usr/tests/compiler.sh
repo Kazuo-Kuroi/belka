@@ -26,6 +26,52 @@ int main(void)
 C
 status "native C99 compile" 0 gcc -std=c99 -Werror -O2 compiler-c.c -o compiler-c
 check "native C99 executable" 'C target 42' ./compiler-c
+cat > c99-driver.c <<'C'
+#if !defined(__STDC_VERSION__) || __STDC_VERSION__ != 199901L
+#error c99 must select ISO C99
+#endif
+#ifdef CONTROL
+#error -U must override -D
+#endif
+int main(void) { return 0; }
+C
+status "c99 compile separated options" 0 c99 -U CONTROL -D CONTROL=1 \
+    -O 1 -c c99-driver.c
+status "c99 link with libm and XSI networking" 0 c99 -s -o c99-driver \
+    c99-driver.o -l m -l xnet
+status "c99 execute" 0 ./c99-driver
+cat > c99-yacc.y <<'Y'
+%{
+int yylex(void);
+void yyerror(const char *);
+%}
+%%
+input: ;
+%%
+int yylex(void) { return 0; }
+Y
+status "yacc for liby" 0 yacc c99-yacc.y
+status "c99 link with liby" 0 c99 -o c99-yacc y.tab.c -l y
+status "liby default main" 0 ./c99-yacc
+cat > c99-magic.c <<'C'
+#include <magic.h>
+#include <string.h>
+int main(void)
+{
+        magic_t cookie = magic_open(MAGIC_NONE);
+        const char *result;
+        int status;
+
+        if (!cookie || magic_load(cookie, 0))
+                return 1;
+        result = magic_file(cookie, "/bin/sh");
+        status = !result || !strstr(result, "ELF");
+        magic_close(cookie);
+        return status;
+}
+C
+status "c99 link with libmagic" 0 c99 -o c99-magic c99-magic.c -l magic
+status "libmagic default database" 0 ./c99-magic
 status "native static C compile" 0 gcc -std=c99 -O2 -static compiler-c.c -o compiler-static
 check "native static C executable" 'C target 42' ./compiler-static
 status "native compiler pipes" 0 gcc -pipe -O2 compiler-c.c -o compiler-pipe

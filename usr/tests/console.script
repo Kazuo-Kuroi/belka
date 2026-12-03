@@ -30,6 +30,18 @@ expect \r\nroot\r\n
 send /usr/bin/logname </dev/null || echo logname-no-terminal\r
 expect \r\nlogname-no-terminal\r\n
 
+# Stage 2 utilities and their installed data.
+send /usr/bin/file -b /bin/sh | grep '^ELF' >/dev/null && echo file-elf-ok\r
+expect \r\nfile-elf-ok\r\n
+send echo 'sample text' | gzip -c | /usr/bin/file -zb - | grep -i text >/dev/null && echo file-gzip-ok\r
+expect \r\nfile-gzip-ok\r\n
+send echo '12345678901234567890 * 9' | /usr/bin/bc\r
+expect \r\n111111110111111111010\r\n
+send printf 'scale=4; s(1)\\n' | /usr/bin/bc -l\r
+expect \r\n.8414\r\n
+send /usr/bin/time -p sh -c 'exit 7' 2>/tmp/time.out; test $? -eq 7 && grep '^real ' /tmp/time.out\r
+expect \r\nreal\x20
+
 # S-PF starts disabled. Check and load a policy through its normal tool.
 send spfctl status\r
 expect \r\ndisabled\r\n

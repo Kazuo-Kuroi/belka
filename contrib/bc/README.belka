@@ -1,0 +1,6 @@
+Gavin Howard's bc 7.1.0 is from contrib/bc in FreeBSD releng/14.4,
+commit e827cf55582ace2b80a5c8af8b4b1999497381bf. Belka builds the bc
+calculator and its embedded math library with the vendor C generator.
+The port uses libc and the built-in input reader. Editline, history,
+message catalogs, extra math extensions, dc, and bcl are disabled.
+See LICENSE.md and NOTICE.md.

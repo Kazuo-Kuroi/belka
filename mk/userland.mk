@@ -662,12 +662,12 @@ $(SYS_OBJ)/dev%.o: usr/tests/dev%.c $(MLIBC)
 $(SYS_DIR)/libl.a: $(SYS_OBJ)/lex/libmain.o $(SYS_OBJ)/lex/libyywrap.o
 	$(AR) rcs $@ $^
 
-$(SYS_DIR)/sdk.stamp: contrib/illumos-ld/README.md $(NATIVE_LD_STAMP) $(SYS_DIR)/libl.a \
+$(SYS_DIR)/sdk.stamp: contrib/illumos-ld/README.md $(NATIVE_LD_STAMP) $(SYS_DIR)/libl.a $(SYS_DIR)/liby.a \
                     $(SYS_OBJ)/devhello.o $(SYS_OBJ)/devvalue.o $(MLIBC) tools/mksdk.sh usr/share/dev/relink.mk \
                     $(BELKA_CRT_BEGIN) $(BELKA_CRT_END)
 	sh tools/mksdk.sh $(SYS_DIR)/sdk $(SYSROOT) $(NATIVE_LD_DIR) \
 	    $(BELKA_CRT_BEGIN) $(BELKA_CRT_END) $(LIBC_RTLIB)
-	cp $(SYS_DIR)/libl.a $(SYS_DIR)/sdk/usr/lib64/
+	cp $(SYS_DIR)/libl.a $(SYS_DIR)/liby.a $(SYS_DIR)/sdk/usr/lib64/
 	ln -s libl.a $(SYS_DIR)/sdk/usr/lib64/libfl.a
 	mkdir -p $(SYS_DIR)/sdk/usr/tests/dev
 	cp $(SYS_OBJ)/devhello.o $(SYS_OBJ)/devvalue.o $(SYS_DIR)/sdk/usr/tests/dev/
@@ -868,6 +868,8 @@ $(SYS_OBJ)/zlib/%.o: $(ZLIB)/%.c $(wildcard $(ZLIB)/*.h) $(MLIBC)
 $(ZLIB_LIB): $(ZLIB_OBJS)
 	rm -f $@
 	ar rcs $@ $^
+
+include mk/stage2-tools.mk
 
 # NetBSD gzip, using the existing zlib and legacy Unix decoders.
 GZIP            := $(NB)/usr.bin/gzip
@@ -1310,13 +1312,16 @@ ssh-progs: $(DB_PROGS)
 # for each boot.
 ROOT_IMG        := build/root-$(TOOLCHAIN)$(LDSUFFIX).img
 ROOT_TEST_IMG   := build/root-test-$(TOOLCHAIN)$(LDSUFFIX).img
-ROOT_DEPS       := $(wildcard build/native-compiler-sdk/*.stamp \
+ROOT_DEPS       := $(STAGE2_TOOLS) $(wildcard build/native-compiler-sdk/*.stamp \
                    build/native-libc-sdk/*.stamp build/native-object-sdk/*.stamp \
                    build/native-gcc-source-sdk/*.stamp) $(SYS_PROGS) $(SYS_DIR)/ps $(DJB_PROGS) $(SYS_DIR)/dhcpcd \
                    $(SYS_DIR)/ping $(SYS_DIR)/traceroute $(SYS_DIR)/whois \
                    $(SYS_DIR)/xdig $(addprefix $(SYS_DIR)/,$(SMALL_TOOLS) cron crontab truss par) \
                    $(UCSPI_PROGS) $(DB_PROGS) \
-                   $(TERM_PROGS) $(XN_BINS) \
+                   $(TERM_PROGS) $(XN_BINS) contrib/file/COPYING contrib/file/AUTHORS \
+                   contrib/file/README.belka contrib/bc/LICENSE.md contrib/bc/NOTICE.md \
+                   contrib/bc/README.belka contrib/bc/manuals/bc.1 \
+                   usr/bin/time/time.1 usr/bin/c99/c99.1 \
 	           $(SYS_DIR)/sdk.stamp usr/share/mk/sys.mk usr/bin/ranlib/ranlib.sh \
                    contrib/mlibc/LICENSE \
                    $(wildcard contrib/compiler-runtime-licenses/*/*) \

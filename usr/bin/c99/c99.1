@@ -1,0 +1,56 @@
+.\" Copyright (c) 2026 Setsuna Software L.C.
+.\" Created: 2026-12-02
+.\" SPDX-License-Identifier: MIT
+.Dd December 2, 2026
+.Dt C99 1
+.Os Belka
+.Sh NAME
+.Nm c99
+.Nd compile ISO C99 programs
+.Sh SYNOPSIS
+.Nm
+.Op Fl cEgs
+.Op Fl D Ar name Ns Op = Ns Ar value
+.Op Fl I Ar directory
+.Op Fl L Ar directory
+.Op Fl O Ar level
+.Op Fl o Ar outfile
+.Op Fl U Ar name
+.Ar operand ...
+.Sh DESCRIPTION
+.Nm
+is available with Belka's native compiler package.
+It invokes the system C compiler in ISO C99 mode.
+Operands may be C source files, objects, archives, or libraries named
+with
+.Fl l .
+The order of object and library operands is significant.
+.Pp
+Use
+.Fl c
+to compile without linking,
+.Fl E
+to preprocess,
+.Fl g
+for debug information, and
+.Fl s
+to strip the linked executable.
+.Fl o
+names the output file.
+.Fl O
+sets the optimization level.
+.Fl I
+and
+.Fl L
+set header and library search directories.
+.Fl D
+defines a macro.
+A matching
+.Fl U
+removes the definition regardless of option order.
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr ar 1 ,
+.Xr lex 1 ,
+.Xr yacc 1

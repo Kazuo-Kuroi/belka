@@ -6309,3 +6309,23 @@ directory limit applies. `logname` uses mlibc's login lookup.
 
 [Issue 6 cksum](https://www.gaertner.de/~neitzel/susv3/utilities/cksum.html)
 and [Issue 6 pathchk](https://www.cs.york.ac.uk/rts/docs/posix1-2003-version/c033.pdf#page=735).
+
+## File identification, calculator, and compilation commands (2026-12-02)
+
+The root image installs FreeBSD's vendored file 5.46, libmagic, and
+bc 7.1.0. A host build of the matching magic compiler generates the
+database. Libmagic's gzip support uses the zlib already in the tree.
+The library, headers, database, and manuals are installed together.
+The file front end retains its FreeBSD vendor options, including
+MIME output for `-i`. Issue 6 uses that option for file mode tests.
+[Issue 6 file](https://www.cs.york.ac.uk/rts/docs/posix1-2003-version/c033.pdf#page=482).
+
+The bc build uses its built-in input reader and embeds the standard
+math library. It needs no editline or message catalog tools.
+`time` uses the monotonic clock and the reaped child's CPU usage.
+The native compiler package enables `c99` on the image. Its wrapper
+selects ISO C99 and makes `-U` take precedence over `-D`. The SDK
+supplies the default yacc entry points in `liby.a`.
+
+[Issue 6 time](https://mirror.math.princeton.edu/pub/oldlinux/Linux.old/Ref-docs/POSIX/susv3/utilities/time.html)
+and [Issue 6 c99](https://www.gaertner.de/~neitzel/susv3/utilities/c99.html).

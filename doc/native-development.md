@@ -13,7 +13,10 @@ The native illumos ld, ar, nm and sgsmsg use the existing port's MIT
 compatibility layer. The root image includes their CDDL sources and
 licence under /usr/src/illumos-ld. ranlib invokes ar -s to rebuild archive
 symbol indexes. The optional compiler package adds GCC 14.2.0 and GNU
-as 2.43; illumos ld remains the system link-editor.
+as 2.43. It also installs the Issue 6 `c99` driver, which selects ISO
+C99 mode and preserves library operand order. The SDK supplies `liby.a`
+for generated yacc parsers and `libl.a` for generated lex scanners.
+illumos ld remains the system link-editor.
 
 ## Linker bootstrap
 

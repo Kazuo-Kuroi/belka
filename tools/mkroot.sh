@@ -201,6 +201,12 @@ ln "$src/usr/bin/mv" "$src/usr/bin/ln"
 ln "$src/usr/bin/chown" "$src/usr/bin/chgrp"
 ln "$src/usr/bin/test" "$src/usr/bin/["
 cp "$sys/ps" "$src/usr/bin/ps"            # dynamic: not stripped
+for prog in bc file time; do
+        cp "$sys/$prog" "$src/usr/bin/$prog"
+done
+cp "$sys/libmagic.so.1" "$src/usr/lib64/"
+ln -s libmagic.so.1 "$src/usr/lib64/libmagic.so"
+
 cp "$sys/hostname" "$src/usr/bin/hostname"
 cp "$sys/stty" "$src/usr/bin/stty"
 cp "$sys/gzip" "$src/usr/bin/gzip"
@@ -254,8 +260,17 @@ cp "$sys/pax" "$src/usr/bin/pax"
 ln "$src/usr/bin/pax" "$src/usr/bin/tar"
 ln "$src/usr/bin/pax" "$src/usr/bin/cpio"
 
-mkdir -p "$src/usr/share/man/man1" "$src/usr/share/man/man5" \
-    "$src/usr/share/man/man7" "$src/usr/share/man/man8"
+mkdir -p "$src/usr/share/man/man1" "$src/usr/share/man/man3" \
+    "$src/usr/share/man/man5" "$src/usr/share/man/man7" "$src/usr/share/man/man8"
+cp "$sys/file.1" contrib/bc/manuals/bc.1 usr/bin/time/time.1 \
+    "$src/usr/share/man/man1/"
+cp "$sys/libmagic.3" "$src/usr/share/man/man3/"
+cp "$sys/magic.5" "$src/usr/share/man/man5/"
+mkdir -p "$src/usr/share/licenses/file" "$src/usr/share/licenses/bc"
+cp contrib/file/COPYING contrib/file/AUTHORS contrib/file/README.belka \
+    "$src/usr/share/licenses/file/"
+cp contrib/bc/LICENSE.md contrib/bc/NOTICE.md contrib/bc/README.belka \
+    "$src/usr/share/licenses/bc/"
 for section in 1 5 7 8; do
         for page in contrib/mandoc/*.$section; do
                 case ${page##*/} in
@@ -368,10 +383,12 @@ install_prog ed usr/bin/ed
 install_prog ed sbin/ed
 mkdir -p "$src/usr/share/misc"
 cp contrib/netbsd/share/terminfo/terminfo "$src/usr/share/misc/terminfo"
+cp "$sys/obj/file/magic" "$sys/obj/file/magic.mgc" "$src/usr/share/misc/"
 # And Belka's console's own (TERM=belka, /etc/ttys).
 cat etc/terminfo.belka >> "$src/usr/share/misc/terminfo"
 cp "$libdir/ld.so.1" "$libdir/libc.so.1" "$src/usr/lib64/"
 cp -R "$sys/sdk/." "$src/"
+cp "$sys/obj/file/magic.h" "$src/usr/include/"
 mkdir -p "$src/usr/share/licenses/mlibc" "$src/usr/share/licenses/compiler-runtime"
 cp contrib/mlibc/LICENSE "$src/usr/share/licenses/mlibc/"
 cp -R contrib/compiler-runtime-licenses/. "$src/usr/share/licenses/compiler-runtime/"
@@ -460,6 +477,8 @@ if [ -f build/native-compiler-sdk/assembler.stamp ]; then
         cp -R build/native-compiler-sdk/usr/. "$src/usr/"
 fi
 if [ -f build/native-compiler-sdk/compiler.stamp ]; then
+        cp "$sys/c99" "$src/usr/bin/c99"
+        cp usr/bin/c99/c99.1 "$src/usr/share/man/man1/"
         image_size=512M
         image_inodes=32768
 fi

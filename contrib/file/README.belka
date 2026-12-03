@@ -1,0 +1,6 @@
+File and libmagic 5.46 are from contrib/file in FreeBSD releng/14.4,
+commit e827cf55582ace2b80a5c8af8b4b1999497381bf. Belka uses the vendor
+sources, headers, manual templates, and magic rules. The generated
+database comes from the matching source using a host build of mkmagic.
+The shared library uses the in-tree zlib for gzip, with other format
+recognition still available. See COPYING and AUTHORS.

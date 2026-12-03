@@ -36,6 +36,7 @@
 # Executables
 *.exe
 *.out
+!/contrib/file/magic/Magdir/varied.out
 *.app
 *.i*86
 *.x86_64

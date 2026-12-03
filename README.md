@@ -66,6 +66,8 @@ curses. `/etc` comes from `etc/`:
 laid out as [doc/design/hierarchy.md](doc/design/hierarchy.md) says:
 `/bin` is a link to `/usr/bin`, `/sbin` has static copies of what starts
 and recovers the system, and homes are in `/usr/people`, root's `/adm`.
+The base image also includes `file` and libmagic, `bc`, and standalone
+`time`. The optional native compiler image includes the `c99` driver.
 `make sys-progs` builds the programs and `make root-image` the image.
 `make live-image` builds `build/belka-live-$(TOOLCHAIN).img`, a disk to
 write to a USB stick: a GUID partition table, an EFI system partition

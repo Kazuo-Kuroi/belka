@@ -1,0 +1,37 @@
+.\" Copyright (c) 2026 Setsuna Software L.C.
+.\" Created: 2026-12-02
+.\" SPDX-License-Identifier: MIT
+.Dd December 2, 2026
+.Dt TIME 1
+.Os Belka
+.Sh NAME
+.Nm time
+.Nd run a command and report its elapsed and processor time
+.Sh SYNOPSIS
+.Nm
+.Op Fl p
+.Ar utility
+.Op Ar argument ...
+.Sh DESCRIPTION
+.Nm
+runs
+.Ar utility
+and writes the elapsed, user CPU, and system CPU times in seconds to
+standard error.
+Both the default and
+.Fl p
+use the portable three-line format with the labels
+.Li real ,
+.Li user ,
+and
+.Li sys .
+.Sh EXIT STATUS
+.Nm
+returns the command's exit status.
+It returns 126 if the command cannot be invoked, 127 if the command
+cannot be found, and 125 for an error in
+.Nm
+itself.
+A command terminated by a signal produces the signal number plus 128.
+.Sh SEE ALSO
+.Xr sh 1
