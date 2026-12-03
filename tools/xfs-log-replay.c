@@ -934,6 +934,7 @@ struct orphan_fork {
         uint64_t blocks, max_blocks, logical_end;
         uint64_t prev[XFS_BMAP_MAX_LEVEL], right[XFS_BMAP_MAX_LEVEL];
         uint32_t extents, max_extents;
+        int attribute;
 };
 
 static void
@@ -972,7 +973,8 @@ collect_orphan_extents(struct orphan_fork *fork, const unsigned char *entry,
                 uint64_t fsb = ((hi & 511) << 43) | (lo >> 21);
                 uint32_t length = lo & 0x1fffff;
 
-                if (logical < fork->logical_end || logical + length > (UINT64_C(1) << 54))
+                if ((fork->attribute && hi >> 63) || logical < fork->logical_end ||
+                    logical + length > (UINT64_C(1) << 54))
                         errx(1, "invalid unlinked inode extent ordering");
                 fork->logical_end = logical + length;
                 collect_orphan_range(fork, fsb, length);
@@ -1024,51 +1026,6 @@ by_orphan_block(const void *a, const void *b)
 }
 
 static void
-free_orphan_fork(const struct xfs_replay *rp, unsigned char *image,
-    const unsigned char *p, unsigned split, uint64_t chunk_fsb)
-{
-        const unsigned char *data = p + XFS_INODE_CORE;
-        struct orphan_fork fork = { .rp = rp, .image = image,
-            .max_blocks = xfs_be64(p + 64), .max_extents = xfs_be32(p + 76) };
-
-        if (p[5] == XFS_FORK_EXTENTS) {
-                collect_orphan_extents(&fork, data, fork.max_extents);
-        } else {
-                unsigned depth = xfs_be16(data), count = xfs_be16(data + 2);
-                unsigned max = (split - XFS_BMAP_ROOT_HEADER) / 16;
-                const unsigned char *keys = data + XFS_BMAP_ROOT_HEADER;
-                const unsigned char *ptrs = keys + max * 8;
-
-                if (depth == 0 || depth > XFS_BMAP_MAX_LEVEL || count == 0 || count > max)
-                        errx(1, "invalid unlinked inode B+tree root");
-                memset(fork.prev, 0xff, sizeof(fork.prev));
-                for (unsigned i = 0; i < count; i++)
-                        collect_orphan_bmap(&fork, xfs_be64(ptrs + 8 * i), depth - 1,
-                            xfs_be64(keys + 8 * i));
-                for (unsigned i = 0; i < depth; i++)
-                        if (fork.right[i] != UINT64_MAX)
-                                errx(1, "unterminated unlinked inode B+tree sibling chain");
-        }
-        if (fork.blocks != fork.max_blocks || fork.extents != fork.max_extents)
-                errx(1, "unlinked inode block or extent count disagrees with fork");
-        if (fork.used != 0)
-                qsort(fork.ranges, fork.used, sizeof(*fork.ranges), by_orphan_block);
-        uint64_t end = 0, chunk_end = chunk_fsb + (64u >> rp->inop_shift);
-
-        for (size_t i = 0; i < fork.used; i++) {
-                struct orphan_range range = fork.ranges[i];
-
-                if (range.fsb < end ||
-                    (range.fsb < chunk_end && range.fsb + range.length > chunk_fsb))
-                        errx(1, "overlapping unlinked inode blocks or inode chunk");
-                end = range.fsb + range.length;
-        }
-        for (size_t i = 0; i < fork.used; i++)
-                xfs_replay_free_extent(rp, image, fork.ranges[i].fsb, fork.ranges[i].length);
-        free(fork.ranges);
-}
-
-static void
 check_short_attrs(const unsigned char *p, unsigned capacity)
 {
         unsigned size, offset = 4;
@@ -1092,30 +1049,229 @@ check_short_attrs(const unsigned char *p, unsigned capacity)
 }
 
 static void
+collect_orphan_map(struct orphan_fork *fork, const unsigned char *data,
+    unsigned capacity, unsigned format, uint32_t extents)
+{
+        fork->extents = 0;
+        fork->max_extents = extents;
+        fork->logical_end = 0;
+        if (format == XFS_FORK_EXTENTS) {
+                if (extents > capacity / 16)
+                        errx(1, "unlinked inode extent list exceeds its fork");
+                collect_orphan_extents(fork, data, extents);
+        } else {
+                if (capacity < XFS_BMAP_ROOT_HEADER)
+                        errx(1, "truncated unlinked inode B+tree root");
+                unsigned depth = xfs_be16(data), count = xfs_be16(data + 2);
+                unsigned max = (capacity - XFS_BMAP_ROOT_HEADER) / 16;
+                const unsigned char *keys = data + XFS_BMAP_ROOT_HEADER;
+                const unsigned char *ptrs = keys + max * 8;
+
+                if (depth == 0 || depth > XFS_BMAP_MAX_LEVEL || count == 0 || count > max)
+                        errx(1, "invalid unlinked inode B+tree root");
+                memset(fork->prev, 0xff, sizeof(fork->prev));
+                for (unsigned i = 0; i < count; i++)
+                        collect_orphan_bmap(fork, xfs_be64(ptrs + 8 * i), depth - 1,
+                            xfs_be64(keys + 8 * i));
+                for (unsigned i = 0; i < depth; i++)
+                        if (fork->right[i] != UINT64_MAX)
+                                errx(1, "unterminated unlinked inode B+tree sibling chain");
+        }
+        if (fork->extents != extents)
+                errx(1, "unlinked inode extent count disagrees with fork");
+}
+
+static void
+check_orphan_symlink(const unsigned char *inode, unsigned capacity)
+{
+        const unsigned char *data = inode + XFS_INODE_CORE;
+        uint64_t size = xfs_be64(inode + 56);
+        uint32_t extents = xfs_be32(inode + 76);
+
+        if (size == 0 || size > 1024)
+                errx(1, "invalid unlinked symlink size");
+        if (inode[5] == XFS_FORK_LOCAL) {
+                if (extents != 0 || size > capacity ||
+                    memchr(data, 0, (size_t)size) != NULL)
+                        errx(1, "invalid unlinked inline symlink");
+                return;
+        }
+
+        /* V4 stores a remote target in one raw block with 4 KiB geometry. */
+        if (inode[5] != XFS_FORK_EXTENTS || extents != 1 || capacity < 16 ||
+            xfs_be64(data) >> 9 || (xfs_be64(data + 8) & 0x1fffff) != 1)
+                errx(1, "invalid unlinked remote symlink mapping");
+}
+
+static uint64_t
+orphan_block_dir_parent(const struct xfs_replay *rp, const unsigned char *image,
+    const unsigned char *inode, unsigned capacity, uint64_t ino)
+{
+        const unsigned char *map = inode + XFS_INODE_CORE;
+        uint64_t fsb, block, parent = 0;
+        unsigned dot = 0, dotdot = 0;
+
+        if (inode[5] != XFS_FORK_EXTENTS || capacity < 16 ||
+            xfs_be64(inode + 56) != XFS_BLOCK_SIZE || image[192] != 0 ||
+            xfs_be32(inode + 76) != 1 || xfs_be64(map) >> 9 ||
+            (xfs_be64(map + 8) & 0x1fffff) != 1)
+                errx(1, "unsupported unlinked block directory mapping");
+        fsb = ((xfs_be64(map) & 511) << 43) | (xfs_be64(map + 8) >> 21);
+        if (!xfs_valid_extent(rp, fsb, 1))
+                errx(1, "invalid unlinked directory block");
+        block = (fsb >> rp->ag_shift) * rp->ag_blocks +
+            (fsb & ((UINT64_C(1) << rp->ag_shift) - 1));
+        const unsigned char *data = image + block * XFS_BLOCK_SIZE;
+        unsigned count = xfs_be32(data + XFS_BLOCK_SIZE - 8);
+        unsigned stale = xfs_be32(data + XFS_BLOCK_SIZE - 4);
+
+        /* Dot and dot-dot occupy 16 bytes each, with or without a file type. */
+        if (xfs_be32(data) != 0x58443242u ||
+            count > (XFS_BLOCK_SIZE - 8 - 48) / 8 || stale > count ||
+            count - stale != 2)
+                errx(1, "invalid or nonempty unlinked block directory");
+        unsigned end = XFS_BLOCK_SIZE - 8 - count * 8;
+
+        for (unsigned at = 16; at < end;) {
+                const unsigned char *entry = data + at;
+                unsigned bytes;
+
+                if (end - at < 8)
+                        errx(1, "truncated unlinked directory record");
+                if (xfs_be16(entry) == UINT16_MAX) {
+                        bytes = xfs_be16(entry + 2);
+                } else {
+                        bytes = 16;
+                        if (end - at < bytes || entry[9] != '.')
+                                errx(1, "unexpected entry in unlinked block directory");
+                        if (entry[8] == 1 && !dot && xfs_be64(entry) == ino) {
+                                dot = at;
+                        } else if (entry[8] == 2 && entry[10] == '.' && !dotdot) {
+                                dotdot = at;
+                                parent = xfs_be64(entry);
+                        } else {
+                                errx(1, "unexpected entry in unlinked block directory");
+                        }
+                }
+                if (bytes < 8 || bytes % 8 || bytes > end - at ||
+                    xfs_be16(entry + bytes - 2) != at)
+                        errx(1, "invalid unlinked directory record length or tag");
+                at += bytes;
+        }
+        unsigned indexed = 0;
+
+        for (unsigned i = 0; i < count; i++) {
+                const unsigned char *leaf = data + end + i * 8;
+                uint32_t offset = xfs_be32(leaf + 4);
+
+                if (offset == 0)
+                        continue;
+                if (dot != 0 && offset == dot / 8 && xfs_be32(leaf) == '.')
+                        indexed |= 1;
+                else if (dotdot != 0 && offset == dotdot / 8 &&
+                    xfs_be32(leaf) == (('.' << 7) ^ '.'))
+                        indexed |= 2;
+                else
+                        errx(1, "invalid index in unlinked block directory");
+        }
+        if (indexed != 3)
+                errx(1, "missing dot entries in unlinked block directory");
+        return parent;
+}
+
+static void
+check_orphan_directory(const struct xfs_replay *rp, const unsigned char *image,
+    const unsigned char *inode, unsigned capacity, uint64_t ino)
+{
+        const unsigned char *data = inode + XFS_INODE_CORE;
+        uint64_t size = xfs_be64(inode + 56), parent, address;
+        unsigned width;
+
+        if (inode[5] == XFS_FORK_LOCAL) {
+                if (xfs_be32(inode + 76) != 0 || size < 6 || size > capacity ||
+                    data[0] != 0 || data[1] > 1)
+                        errx(1, "unlinked directory is not empty short form");
+                width = data[1] ? 8 : 4;
+                if (size != 2 + width)
+                        errx(1, "invalid unlinked short-form directory size");
+                parent = width == 8 ? xfs_be64(data + 2) : xfs_be32(data + 2);
+                if (width == 8 && parent <= UINT32_MAX)
+                        errx(1, "invalid unlinked short-form directory parent");
+        } else {
+                parent = orphan_block_dir_parent(rp, image, inode, capacity, ino);
+        }
+        if (parent == ino || !inode_address(rp, parent, &address) ||
+            address >= rp->fs_sectors * XFS_LOG_BASIC)
+                errx(1, "invalid unlinked directory parent");
+}
+
+static void
+free_orphan_forks(const struct xfs_replay *rp, unsigned char *image,
+    const unsigned char *p, unsigned capacity, unsigned split, uint64_t chunk_fsb)
+{
+        const unsigned char *data = p + XFS_INODE_CORE;
+        struct orphan_fork fork = { .rp = rp, .image = image,
+            .max_blocks = xfs_be64(p + 64) };
+
+        if (p[5] != XFS_FORK_LOCAL)
+                collect_orphan_map(&fork, data, split, p[5], xfs_be32(p + 76));
+        if (p[82]) {
+                if (p[83] == XFS_FORK_LOCAL) {
+                        check_short_attrs(data + split, capacity - split);
+                } else {
+                        fork.attribute = 1;
+                        collect_orphan_map(&fork, data + split, capacity - split,
+                            p[83], xfs_be16(p + 80));
+                }
+        }
+        if (fork.blocks != fork.max_blocks)
+                errx(1, "unlinked inode block count disagrees with forks");
+        if (fork.used != 0)
+                qsort(fork.ranges, fork.used, sizeof(*fork.ranges), by_orphan_block);
+        uint64_t end = 0, chunk_end = chunk_fsb + (64u >> rp->inop_shift);
+
+        for (size_t i = 0; i < fork.used; i++) {
+                struct orphan_range range = fork.ranges[i];
+
+                if (range.fsb < end ||
+                    (range.fsb < chunk_end && range.fsb + range.length > chunk_fsb))
+                        errx(1, "overlapping unlinked inode blocks or inode chunk");
+                end = range.fsb + range.length;
+        }
+        for (size_t i = 0; i < fork.used; i++)
+                xfs_replay_free_extent(rp, image, fork.ranges[i].fsb, fork.ranges[i].length);
+        free(fork.ranges);
+}
+
+static void
 reclaim_inode(const struct xfs_replay *rp, const struct replay_ag *ag,
     unsigned char *image, unsigned char *p, unsigned char *record, uint32_t agino)
 {
         uint64_t bitmap = xfs_be64(record + 8);
         unsigned capacity = rp->inode_size - XFS_INODE_CORE;
         unsigned split = p[82] ? p[82] * 8u : capacity;
-        uint32_t count = xfs_be32(p + 76), first = xfs_be32(record);
+        uint32_t first = xfs_be32(record);
         uint32_t free_count = xfs_be32(record + 4);
+        unsigned mode = xfs_be16(p + 2);
 
-        if (!S_ISREG(xfs_be16(p + 2)) ||
-            (p[5] != XFS_FORK_EXTENTS && p[5] != XFS_FORK_BTREE) ||
-            xfs_be16(p + 90) != 0 || xfs_be16(p + 80) != 0 ||
-            (p[82] && (split >= capacity ||
-                (p[83] != XFS_FORK_EXTENTS && p[83] != XFS_FORK_LOCAL))) ||
-            (p[5] == XFS_FORK_EXTENTS && count > split / 16))
+        if ((!S_ISREG(mode) && !S_ISLNK(mode) && !S_ISDIR(mode)) ||
+            (S_ISREG(mode) && p[5] != XFS_FORK_EXTENTS && p[5] != XFS_FORK_BTREE) ||
+            xfs_be16(p + 90) != 0 ||
+            ((!p[82] || p[83] == XFS_FORK_LOCAL) && xfs_be16(p + 80) != 0) ||
+            (p[82] && (split >= capacity || p[83] < XFS_FORK_LOCAL ||
+                p[83] > XFS_FORK_BTREE)))
                 errx(1, "unsupported unlinked inode forks or flags");
         if (first % (1u << rp->inop_shift) != 0 || free_inode_bits(bitmap) != free_count)
                 errx(1, "invalid inode chunk alignment or free count");
-        uint64_t chunk_fsb = ((uint64_t)xfs_be32(ag->agi + 8) << rp->ag_shift) |
-            (first >> rp->inop_shift);
+        uint64_t agbase = (uint64_t)xfs_be32(ag->agi + 8) << rp->ag_shift;
+        uint64_t chunk_fsb = agbase | (first >> rp->inop_shift);
 
-        if (p[82] && p[83] == XFS_FORK_LOCAL)
-                check_short_attrs(p + XFS_INODE_CORE + split, capacity - split);
-        free_orphan_fork(rp, image, p, split, chunk_fsb);
+        if (S_ISLNK(mode))
+                check_orphan_symlink(p, split);
+        if (S_ISDIR(mode))
+                check_orphan_directory(rp, image, p, split,
+                    (agbase << rp->inop_shift) | agino);
+        free_orphan_forks(rp, image, p, capacity, split, chunk_fsb);
 
         if (free_count == 63) {
                 release_chunk(rp, ag, image, record);
@@ -1128,11 +1284,14 @@ reclaim_inode(const struct xfs_replay *rp, const struct replay_ag *ag,
         update_inode_counts(image, ag->agi, free_count == 63);
         if (free_count == 63)
                 return;
+        /* Inline objects retain their old size in the free inode. */
+        if (p[5] != XFS_FORK_LOCAL)
+                memset(p + 56, 0, 8);
         p[2] = p[3] = 0;
         p[5] = XFS_FORK_EXTENTS;
         if (++p[31] == 0)
                 p[30]++;
-        memset(p + 56, 0, 24);
+        memset(p + 64, 0, 18);
         if (p[82])
                 p[83] = XFS_FORK_EXTENTS;
         p[82] = 0;

@@ -446,6 +446,24 @@ for kind in sibling overlap; do
         test ! -e "$tmp/rejected.img"
 done
 
+for kind in extents btree; do
+        "$fixture" "$tmp/attr-$kind.img" "unlinked-attr-$kind"
+        "$check" --reclaim-unlinked --check-unlinked --replay "$tmp/attr-$kind-out.img" "$tmp/attr-$kind.img" > "$tmp/out"
+        grep -Fx 'reclaimed: chains=1 inodes=2' "$tmp/out"
+        grep -Fx 'unlinked: chains=0 inodes=0' "$tmp/out"
+        for tree in 6 7; do
+                actual=$(od -An -v -tx1 -j $((tree * 4096 + 16)) -N 8 "$tmp/attr-$kind-out.img" | tr -d ' ')
+                test "$actual" = 0000000800000010
+        done
+done
+# An attribute pointing to a data block cannot be reclaimed twice.
+printf '\002\040\000\001' | dd of="$tmp/attr-extents.img" bs=1 seek=$((144 * 256 + 100 + 120 + 12)) conv=notrunc status=none
+if "$check" --reclaim-unlinked --replay "$tmp/rejected.img" "$tmp/attr-extents.img" > "$tmp/out" 2> "$tmp/err"; then
+        exit 1
+fi
+grep -F 'overlapping unlinked inode blocks' "$tmp/err"
+test ! -e "$tmp/rejected.img"
+
 # Reclaim a local attribute fork, then reject a truncated entry in the same fork.
 cp "$tmp/unlinked.img" "$tmp/local-attr.img"
 attr_inode=$((176 * 256))
@@ -465,6 +483,80 @@ if "$check" --reclaim-unlinked --replay "$tmp/rejected.img" "$tmp/local-attr.img
 fi
 grep -F 'invalid unlinked inode short-form attribute entry' "$tmp/err"
 test ! -e "$tmp/rejected.img"
+
+# Inline symlink reclaim preserves target bytes and the old size in the free inode.
+cp "$tmp/unlinked.img" "$tmp/local-link.img"
+link_inode=$((176 * 256))
+printf '\241\377\002\001' | dd of="$tmp/local-link.img" bs=1 seek=$((link_inode + 2)) conv=notrunc status=none
+printf '\006' | dd of="$tmp/local-link.img" bs=1 seek=$((link_inode + 63)) conv=notrunc status=none
+printf target | dd of="$tmp/local-link.img" bs=1 seek=$((link_inode + 100)) conv=notrunc status=none
+"$check" --reclaim-unlinked --check-unlinked --replay "$tmp/local-link-out.img" "$tmp/local-link.img" > "$tmp/out"
+grep -Fx 'unlinked: chains=0 inodes=0' "$tmp/out"
+cp "$tmp/reclaimed.img" "$tmp/expected.img"
+write_bytes $((link_inode + 63)) '\006'
+write_bytes $((link_inode + 100)) target
+cmp "$tmp/expected.img" "$tmp/local-link-out.img"
+printf '\001\000' | dd of="$tmp/local-link.img" bs=1 seek=$((link_inode + 62)) conv=notrunc status=none
+if "$check" --reclaim-unlinked --replay "$tmp/rejected.img" "$tmp/local-link.img" > "$tmp/out" 2> "$tmp/err"; then
+        exit 1
+fi
+grep -F 'invalid unlinked inline symlink' "$tmp/err"
+test ! -e "$tmp/rejected.img"
+
+# An empty short-form directory contains only its encoded parent.
+cp "$tmp/unlinked.img" "$tmp/local-dir.img"
+dir_inode=$((176 * 256))
+printf '\101\355\002\001' | dd of="$tmp/local-dir.img" bs=1 seek=$((dir_inode + 2)) conv=notrunc status=none
+printf '\006' | dd of="$tmp/local-dir.img" bs=1 seek=$((dir_inode + 63)) conv=notrunc status=none
+printf '\000\000\000\000\000\200' | dd of="$tmp/local-dir.img" bs=1 seek=$((dir_inode + 100)) conv=notrunc status=none
+"$check" --reclaim-unlinked --check-unlinked --replay "$tmp/local-dir-out.img" "$tmp/local-dir.img" > "$tmp/out"
+grep -Fx 'reclaimed: chains=1 inodes=2' "$tmp/out"
+grep -Fx 'unlinked: chains=0 inodes=0' "$tmp/out"
+cp "$tmp/reclaimed.img" "$tmp/expected.img"
+write_bytes $((dir_inode + 63)) '\006'
+write_bytes $((dir_inode + 100)) '\000\000\000\000\000\200'
+cmp "$tmp/expected.img" "$tmp/local-dir-out.img"
+for kind in nonempty parent; do
+        cp "$tmp/local-dir.img" "$tmp/bad-dir.img"
+        if [ "$kind" = nonempty ]; then
+                printf '\001' | dd of="$tmp/bad-dir.img" bs=1 seek=$((dir_inode + 100)) conv=notrunc status=none
+                pattern='unlinked directory is not empty short form'
+        else
+                printf '\000' | dd of="$tmp/bad-dir.img" bs=1 seek=$((dir_inode + 105)) conv=notrunc status=none
+                pattern='invalid unlinked directory parent'
+        fi
+        if "$check" --reclaim-unlinked --replay "$tmp/rejected.img" "$tmp/bad-dir.img" > "$tmp/out" 2> "$tmp/err"; then
+                exit 1
+        fi
+        grep -F "$pattern" "$tmp/err"
+        test ! -e "$tmp/rejected.img"
+done
+
+# Reclaim a block directory with a stale index slot and an external attribute fork.
+"$fixture" "$tmp/block-dir.img" unlinked-block-dir
+"$check" --reclaim-unlinked --check-unlinked --replay "$tmp/block-dir-out.img" "$tmp/block-dir.img" > "$tmp/out"
+grep -Fx 'reclaimed: chains=1 inodes=2' "$tmp/out"
+grep -Fx 'unlinked: chains=0 inodes=0' "$tmp/out"
+for tree in 6 7; do
+        actual=$(od -An -v -tx1 -j $((tree * 4096 + 16)) -N 8 "$tmp/block-dir-out.img" | tr -d ' ')
+        test "$actual" = 0000000800000010
+done
+for kind in name index; do
+        cp "$tmp/block-dir.img" "$tmp/bad-block-dir.img"
+        if [ "$kind" = name ]; then
+                offset=$((17 * 4096 + 25))
+                pattern='unexpected entry in unlinked block directory'
+        else
+                offset=$((18 * 4096 - 9))
+                pattern='invalid index in unlinked block directory'
+        fi
+        printf 'x' | dd of="$tmp/bad-block-dir.img" bs=1 seek="$offset" conv=notrunc status=none
+        if "$check" --reclaim-unlinked --replay "$tmp/rejected.img" "$tmp/bad-block-dir.img" > "$tmp/out" 2> "$tmp/err"; then
+                exit 1
+        fi
+        grep -F "$pattern" "$tmp/err"
+        test ! -e "$tmp/rejected.img"
+done
 
 # An unsupported second orphan must prevent publication of the first reclaim.
 cp "$tmp/unlinked.img" "$tmp/bad-fork.img"

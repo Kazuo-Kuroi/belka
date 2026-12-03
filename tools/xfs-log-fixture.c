@@ -683,7 +683,7 @@ unlinked_image(const char *kind)
 }
 
 static void
-unlinked_chunks(int bmap)
+unlinked_chunks(int bmap, unsigned attr_format, int block_dir)
 {
         unsigned char data[512] = { 0 }, chunk[128];
         unsigned char *agi = image + 2 * XFS_LOG_BASIC, *agf = image + XFS_LOG_BASIC;
@@ -761,6 +761,63 @@ unlinked_chunks(int bmap)
                         put32(image + i * XFS_BLOCK_SIZE + 16, 18);
                         put32(image + i * XFS_BLOCK_SIZE + 20, 6);
                 }
+        }
+        if (attr_format != 0) {
+                unsigned char *inode = image + 144 * 256;
+                unsigned char *attr = inode + XFS_INODE_CORE + 120;
+                unsigned char *node = image + 8 * XFS_BLOCK_SIZE;
+                unsigned first_free = attr_format == 3 ? 19 : 18;
+
+                inode[81] = 1;
+                inode[82] = 15;
+                inode[83] = attr_format;
+                put32(inode + 68, attr_format == 3 ? 3 : 2);
+                put32(inode + 76, 1);
+                put32(inode + XFS_INODE_CORE + 12, (17u << 21) | 1);
+                if (attr_format == 3) {
+                        put32(attr, (1u << 16) | 1);
+                        put32(attr + 24, 8);
+                        memcpy(node, "BMAP", 4);
+                        put32(node + 4, 1);
+                        memset(node + 8, 0xff, 16);
+                        put32(node + 36, (18u << 21) | 1);
+                } else {
+                        put32(attr + 12, (8u << 21) | 1);
+                }
+                put32(image + 148, 24 - first_free);
+                put32(agf + 52, 24 - first_free);
+                put32(agf + 56, 24 - first_free);
+                for (unsigned i = 6; i <= 7; i++) {
+                        put32(image + i * XFS_BLOCK_SIZE + 16, first_free);
+                        put32(image + i * XFS_BLOCK_SIZE + 20, 24 - first_free);
+                }
+        }
+        if (block_dir) {
+                unsigned char *inode = image + 144 * 256;
+                unsigned char *dir = image + 17 * XFS_BLOCK_SIZE;
+                unsigned leaf = XFS_BLOCK_SIZE - 8 - 3 * 8;
+
+                inode[2] = 0x41;
+                put32(inode + 60, XFS_BLOCK_SIZE);
+                memcpy(dir, "XD2B", 4);
+                put32(dir + 4, (48u << 16) | (leaf - 48));
+                put32(dir + 20, 144);
+                dir[24] = 1;
+                dir[25] = '.';
+                dir[31] = 16;
+                put32(dir + 36, 128);
+                dir[40] = 2;
+                memcpy(dir + 41, "..", 2);
+                dir[47] = 32;
+                put32(dir + 48, (0xffffu << 16) | (leaf - 48));
+                dir[leaf - 1] = 48;
+                /* Include a stale leaf slot left by a deleted entry. */
+                put32(dir + leaf + 8, '.');
+                put32(dir + leaf + 12, 2);
+                put32(dir + leaf + 16, ('.' << 7) ^ '.');
+                put32(dir + leaf + 20, 4);
+                put32(dir + XFS_BLOCK_SIZE - 8, 3);
+                put32(dir + XFS_BLOCK_SIZE - 4, 1);
         }
         memcpy(chunk, agi, sizeof(chunk));
         put32(chunk + XFS_AGI_UNLINK + 16 * 4, 144);
@@ -972,8 +1029,19 @@ main(int argc, char **argv)
             strcmp(argv[2], "efi-reuse") == 0) {
                 extent_intents(argv[2]);
         } else if (strcmp(argv[2], "unlinked-chunks") == 0 ||
-            strcmp(argv[2], "unlinked-bmap") == 0) {
-                unlinked_chunks(strcmp(argv[2], "unlinked-bmap") == 0);
+            strcmp(argv[2], "unlinked-bmap") == 0 ||
+            strcmp(argv[2], "unlinked-attr-extents") == 0 ||
+            strcmp(argv[2], "unlinked-attr-btree") == 0 ||
+            strcmp(argv[2], "unlinked-block-dir") == 0) {
+                unsigned attr_format = 0;
+
+                int block_dir = strcmp(argv[2], "unlinked-block-dir") == 0;
+
+                if (block_dir || strcmp(argv[2], "unlinked-attr-extents") == 0)
+                        attr_format = 2;
+                if (strcmp(argv[2], "unlinked-attr-btree") == 0)
+                        attr_format = 3;
+                unlinked_chunks(strcmp(argv[2], "unlinked-bmap") == 0, attr_format, block_dir);
                 image_blocks = LARGE_IMAGE_BLOCKS;
         } else if (strcmp(argv[2], "unlinked") == 0 ||
             strcmp(argv[2], "unlinked-cycle") == 0 ||

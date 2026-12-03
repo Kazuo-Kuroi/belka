@@ -352,9 +352,34 @@ short-form user attribute, the freed inode core, AGI counts and free
 extent list matched Linux recovery. A truncated entry is rejected
 before the output image is published.
 
-Orphan reclaim for other inode types, external attribute forks, flagged
-inodes and quota accounting remains open.
+For external attribute forks, replay walks their extent lists or B+trees
+and returns the mapped attribute blocks and any mapping nodes to free
+space. Data and attribute ranges are checked together for physical
+overlap and against the inode's total block count before any extent is
+released. A stock V4 crash image with a 10,000-byte remote attribute
+matched Linux's recovered inode core, AGI counts and free extent list.
+Synthetic fixtures also cover an attribute mapping B+tree and reject a
+block shared by the data and attribute forks.
+
+Unlinked symlinks can be reclaimed from inline or remote form. Replay
+checks the inline target bounds or the single written block mapping for
+a remote target on a 4 KiB V4 volume. Both forms matched Linux recovery
+on a stock crash image containing two open, unlinked symlinks.
+
+Replay can reclaim an empty short-form directory after validating its
+header, parent inode encoding and lack of directory entries. A stock V4
+crash image with an open directory removed by `rmdir` matched Linux's
+recovered inode core, AGI counts and free extents.
+
+Replay also supports an empty V4 block-format directory on a volume
+with 4 KiB directory blocks. It checks the single written mapping,
+both dot entries, free record boundaries and the live index entries.
+The synthetic fixture exercises a stale index slot and releases the
+directory and external attribute blocks together. Separate directory
+data and index blocks, larger directory blocks, other inode types,
+flagged inodes and quota accounting remain open.
 Writing a clean journal and kernel media ordering also remain Stage 2 work.
+[XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)
 [XFS short-form attribute layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/extended_attributes.asciidoc)
 [XFS inode item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Inode_Log_Item)
 [XFS extent B+tree layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/data_extents.asciidoc)
