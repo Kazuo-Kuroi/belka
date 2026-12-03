@@ -15,7 +15,7 @@
 #define LOG_CHUNK       (64 * 1024)
 
 struct log_end {
-        uint32_t cycle;
+        uint32_t cycle, current;
         uint64_t at;
         uint64_t last;
         unsigned char header[XFS_LOG_BASIC];
@@ -42,22 +42,20 @@ scan_log(struct xfs_mount *xm, struct log_end *end, unsigned char *buf)
                         int header = xfs_be32(p) == XFS_LOG_MAGIC;
                         if (stamp >= XFS_LOG_MAGIC)
                                 return EIO; /* cycle counter rollover */
-                        if (stamp < cycle)
-                                continue;
-                        if (stamp > cycle) {
-                                /* A writer starts the next cycle at sector 0
-                                 * or with a record crossing the end. In the
-                                 * latter case a header of this cycle has yet
-                                 * to reach disk and we refuse the mount. */
-                                if (pos + i != 0)
-                                        return EIO;
+                        if (pos + i == 0) {
                                 cycle = stamp;
+                                end->current = cycle;
                         }
-                        if (stamp == 0)
-                                continue;
-                        if (pos + i != 0 && pos + i != end->last + XFS_LOG_BASIC)
+                        if (cycle == 0 || stamp > cycle || stamp < cycle - 1)
                                 return EIO;
-                        end->last = pos + i;
+                        if (stamp == cycle) {
+                                if (pos + i != 0 && pos + i != end->last + XFS_LOG_BASIC)
+                                        return EIO;
+                                end->last = pos + i;
+                        }
+                        /* A record can start in the previous cycle and end at the head. */
+                        if (stamp == 0 || stamp < end->cycle)
+                                continue;
                         if (header) {
                                 end->cycle = stamp;
                                 end->at = pos + i;
@@ -76,7 +74,8 @@ xfs_clean_log(struct xfs_mount *xm)
         struct xfs_log_record rec;
         uint64_t log_bytes, device_offset;
         unsigned char *record;
-        size_t record_bytes;
+        size_t record_bytes, first;
+        uint64_t frontier;
         int error = scan_log(xm, &end, scratch);
 
         if (error != 0)
@@ -87,17 +86,26 @@ xfs_clean_log(struct xfs_mount *xm)
             xfs_log_decode(end.header, xm->uuid, xm->sector_size,
                 (uint32_t)(log_bytes / XFS_LOG_BASIC),
                 (uint32_t)(end.at / XFS_LOG_BASIC), &rec) != 0 ||
-            rec.operations != 1 ||
-            end.at + (uint64_t)rec.disk_blocks * XFS_LOG_BASIC !=
-                end.last + XFS_LOG_BASIC)
+            rec.operations != 1)
                 goto out;
 
         record_bytes = (size_t)rec.disk_blocks * XFS_LOG_BASIC;
+        frontier = end.last + XFS_LOG_BASIC;
+        if (end.cycle != end.current)
+                frontier += log_bytes;
+        if (end.at + record_bytes != frontier)
+                goto out;
+        first = log_bytes - end.at < record_bytes ?
+            (size_t)(log_bytes - end.at) : record_bytes;
         record = kmem_alloc(record_bytes, KM_SLEEP);
         device_offset = (xm->log_start * XFS_BLOCK_SIZE + end.at) /
             xm->dev->bd_secsize;
         error = blkdev_read(xm->dev, device_offset, record,
-            record_bytes / xm->dev->bd_secsize);
+            first / xm->dev->bd_secsize);
+        if (error == 0 && first < record_bytes)
+                error = blkdev_read(xm->dev, xm->log_start * XFS_BLOCK_SIZE /
+                    xm->dev->bd_secsize, record + first,
+                    (record_bytes - first) / xm->dev->bd_secsize);
         if (error == 0 &&
             (xfs_log_unpack(&rec, record, record + rec.header_bytes,
                 (uint32_t)(log_bytes / XFS_LOG_BASIC)) != 0 ||

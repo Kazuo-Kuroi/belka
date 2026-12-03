@@ -12,6 +12,22 @@
 #define XFS_BLOCK_SIZE  4096
 #define XFS_DINODE_CORE 96
 #define XFS_INODE_CORE  100
+/* Old superblock feature words, limited to features this reader understands. */
+#define XFS_V4_ATTR     0x0010
+#define XFS_V4_NLINK    0x0020
+#define XFS_V4_ALIGN    0x0080
+#define XFS_V4_DALIGN   0x0100
+#define XFS_V4_LOGV2    0x0400
+#define XFS_V4_SECTOR   0x0800
+#define XFS_V4_EXTFLAGS 0x1000
+#define XFS_V4_DIRV2    0x2000
+#define XFS_V4_MOREBITS 0x8000
+#define XFS_V4_MASK     (XFS_V4_ATTR | XFS_V4_NLINK | XFS_V4_ALIGN | \
+        XFS_V4_DALIGN | XFS_V4_LOGV2 | XFS_V4_SECTOR | XFS_V4_EXTFLAGS | \
+        XFS_V4_DIRV2 | XFS_V4_MOREBITS)
+#define XFS_V4_F2_MASK  0x028au
+#define XFS_V4_FTYPE    0x0200
+
 #define XFS_AGI_MAGIC   0x58414749u
 #define XFS_AGI_UNLINK  40
 #define XFS_AGI_BUCKETS 64
@@ -136,6 +152,8 @@ int xfs_log_decode(const unsigned char *, const unsigned char *,
 int xfs_log_unpack(const struct xfs_log_record *, const unsigned char *,
     unsigned char *, uint32_t);
 int xfs_log_next(const unsigned char *, size_t, size_t *, struct xfs_log_op *);
+int xfs_log_encode_clean(unsigned char *, size_t, const unsigned char *,
+    unsigned, uint32_t, uint32_t, uint64_t, uint64_t);
 int xfs_log_unmount(const unsigned char *, size_t, uint32_t);
 
 #endif

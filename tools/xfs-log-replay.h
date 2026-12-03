@@ -25,7 +25,7 @@ store_be32(unsigned char *p, uint32_t value)
 static inline int
 xfs_lazy_counts(const unsigned char *image)
 {
-        return (xfs_be16(image + 100) & 0x8000u) != 0 &&
+        return (xfs_be16(image + 100) & XFS_V4_MOREBITS) != 0 &&
             ((xfs_be32(image + 200) | xfs_be32(image + 204)) & 2u) != 0;
 }
 
@@ -51,6 +51,7 @@ void xfs_replay_free_extent(const struct xfs_replay *, unsigned char *,
     uint64_t, uint32_t);
 int xfs_valid_extent(const struct xfs_replay *, uint64_t, uint32_t);
 void xfs_replay_unlinked(const struct xfs_replay *, unsigned char *, int);
+void xfs_replay_final_counts(const struct xfs_replay *, unsigned char *);
 void xfs_replay_save(const char *, const unsigned char *, size_t);
 
 #endif

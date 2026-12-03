@@ -535,6 +535,40 @@ inspect(struct journal *j, struct xfs_replay *replay,
             scan.buffers, scan.inodes);
 }
 
+static void
+finalize_image(struct journal *j, const struct xfs_replay *rp,
+    unsigned char *image)
+{
+        struct xfs_log_record last, clean;
+        uint64_t head = log_head(j, &last);
+        uint64_t cycle = head / j->blocks;
+        uint32_t block = (uint32_t)(head % j->blocks);
+
+        xfs_replay_final_counts(rp, image);
+        unpack(j, position(j, last.lsn), &last);
+        if (last.operations == 1 &&
+            xfs_log_unmount(j->data, last.data_bytes, last.format))
+                return;
+        unsigned char *out = image + rp->log_sector * XFS_LOG_BASIC;
+        uint32_t size = xfs_be32(j->headers + 320);
+        unsigned char record[XFS_LOG_MAXHDR + 4096];
+        int sectors = xfs_log_encode_clean(record, sizeof(record),
+            j->uuid, j->alignment, j->blocks, size, cycle << 32 | block, last.lsn);
+
+        if (sectors < 0)
+                errx(1, "cannot append clean V2 journal record");
+        for (int i = 0; i < sectors; i++)
+                memcpy(out + ((head + i) % j->blocks) * XFS_LOG_BASIC,
+                    record + i * XFS_LOG_BASIC, XFS_LOG_BASIC);
+        head = log_head(j, &clean);
+        unpack(j, position(j, clean.lsn), &clean);
+        if (clean.lsn != (cycle << 32 | block) || clean.operations != 1 ||
+            !xfs_log_unmount(j->data, clean.data_bytes, clean.format))
+                errx(1, "final clean record failed journal validation");
+        printf("finalized: head=%" PRIu64 ":%" PRIu64 "\n",
+            head / j->blocks, head % j->blocks);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -546,10 +580,13 @@ main(int argc, char **argv)
         unsigned char *image;
         const char *path, *output = NULL;
         int fd, prot = PROT_READ;
-        int reclaim = 0, check_unlinked = 0, check_intents = 0, apply_intents = 0;
+        unsigned char uuid[16];
+        int finalize = 0, reclaim = 0, check_unlinked = 0, check_intents = 0, apply_intents = 0;
 
         while (argc > 1) {
-                if (strcmp(argv[1], "--check-unlinked") == 0)
+                if (strcmp(argv[1], "--finalize") == 0) {
+                        finalize = reclaim = apply_intents = 1;
+                } else if (strcmp(argv[1], "--check-unlinked") == 0)
                         check_unlinked = 1;
                 else if (strcmp(argv[1], "--reclaim-unlinked") == 0)
                         reclaim = 1;
@@ -571,7 +608,7 @@ main(int argc, char **argv)
                 path = argv[1];
         } else {
                 errx(1, "usage: xfs-logcheck [--check-unlinked] [--check-intents] "
-                    "[[--apply-intents] [--reclaim-unlinked] --replay output-image] image");
+                    "[[--apply-intents] [--reclaim-unlinked] [--finalize] --replay output-image] image");
         }
         fd = open(path, O_RDONLY);
         if (fd < 0 || fstat(fd, &st) != 0)
@@ -585,6 +622,7 @@ main(int argc, char **argv)
         close(fd);
         read_geometry(&j, (check_unlinked || check_intents) ? &replay : rp, image,
             (uint64_t)st.st_size);
+        memcpy(uuid, image + 32, sizeof(uuid));
         inspect(&j, rp, &replay, (rp != NULL || check_intents) ? &intents : NULL);
         if (check_intents)
                 report_intents(&intents);
@@ -593,11 +631,35 @@ main(int argc, char **argv)
                     intents.pending);
         if (rp != NULL)
                 xfs_replay_apply(rp, image);
+        if (finalize) {
+                struct xfs_replay geometry = { 0 };
+                unsigned version = xfs_be16(image + 100);
+                uint32_t features = xfs_be32(image + 200) | xfs_be32(image + 204);
+
+                read_geometry(&j, &geometry, image, (uint64_t)st.st_size);
+                if (geometry.fs_sectors != replay.fs_sectors ||
+                    geometry.log_sector != replay.log_sector ||
+                    geometry.log_sectors != replay.log_sectors ||
+                    geometry.sector_step != replay.sector_step ||
+                    geometry.ag_blocks != replay.ag_blocks ||
+                    geometry.ag_count != replay.ag_count ||
+                    geometry.ag_shift != replay.ag_shift ||
+                    geometry.inode_size != replay.inode_size ||
+                    geometry.inop_shift != replay.inop_shift ||
+                    memcmp(uuid, j.uuid, sizeof(uuid)) != 0 ||
+                    xfs_be64(image + 16) != 0 || xfs_be16(image + 176) != 0 ||
+                    (version & ~(XFS_V4_MASK | 15)) != 0 ||
+                    (features & ~XFS_V4_F2_MASK) != 0 ||
+                    (features != 0 && !(version & XFS_V4_MOREBITS)))
+                        errx(1, "unsupported geometry or feature change during finalization");
+        }
         finish_intents(&intents, &replay, apply_intents ? image : NULL);
         if (reclaim)
                 xfs_replay_unlinked(&replay, image, 1);
         if (check_unlinked)
                 xfs_replay_unlinked(&replay, image, 0);
+        if (finalize)
+                finalize_image(&j, &replay, image);
         if (rp != NULL)
                 xfs_replay_save(output, image, (size_t)st.st_size);
         return 0;

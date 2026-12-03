@@ -683,7 +683,7 @@ unlinked_image(const char *kind)
 }
 
 static void
-unlinked_chunks(int bmap, unsigned attr_format, int block_dir)
+unlinked_chunks(int bmap, unsigned attr_format, int block_dir, int wrap)
 {
         unsigned char data[512] = { 0 }, chunk[128];
         unsigned char *agi = image + 2 * XFS_LOG_BASIC, *agf = image + XFS_LOG_BASIC;
@@ -824,7 +824,16 @@ unlinked_chunks(int bmap, unsigned attr_format, int block_dir)
         p = buffer_format(p, 1, 2, 2, 0x3800, 1);
         p = op(p, 1, 0, chunk, sizeof(chunk));
         p = op(p, 1, XFS_LOG_COMMIT, NULL, 0);
-        record(0, 1, 0, 1, data, (unsigned)(p - data), 5);
+        unsigned at = 0;
+
+        if (wrap) {
+                at = RING_BLOCKS - 3;
+                for (unsigned i = 0; i < at; i++)
+                        put32(ring + i * XFS_LOG_BASIC, 1);
+                image[100] |= 0x80;
+                put32(image + 200, 2);
+        }
+        record(at, 1, at, 1, data, (unsigned)(p - data), 5);
 }
 
 static void
@@ -1032,7 +1041,8 @@ main(int argc, char **argv)
             strcmp(argv[2], "unlinked-bmap") == 0 ||
             strcmp(argv[2], "unlinked-attr-extents") == 0 ||
             strcmp(argv[2], "unlinked-attr-btree") == 0 ||
-            strcmp(argv[2], "unlinked-block-dir") == 0) {
+            strcmp(argv[2], "unlinked-block-dir") == 0 ||
+            strcmp(argv[2], "unlinked-chunks-wrap") == 0) {
                 unsigned attr_format = 0;
 
                 int block_dir = strcmp(argv[2], "unlinked-block-dir") == 0;
@@ -1041,7 +1051,8 @@ main(int argc, char **argv)
                         attr_format = 2;
                 if (strcmp(argv[2], "unlinked-attr-btree") == 0)
                         attr_format = 3;
-                unlinked_chunks(strcmp(argv[2], "unlinked-bmap") == 0, attr_format, block_dir);
+                unlinked_chunks(strcmp(argv[2], "unlinked-bmap") == 0, attr_format,
+                    block_dir, strcmp(argv[2], "unlinked-chunks-wrap") == 0);
                 image_blocks = LARGE_IMAGE_BLOCKS;
         } else if (strcmp(argv[2], "unlinked") == 0 ||
             strcmp(argv[2], "unlinked-cycle") == 0 ||

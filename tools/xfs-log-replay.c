@@ -1401,6 +1401,49 @@ xfs_replay_unlinked(const struct xfs_replay *rp, unsigned char *image, int recla
             reclaim ? "reclaimed" : "unlinked", chains, orphans);
 }
 
+void
+xfs_replay_final_counts(const struct xfs_replay *rp, unsigned char *image)
+{
+        const unsigned sectors = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
+        const uint64_t blocks = rp->fs_sectors / sectors;
+        uint64_t inodes = 0, free_inodes = 0, free_blocks = 0;
+        const unsigned offsets[] = { 128, 136, 144 };
+
+        /* The orphan pass already validated every AGI and drained its buckets. */
+        for (uint32_t agno = 0; agno < rp->ag_count; agno++) {
+                uint64_t base = (uint64_t)agno * rp->ag_blocks;
+                uint32_t length = blocks - base < rp->ag_blocks ?
+                    (uint32_t)(blocks - base) : rp->ag_blocks;
+                const unsigned char *agf = image +
+                    (base * sectors + rp->sector_step) * XFS_LOG_BASIC;
+                const unsigned char *agi = agf + rp->sector_step * XFS_LOG_BASIC;
+                uint32_t fl = xfs_be32(agf + 48), free = xfs_be32(agf + 52);
+                uint64_t ag_free = (uint64_t)free + fl + xfs_be32(agf + 60);
+
+                if (xfs_be32(agf) != 0x58414746u || xfs_be32(agf + 4) != 1 ||
+                    xfs_be32(agf + 8) != agno || xfs_be32(agf + 12) != length ||
+                    fl > rp->sector_step * XFS_LOG_BASIC / 4 || ag_free > length ||
+                    xfs_be32(agf + 56) > free)
+                        errx(1, "invalid final free-space counters in AG %u", agno);
+                inodes += xfs_be32(agi + 16);
+                free_inodes += xfs_be32(agi + 28);
+                free_blocks += ag_free;
+        }
+        if (!xfs_lazy_counts(image)) {
+                if (xfs_be64(image + 128) != inodes ||
+                    xfs_be64(image + 136) != free_inodes ||
+                    xfs_be64(image + 144) > blocks)
+                        errx(1, "inconsistent eager superblock counters after recovery");
+                return;
+        }
+        const uint64_t counts[] = { inodes, free_inodes, free_blocks };
+
+        for (unsigned i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++) {
+                store_be32(image + offsets[i], (uint32_t)(counts[i] >> 32));
+                store_be32(image + offsets[i] + 4, (uint32_t)counts[i]);
+        }
+}
+
 static int
 save_image(int fd, const unsigned char *image, size_t size)
 {

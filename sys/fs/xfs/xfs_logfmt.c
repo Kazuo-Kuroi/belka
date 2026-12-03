@@ -159,3 +159,68 @@ xfs_log_unmount(const unsigned char *p, size_t length, uint32_t format)
             xfs_be16(p + LOG_OP_SIZE) ==
                 (format == XFS_LOG_LINUX_LE ? 0x6e55 : 0x556e);
 }
+
+static void
+log_store32(unsigned char *p, uint32_t value)
+{
+        for (unsigned i = 0; i < 4; i++)
+                p[i] = (unsigned char)(value >> (24 - 8 * i));
+}
+
+/* Encode a single V2 clean-unmount record into contiguous host storage. */
+int
+xfs_log_encode_clean(unsigned char *p, size_t capacity, const unsigned char *uuid,
+    unsigned alignment, uint32_t ring_blocks, uint32_t size, uint64_t lsn,
+    uint64_t previous)
+{
+        uint32_t cycle = (uint32_t)(lsn >> 32), block = (uint32_t)lsn;
+        unsigned headers, bytes, length;
+        unsigned char *data;
+        struct xfs_log_record rec;
+
+        if ((alignment != 512 && alignment != 4096) || size < 16384 ||
+            size > XFS_LOG_MAXDATA || (size & (size - 1)) != 0 ||
+            cycle == 0 || cycle >= XFS_LOG_MAGIC || block >= ring_blocks ||
+            block % (alignment / XFS_LOG_BASIC) != 0)
+                return -1;
+        headers = (size + LOG_CYCLE_BYTES - 1) / LOG_CYCLE_BYTES * XFS_LOG_BASIC;
+        bytes = (headers + LOG_OP_SIZE + 8 + alignment - 1) & ~(alignment - 1);
+        length = bytes - headers;
+        if (bytes > capacity || bytes / XFS_LOG_BASIC > ring_blocks ||
+            (cycle == XFS_LOG_MAGIC - 1 &&
+                (uint64_t)block + bytes / XFS_LOG_BASIC > ring_blocks))
+                return -1;
+        for (unsigned i = 0; i < bytes; i++)
+                p[i] = 0;
+        log_store32(p, XFS_LOG_MAGIC);
+        log_store32(p + 4, cycle);
+        log_store32(p + 8, 2);
+        log_store32(p + 12, length);
+        log_store32(p + 16, cycle);
+        log_store32(p + 20, block);
+        log_store32(p + 24, (uint32_t)(previous >> 32));
+        log_store32(p + 28, (uint32_t)previous);
+        log_store32(p + 36, (uint32_t)previous);
+        log_store32(p + 40, 1);
+        log_store32(p + 300, XFS_LOG_LINUX_LE);
+        for (unsigned i = 0; i < 16; i++)
+                p[304 + i] = uuid[i];
+        log_store32(p + 320, size);
+
+        data = p + headers;
+        data[8] = XFS_LOG_CLIENT;
+        data[9] = XFS_LOG_UNMOUNT;
+        data[12] = 0x6e;
+        data[13] = 0x55;
+        for (unsigned i = 1; i < bytes / XFS_LOG_BASIC; i++)
+                log_store32(p + i * XFS_LOG_BASIC,
+                    cycle + ((uint64_t)block + i >= ring_blocks));
+
+        if (xfs_log_decode(p, uuid, alignment, ring_blocks, block, &rec) != 0)
+                return -1;
+        uint32_t crc = log_checksum(&rec, p, data, 328);
+
+        for (unsigned i = 0; i < 4; i++)
+                p[32 + i] = (unsigned char)(crc >> (8 * i));
+        return (int)rec.disk_blocks;
+}

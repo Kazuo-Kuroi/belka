@@ -17,22 +17,6 @@
 #define XFS_SB_MAGIC    0x58465342
 #define XFS_BMAP_MAGIC  0x424d4150
 
-/* Old superblock feature words, limited to features this reader understands. */
-#define XFS_V4_ATTR     0x0010
-#define XFS_V4_NLINK    0x0020
-#define XFS_V4_ALIGN    0x0080
-#define XFS_V4_DALIGN   0x0100
-#define XFS_V4_LOGV2    0x0400
-#define XFS_V4_SECTOR   0x0800
-#define XFS_V4_EXTFLAGS 0x1000
-#define XFS_V4_DIRV2    0x2000
-#define XFS_V4_MOREBITS 0x8000
-#define XFS_V4_MASK     (XFS_V4_ATTR | XFS_V4_NLINK | XFS_V4_ALIGN | \
-        XFS_V4_DALIGN | XFS_V4_LOGV2 | XFS_V4_SECTOR | XFS_V4_EXTFLAGS | \
-        XFS_V4_DIRV2 | XFS_V4_MOREBITS)
-#define XFS_V4_F2_MASK  0x028au
-#define XFS_V4_FTYPE    0x0200
-
 static int
 fsblock(struct xfs_mount *xm, uint64_t fsb, uint32_t count, uint64_t *bno)
 {

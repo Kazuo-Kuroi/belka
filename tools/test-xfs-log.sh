@@ -583,3 +583,43 @@ for kind in unlinked-cycle unlinked-bucket unlinked-free unlinked-linked unlinke
         grep -F "$pattern" "$tmp/err"
         test ! -e "$tmp/rejected.img"
 done
+
+
+# Finalization completes both recovery passes and makes a clean output copy.
+for kind in unlinked-chunks unlinked-chunks-wrap; do
+        "$fixture" "$tmp/$kind-finalize.img" "$kind"
+        "$check" --finalize --check-unlinked --replay "$tmp/$kind-clean.img" "$tmp/$kind-finalize.img" > "$tmp/out"
+        grep -Fx 'reclaimed: chains=1 inodes=2' "$tmp/out"
+        grep -Fx 'unlinked: chains=0 inodes=0' "$tmp/out"
+        case $kind in
+        unlinked-chunks) head=1:4 ;;
+        unlinked-chunks-wrap) head=2:1 ;;
+        esac
+        grep -Fx "finalized: head=$head" "$tmp/out"
+        "$check" --check-unlinked "$tmp/$kind-clean.img" > "$tmp/out"
+        grep -Fx "clean: head=$head" "$tmp/out"
+        grep -Fx 'unlinked: chains=0 inodes=0' "$tmp/out"
+        test "$(read_be32 "$tmp/$kind-clean.img" 132)" = 0
+        test "$(read_be32 "$tmp/$kind-clean.img" 140)" = 0
+        test "$(read_be32 "$tmp/$kind-clean.img" 148)" = 15
+        "$check" --finalize --replay "$tmp/$kind-clean-copy.img" "$tmp/$kind-clean.img" > "$tmp/out"
+        cmp "$tmp/$kind-clean.img" "$tmp/$kind-clean-copy.img"
+done
+if "$check" --finalize --replay "$tmp/rejected.img" "$tmp/bad-fork.img" > "$tmp/out" 2> "$tmp/err"; then
+        exit 1
+fi
+grep -F 'unsupported unlinked inode forks or flags' "$tmp/err"
+test ! -e "$tmp/rejected.img"
+
+
+# A pending EFI is completed even when --apply-intents is omitted.
+cp "$tmp/free-lazy.img" "$tmp/pending-finalize.img"
+printf '\001\000' | dd of="$tmp/pending-finalize.img" bs=1 seek=104 conv=notrunc status=none
+printf '\004' | dd of="$tmp/pending-finalize.img" bs=1 seek=123 conv=notrunc status=none
+dd if=/dev/zero bs=256 count=1 status=none | tr '\000' '\377' |
+    dd of="$tmp/pending-finalize.img" bs=1 seek=$((1024 + 40)) conv=notrunc status=none
+"$check" --finalize --replay "$tmp/pending-clean.img" "$tmp/pending-finalize.img" > "$tmp/out"
+grep -Fx 'extent-free replay: intents=1 extents=2 blocks=4' "$tmp/out"
+"$check" "$tmp/pending-clean.img" > "$tmp/out"
+grep -Fx 'clean: head=1:4' "$tmp/out"
+test "$(read_be32 "$tmp/pending-clean.img" 148)" = 10

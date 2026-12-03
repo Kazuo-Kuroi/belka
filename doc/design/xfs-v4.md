@@ -378,7 +378,24 @@ The synthetic fixture exercises a stale index slot and releases the
 directory and external attribute blocks together. Separate directory
 data and index blocks, larger directory blocks, other inode types,
 flagged inodes and quota accounting remain open.
-Writing a clean journal and kernel media ordering also remain Stage 2 work.
+Use `build/tools/xfs-logcheck --finalize --replay output.img input.img`
+to publish a clean offline copy. This mode replays committed metadata,
+completes pending extent frees, drains the unlinked buckets, and
+rebuilds lazy primary-superblock counters from the allocation groups.
+It appends a checksummed V2 unmount record at the recovered head and
+verifies the result before publishing an output file. A replay error
+prevents publication. Finalizing the resulting clean copy is idempotent.
+
+Stock 512-byte and 4 KiB sector crash images and a stock truncation
+journal cut with an outstanding extent-free intent passed
+`xfs_logprint -t` and `xfs_repair -n` after finalization. A prepared
+stock-based fixture placed the new unmount record across the journal
+boundary. Belka mounted that copy and the recovered 4 KiB sector image
+read-only in QEMU. The host suite covers eager and lazy counters,
+ring wrap, pending intents, and failure before publication.
+
+Kernel recovery, exclusive device ownership, transaction reservations,
+and on-device write and flush ordering remain Stage 2 work.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)
 [XFS short-form attribute layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/extended_attributes.asciidoc)
 [XFS inode item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Inode_Log_Item)
@@ -399,9 +416,8 @@ The initial read-only implementation lives in
 `mount -F xfs -o ro /dev/<device> /mountpoint`. It accepts regular files,
 directories, and symlinks with V2 inodes. Inodes with populated attribute
 forks and special-file inodes return `EOPNOTSUPP`. It checks the journal's
-current cycle for a valid final unmount record. A journal ending in a
-record whose header and payload straddle the ring boundary is outside
-this initial reader's supported clean-log profile.
+current cycle for a valid final unmount record, including records that
+span the journal ring boundary.
 
 `make test-xfs MKFS_XFS=/path/to/mkfs.xfs` generates disposable stock
 images with a V4-capable version of xfsprogs, tests both sector sizes
