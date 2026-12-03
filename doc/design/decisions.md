@@ -6329,3 +6329,23 @@ supplies the default yacc entry points in `liby.a`.
 
 [Issue 6 time](https://mirror.math.princeton.edu/pub/oldlinux/Linux.old/Ref-docs/POSIX/susv3/utilities/time.html)
 and [Issue 6 c99](https://www.gaertner.de/~neitzel/susv3/utilities/c99.html).
+
+## Terminal and encoding utilities (2026-12-02)
+
+- Import FreeBSD's permissively licensed `tabs`, `mesg`, `ctags` and
+  traditional and Base64 encoders. Wire `tabs` to the installed terminfo
+  database. Install the commands, manual pages and redistribution notices
+  in the base image.
+- Use the terminal's other-write bit for `mesg y` and clear both
+  group-write and other-write on `mesg n`. Belka PTYs inherit the
+  creating user's group. This lets users accept messages across groups
+  while keeping `write` unprivileged. `write` selects a live terminal
+  owned by the recipient through the system utmpx database.
+- Install `newgrp` as a static setuid-root program. Use the real user's
+  account and group membership for authorization. Group passwords are
+  unsupported. A denied request still starts the caller's shell with the
+  original group IDs. Drop the elevated user ID before setting up or
+  executing the shell.
+- Decode to the pathname carried in the header or selected by `-o`.
+  Apply the encoded access mode to a regular output file after a
+  successful decode. Support the Issue 6 `/dev/stdout` convention.

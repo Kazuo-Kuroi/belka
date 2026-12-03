@@ -1,0 +1,36 @@
+.\" Copyright (c) 2026 Setsuna Software L.C.
+.\" Created: 2026-12-02
+.\" SPDX-License-Identifier: MIT
+.Dd December 2, 2026
+.Dt NEWGRP 1
+.Os Belka
+.Sh NAME
+.Nm newgrp
+.Nd run a shell with a different group
+.Sh SYNOPSIS
+.Nm
+.Op Fl l
+.Op Ar group
+.Sh DESCRIPTION
+.Nm
+starts the calling user's login shell with the requested real and effective
+group ID.
+Without a group operand it selects the primary group from
+.Pa /etc/passwd .
+The user must be root, already have the group as their effective group, or
+be a member of the group according to the account database.
+An unknown group or denied group change produces a diagnostic and starts
+the shell with the original group IDs.
+.Pp
+Normally the shell inherits the environment and working directory.
+With
+.Fl l
+(or a single
+.Cm - ) ,
+it starts as a login shell in the user's home directory with a new
+environment.
+.Sh SEE ALSO
+.Xr chgrp 1 ,
+.Xr id 1 ,
+.Xr sh 1 ,
+.Xr su 1

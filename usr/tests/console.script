@@ -42,6 +42,32 @@ expect \r\n.8414\r\n
 send /usr/bin/time -p sh -c 'exit 7' 2>/tmp/time.out; test $? -eq 7 && grep '^real ' /tmp/time.out\r
 expect \r\nreal\x20
 
+# Stage 3 encoding, tags, and terminal capabilities.
+send printf 'a\000\377b' > /tmp/uu-input; chmod 751 /tmp/uu-input\r
+send uuencode /tmp/uu-input /tmp/uu-output | uudecode && cmp /tmp/uu-input /tmp/uu-output && stat -f '%Op' /tmp/uu-output\r
+expect \r\n100751\r\n
+send uuencode -m /tmp/uu-input /dev/stdout | uudecode > /tmp/uu-output; cmp /tmp/uu-input /tmp/uu-output && echo base64-roundtrip-ok\r
+expect \r\nbase64-roundtrip-ok\r\n
+send echo 'int alpha(void) { return 1; }' > /tmp/tags.c; ctags -x /tmp/tags.c\r
+expect \r\nalpha\x20
+send tabs -T vt100 -0 > /tmp/tabs-out && test "$(wc -c < /tmp/tabs-out)" -eq 6 && echo tabs-clear-ok\r
+expect \r\ntabs-clear-ok\r\n
+
+# A non-root shell changes group and can write only when the terminal opts in.
+send groupadd -g 1234 stagetarget && useradd -u 1235 -g users -G stagetarget -d /tmp -s /bin/sh stageuser\r
+expect #\x20
+send printf 'id -u; id -g\\n' | su stageuser -c 'newgrp stagetarget'\r
+expect \r\n1235\r\n1234\r\n
+send printf 'id -u; id -g\\n' | su stageuser -c 'newgrp wheel'\r
+expect permission denied\r\n1235\r\n100\r\n
+send mesg y && printf 'terminal-message\\n' | su stageuser -c 'write root console'\r
+expect Message from stageuser (console)
+expect \r\nterminal-message\r\nEOT\r\n
+send mesg n; printf 'denied\\n' | su stageuser -c 'write root console'\r
+expect no terminal accepting messages
+send userdel stageuser && groupdel stagetarget\r
+expect #\x20
+
 # S-PF starts disabled. Check and load a policy through its normal tool.
 send spfctl status\r
 expect \r\ndisabled\r\n

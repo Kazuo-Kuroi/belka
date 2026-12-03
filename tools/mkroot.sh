@@ -222,6 +222,9 @@ cp contrib/netbsd/bin/stty/NOTICE "$src/usr/share/licenses/stty/"
 for prog in tic infocmp tput passwd su less mandoc; do
         cp "$sys/$prog" "$src/usr/bin/$prog"    # dynamic: not stripped
 done
+for prog in tabs mesg write newgrp uuencode uudecode ctags; do
+        cp "$sys/$prog" "$src/usr/bin/$prog"
+done
 # Development tools remain unstripped: GNU strip damages dynamic illumos ELF.
 for prog in bmake gmake m4 tsort yacc lex ld ar nm samu muon; do
         cp "$sys/$prog" "$src/usr/bin/$prog"
@@ -264,6 +267,15 @@ mkdir -p "$src/usr/share/man/man1" "$src/usr/share/man/man3" \
     "$src/usr/share/man/man5" "$src/usr/share/man/man7" "$src/usr/share/man/man8"
 cp "$sys/file.1" contrib/bc/manuals/bc.1 usr/bin/time/time.1 \
     "$src/usr/share/man/man1/"
+for prog in tabs mesg ctags; do
+        cp "contrib/freebsd/usr.bin/$prog/$prog.1" "$src/usr/share/man/man1/"
+done
+cp usr/bin/newgrp/newgrp.1 usr/bin/write/write.1 usr/bin/uuencode/uuencode.1 \
+    "$src/usr/share/man/man1/"
+ln "$src/usr/share/man/man1/uuencode.1" "$src/usr/share/man/man1/uudecode.1"
+cp contrib/freebsd/usr.bin/bintrans/uuencode.format.5 "$src/usr/share/man/man5/"
+mkdir -p "$src/usr/share/licenses/stage3"
+cp contrib/freebsd/usr.bin/NOTICE.stage3 "$src/usr/share/licenses/stage3/NOTICE"
 cp "$sys/libmagic.3" "$src/usr/share/man/man3/"
 cp "$sys/magic.5" "$src/usr/share/man/man5/"
 mkdir -p "$src/usr/share/licenses/file" "$src/usr/share/licenses/bc"
@@ -518,7 +530,7 @@ $FAKEROOT sh -c '
         chmod 4555 "$src/usr/bin/login" "$src/usr/bin/passwd" \
             "$src/usr/bin/su" "$src/usr/bin/chsh" \
             "$src/usr/bin/ping" "$src/usr/bin/traceroute" \
-            "$src/usr/bin/crontab"
+            "$src/usr/bin/crontab" "$src/usr/bin/newgrp"
         chmod 0400 "$src/etc/shadow"
         chmod 1777 "$src/tmp" "$src/var/tmp" "$src/var/tmp/vi.recover"
         chmod 0700 "$src/adm"

@@ -1,0 +1,39 @@
+.\" Copyright (c) 2026 Setsuna Software L.C.
+.\" Created: 2026-12-02
+.\" SPDX-License-Identifier: MIT
+.Dd December 2, 2026
+.Dt UUENCODE 1
+.Os Belka
+.Sh NAME
+.Nm uuencode ,
+.Nm uudecode
+.Nd encode or decode a binary file as text
+.Sh SYNOPSIS
+.Nm uuencode
+.Op Fl m
+.Op Ar file
+.Ar decode_pathname
+.Nm uudecode
+.Op Fl o Ar outfile
+.Op Ar file
+.Sh DESCRIPTION
+.Nm uuencode
+reads the named file or standard input and writes encoded text to standard
+output.
+The header carries the output pathname and permission bits.
+With
+.Fl m ,
+the data is encoded as Base64.
+.Pp
+.Nm uudecode
+reads either encoding from the named file or standard input.
+It uses the pathname from the header unless
+.Fl o
+supplies a different pathname.
+The pathname
+.Pa /dev/stdout
+selects standard output.
+Decoded regular files receive the access permission bits recorded in the
+header.
+.Sh SEE ALSO
+.Xr uuencode.format 5

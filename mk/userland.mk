@@ -870,6 +870,7 @@ $(ZLIB_LIB): $(ZLIB_OBJS)
 	ar rcs $@ $^
 
 include mk/stage2-tools.mk
+include mk/stage3-tools.mk
 
 # NetBSD gzip, using the existing zlib and legacy Unix decoders.
 GZIP            := $(NB)/usr.bin/gzip
@@ -996,7 +997,7 @@ SYS_PROGS       := $(addprefix $(SYS_DIR)/,init login getty reboot uadmin dmesg 
                    netcfg spfctl newfs_msdos fsck_msdos mksh tcsh accounts nologin syslogd swap \
                    uvnetd rv100d)
 
-sys-progs: $(SYS_PROGS)
+sys-progs: $(SYS_PROGS) $(STAGE3_TOOLS)
 
 .PHONY: sys-progs
 
@@ -1312,7 +1313,8 @@ ssh-progs: $(DB_PROGS)
 # for each boot.
 ROOT_IMG        := build/root-$(TOOLCHAIN)$(LDSUFFIX).img
 ROOT_TEST_IMG   := build/root-test-$(TOOLCHAIN)$(LDSUFFIX).img
-ROOT_DEPS       := $(STAGE2_TOOLS) $(wildcard build/native-compiler-sdk/*.stamp \
+ROOT_DEPS       := $(STAGE2_TOOLS) $(STAGE3_TOOLS) $(STAGE3_DOCS) \
+                   $(wildcard build/native-compiler-sdk/*.stamp \
                    build/native-libc-sdk/*.stamp build/native-object-sdk/*.stamp \
                    build/native-gcc-source-sdk/*.stamp) $(SYS_PROGS) $(SYS_DIR)/ps $(DJB_PROGS) $(SYS_DIR)/dhcpcd \
                    $(SYS_DIR)/ping $(SYS_DIR)/traceroute $(SYS_DIR)/whois \

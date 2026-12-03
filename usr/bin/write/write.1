@@ -1,0 +1,34 @@
+.\" Copyright (c) 2026 Setsuna Software L.C.
+.\" Created: 2026-12-02
+.\" SPDX-License-Identifier: MIT
+.Dd December 2, 2026
+.Dt WRITE 1
+.Os Belka
+.Sh NAME
+.Nm write
+.Nd send a message to a logged-in user's terminal
+.Sh SYNOPSIS
+.Nm
+.Ar user
+.Op Ar terminal
+.Sh DESCRIPTION
+.Nm
+sends a greeting identifying the sender, reads lines from standard input,
+and sends them to the recipient's terminal.
+End-of-file or an interrupt ends the message with
+.Ql EOT .
+.Pp
+The optional terminal operand is a device name such as
+.Pa console
+or
+.Pa pts/0 .
+If omitted, the most recently active terminal that accepts messages is
+selected, preferring one other than the sender's terminal.
+A recipient can allow messages with
+.Ic mesg y
+or deny them with
+.Ic mesg n .
+Root can send messages regardless of this setting.
+.Sh SEE ALSO
+.Xr mesg 1 ,
+.Xr who 1
