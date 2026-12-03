@@ -265,24 +265,36 @@ Cutting the test copy of that journal between an EFI and its EFD left
 one pending intent covering two extents.
 
 Use `build/tools/xfs-logcheck --apply-intents --replay output.img input.img`
-to complete pending frees in the existing free-space tree blocks. After
-metadata replay, the tool checks both trees, their keys and sibling
+to complete pending frees on an offline copy. After metadata replay,
+the tool checks both trees, their keys and sibling
 links, the AGF counters, and the active AGFL entries. It coalesces adjacent
 free ranges, distributes the ordered records across existing leaves, and
 updates ancestor keys and AGF counters. It also updates the primary
 superblock free-block count on volumes with eager counters. The on-disk
-lazy counter is left for clean-unmount accounting. Overlaps with existing
-free space or reserved blocks and updates that require splitting or
-merging tree blocks prevent publication. The output retains the journal
-and is an intermediate recovery fixture.
+lazy counter is left for clean-unmount accounting. When a root leaf
+fills, the tool can allocate a new root and sibling from the AGFL. It
+can also grow or shrink the leaf set beneath a single internal root and
+collapse that root when only one leaf remains. Each tree block moved
+between a tree and the AGFL updates the AGF accounting. Updates that
+need more AGFL blocks or slots than are available, a resize above the
+leaf parents, or overlaps with free or reserved space prevent
+publication. The output retains the journal and is an intermediate
+recovery fixture.
 
 Root-leaf and two-level stock V4 fixtures matched Linux recovery for
 free-space records, AGF counters, and inode mappings. The two-level
 fixture contained 946 free-space records in each tree after recovery.
+Two further stock crash cuts exercised root splitting. The recovered
+inode mappings and the union of free extents, AGFL entries, and
+free-space tree blocks matched Linux. Linux also rebalances the AGFL
+before freeing extents, so individual counters and tree shapes can
+differ. Synthetic fixtures cover root collapse, leaf growth and
+contraction, and AGFL capacity failures.
 
 The replay subset rejects special inode types and quota records.
-Allocating and releasing free-space tree blocks, reclaiming unlinked
-inodes, writing a clean journal, and kernel media ordering remain Stage 2 work.
+Resizing deeper free-space trees, replenishing the AGFL, reclaiming
+unlinked inodes, writing a clean journal, and kernel media ordering
+remain Stage 2 work.
 [XFS inode item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Inode_Log_Item)
 [XFS extent B+tree layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/data_extents.asciidoc)
 [XFS V2 flush-counter semantics](https://kernel.googlesource.com/pub/scm/linux/kernel/git/stable/linux-stable/+/141b97433d77e39ac3ac111a7b3852192035259c/fs/xfs/xfs_log_recover.c)

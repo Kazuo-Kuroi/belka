@@ -496,26 +496,28 @@ extent_free_image(const char *kind)
 
 static void
 free_space_tree(unsigned root_agb, unsigned first_agb, const char *magic,
-    unsigned count)
+    unsigned leaves, unsigned count)
 {
         unsigned char *root = image + root_agb * XFS_BLOCK_SIZE;
         unsigned ptr_offset = 16 + ((XFS_BLOCK_SIZE - 16) / 12) * 8;
 
         memcpy(root, magic, 4);
-        put32(root + 4, (1u << 16) | 2);
+        put32(root + 4, leaves == 1 ? count : (1u << 16) | leaves);
         memset(root + 8, 0xff, 8);
-        for (unsigned i = 0; i < 2; i++) {
-                unsigned agb = first_agb + i;
+        for (unsigned i = 0; i < leaves; i++) {
+                unsigned agb = leaves == 1 ? root_agb : first_agb + i;
                 unsigned char *leaf = image + agb * XFS_BLOCK_SIZE;
                 unsigned start = 32 + i * count * 2;
 
-                put32(root + 16 + i * 8, start);
-                put32(root + 20 + i * 8, 1);
-                put32(root + ptr_offset + i * 4, agb);
+                if (leaves != 1) {
+                        put32(root + 16 + i * 8, start);
+                        put32(root + 20 + i * 8, 1);
+                        put32(root + ptr_offset + i * 4, agb);
+                }
                 memcpy(leaf, magic, 4);
                 put32(leaf + 4, count);
-                put32(leaf + 8, i == 0 ? UINT32_MAX : first_agb);
-                put32(leaf + 12, i == 0 ? first_agb + 1 : UINT32_MAX);
+                put32(leaf + 8, i == 0 ? UINT32_MAX : agb - 1);
+                put32(leaf + 12, i + 1 == leaves ? UINT32_MAX : agb + 1);
                 for (unsigned j = 0; j < count; j++) {
                         put32(leaf + 16 + j * 8, start + j * 2);
                         put32(leaf + 20 + j * 8, 1);
@@ -526,35 +528,52 @@ free_space_tree(unsigned root_agb, unsigned first_agb, const char *magic,
 static void
 free_multilevel_image(const char *kind)
 {
-        unsigned char data[512] = { 0 }, efi[32] = { 0 };
+        unsigned char data[512] = { 0 }, efi[64] = { 0 };
         unsigned char *agf = image + XFS_LOG_BASIC;
         unsigned char *agi = agf + XFS_LOG_BASIC;
+        unsigned char *agfl = agi + XFS_LOG_BASIC;
         unsigned char *p = checkpoint(data, 1, 1);
-        unsigned count = strcmp(kind, "free-tree-split") == 0 ? 510 : 255;
-        unsigned start = 30;
+        int round_trip = strcmp(kind, "free-root-round-trip") == 0;
+        unsigned leaves = strcmp(kind, "free-root-split") == 0 || round_trip ? 1 : 2;
+        unsigned count = leaves == 1 || strcmp(kind, "free-tree-split") == 0 ||
+            strcmp(kind, "free-tree-grow") == 0 ? 510 : 255;
+        unsigned start = 30, flcount = 0, tree_blocks;
 
+        if (leaves == 1 || strcmp(kind, "free-tree-grow") == 0)
+                flcount = 4;
+        if (strcmp(kind, "free-tree-full-agfl") == 0)
+                flcount = 128;
+        if (strcmp(kind, "free-tree-prune") == 0)
+                leaves = 3;
+        tree_blocks = leaves == 1 ? 0 : 2 * leaves;
         put32(image + 12, TREE_IMAGE_BLOCKS);
         put32(image + 84, TREE_IMAGE_BLOCKS);
-        put32(image + 148, 2 * count);
+        put32(image + 148, leaves * count + flcount + tree_blocks);
         image[124] = 12;
         memcpy(agf, "XAGF", 4);
         put32(agf + 4, 1);
         put32(agf + 12, TREE_IMAGE_BLOCKS);
         put32(agf + 16, 5);
         put32(agf + 20, 6);
-        put32(agf + 28, 2);
-        put32(agf + 32, 2);
-        put32(agf + 44, 127);
-        put32(agf + 52, 2 * count);
+        put32(agf + 28, leaves == 1 ? 1 : 2);
+        put32(agf + 32, leaves == 1 ? 1 : 2);
+        put32(agf + 40, 126);
+        put32(agf + 44, (125 + flcount) % 128);
+        put32(agf + 48, flcount);
+        put32(agf + 52, leaves * count);
         put32(agf + 56, 1);
-        put32(agf + 60, 4);
+        put32(agf + 60, tree_blocks);
         put32(agi, XFS_AGI_MAGIC);
         put32(agi + 4, 1);
         put32(agi + 12, TREE_IMAGE_BLOCKS);
         put32(agi + 20, 7);
-        free_space_tree(5, 8, "ABTB", count);
-        free_space_tree(6, 10, "ABTC", count);
-        if (strcmp(kind, "free-tree-merge") == 0)
+        free_space_tree(5, 8, "ABTB", leaves, count);
+        free_space_tree(6, 8 + leaves, "ABTC", leaves, count);
+        for (unsigned i = 0; i < flcount; i++)
+                put32(agfl + ((126 + i) % 128) * 4, 16 + i + (flcount == 128 ? 1560 : 0));
+        if (strcmp(kind, "free-tree-merge") == 0 ||
+            strcmp(kind, "free-tree-prune") == 0 ||
+            strcmp(kind, "free-tree-full-agfl") == 0)
                 start = 32 + count * 2 - 1;
         if (strcmp(kind, "free-tree-reserved") == 0)
                 start = 8;
@@ -564,11 +583,17 @@ free_multilevel_image(const char *kind)
                 put32(image + 9 * XFS_BLOCK_SIZE + 12, 8);
 
         putle32(efi, XFS_LI_EFI | (1u << 16));
-        putle32(efi + 4, 1);
+        putle32(efi + 4, round_trip ? 3 : 1);
         putle32(efi + 8, 7);
         putle32(efi + 16, start);
         putle32(efi + 24, 1);
-        p = op(p, 1, 0, efi, sizeof(efi));
+        if (round_trip) {
+                putle32(efi + 32, 31);
+                putle32(efi + 40, 1);
+                putle32(efi + 48, 33);
+                putle32(efi + 56, 1);
+        }
+        p = op(p, 1, 0, efi, round_trip ? sizeof(efi) : 32);
         p = op(p, 1, XFS_LOG_COMMIT, NULL, 0);
         record(0, 1, 0, 1, data, (unsigned)(p - data), 4);
 }
@@ -689,7 +714,12 @@ main(int argc, char **argv)
                 extent_free_image(argv[2]);
                 image_blocks = LARGE_IMAGE_BLOCKS;
         } else if (strcmp(argv[2], "free-multilevel") == 0 ||
+            strcmp(argv[2], "free-root-split") == 0 ||
+            strcmp(argv[2], "free-root-round-trip") == 0 ||
             strcmp(argv[2], "free-tree-merge") == 0 ||
+            strcmp(argv[2], "free-tree-prune") == 0 ||
+            strcmp(argv[2], "free-tree-grow") == 0 ||
+            strcmp(argv[2], "free-tree-full-agfl") == 0 ||
             strcmp(argv[2], "free-tree-split") == 0 ||
             strcmp(argv[2], "free-tree-reserved") == 0 ||
             strcmp(argv[2], "free-tree-key") == 0 ||

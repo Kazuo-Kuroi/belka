@@ -94,13 +94,50 @@ for block in 9 11; do
             cmp "$tmp/count" -
 done
 
-for kind in free-overlap free-reserved free-bad-tree free-tree-merge \
+read_be32()
+{
+        set -- $(od -An -j "$2" -N 4 -tu1 "$1")
+        echo "$(($1 * 16777216 + $2 * 65536 + $3 * 256 + $4))"
+}
+
+for kind in free-root-split free-tree-grow free-tree-merge free-tree-prune free-root-round-trip; do
+        "$fixture" "$tmp/$kind.img" "$kind"
+        outimg="$tmp/$kind-replayed.img"
+        "$check" --apply-intents --replay "$outimg" "$tmp/$kind.img" > "$tmp/out"
+        case $kind in
+        free-root-split) roots='17 19'; depth=2; freelist='2 1 0'; blocks=4 ;;
+        free-tree-grow) roots='5 6'; depth=2; freelist='0 1 2'; blocks=6 ;;
+        free-tree-merge) roots='8 10'; depth=1; freelist='126 1 4'; blocks=0 ;;
+        free-tree-prune) roots='5 6'; depth=2; freelist='126 127 2'; blocks=4 ;;
+        free-root-round-trip) roots='5 6'; depth=1; freelist='2 5 4'; blocks=0 ;;
+        esac
+        test "$(read_be32 "$outimg" 528) $(read_be32 "$outimg" 532)" = "$roots"
+        test "$(read_be32 "$outimg" 540) $(read_be32 "$outimg" 544)" = "$depth $depth"
+        test "$(read_be32 "$outimg" 552) $(read_be32 "$outimg" 556) $(read_be32 "$outimg" 560)" = "$freelist"
+        test "$(read_be32 "$outimg" 572)" = "$blocks"
+done
+
+test "$(read_be32 "$tmp/free-root-split-replayed.img" $((17 * 4096 + 4)))" = 65538
+test "$(read_be32 "$tmp/free-root-split-replayed.img" $((17 * 4096 + 2736)))" = 5
+test "$(read_be32 "$tmp/free-root-split-replayed.img" $((17 * 4096 + 2740)))" = 16
+test "$(read_be32 "$tmp/free-root-split-replayed.img" $((16 * 4096 + 8)))" = 5
+test "$(read_be32 "$tmp/free-tree-grow-replayed.img" $((5 * 4096 + 4)))" = 65539
+test "$(read_be32 "$tmp/free-tree-merge-replayed.img" $((8 * 4096 + 4)))" = 509
+test "$(read_be32 "$tmp/free-tree-merge-replayed.img" $((1536 + 126 * 4)))" = 9
+test "$(read_be32 "$tmp/free-tree-merge-replayed.img" $((1536 + 127 * 4)))" = 5
+test "$(read_be32 "$tmp/free-tree-prune-replayed.img" $((9 * 4096 + 12)))" = 4294967295
+test "$(read_be32 "$tmp/free-root-round-trip-replayed.img" $((5 * 4096 + 4)))" = 509
+test "$(read_be32 "$tmp/free-root-round-trip-replayed.img" $((5 * 4096 + 16)))" = 30
+test "$(read_be32 "$tmp/free-root-round-trip-replayed.img" $((5 * 4096 + 20)))" = 5
+
+for kind in free-overlap free-reserved free-bad-tree free-tree-full-agfl \
     free-tree-split free-tree-reserved free-tree-key free-tree-sibling; do
         case $kind in
         free-overlap) pattern='pending extent overlaps existing free space' ;;
         free-reserved) pattern='pending extent touches reserved space' ;;
         free-bad-tree) pattern='free-space trees disagree' ;;
-        free-tree-merge|free-tree-split) pattern='extent free requires a free-space tree split or merge' ;;
+        free-tree-full-agfl) pattern='AGFL has no room for a released free-space tree block' ;;
+        free-tree-split) pattern='AGFL has too few blocks for a free-space tree split' ;;
         free-tree-reserved) pattern='pending extent overlaps free-space tree blocks' ;;
         free-tree-key) pattern='incorrect free-space tree key' ;;
         free-tree-sibling) pattern='invalid free-space sibling chain' ;;

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-/* Complete an extent free using the existing V4 free-space tree blocks. */
+/* Complete extent frees in a private V4 image. */
 #include <err.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +33,11 @@ struct free_ag {
         uint32_t number, blocks;
         uint32_t reserved[XFS_BLOCK_SIZE / 4 + 1];
         unsigned reserve_count;
+};
+
+struct ag_freelist {
+        unsigned char *data;
+        unsigned slots, first, last, count;
 };
 
 struct alloc_block {
@@ -202,6 +207,95 @@ write_leaf(unsigned char *leaf, const struct free_range *ranges, unsigned count)
         }
 }
 
+static struct alloc_block
+take_tree_block(struct ag_freelist *fl, unsigned char *base, uint32_t agno)
+{
+        struct alloc_block node = { 0 };
+
+        if (fl->count == 0)
+                errx(1, "AGFL has too few blocks for a free-space tree split in AG %u",
+                    agno);
+        node.agb = xfs_be32(fl->data + fl->first * 4);
+        fl->first = (fl->first + 1) % fl->slots;
+        fl->count--;
+        node.data = base + (uint64_t)node.agb * XFS_BLOCK_SIZE;
+        memset(node.data, 0, XFS_BLOCK_SIZE);
+        return node;
+}
+
+static void
+release_tree_block(struct ag_freelist *fl, uint32_t block, uint32_t agno)
+{
+        if (fl->count == fl->slots)
+                errx(1, "AGFL has no room for a released free-space tree block in AG %u",
+                    agno);
+        fl->last = (fl->last + 1) % fl->slots;
+        fl->count++;
+        store_be32(fl->data + fl->last * 4, block);
+}
+
+static void
+write_block_header(struct alloc_block *node, uint32_t magic, uint32_t left,
+    uint32_t right)
+{
+        store_be32(node->data, magic);
+        store_be32(node->data + 4, (uint32_t)node->level << 16 | node->count);
+        store_be32(node->data + 8, left);
+        store_be32(node->data + 12, right);
+}
+
+/* Change the leaf count of a tree whose leaves are children of its root. */
+static void
+resize_tree(struct alloc_tree *tree, struct ag_freelist *fl, unsigned char *base,
+    size_t count, uint32_t agno)
+{
+        int grow = count > tree->leaves * XFS_ALLOC_MAX;
+        struct alloc_block *root = &tree->nodes[0];
+
+        if (root->level > 1 || (grow && tree->leaves == XFS_ALLOC_NODE_MAX))
+                errx(1, "extent free requires resizing an internal free-space tree level in AG %u",
+                    agno);
+        if (grow) {
+                struct alloc_block right = take_tree_block(fl, base, agno);
+
+                tree->nodes = grow_array(tree->nodes, &tree->nodes_capacity,
+                    tree->leaves + 2, sizeof(*tree->nodes));
+                root = &tree->nodes[0];
+                if (root->level == 0) {
+                        tree->nodes[1] = *root;
+                        *root = take_tree_block(fl, base, agno);
+                        root->level = 1;
+                }
+                tree->nodes[++tree->leaves] = right;
+        } else {
+                release_tree_block(fl, tree->nodes[tree->leaves].agb, agno);
+                if (--tree->leaves == 1) {
+                        release_tree_block(fl, root->agb, agno);
+                        *root = tree->nodes[1];
+                        root->parent_key = NULL;
+                }
+        }
+
+        tree->nodes_used = root->level == 0 ? 1 : tree->leaves + 1;
+        if (root->level != 0) {
+                unsigned char *keys = root->data + XFS_ALLOC_HEADER;
+                unsigned char *pointers = keys + XFS_ALLOC_NODE_MAX * XFS_ALLOC_RECORD;
+
+                root->count = (unsigned)tree->leaves;
+                for (size_t i = 1; i < tree->nodes_used; i++) {
+                        struct alloc_block *leaf = &tree->nodes[i];
+                        uint32_t left = i == 1 ? UINT32_MAX : tree->nodes[i - 1].agb;
+                        uint32_t right = i + 1 == tree->nodes_used ?
+                            UINT32_MAX : tree->nodes[i + 1].agb;
+
+                        leaf->parent_key = keys + (i - 1) * XFS_ALLOC_RECORD;
+                        store_be32(pointers + (i - 1) * 4, leaf->agb);
+                        write_block_header(leaf, tree->magic, left, right);
+                }
+        }
+        write_block_header(root, tree->magic, UINT32_MAX, UINT32_MAX);
+}
+
 static void
 write_tree(struct alloc_tree *tree, const struct free_range *ranges, size_t count,
     uint32_t agno)
@@ -210,8 +304,7 @@ write_tree(struct alloc_tree *tree, const struct free_range *ranges, size_t coun
         size_t leaves = tree->leaves, used = 0;
 
         if (count > leaves * XFS_ALLOC_MAX || count < leaves * minimum)
-                errx(1, "extent free requires a free-space tree split or merge in AG %u",
-                    agno);
+                errx(1, "extent free exceeds free-space tree leaf capacity in AG %u", agno);
         for (size_t i = 0; i < tree->nodes_used; i++) {
                 struct alloc_block *node = &tree->nodes[i];
                 size_t remaining, low, high, fit;
@@ -244,6 +337,17 @@ write_tree(struct alloc_tree *tree, const struct free_range *ranges, size_t coun
                 store_be32(node->parent_key, ranges[first].start);
                 store_be32(node->parent_key + 4, ranges[first].blocks);
         }
+}
+
+static void
+update_tree(struct alloc_tree *tree, struct ag_freelist *fl, unsigned char *base,
+    size_t count, uint32_t agno)
+{
+        unsigned minimum = tree->nodes_used == 1 ? 0 : XFS_ALLOC_MAX / 2;
+
+        if (count > tree->leaves * XFS_ALLOC_MAX || count < tree->leaves * minimum)
+                resize_tree(tree, fl, base, count, agno);
+        write_tree(tree, tree->records, count, agno);
 }
 
 static size_t
@@ -387,12 +491,11 @@ xfs_replay_free_extent(const struct xfs_replay *rp, unsigned char *image,
         struct alloc_tree bno = { .magic = XFS_ABTB_MAGIC };
         struct alloc_tree cnt = { .magic = XFS_ABTC_MAGIC };
         unsigned sector_size = rp->sector_step * XFS_LOG_BASIC;
-        unsigned slots = sector_size / 4;
         unsigned char *base, *agf;
-        const unsigned char *agi, *agfl;
+        const unsigned char *agi;
+        struct ag_freelist fl = { .slots = sector_size / 4 };
         uint64_t remaining, base_sector;
-        uint32_t fl_first, fl_last, fl_count;
-        size_t count;
+        size_t count, old_tree_blocks, new_tree_blocks;
 
         /* The log scanner has checked the extent against the image geometry. */
         ag.base = (uint64_t)ag.number * rp->ag_blocks;
@@ -405,7 +508,7 @@ xfs_replay_free_extent(const struct xfs_replay *rp, unsigned char *image,
         base = image + ag.base * XFS_BLOCK_SIZE;
         agf = base + sector_size;
         agi = agf + sector_size;
-        agfl = agi + sector_size;
+        fl.data = agf + 2 * sector_size;
         if (xfs_be32(agf) != XFS_AGF_MAGIC || xfs_be32(agf + 4) != 1 ||
             xfs_be32(agf + 8) != ag.number || xfs_be32(agf + 12) != ag.blocks ||
             xfs_be32(agi) != XFS_AGI_MAGIC || xfs_be32(agi + 4) != 1 ||
@@ -414,14 +517,14 @@ xfs_replay_free_extent(const struct xfs_replay *rp, unsigned char *image,
                     ag.number);
         reserve_block(&ag, xfs_be32(agi + 20));
 
-        fl_first = xfs_be32(agf + 40);
-        fl_last = xfs_be32(agf + 44);
-        fl_count = xfs_be32(agf + 48);
-        if (fl_first >= slots || fl_last >= slots || fl_count > slots ||
-            (fl_first + fl_count + slots - 1) % slots != fl_last)
+        fl.first = xfs_be32(agf + 40);
+        fl.last = xfs_be32(agf + 44);
+        fl.count = xfs_be32(agf + 48);
+        if (fl.first >= fl.slots || fl.last >= fl.slots || fl.count > fl.slots ||
+            (fl.first + fl.count + fl.slots - 1) % fl.slots != fl.last)
                 errx(1, "invalid AGFL bounds in AG %u", ag.number);
-        for (uint32_t i = 0; i < fl_count; i++)
-                reserve_block(&ag, xfs_be32(agfl + ((fl_first + i) % slots) * 4));
+        for (unsigned i = 0; i < fl.count; i++)
+                reserve_block(&ag, xfs_be32(fl.data + ((fl.first + i) % fl.slots) * 4));
         if (!free_range_valid(&ag, range))
                 errx(1, "pending extent touches reserved space in AG %u", ag.number);
 
@@ -432,10 +535,21 @@ xfs_replay_free_extent(const struct xfs_replay *rp, unsigned char *image,
         memcpy(cnt.records, bno.records, count * sizeof(*bno.records));
         qsort(cnt.records, count, sizeof(*cnt.records), by_length);
         update_free_blocks(rp, image, blocks);
-        write_tree(&bno, bno.records, count, ag.number);
-        write_tree(&cnt, cnt.records, count, ag.number);
+        old_tree_blocks = bno.nodes_used + cnt.nodes_used - 2;
+        update_tree(&bno, &fl, base, count, ag.number);
+        update_tree(&cnt, &fl, base, count, ag.number);
+        new_tree_blocks = bno.nodes_used + cnt.nodes_used - 2;
+        store_be32(agf + 16, bno.nodes[0].agb);
+        store_be32(agf + 20, cnt.nodes[0].agb);
+        store_be32(agf + 28, bno.nodes[0].level + 1);
+        store_be32(agf + 32, cnt.nodes[0].level + 1);
+        store_be32(agf + 40, fl.first);
+        store_be32(agf + 44, fl.last);
+        store_be32(agf + 48, fl.count);
         store_be32(agf + 52, xfs_be32(agf + 52) + blocks);
         store_be32(agf + 56, cnt.records[count - 1].blocks);
+        if (new_tree_blocks != old_tree_blocks)
+                store_be32(agf + 60, (uint32_t)new_tree_blocks);
         free(bno.nodes);
         free(bno.records);
         free(cnt.nodes);
