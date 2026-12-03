@@ -1069,6 +1069,29 @@ free_orphan_fork(const struct xfs_replay *rp, unsigned char *image,
 }
 
 static void
+check_short_attrs(const unsigned char *p, unsigned capacity)
+{
+        unsigned size, offset = 4;
+
+        if (capacity < 4)
+                errx(1, "invalid unlinked inode short-form attribute size");
+        size = xfs_be16(p);
+        if (size < 4 || size > capacity)
+                errx(1, "invalid unlinked inode short-form attribute size");
+        for (unsigned i = 0; i < p[2]; i++) {
+                const unsigned char *entry = p + offset;
+
+                if (size - offset < 3 || entry[0] == 0 ||
+                    (unsigned)entry[0] + entry[1] > size - offset - 3 ||
+                    memchr(entry + 3, 0, entry[0]) != NULL)
+                        errx(1, "invalid unlinked inode short-form attribute entry");
+                offset += 3u + entry[0] + entry[1];
+        }
+        if (offset != size)
+                errx(1, "unlinked inode short-form attribute count disagrees with size");
+}
+
+static void
 reclaim_inode(const struct xfs_replay *rp, const struct replay_ag *ag,
     unsigned char *image, unsigned char *p, unsigned char *record, uint32_t agino)
 {
@@ -1081,7 +1104,8 @@ reclaim_inode(const struct xfs_replay *rp, const struct replay_ag *ag,
         if (!S_ISREG(xfs_be16(p + 2)) ||
             (p[5] != XFS_FORK_EXTENTS && p[5] != XFS_FORK_BTREE) ||
             xfs_be16(p + 90) != 0 || xfs_be16(p + 80) != 0 ||
-            (p[82] && (split >= capacity || p[83] != XFS_FORK_EXTENTS)) ||
+            (p[82] && (split >= capacity ||
+                (p[83] != XFS_FORK_EXTENTS && p[83] != XFS_FORK_LOCAL))) ||
             (p[5] == XFS_FORK_EXTENTS && count > split / 16))
                 errx(1, "unsupported unlinked inode forks or flags");
         if (first % (1u << rp->inop_shift) != 0 || free_inode_bits(bitmap) != free_count)
@@ -1089,6 +1113,8 @@ reclaim_inode(const struct xfs_replay *rp, const struct replay_ag *ag,
         uint64_t chunk_fsb = ((uint64_t)xfs_be32(ag->agi + 8) << rp->ag_shift) |
             (first >> rp->inop_shift);
 
+        if (p[82] && p[83] == XFS_FORK_LOCAL)
+                check_short_attrs(p + XFS_INODE_CORE + split, capacity - split);
         free_orphan_fork(rp, image, p, split, chunk_fsb);
 
         if (free_count == 63) {
@@ -1107,6 +1133,8 @@ reclaim_inode(const struct xfs_replay *rp, const struct replay_ag *ag,
         if (++p[31] == 0)
                 p[30]++;
         memset(p + 56, 0, 24);
+        if (p[82])
+                p[83] = XFS_FORK_EXTENTS;
         p[82] = 0;
         store_be32(p + 92, xfs_be32(p + 92) + 1);
         store_be32(p + XFS_DINODE_CORE, XFS_NULL_AGINO);

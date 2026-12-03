@@ -345,9 +345,17 @@ inode's own chunk. On a stock crash image with 33 extents and one
 extent-tree block, the freed inode core, AGI counts and free extent
 list matched Linux recovery.
 
-Orphan reclaim for other inode types, populated attribute forks, flagged
+Replay can also discard short-form extended attributes stored in the
+inode. It checks the fork length, entry count and each name and value
+boundary before discarding the fork. On a stock crash image with a
+short-form user attribute, the freed inode core, AGI counts and free
+extent list matched Linux recovery. A truncated entry is rejected
+before the output image is published.
+
+Orphan reclaim for other inode types, external attribute forks, flagged
 inodes and quota accounting remains open.
 Writing a clean journal and kernel media ordering also remain Stage 2 work.
+[XFS short-form attribute layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/extended_attributes.asciidoc)
 [XFS inode item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Inode_Log_Item)
 [XFS extent B+tree layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/data_extents.asciidoc)
 [XFS V2 flush-counter semantics](https://kernel.googlesource.com/pub/scm/linux/kernel/git/stable/linux-stable/+/141b97433d77e39ac3ac111a7b3852192035259c/fs/xfs/xfs_log_recover.c)

@@ -446,6 +446,26 @@ for kind in sibling overlap; do
         test ! -e "$tmp/rejected.img"
 done
 
+# Reclaim a local attribute fork, then reject a truncated entry in the same fork.
+cp "$tmp/unlinked.img" "$tmp/local-attr.img"
+attr_inode=$((176 * 256))
+attr_fork=$((attr_inode + 100 + 15 * 8))
+printf '\017\001' | dd of="$tmp/local-attr.img" bs=1 seek=$((attr_inode + 82)) conv=notrunc status=none
+printf '\000\011\001\000\001\001\000nv' | dd of="$tmp/local-attr.img" bs=1 seek="$attr_fork" conv=notrunc status=none
+"$check" --reclaim-unlinked --check-unlinked --replay "$tmp/local-attr-out.img" "$tmp/local-attr.img" > "$tmp/out"
+grep -Fx 'reclaimed: chains=1 inodes=2' "$tmp/out"
+grep -Fx 'unlinked: chains=0 inodes=0' "$tmp/out"
+cp "$tmp/reclaimed.img" "$tmp/expected.img"
+write_bytes $((attr_inode + 83)) '\002'
+write_bytes "$attr_fork" '\000\011\001\000\001\001\000nv'
+cmp "$tmp/expected.img" "$tmp/local-attr-out.img"
+printf '\002' | dd of="$tmp/local-attr.img" bs=1 seek=$((attr_fork + 5)) conv=notrunc status=none
+if "$check" --reclaim-unlinked --replay "$tmp/rejected.img" "$tmp/local-attr.img" > "$tmp/out" 2> "$tmp/err"; then
+        exit 1
+fi
+grep -F 'invalid unlinked inode short-form attribute entry' "$tmp/err"
+test ! -e "$tmp/rejected.img"
+
 # An unsupported second orphan must prevent publication of the first reclaim.
 cp "$tmp/unlinked.img" "$tmp/bad-fork.img"
 printf '\004' | dd of="$tmp/bad-fork.img" bs=1 seek=$((176 * 256 + 5)) conv=notrunc status=none
