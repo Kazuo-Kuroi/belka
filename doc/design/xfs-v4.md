@@ -330,8 +330,12 @@ tree records, AGF fields and free extents matched Linux.
 
 Multi-level inode trees also support chunk removal when the leaf can
 lose a record without underflow. Replay validates the tree, compacts
-the leaf and updates affected ancestor keys. Leaf redistribution and
-merging remain open. Orphan reclaim for other
+the leaf and updates affected ancestor keys. When deletion underfills a leaf, replay can borrow one boundary record
+from an adjacent leaf under the same parent and update both child keys.
+If neither adjacent child can donate, replay merges two leaves, repairs
+the sibling chain, and returns the removed block to the free-space trees.
+A two-child root collapses to the surviving leaf. Merges that would
+underfill a non-root internal node remain open. Orphan reclaim for other
 inode types, external extent trees, populated attribute forks, flagged
 inodes and quota accounting remains open. Writing a clean journal and
 kernel media ordering also remain Stage 2 work.
