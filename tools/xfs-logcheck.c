@@ -103,6 +103,11 @@ read_geometry(struct journal *j, struct xfs_replay *replay,
                 replay->log_sector = disk * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
                 replay->log_sectors = j->blocks;
                 replay->sector_step = alignment / XFS_LOG_BASIC;
+                replay->ag_blocks = agblocks;
+                replay->ag_count = agcount;
+                replay->ag_shift = shift;
+                replay->inop_shift = sb[123];
+                replay->inode_size = xfs_be16(sb + 104);
         }
 }
 

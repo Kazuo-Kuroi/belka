@@ -10,6 +10,8 @@
 #include <stdint.h>
 
 #define XFS_BLOCK_SIZE  4096
+#define XFS_DINODE_CORE 96
+#define XFS_INODE_CORE  100
 #define XFS_LOG_BASIC   512
 #define XFS_LOG_MAGIC   0xfeedbabeu
 #define XFS_LOG_MAXDATA  (256 * 1024)
@@ -58,6 +60,12 @@ static inline uint32_t
 xfs_le32(const unsigned char *p)
 {
         return (uint32_t)xfs_le16(p + 2) << 16 | xfs_le16(p);
+}
+
+static inline uint64_t
+xfs_le64(const unsigned char *p)
+{
+        return (uint64_t)xfs_le32(p + 4) << 32 | xfs_le32(p);
 }
 
 struct xfs_log_record {

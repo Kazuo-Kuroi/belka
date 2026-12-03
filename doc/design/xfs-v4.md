@@ -215,11 +215,22 @@ no effect. The destination must be a new pathname. The tool keeps the
 source read-only and retains the original journal bytes in the test
 copy so they can be compared or inspected.
 
-The replay subset rejects checkpoints with inode items, extent intents,
-quota records, or buffers requiring inode-specific recovery. This
-keeps the test copy limited to a fully supported set of committed items.
-Inode and intent replay, writing a clean journal, and kernel media
-ordering are separate Stage 2 work.
+Replay also handles 64-bit little-endian Linux inode log descriptors
+for V2 inode cores and their local and extent-list fork regions. It
+derives the inode's home address from the allocation group geometry and
+checks the logged buffer and offset against it. Within each checkpoint,
+ordinary metadata buffers precede inode items. The V4 flush counter
+filters out logged versions older than their home inode, including the
+wrap case. The inode item preserves the on-disk unlinked-list pointer.
+A mixed checkpoint from stock Linux produced byte-identical inode
+records in Belka's test copy and after Linux recovery.
+
+The replay subset rejects logged B+tree roots, special inode types,
+extent intents, quota records, and buffers requiring inode-specific
+recovery. Inode buffer and intent replay, writing a clean journal,
+and kernel media ordering are separate Stage 2 work.
+[XFS inode item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Inode_Log_Item)
+[XFS V2 flush-counter semantics](https://kernel.googlesource.com/pub/scm/linux/kernel/git/stable/linux-stable/+/141b97433d77e39ac3ac111a7b3852192035259c/fs/xfs/xfs_log_recover.c)
 [XFS buffer item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Buffer_Log_Item)
 [XFS cancellation ordering](https://kernel.googlesource.com/pub/scm/linux/kernel/git/iommu/linux/+/702a47ce6dde72f6e247b3c3c00a0fc521f9b1c6/fs/xfs/xfs_buf_item_recover.c)
 

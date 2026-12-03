@@ -11,7 +11,6 @@
 
 #include "fs/xfs/xfs_format.h"
 
-#define XFS_INODE_CORE  100
 #define XFS_DIR_SPACE   (UINT64_C(1) << 35)
 #define XFS_HASH_SIZE   64
 

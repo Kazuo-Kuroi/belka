@@ -20,7 +20,8 @@ struct xfs_replay_tx;
 struct xfs_replay {
         struct xfs_replay_tx *committed;
         uint64_t fs_sectors, log_sector, log_sectors;
-        unsigned sector_step;
+        uint32_t ag_blocks, ag_count;
+        unsigned sector_step, inode_size, ag_shift, inop_shift;
 };
 
 void xfs_replay_commit(struct xfs_replay *, uint32_t,

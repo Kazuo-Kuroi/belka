@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-/* Ordinary XFS V4 metadata buffers in a private, disposable image. */
+/* XFS V4 metadata in a private, disposable image. */
 #define _POSIX_C_SOURCE 200809L
 
 #include <err.h>
@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "fs/xfs/xfs_format.h"
@@ -29,25 +30,42 @@
 #define XFS_BUF_MAP_WORDS       (XFS_BUF_MAX_BYTES / XFS_BUF_CHUNK / 32)
 #define CANCEL_BUCKETS          64
 
-struct replay_buffer {
-        struct replay_buffer *next, *cancel_next;
+#define XFS_ILOG_CORE           0x001u
+#define XFS_ILOG_DDATA          0x002u
+#define XFS_ILOG_DEXT           0x004u
+#define XFS_ILOG_ADATA          0x040u
+#define XFS_ILOG_AEXT           0x080u
+#define XFS_INODE_MAGIC         0x494eu
+#define XFS_FORK_LOCAL          1
+#define XFS_FORK_EXTENTS        2
+#define XFS_FORK_BTREE          3
+
+struct replay_item {
+        struct replay_item *next, *cancel_next;
         uint64_t block;
         unsigned sectors;
         int cancelled;
         int skip;
-        uint32_t map[XFS_BUF_MAP_WORDS];
+        unsigned type;
+        union {
+                uint32_t map[XFS_BUF_MAP_WORDS];
+                struct {
+                        unsigned offset, data_bytes, attr_bytes, split;
+                        uint16_t flushiter;
+                } inode;
+        } payload;
         unsigned char data[];
 };
 
 struct xfs_replay_tx {
         struct xfs_replay_tx *next;
-        struct replay_buffer *buffers;
+        struct replay_item *items;
 };
 
 static int
-dirty_bit(const struct replay_buffer *buf, unsigned bit)
+dirty_bit(const struct replay_item *buf, unsigned bit)
 {
-        return (buf->map[bit / 32] >> (bit % 32)) & 1;
+        return (buf->payload.map[bit / 32] >> (bit % 32)) & 1;
 }
 
 static unsigned
@@ -56,21 +74,28 @@ buffer_chunks(unsigned sectors)
         return sectors * (XFS_LOG_BASIC / XFS_BUF_CHUNK);
 }
 
-static struct replay_buffer *
+static int
+valid_destination(const struct xfs_replay *rp, uint64_t block, unsigned sectors)
+{
+        return sectors != 0 && sectors <= XFS_BUF_MAX_BYTES / XFS_LOG_BASIC &&
+            block < rp->fs_sectors && sectors <= rp->fs_sectors - block &&
+            block % rp->sector_step == 0 && sectors % rp->sector_step == 0 &&
+            (block + sectors <= rp->log_sector ||
+                block >= rp->log_sector + rp->log_sectors);
+}
+
+static struct replay_item *
 decode_buffer(const struct xfs_replay *rp, uint32_t tid,
     const struct xfs_log_region **region)
 {
         const unsigned char *p = (*region)->bytes;
         size_t length = (*region)->length;
-        struct replay_buffer *buf;
+        struct replay_item *buf;
         unsigned regions, flags, type, sectors, chunks, words, dirty = 0;
         unsigned bit = 0, copied = 0;
         uint64_t block;
         int cancelled;
 
-        if (length < 4 || xfs_le16(p) != XFS_LI_BUF)
-                errx(1, "unsupported replay item %#x in checkpoint %" PRIx32,
-                    length >= 2 ? xfs_le16(p) : 0, tid);
         if (length < 20)
                 errx(1, "short buffer format in checkpoint %" PRIx32, tid);
         regions = xfs_le16(p + 2);
@@ -78,7 +103,7 @@ decode_buffer(const struct xfs_replay *rp, uint32_t tid,
         cancelled = (flags & XFS_BLF_CANCEL) != 0;
         type = flags >> XFS_BLFT_SHIFT;
         sectors = xfs_le16(p + 6);
-        block = (uint64_t)xfs_le32(p + 12) << 32 | xfs_le32(p + 8);
+        block = xfs_le64(p + 8);
         words = xfs_le32(p + 16);
         chunks = buffer_chunks(sectors);
         if ((flags & ((1u << XFS_BLFT_SHIFT) - 1) & ~XFS_BLF_CANCEL) != 0 ||
@@ -86,11 +111,7 @@ decode_buffer(const struct xfs_replay *rp, uint32_t tid,
             (type != 0 && type < XFS_BLFT_BTREE))
                 errx(1, "unsupported buffer flags %#x in checkpoint %" PRIx32,
                     flags, tid);
-        if (sectors == 0 || sectors > XFS_BUF_MAX_BYTES / XFS_LOG_BASIC ||
-            block >= rp->fs_sectors || sectors > rp->fs_sectors - block ||
-            block % rp->sector_step != 0 || sectors % rp->sector_step != 0 ||
-            (block < rp->log_sector + rp->log_sectors &&
-                block + sectors > rp->log_sector))
+        if (!valid_destination(rp, block, sectors))
                 errx(1, "invalid buffer destination in checkpoint %" PRIx32, tid);
         if (words != (chunks + 31) / 32 || length != 20 + (size_t)words * 4)
                 errx(1, "invalid buffer map size in checkpoint %" PRIx32, tid);
@@ -109,11 +130,12 @@ decode_buffer(const struct xfs_replay *rp, uint32_t tid,
         buf = calloc(1, sizeof(*buf) + (size_t)dirty * XFS_BUF_CHUNK);
         if (buf == NULL)
                 err(1, "allocate replay buffer");
+        buf->type = XFS_LI_BUF;
         buf->block = block;
         buf->sectors = sectors;
         buf->cancelled = cancelled;
         for (unsigned i = 0; i < words; i++)
-                buf->map[i] = xfs_le32(p + 20 + i * 4);
+                buf->payload.map[i] = xfs_le32(p + 20 + i * 4);
 
         *region = (*region)->next;
         for (unsigned i = 1; i < regions; i++) {
@@ -146,29 +168,218 @@ decode_buffer(const struct xfs_replay *rp, uint32_t tid,
         return buf;
 }
 
+/* Inode numbers encode an allocation group and a slot within the group. */
+static int
+inode_address(const struct xfs_replay *rp, uint64_t ino, uint64_t *address)
+{
+        unsigned shift = rp->ag_shift + rp->inop_shift;
+        uint64_t ag, slot;
+
+        if (ino == 0 || rp->inode_size < 256 || rp->inode_size > 2048 ||
+            rp->inop_shift < 1 || rp->inop_shift > 4 ||
+            (rp->inode_size << rp->inop_shift) != XFS_BLOCK_SIZE)
+                return 0;
+        ag = ino >> shift;
+        slot = ino & ((UINT64_C(1) << shift) - 1);
+        if (ag >= rp->ag_count || slot >= (uint64_t)rp->ag_blocks << rp->inop_shift)
+                return 0;
+        *address = ag * rp->ag_blocks * XFS_BLOCK_SIZE + slot * rp->inode_size;
+        return 1;
+}
+
+static void
+encode_core(unsigned char *disk, const unsigned char *log)
+{
+        /* Field widths in byte order, including the V2 padding at 24. */
+        static const unsigned char widths[] = {
+                2, 2, 1, 1, 2, 4, 4, 4, 2, 2,
+                1, 1, 1, 1, 1, 1, 2,
+                4, 4, 4, 4, 4, 4, 8, 8, 4, 4, 2, 1, 1, 4, 2, 2, 4
+        };
+
+        for (unsigned i = 0, off = 0; i < sizeof(widths); i++) {
+                unsigned width = widths[i];
+
+                for (unsigned j = 0; j < width; j++)
+                        disk[off + j] = log[off + width - 1 - j];
+                off += width;
+        }
+        /* Recovery starts the home flush counter over. */
+        disk[30] = disk[31] = 0;
+}
+
+static unsigned
+fork_region(const struct xfs_log_region **region, uint32_t tid,
+    unsigned bytes, unsigned format, unsigned expected, unsigned capacity,
+    unsigned char *dst)
+{
+        const struct xfs_log_region *r = *region;
+        unsigned padded = (bytes + 3u) & ~3u;
+
+        if (format != expected || bytes == 0 || padded > capacity ||
+            r == NULL || r->length != padded)
+                errx(1, "invalid inode fork region in checkpoint %" PRIx32, tid);
+        memcpy(dst, r->bytes, padded);
+        *region = r->next;
+        return padded;
+}
+
+static struct replay_item *
+decode_inode(const struct xfs_replay *rp, uint32_t tid,
+    const struct xfs_log_region **region)
+{
+        const struct xfs_log_region *format = *region;
+        const struct xfs_log_region *core = format->next;
+        const unsigned char *p = format->bytes, *d;
+        struct replay_item *item;
+        uint64_t ino, address, block, size, blocks;
+        unsigned fields, regions, df, af, sectors, offset, split, capacity;
+        unsigned dbytes, abytes, data_format, attr_format;
+        mode_t mode;
+
+        if (format->length != 56 || core == NULL ||
+            core->length != XFS_DINODE_CORE)
+                errx(1, "invalid V2 inode log descriptor in checkpoint %" PRIx32,
+                    tid);
+        fields = xfs_le32(p + 4);
+        regions = xfs_le16(p + 2);
+        af = fields & (XFS_ILOG_ADATA | XFS_ILOG_AEXT);
+        df = fields & (XFS_ILOG_DDATA | XFS_ILOG_DEXT);
+        dbytes = xfs_le16(p + 10);
+        abytes = xfs_le16(p + 8);
+        if ((fields & ~(XFS_ILOG_CORE | XFS_ILOG_DDATA | XFS_ILOG_DEXT |
+            XFS_ILOG_ADATA | XFS_ILOG_AEXT)) != 0 ||
+            (fields & XFS_ILOG_CORE) == 0 ||
+            df == (XFS_ILOG_DDATA | XFS_ILOG_DEXT) ||
+            af == (XFS_ILOG_ADATA | XFS_ILOG_AEXT) ||
+            regions != 2u + (df != 0) + (af != 0) ||
+            (df == 0 && dbytes != 0) || (af == 0 && abytes != 0))
+                errx(1, "unsupported inode log fields %#x in checkpoint %" PRIx32,
+                    fields, tid);
+
+        ino = xfs_le64(p + 16);
+        block = xfs_le64(p + 40);
+        sectors = xfs_le32(p + 48);
+        offset = xfs_le32(p + 52);
+        if (!valid_destination(rp, block, sectors) ||
+            !inode_address(rp, ino, &address) ||
+            offset % rp->inode_size != 0 || offset > sectors * XFS_LOG_BASIC ||
+            rp->inode_size > sectors * XFS_LOG_BASIC - offset ||
+            address != block * XFS_LOG_BASIC + offset)
+                errx(1, "invalid inode destination in checkpoint %" PRIx32, tid);
+
+        d = core->bytes;
+        mode = xfs_le16(d + 2);
+        data_format = d[5];
+        attr_format = d[83];
+        size = xfs_le64(d + 56);
+        blocks = xfs_le64(d + 64);
+        capacity = rp->inode_size - XFS_INODE_CORE;
+        split = d[82] != 0 ? d[82] * 8u : capacity;
+        if (xfs_le16(d) != XFS_INODE_MAGIC || d[4] != 2 ||
+            (xfs_le16(d + 90) & 1) != 0 || size > INT64_MAX ||
+            blocks > rp->fs_sectors / (XFS_BLOCK_SIZE / XFS_LOG_BASIC) ||
+            (uint64_t)xfs_le32(d + 76) + xfs_le16(d + 80) > blocks ||
+            data_format < XFS_FORK_LOCAL || data_format > XFS_FORK_BTREE ||
+            split > capacity || (d[82] != 0 && split == capacity) ||
+            (d[82] == 0 && (xfs_le16(d + 80) != 0 || af != 0)) ||
+            (d[82] != 0 && (attr_format < XFS_FORK_LOCAL ||
+                attr_format > XFS_FORK_BTREE)) ||
+            xfs_le32(d + 36) >= 1000000000 || xfs_le32(d + 44) >= 1000000000 ||
+            xfs_le32(d + 52) >= 1000000000 ||
+            (!S_ISREG(mode) && !S_ISDIR(mode) && !S_ISLNK(mode)) ||
+            (data_format == XFS_FORK_LOCAL &&
+                (S_ISREG(mode) || size > split || xfs_le32(d + 76) != 0)) ||
+            (df == XFS_ILOG_DDATA && dbytes != size) ||
+            (df == XFS_ILOG_DEXT && dbytes != (uint64_t)xfs_le32(d + 76) * 16) ||
+            (af == XFS_ILOG_AEXT && abytes != xfs_le16(d + 80) * 16u))
+                errx(1, "invalid or unsupported V2 inode core in checkpoint %"
+                    PRIx32, tid);
+
+        item = calloc(1, sizeof(*item) + rp->inode_size);
+        if (item == NULL)
+                err(1, "allocate replay inode");
+        item->type = XFS_LI_INODE;
+        item->block = block;
+        item->sectors = sectors;
+        item->payload.inode.offset = offset;
+        item->payload.inode.split = split;
+        item->payload.inode.flushiter = xfs_le16(d + 30);
+        encode_core(item->data, d);
+
+        *region = core->next;
+        if (df != 0)
+                item->payload.inode.data_bytes = fork_region(region, tid,
+                    dbytes, data_format,
+                    df == XFS_ILOG_DDATA ? XFS_FORK_LOCAL : XFS_FORK_EXTENTS,
+                    split, item->data + XFS_INODE_CORE);
+        if (af != 0)
+                item->payload.inode.attr_bytes = fork_region(region, tid,
+                    abytes, attr_format,
+                    af == XFS_ILOG_ADATA ? XFS_FORK_LOCAL : XFS_FORK_EXTENTS,
+                    capacity - split, item->data + XFS_INODE_CORE + split);
+        return item;
+}
+
 void
 xfs_replay_commit(struct xfs_replay *rp, uint32_t tid,
     const struct xfs_log_region *region)
 {
         struct xfs_replay_tx *tx = calloc(1, sizeof(*tx));
-        struct replay_buffer **link;
+        struct replay_item *inodes = NULL;
+        struct replay_item **buffers, **inode_link = &inodes;
 
         if (tx == NULL)
                 err(1, "allocate replay checkpoint");
-        link = &tx->buffers;
+        buffers = &tx->items;
         while (region != NULL) {
-                *link = decode_buffer(rp, tid, &region);
-                link = &(*link)->next;
+                unsigned type = region->length >= 2 ? xfs_le16(region->bytes) : 0;
+
+                if (type == XFS_LI_BUF) {
+                        *buffers = decode_buffer(rp, tid, &region);
+                        buffers = &(*buffers)->next;
+                } else if (type == XFS_LI_INODE) {
+                        *inode_link = decode_inode(rp, tid, &region);
+                        inode_link = &(*inode_link)->next;
+                } else {
+                        errx(1, "unsupported replay item %#x in checkpoint %" PRIx32,
+                            type, tid);
+                }
         }
+        *buffers = inodes;
         tx->next = rp->committed;
         rp->committed = tx;
 }
 
 static unsigned
-bucket(const struct replay_buffer *buf)
+bucket(const struct replay_item *buf)
 {
         return (unsigned)((buf->block ^ (buf->block >> 32) ^ buf->sectors) %
             CANCEL_BUCKETS);
+}
+
+static int
+apply_inode(const struct replay_item *item, unsigned char *image)
+{
+        unsigned char *dst = image + item->block * XFS_LOG_BASIC +
+            item->payload.inode.offset;
+        uint16_t home = xfs_be16(dst + 30), logged = item->payload.inode.flushiter;
+        unsigned split = item->payload.inode.split;
+
+        if (xfs_be16(dst) != XFS_INODE_MAGIC || dst[4] != 2)
+                errx(1, "inode target is uninitialized or has an unsupported version");
+        if (logged < home && !(home == UINT16_MAX && logged < UINT16_MAX / 2))
+                return 0;
+        memcpy(dst, item->data, XFS_DINODE_CORE);
+        /* The unlinked-list pointer belongs to inode buffer replay. */
+        if (item->payload.inode.data_bytes != 0)
+                memcpy(dst + XFS_INODE_CORE, item->data + XFS_INODE_CORE,
+                    item->payload.inode.data_bytes);
+        if (item->payload.inode.attr_bytes != 0)
+                memcpy(dst + XFS_INODE_CORE + split,
+                    item->data + XFS_INODE_CORE + split,
+                    item->payload.inode.attr_bytes);
+        return 1;
 }
 
 /*
@@ -179,15 +390,15 @@ bucket(const struct replay_buffer *buf)
 void
 xfs_replay_apply(struct xfs_replay *rp, unsigned char *image)
 {
-        struct replay_buffer *cancel[CANCEL_BUCKETS] = { 0 };
+        struct replay_item *cancel[CANCEL_BUCKETS] = { 0 };
         struct xfs_replay_tx *forward = NULL;
-        uint64_t applied = 0, suppressed = 0;
+        uint64_t applied = 0, suppressed = 0, inodes = 0, newer = 0;
 
         while (rp->committed != NULL) {
                 struct xfs_replay_tx *tx = rp->committed;
 
                 rp->committed = tx->next;
-                for (struct replay_buffer *b = tx->buffers; b != NULL; b = b->next) {
+                for (struct replay_item *b = tx->items; b != NULL; b = b->next) {
                         if (b->cancelled) {
                                 unsigned slot = bucket(b);
 
@@ -195,10 +406,10 @@ xfs_replay_apply(struct xfs_replay *rp, unsigned char *image)
                                 cancel[slot] = b;
                         }
                 }
-                for (struct replay_buffer *b = tx->buffers; b != NULL; b = b->next) {
+                for (struct replay_item *b = tx->items; b != NULL; b = b->next) {
                         if (b->cancelled)
                                 continue;
-                        for (const struct replay_buffer *c = cancel[bucket(b)];
+                        for (const struct replay_item *c = cancel[bucket(b)];
                             c != NULL; c = c->cancel_next) {
                                 if (b->block == c->block && b->sectors == c->sectors) {
                                         b->skip = 1;
@@ -214,12 +425,17 @@ xfs_replay_apply(struct xfs_replay *rp, unsigned char *image)
                 struct xfs_replay_tx *tx = forward;
 
                 forward = tx->next;
-                while (tx->buffers != NULL) {
-                        struct replay_buffer *b = tx->buffers;
+                while (tx->items != NULL) {
+                        struct replay_item *b = tx->items;
 
-                        tx->buffers = b->next;
+                        tx->items = b->next;
                         if (b->skip) {
                                 suppressed++;
+                        } else if (b->type == XFS_LI_INODE) {
+                                if (apply_inode(b, image))
+                                        inodes++;
+                                else
+                                        newer++;
                         } else if (!b->cancelled) {
                                 unsigned char *dst = image + b->block * XFS_LOG_BASIC;
                                 const unsigned char *src = b->data;
@@ -239,6 +455,9 @@ xfs_replay_apply(struct xfs_replay *rp, unsigned char *image)
         }
         printf("replay: applied=%" PRIu64 " suppressed=%" PRIu64 "\n",
             applied, suppressed);
+        if (inodes != 0 || newer != 0)
+                printf("replay inodes: applied=%" PRIu64 " newer-home=%" PRIu64
+                    "\n", inodes, newer);
 }
 
 static int

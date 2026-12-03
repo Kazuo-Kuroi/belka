@@ -204,10 +204,101 @@ invalid_buffer(const char *kind)
 
         p = buffer_format(p, 1, block, 2, 0, 5);
         if (strcmp(kind, "unsupported") == 0)
-                format[0] = 0x3b;
+                format[0] = 0x36;
         p = op(p, 1, 0, bytes, sizeof(bytes));
         p = op(p, 1, XFS_LOG_COMMIT, NULL, 0);
         record(0, 1, 0, 1, data, (unsigned)(p - data), 5);
+}
+
+static void
+inode_checkpoint(const char *kind)
+{
+        unsigned char data[512] = { 0 }, core[96] = { 0 }, format[56] = { 0 };
+        unsigned char local[8] = { 0,0,0,0,0,97,0,0 };
+        unsigned char extent[16] = { [13] = 0xe0, [15] = 1 };
+        unsigned char attrs[8] = { 0,8,1,0, 1,0,0,'x' };
+        unsigned char *home = image + 97 * 256;
+        unsigned char *p;
+        int mixed = strcmp(kind, "inode-mixed") == 0;
+        int cancel = strcmp(kind, "inode-cancel") == 0;
+        int stale = strcmp(kind, "inode-stale") == 0;
+        int wrap = strcmp(kind, "inode-wrap") == 0;
+        int extents = strcmp(kind, "inode-extents") == 0;
+        unsigned home_flush = stale ? 3 : (wrap ? 65535 : 1);
+        unsigned nops = 6;
+
+        image[104] = 1;
+        image[123] = 4;
+        memset(home, 0xcc, 256);
+        home[0] = 'I';
+        home[1] = 'N';
+        home[4] = 2;
+        home[30] = (unsigned char)(home_flush >> 8);
+        home[31] = (unsigned char)home_flush;
+
+        format[0] = 0x3b;
+        format[1] = 0x12;
+        putle32(format + 2, 3 | (3u << 16)); /* vectors and flags */
+        format[10] = 6;
+        putle32(format + 16, strcmp(kind, "inode-target") == 0 ? 98 : 97);
+        putle32(format + 40, 48);
+        putle32(format + 48, 1);
+        putle32(format + 52, 256);
+        core[0] = 'N';
+        core[1] = 'I';
+        core[2] = 0xed;
+        core[3] = 0x41; /* Directory, mode 0755. */
+        core[4] = 2;
+        core[5] = 1;
+        putle32(core + 8, 0x12345678);
+        putle32(core + 16, 2);
+        core[30] = 2;
+        putle32(core + 32, 0x12345678);
+        putle32(core + 36, 123456789);
+        putle32(core + 56, 6);
+        if (extents) {
+                format[2] = 4;
+                format[4] = 0x45; /* core, data extents, local attributes */
+                format[8] = sizeof(attrs);
+                format[10] = sizeof(extent);
+                core[2] = 0xa4;
+                core[3] = 0x81; /* regular file, mode 0644 */
+                core[5] = 2;
+                putle32(core + 56, 4096);
+                putle32(core + 64, 1);
+                putle32(core + 76, 1);
+                core[82] = 8;   /* split at byte 64 of the literal area */
+                core[83] = 1;
+        }
+
+        p = checkpoint(data, 1, 3 + (mixed ? 2 : cancel) + extents);
+        p = op(p, 1, 0, format, sizeof(format));
+        p = op(p, 1, 0, core, sizeof(core));
+        if (extents) {
+                p = op(p, 1, 0, extent, sizeof(extent));
+                p = op(p, 1, 0, attrs, sizeof(attrs));
+                nops++;
+        } else {
+                p = op(p, 1, 0, local, sizeof(local));
+        }
+        if (mixed) {
+                unsigned char before[128];
+
+                memcpy(before, home, sizeof(before));
+                before[96] = 0xde;
+                before[97] = 0xad;
+                before[98] = 0xbe;
+                before[99] = 0xef;
+                p = buffer_format(p, 1, 48, 2, 0, 4);
+                p = op(p, 1, 0, before, sizeof(before));
+                nops += 2;
+        }
+        if (cancel) {
+                p = buffer_format(p, 1, 48, 1, 2, 0);
+                nops++;
+        }
+        p = op(p, 1, XFS_LOG_COMMIT, NULL, 0);
+        record(0, 1, 0, 1, data, (unsigned)(p - data), nops);
 }
 
 int
@@ -249,6 +340,13 @@ main(int argc, char **argv)
                 cancellation();
         } else if (strcmp(argv[2], "scatter") == 0) {
                 scatter();
+        } else if (strcmp(argv[2], "inode-mixed") == 0 ||
+            strcmp(argv[2], "inode-stale") == 0 ||
+            strcmp(argv[2], "inode-wrap") == 0 ||
+            strcmp(argv[2], "inode-cancel") == 0 ||
+            strcmp(argv[2], "inode-extents") == 0 ||
+            strcmp(argv[2], "inode-target") == 0) {
+                inode_checkpoint(argv[2]);
         } else if (strcmp(argv[2], "bitmap") == 0 ||
             strcmp(argv[2], "target") == 0 ||
             strcmp(argv[2], "unsupported") == 0) {
