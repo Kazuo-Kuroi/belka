@@ -217,6 +217,7 @@ inode_checkpoint(const char *kind)
         unsigned char local[8] = { 0,0,0,0,0,97,0,0 };
         unsigned char extent[16] = { [13] = 0xe0, [15] = 1 };
         unsigned char attrs[8] = { 0,8,1,0, 1,0,0,'x' };
+        unsigned char data_root[88] = { 0 }, attr_root[40] = { 0 };
         unsigned char *home = image + 97 * 256;
         unsigned char *p;
         int mixed = strcmp(kind, "inode-mixed") == 0;
@@ -224,6 +225,7 @@ inode_checkpoint(const char *kind)
         int stale = strcmp(kind, "inode-stale") == 0;
         int wrap = strcmp(kind, "inode-wrap") == 0;
         int extents = strcmp(kind, "inode-extents") == 0;
+        int btree = strncmp(kind, "inode-btree", sizeof("inode-btree") - 1) == 0;
         unsigned home_flush = stale ? 3 : (wrap ? 65535 : 1);
         unsigned nops = 6;
 
@@ -256,7 +258,7 @@ inode_checkpoint(const char *kind)
         putle32(core + 32, 0x12345678);
         putle32(core + 36, 123456789);
         putle32(core + 56, 6);
-        if (extents) {
+        if (extents || btree) {
                 format[2] = 4;
                 format[4] = 0x45; /* core, data extents, local attributes */
                 format[8] = sizeof(attrs);
@@ -270,11 +272,39 @@ inode_checkpoint(const char *kind)
                 core[82] = 8;   /* split at byte 64 of the literal area */
                 core[83] = 1;
         }
+        if (btree) {
+                format[4] = 0x09; /* core and data B+tree root */
+                format[5] = 0x01; /* attribute B+tree root */
+                format[8] = sizeof(attr_root);
+                format[10] = sizeof(data_root);
+                core[5] = core[83] = 3;
+                putle32(core + 56, 49152);
+                putle32(core + 64, 7);
+                putle32(core + 76, 4);
+                core[80] = 1;
 
-        p = checkpoint(data, 1, 3 + (mixed ? 2 : cancel) + extents);
+                memcpy(data_root, "BMAP", 4);
+                put32(data_root + 4, (1u << 16) | 2);
+                memset(data_root + 8, 0xff, 16);
+                if (strcmp(kind, "inode-btree-order") != 0)
+                        put32(data_root + 36, 9);
+                put32(data_root + 60, 5);
+                put32(data_root + 68, 7);
+
+                memcpy(attr_root, "BMAP", 4);
+                put32(attr_root + 4, (1u << 16) | 1);
+                memset(attr_root + 8, 0xff, 16);
+                put32(attr_root + 36, strcmp(kind, "inode-btree-target") == 0 ? 4 : 7);
+        }
+
+        p = checkpoint(data, 1, 3 + (mixed ? 2 : cancel) + (extents || btree));
         p = op(p, 1, 0, format, sizeof(format));
         p = op(p, 1, 0, core, sizeof(core));
-        if (extents) {
+        if (btree) {
+                p = op(p, 1, 0, data_root, sizeof(data_root));
+                p = op(p, 1, 0, attr_root, sizeof(attr_root));
+                nops++;
+        } else if (extents) {
                 p = op(p, 1, 0, extent, sizeof(extent));
                 p = op(p, 1, 0, attrs, sizeof(attrs));
                 nops++;
@@ -345,6 +375,9 @@ main(int argc, char **argv)
             strcmp(argv[2], "inode-wrap") == 0 ||
             strcmp(argv[2], "inode-cancel") == 0 ||
             strcmp(argv[2], "inode-extents") == 0 ||
+            strcmp(argv[2], "inode-btree") == 0 ||
+            strcmp(argv[2], "inode-btree-order") == 0 ||
+            strcmp(argv[2], "inode-btree-target") == 0 ||
             strcmp(argv[2], "inode-target") == 0) {
                 inode_checkpoint(argv[2]);
         } else if (strcmp(argv[2], "bitmap") == 0 ||

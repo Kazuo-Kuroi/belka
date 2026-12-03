@@ -33,12 +33,25 @@
 #define XFS_ILOG_CORE           0x001u
 #define XFS_ILOG_DDATA          0x002u
 #define XFS_ILOG_DEXT           0x004u
+#define XFS_ILOG_DBROOT         0x008u
 #define XFS_ILOG_ADATA          0x040u
 #define XFS_ILOG_AEXT           0x080u
+#define XFS_ILOG_ABROOT         0x100u
+#define XFS_ILOG_DATA           (XFS_ILOG_DDATA | XFS_ILOG_DEXT | XFS_ILOG_DBROOT)
+#define XFS_ILOG_ATTR           (XFS_ILOG_ADATA | XFS_ILOG_AEXT | XFS_ILOG_ABROOT)
 #define XFS_INODE_MAGIC         0x494eu
 #define XFS_FORK_LOCAL          1
 #define XFS_FORK_EXTENTS        2
 #define XFS_FORK_BTREE          3
+#define XFS_BMAP_MAGIC          0x424d4150u
+#define XFS_BMAP_LONG_HEADER    24u
+#define XFS_BMAP_ROOT_HEADER    4u
+#define XFS_BMAP_SLOT_BYTES     8u
+#define XFS_BMAP_MAX_LEVEL      8u
+
+struct replay_fork {
+        unsigned bytes, ptr_offset, ptr_bytes;
+};
 
 struct replay_item {
         struct replay_item *next, *cancel_next;
@@ -50,8 +63,9 @@ struct replay_item {
         union {
                 uint32_t map[XFS_BUF_MAP_WORDS];
                 struct {
-                        unsigned offset, data_bytes, attr_bytes, split;
+                        unsigned offset, split;
                         uint16_t flushiter;
+                        struct replay_fork data, attr;
                 } inode;
         } payload;
         unsigned char data[];
@@ -208,20 +222,82 @@ encode_core(unsigned char *disk, const unsigned char *log)
         disk[30] = disk[31] = 0;
 }
 
-static unsigned
-fork_region(const struct xfs_log_region **region, uint32_t tid,
-    unsigned bytes, unsigned format, unsigned expected, unsigned capacity,
+static int
+valid_bmap_child(const struct xfs_replay *rp, uint64_t fsb)
+{
+        unsigned sectors = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
+        uint64_t ag = fsb >> rp->ag_shift;
+        uint64_t agb = fsb & ((UINT64_C(1) << rp->ag_shift) - 1);
+
+        return ag < rp->ag_count && agb < rp->ag_blocks &&
+            agb * sectors >= 4 * rp->sector_step &&
+            valid_destination(rp, (ag * rp->ag_blocks + agb) * sectors,
+                sectors);
+}
+
+static struct replay_fork
+decode_bmap_root(const struct xfs_replay *rp, uint32_t tid,
+    const unsigned char *src, unsigned bytes, unsigned capacity,
     unsigned char *dst)
+{
+        const unsigned char *keys, *ptrs;
+        unsigned level, count, src_slots, dst_slots;
+        uint64_t prev = 0;
+        struct replay_fork fork;
+
+        if (bytes < XFS_BMAP_LONG_HEADER || capacity < XFS_BMAP_ROOT_HEADER ||
+            (bytes - XFS_BMAP_LONG_HEADER) % (2 * XFS_BMAP_SLOT_BYTES) != 0)
+                goto bad;
+        level = xfs_be16(src + 4);
+        count = xfs_be16(src + 6);
+        src_slots = (bytes - XFS_BMAP_LONG_HEADER) / (2 * XFS_BMAP_SLOT_BYTES);
+        dst_slots = (capacity - XFS_BMAP_ROOT_HEADER) / (2 * XFS_BMAP_SLOT_BYTES);
+        if (xfs_be32(src) != XFS_BMAP_MAGIC || level == 0 ||
+            level > XFS_BMAP_MAX_LEVEL || count == 0 ||
+            count > src_slots || count > dst_slots ||
+            xfs_be64(src + 8) != UINT64_MAX || xfs_be64(src + 16) != UINT64_MAX)
+                goto bad;
+
+        /* Each pointer array starts after all available key slots. */
+        keys = src + XFS_BMAP_LONG_HEADER;
+        ptrs = keys + src_slots * XFS_BMAP_SLOT_BYTES;
+        for (unsigned i = 0; i < count; i++) {
+                unsigned off = i * XFS_BMAP_SLOT_BYTES;
+                uint64_t key = xfs_be64(keys + off);
+
+                if (key >= (UINT64_C(1) << 54) || (i != 0 && key <= prev) ||
+                    !valid_bmap_child(rp, xfs_be64(ptrs + off)))
+                        goto bad;
+                prev = key;
+        }
+        fork.ptr_bytes = count * XFS_BMAP_SLOT_BYTES;
+        fork.ptr_offset = XFS_BMAP_ROOT_HEADER + dst_slots * XFS_BMAP_SLOT_BYTES;
+        fork.bytes = XFS_BMAP_ROOT_HEADER + fork.ptr_bytes;
+        memcpy(dst, src + 4, XFS_BMAP_ROOT_HEADER);
+        memcpy(dst + XFS_BMAP_ROOT_HEADER, keys, fork.ptr_bytes);
+        memcpy(dst + fork.ptr_offset, ptrs, fork.ptr_bytes);
+        return fork;
+
+bad:
+        errx(1, "invalid inode B+tree root in checkpoint %" PRIx32, tid);
+}
+
+static struct replay_fork
+fork_region(const struct xfs_replay *rp, const struct xfs_log_region **region,
+    uint32_t tid, unsigned bytes, unsigned format, unsigned expected,
+    unsigned capacity, unsigned char *dst)
 {
         const struct xfs_log_region *r = *region;
         unsigned padded = (bytes + 3u) & ~3u;
 
-        if (format != expected || bytes == 0 || padded > capacity ||
-            r == NULL || r->length != padded)
+        if (format != expected || bytes == 0 || r == NULL ||
+            r->length != padded || (format != XFS_FORK_BTREE && padded > capacity))
                 errx(1, "invalid inode fork region in checkpoint %" PRIx32, tid);
-        memcpy(dst, r->bytes, padded);
         *region = r->next;
-        return padded;
+        if (format == XFS_FORK_BTREE)
+                return decode_bmap_root(rp, tid, r->bytes, bytes, capacity, dst);
+        memcpy(dst, r->bytes, padded);
+        return (struct replay_fork){ .bytes = padded };
 }
 
 static struct replay_item *
@@ -243,15 +319,13 @@ decode_inode(const struct xfs_replay *rp, uint32_t tid,
                     tid);
         fields = xfs_le32(p + 4);
         regions = xfs_le16(p + 2);
-        af = fields & (XFS_ILOG_ADATA | XFS_ILOG_AEXT);
-        df = fields & (XFS_ILOG_DDATA | XFS_ILOG_DEXT);
+        af = fields & XFS_ILOG_ATTR;
+        df = fields & XFS_ILOG_DATA;
         dbytes = xfs_le16(p + 10);
         abytes = xfs_le16(p + 8);
-        if ((fields & ~(XFS_ILOG_CORE | XFS_ILOG_DDATA | XFS_ILOG_DEXT |
-            XFS_ILOG_ADATA | XFS_ILOG_AEXT)) != 0 ||
+        if ((fields & ~(XFS_ILOG_CORE | XFS_ILOG_DATA | XFS_ILOG_ATTR)) != 0 ||
             (fields & XFS_ILOG_CORE) == 0 ||
-            df == (XFS_ILOG_DDATA | XFS_ILOG_DEXT) ||
-            af == (XFS_ILOG_ADATA | XFS_ILOG_AEXT) ||
+            (df & (df - 1)) != 0 || (af & (af - 1)) != 0 ||
             regions != 2u + (df != 0) + (af != 0) ||
             (df == 0 && dbytes != 0) || (af == 0 && abytes != 0))
                 errx(1, "unsupported inode log fields %#x in checkpoint %" PRIx32,
@@ -309,14 +383,14 @@ decode_inode(const struct xfs_replay *rp, uint32_t tid,
 
         *region = core->next;
         if (df != 0)
-                item->payload.inode.data_bytes = fork_region(region, tid,
-                    dbytes, data_format,
-                    df == XFS_ILOG_DDATA ? XFS_FORK_LOCAL : XFS_FORK_EXTENTS,
+                item->payload.inode.data = fork_region(rp, region, tid,
+                    dbytes, data_format, df == XFS_ILOG_DBROOT ? XFS_FORK_BTREE :
+                    df == XFS_ILOG_DEXT ? XFS_FORK_EXTENTS : XFS_FORK_LOCAL,
                     split, item->data + XFS_INODE_CORE);
         if (af != 0)
-                item->payload.inode.attr_bytes = fork_region(region, tid,
-                    abytes, attr_format,
-                    af == XFS_ILOG_ADATA ? XFS_FORK_LOCAL : XFS_FORK_EXTENTS,
+                item->payload.inode.attr = fork_region(rp, region, tid,
+                    abytes, attr_format, af == XFS_ILOG_ABROOT ? XFS_FORK_BTREE :
+                    af == XFS_ILOG_AEXT ? XFS_FORK_EXTENTS : XFS_FORK_LOCAL,
                     capacity - split, item->data + XFS_INODE_CORE + split);
         return item;
 }
@@ -358,6 +432,14 @@ bucket(const struct replay_item *buf)
             CANCEL_BUCKETS);
 }
 
+static void
+apply_fork(unsigned char *dst, const unsigned char *src, struct replay_fork fork)
+{
+        memcpy(dst, src, fork.bytes);
+        if (fork.ptr_bytes != 0)
+                memcpy(dst + fork.ptr_offset, src + fork.ptr_offset, fork.ptr_bytes);
+}
+
 static int
 apply_inode(const struct replay_item *item, unsigned char *image)
 {
@@ -372,13 +454,10 @@ apply_inode(const struct replay_item *item, unsigned char *image)
                 return 0;
         memcpy(dst, item->data, XFS_DINODE_CORE);
         /* The unlinked-list pointer belongs to inode buffer replay. */
-        if (item->payload.inode.data_bytes != 0)
-                memcpy(dst + XFS_INODE_CORE, item->data + XFS_INODE_CORE,
-                    item->payload.inode.data_bytes);
-        if (item->payload.inode.attr_bytes != 0)
-                memcpy(dst + XFS_INODE_CORE + split,
-                    item->data + XFS_INODE_CORE + split,
-                    item->payload.inode.attr_bytes);
+        apply_fork(dst + XFS_INODE_CORE, item->data + XFS_INODE_CORE,
+            item->payload.inode.data);
+        apply_fork(dst + XFS_INODE_CORE + split, item->data + XFS_INODE_CORE + split,
+            item->payload.inode.attr);
         return 1;
 }
 

@@ -63,11 +63,12 @@ printf '%0128d' 0 | tr '0' R |
 grep -Fx 'replay: applied=1 suppressed=2' "$tmp/out"
 cmp "$tmp/expected.img" "$tmp/cancel-replayed.img"
 
-for kind in bitmap target unsupported crc sequence inode-target; do
+for kind in bitmap target unsupported crc sequence inode-target inode-btree-order inode-btree-target; do
         case $kind in
         bitmap) pattern='buffer data spans a bitmap gap' ;;
         target) pattern='invalid buffer destination' ;;
         inode-target) pattern='invalid inode destination' ;;
+        inode-btree-*) pattern='invalid inode B+tree root' ;;
         unsupported) pattern='unsupported replay item' ;;
         crc) pattern='invalid cycle stamp or checksum' ;;
         sequence) pattern='missing continuation' ;;
@@ -89,7 +90,7 @@ if "$check" --replay "$tmp/dirty.img" "$tmp/dirty.img" > "$tmp/out" 2> "$tmp/err
 fi
 cmp "$tmp/original.img" "$tmp/dirty.img"
 
-for kind in inode-mixed inode-stale inode-wrap inode-cancel inode-extents; do
+for kind in inode-mixed inode-stale inode-wrap inode-cancel inode-extents inode-btree; do
         "$fixture" "$tmp/$kind.img" "$kind"
         "$check" --replay "$tmp/$kind-replayed.img" "$tmp/$kind.img" > "$tmp/out"
         case $kind in
@@ -120,7 +121,8 @@ for kind in inode-mixed inode-stale inode-wrap inode-cancel inode-extents; do
             dd of="$tmp/expected.img" bs=1 seek=$((off + 63)) conv=notrunc status=none
         printf '\000\000\000\000\000a\000\000' |
             dd of="$tmp/expected.img" bs=1 seek=$((off + 100)) conv=notrunc status=none
-        if [ "$kind" = inode-extents ]; then
+        case $kind in
+        inode-extents)
                 printf '\201\244\002\002' |
                     dd of="$tmp/expected.img" bs=1 seek=$((off + 2)) conv=notrunc status=none
                 printf '\020\000\000\000\000\000\000\000\000\001' |
@@ -131,7 +133,24 @@ for kind in inode-mixed inode-stale inode-wrap inode-cancel inode-extents; do
                     dd of="$tmp/expected.img" bs=1 seek=$((off + 100)) conv=notrunc status=none
                 printf '\000\010\001\000\001\000\000x' |
                     dd of="$tmp/expected.img" bs=1 seek=$((off + 164)) conv=notrunc status=none
-        fi
+                ;;
+        inode-btree)
+                printf '\201\244\002\003' |
+                    dd of="$tmp/expected.img" bs=1 seek=$((off + 2)) conv=notrunc status=none
+                printf '\300\000\000\000\000\000\000\000\000\007' |
+                    dd of="$tmp/expected.img" bs=1 seek=$((off + 62)) conv=notrunc status=none
+                printf '\004\000\001\010\003' |
+                    dd of="$tmp/expected.img" bs=1 seek=$((off + 79)) conv=notrunc status=none
+                printf '\000\001\000\002\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\011' |
+                    dd of="$tmp/expected.img" bs=1 seek=$((off + 100)) conv=notrunc status=none
+                printf '\000\000\000\000\000\000\000\005\000\000\000\000\000\000\000\007' |
+                    dd of="$tmp/expected.img" bs=1 seek=$((off + 128)) conv=notrunc status=none
+                printf '\000\001\000\001\000\000\000\000\000\000\000\000' |
+                    dd of="$tmp/expected.img" bs=1 seek=$((off + 164)) conv=notrunc status=none
+                printf '\000\000\000\000\000\000\000\007' |
+                    dd of="$tmp/expected.img" bs=1 seek=$((off + 208)) conv=notrunc status=none
+                ;;
+        esac
         if [ "$kind" = inode-mixed ]; then
                 printf '\336\255\276\357' |
                     dd of="$tmp/expected.img" bs=1 seek=$((off + 96)) conv=notrunc status=none
