@@ -49,6 +49,7 @@ struct transaction {
 
 struct extent_intent {
         struct extent_intent *next;
+        struct extent_intent *earlier, *later;
         uint64_t id;
         uint32_t count;
         struct {
@@ -59,6 +60,7 @@ struct extent_intent {
 
 struct extent_intents {
         struct extent_intent *buckets[INTENT_BUCKETS];
+        struct extent_intent *first, *last;
         uint64_t pending, matched, unmatched;
 };
 
@@ -331,6 +333,14 @@ extent_intent_item(const struct scan *scan, uint32_t tid,
                 }
                 item = *link;
                 *link = item->next;
+                if (item->earlier != NULL)
+                        item->earlier->later = item->later;
+                else
+                        table->first = item->later;
+                if (item->later != NULL)
+                        item->later->earlier = item->earlier;
+                else
+                        table->last = item->earlier;
                 free(item);
                 table->matched++;
                 table->pending--;
@@ -344,6 +354,8 @@ extent_intent_item(const struct scan *scan, uint32_t tid,
         if (item == NULL)
                 err(1, "allocate extent-free intent");
         item->next = NULL;
+        item->earlier = table->last;
+        item->later = NULL;
         item->id = id;
         item->count = count;
         p += XFS_EFI_HEADER;
@@ -358,6 +370,11 @@ extent_intent_item(const struct scan *scan, uint32_t tid,
                 item->extents[i].blocks = blocks;
         }
         *link = item;
+        if (table->last != NULL)
+                table->last->later = item;
+        else
+                table->first = item;
+        table->last = item;
         table->pending++;
 }
 
@@ -378,29 +395,42 @@ extent_intent_commit(const struct scan *scan, const struct transaction *tx)
 }
 
 static void
-report_intents(struct extent_intents *table, int show, int replay)
+report_intents(const struct extent_intents *table)
 {
-        if (show)
-                printf("extent-free: matched=%" PRIu64 " unmatched-completions=%"
-                    PRIu64 " pending=%" PRIu64 "\n", table->matched, table->unmatched,
-                    table->pending);
-        for (unsigned i = 0; i < INTENT_BUCKETS; i++) {
-                while (table->buckets[i] != NULL) {
-                        struct extent_intent *item = table->buckets[i];
-
-                        if (show) {
-                                for (uint32_t j = 0; j < item->count; j++)
-                                        printf("pending EFI %#" PRIx64 " fsb=%" PRIu64
-                                            " blocks=%u\n", item->id,
-                                            item->extents[j].fsb, item->extents[j].blocks);
-                        }
-                        table->buckets[i] = item->next;
-                        free(item);
-                }
+        printf("extent-free: matched=%" PRIu64 " unmatched-completions=%"
+            PRIu64 " pending=%" PRIu64 "\n", table->matched, table->unmatched,
+            table->pending);
+        for (const struct extent_intent *item = table->first; item != NULL;
+            item = item->later) {
+                for (uint32_t j = 0; j < item->count; j++)
+                        printf("pending EFI %#" PRIx64 " fsb=%" PRIu64 " blocks=%u\n",
+                            item->id, item->extents[j].fsb, item->extents[j].blocks);
         }
-        if (replay && table->pending != 0)
-                errx(1, "%" PRIu64 " pending extent-free intent(s) require recovery",
-                    table->pending);
+}
+
+static void
+finish_intents(struct extent_intents *table, const struct xfs_replay *rp,
+    unsigned char *image)
+{
+        uint64_t extents = 0, blocks = 0;
+
+        while (table->first != NULL) {
+                struct extent_intent *item = table->first;
+
+                if (image != NULL) {
+                        for (uint32_t j = 0; j < item->count; j++) {
+                                xfs_replay_free_extent(rp, image, item->extents[j].fsb,
+                                    item->extents[j].blocks);
+                                extents++;
+                                blocks += item->extents[j].blocks;
+                        }
+                }
+                table->first = item->later;
+                free(item);
+        }
+        if (image != NULL)
+                printf("extent-free replay: intents=%" PRIu64 " extents=%" PRIu64
+                    " blocks=%" PRIu64 "\n", table->pending, extents, blocks);
 }
 
 static void
@@ -533,13 +563,15 @@ main(int argc, char **argv)
         unsigned char *image;
         const char *path, *output = NULL;
         int fd, prot = PROT_READ;
-        int check_unlinked = 0, check_intents = 0;
+        int check_unlinked = 0, check_intents = 0, apply_intents = 0;
 
         while (argc > 1) {
                 if (strcmp(argv[1], "--check-unlinked") == 0)
                         check_unlinked = 1;
                 else if (strcmp(argv[1], "--check-intents") == 0)
                         check_intents = 1;
+                else if (strcmp(argv[1], "--apply-intents") == 0)
+                        apply_intents = 1;
                 else
                         break;
                 argc--;
@@ -550,11 +582,11 @@ main(int argc, char **argv)
                 path = argv[3];
                 rp = &replay;
                 prot |= PROT_WRITE;
-        } else if (argc == 2) {
+        } else if (argc == 2 && !apply_intents) {
                 path = argv[1];
         } else {
                 errx(1, "usage: xfs-logcheck [--check-unlinked] [--check-intents] "
-                    "[--replay output-image] image");
+                    "[[--apply-intents] --replay output-image] image");
         }
         fd = open(path, O_RDONLY);
         if (fd < 0 || fstat(fd, &st) != 0)
@@ -569,9 +601,14 @@ main(int argc, char **argv)
         read_geometry(&j, (check_unlinked || check_intents) ? &replay : rp, image,
             (uint64_t)st.st_size);
         inspect(&j, rp, &replay, (rp != NULL || check_intents) ? &intents : NULL);
-        report_intents(&intents, check_intents, rp != NULL);
+        if (check_intents)
+                report_intents(&intents);
+        if (rp != NULL && !apply_intents && intents.pending != 0)
+                errx(1, "%" PRIu64 " pending extent-free intent(s) require recovery",
+                    intents.pending);
         if (rp != NULL)
                 xfs_replay_apply(rp, image);
+        finish_intents(&intents, &replay, apply_intents ? image : NULL);
         if (check_unlinked)
                 xfs_replay_check_unlinked(&replay, image);
         if (rp != NULL)

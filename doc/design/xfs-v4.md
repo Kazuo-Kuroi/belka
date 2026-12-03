@@ -258,21 +258,35 @@ journal. Both 12-byte and 16-byte extent entries are supported in the
 little-endian Linux log. Matching uses the intent ID in commit order.
 An EFD with no active EFI is counted separately because the intent may
 precede the log tail. The check lists each pending EFI's encoded
-filesystem block ranges. Replay accepts completed pairs and stops before
-publishing a copy when any EFI remains pending. For a stock V4 truncation,
+filesystem block ranges. Plain replay accepts completed pairs and stops
+before publishing a copy when any EFI remains pending. For a stock V4 truncation,
 `xfs-logcheck` and `xfs_logprint -t` identified 1,081 matching pairs.
 Cutting the test copy of that journal between an EFI and its EFD left
 one pending intent covering two extents.
 
+Use `build/tools/xfs-logcheck --apply-intents --replay output.img input.img`
+to complete pending frees when both free-space trees in every affected
+allocation group fit in their root leaves. After metadata replay, the
+tool checks both trees, AGF counters, and the active AGFL entries.
+It coalesces adjacent free ranges, updates both tree orders and AGF
+counters, and updates the primary superblock free-block count on volumes
+with eager counters. It leaves the on-disk lazy counter for clean-unmount
+accounting. Overlaps with existing free space or reserved blocks, a
+multi-level free-space tree, or a required leaf split prevent publication.
+The output retains the journal and is an intermediate recovery fixture.
+On a stock V4 fixture with one pending EFI covering two extents, the two
+free-space trees, AGF counters, and inode mapping matched Linux recovery.
+
 The replay subset rejects special inode types and quota records.
-Completing pending extent frees, reclaiming unlinked inodes, writing a
-clean journal, and kernel media ordering remain Stage 2 work.
+Updating multi-level free-space trees, reclaiming unlinked inodes,
+writing a clean journal, and kernel media ordering remain Stage 2 work.
 [XFS inode item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Inode_Log_Item)
 [XFS extent B+tree layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/data_extents.asciidoc)
 [XFS V2 flush-counter semantics](https://kernel.googlesource.com/pub/scm/linux/kernel/git/stable/linux-stable/+/141b97433d77e39ac3ac111a7b3852192035259c/fs/xfs/xfs_log_recover.c)
 [XFS inode buffer ordering and replay](https://kernel.googlesource.com/pub/scm/linux/kernel/git/stable/linux-stable/+/141b97433d77e39ac3ac111a7b3852192035259c/fs/xfs/xfs_log_recover.c#1639)
 [XFS extent-free item format](https://github.com/torvalds/linux/blob/v6.12/fs/xfs/libxfs/xfs_log_format.h#L552-L671)
 [XFS extent-free completion matching](https://github.com/torvalds/linux/blob/v6.12/fs/xfs/xfs_extfree_item.c#L702-L735)
+[XFS allocation-group free-space trees](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/728d229c0c67ee41f8ac9e67ec7356d0235d8d0a/design/XFS_Filesystem_Structure/allocation_groups.asciidoc#AG_Free_Space_Btrees)
 [XFS allocation-group inode information](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/728d229c0c67ee41f8ac9e67ec7356d0235d8d0a/design/XFS_Filesystem_Structure/allocation_groups.asciidoc#Inode_Information)
 [XFS buffer item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Buffer_Log_Item)
 [XFS cancellation ordering](https://kernel.googlesource.com/pub/scm/linux/kernel/git/iommu/linux/+/702a47ce6dde72f6e247b3c3c00a0fc521f9b1c6/fs/xfs/xfs_buf_item_recover.c)

@@ -715,7 +715,7 @@ XFS_LOGCHECK    := build/tools/xfs-logcheck
 XFS_LOG_FIXTURE := build/tools/xfs-log-fixture
 XFS_FORMAT_HDR  := sys/fs/xfs/xfs_format.h
 
-$(XFS_LOGCHECK): tools/xfs-logcheck.c tools/xfs-log-replay.c \
+$(XFS_LOGCHECK): tools/xfs-logcheck.c tools/xfs-log-replay.c tools/xfs-log-free.c \
                  tools/xfs-log-replay.h sys/fs/xfs/xfs_logfmt.c $(XFS_FORMAT_HDR)
 	@mkdir -p $(dir $@)
 	$(HOSTCC) -std=c99 -O2 -Wall -Wextra -Werror -iquote sys \

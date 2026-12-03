@@ -14,9 +14,9 @@
 
 #define RING_BLOCKS     32
 #define IMAGE_BLOCKS    8
-#define UNLINKED_BLOCKS 24
+#define LARGE_IMAGE_BLOCKS 24
 
-static unsigned char image[UNLINKED_BLOCKS * XFS_BLOCK_SIZE];
+static unsigned char image[LARGE_IMAGE_BLOCKS * XFS_BLOCK_SIZE];
 static unsigned char *const ring = image + XFS_BLOCK_SIZE;
 static const unsigned char uuid[16] = { 'x', 'f', 's', '-', 't', 'e', 's', 't' };
 
@@ -427,6 +427,73 @@ inode_checkpoint(const char *kind)
 }
 
 static void
+extent_free_image(const char *kind)
+{
+        unsigned char data[512] = { 0 }, efi[48] = { 0 };
+        unsigned char *agf = image + XFS_LOG_BASIC;
+        unsigned char *agi = agf + XFS_LOG_BASIC;
+        unsigned char *agfl = agi + XFS_LOG_BASIC;
+        unsigned char *bno = image + 5 * XFS_BLOCK_SIZE;
+        unsigned char *cnt = image + 6 * XFS_BLOCK_SIZE;
+        unsigned char *p = checkpoint(data, 1, 1);
+        unsigned second = 20;
+
+        put32(image + 12, LARGE_IMAGE_BLOCKS);
+        put32(image + 84, LARGE_IMAGE_BLOCKS);
+        put32(image + 148, 6);
+        image[124] = 5;
+        if (strcmp(kind, "free-lazy") == 0) {
+                image[100] |= 0x80;
+                put32(image + 200, 2);
+        }
+
+        memcpy(agf, "XAGF", 4);
+        put32(agf + 4, 1);
+        put32(agf + 12, LARGE_IMAGE_BLOCKS);
+        put32(agf + 16, 5);
+        put32(agf + 20, 6);
+        put32(agf + 28, strcmp(kind, "free-multilevel") == 0 ? 2 : 1);
+        put32(agf + 32, 1);
+        put32(agf + 40, 127);
+        put32(agf + 48, 2);
+        put32(agf + 52, 4);
+        put32(agf + 56, 2);
+        put32(agi, XFS_AGI_MAGIC);
+        put32(agi + 4, 1);
+        put32(agi + 12, LARGE_IMAGE_BLOCKS);
+        put32(agi + 20, 7);
+        put32(agfl + 127 * 4, 8);
+        put32(agfl, 23);
+
+        memcpy(bno, "ABTB", 4);
+        put32(bno + 4, 2);
+        memset(bno + 8, 0xff, 8);
+        put32(bno + 16, 9);
+        put32(bno + 20, 2);
+        put32(bno + 24, 14);
+        put32(bno + 28, 2);
+        memcpy(cnt, bno, 32);
+        memcpy(cnt, "ABTC", 4);
+        if (strcmp(kind, "free-bad-tree") == 0)
+                put32(cnt + 24, 15);
+        if (strcmp(kind, "free-overlap") == 0)
+                second = 12;
+        if (strcmp(kind, "free-reserved") == 0)
+                second = 23;
+
+        putle32(efi, XFS_LI_EFI | (1u << 16));
+        putle32(efi + 4, 2);
+        putle32(efi + 8, 7);
+        putle32(efi + 16, 11);
+        putle32(efi + 24, 3);
+        putle32(efi + 32, second);
+        putle32(efi + 40, 1);
+        p = op(p, 1, 0, efi, sizeof(efi));
+        p = op(p, 1, XFS_LOG_COMMIT, NULL, 0);
+        record(0, 1, 0, 1, data, (unsigned)(p - data), 4);
+}
+
+static void
 unlinked_image(const char *kind)
 {
         unsigned char data[512] = { 0 }, sector_chunk[128];
@@ -439,7 +506,7 @@ unlinked_image(const char *kind)
         unsigned char *p = checkpoint(data, 1, 2);
         unsigned bucket_off = XFS_AGI_UNLINK + (112 % XFS_AGI_BUCKETS) * 4;
 
-        put32(image + 12, UNLINKED_BLOCKS);
+        put32(image + 12, LARGE_IMAGE_BLOCKS);
         put32(image + 84, 16);
         put32(image + 88, 2);
         image[104] = 1;
@@ -534,6 +601,14 @@ main(int argc, char **argv)
                 cancellation();
         } else if (strcmp(argv[2], "scatter") == 0) {
                 scatter();
+        } else if (strcmp(argv[2], "free-eager") == 0 ||
+            strcmp(argv[2], "free-lazy") == 0 ||
+            strcmp(argv[2], "free-overlap") == 0 ||
+            strcmp(argv[2], "free-reserved") == 0 ||
+            strcmp(argv[2], "free-bad-tree") == 0 ||
+            strcmp(argv[2], "free-multilevel") == 0) {
+                extent_free_image(argv[2]);
+                image_blocks = LARGE_IMAGE_BLOCKS;
         } else if (strcmp(argv[2], "efi-matched") == 0 ||
             strcmp(argv[2], "efi-pending") == 0 ||
             strcmp(argv[2], "efi-done-only") == 0 ||
@@ -549,7 +624,7 @@ main(int argc, char **argv)
             strcmp(argv[2], "unlinked-linked") == 0 ||
             strcmp(argv[2], "unlinked-short-ag") == 0) {
                 unlinked_image(argv[2]);
-                image_blocks = UNLINKED_BLOCKS;
+                image_blocks = LARGE_IMAGE_BLOCKS;
         } else if (strcmp(argv[2], "inode-links") == 0 ||
             strcmp(argv[2], "inode-links-cancel") == 0 ||
             strcmp(argv[2], "inode-links-home") == 0 ||

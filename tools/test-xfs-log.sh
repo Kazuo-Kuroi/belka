@@ -61,6 +61,40 @@ for kind in efi-duplicate efi-range efi-size; do
         grep -F "$pattern" "$tmp/err"
 done
 
+for kind in free-eager free-lazy; do
+        "$fixture" "$tmp/$kind.img" "$kind"
+        "$check" --apply-intents --replay "$tmp/$kind-replayed.img" "$tmp/$kind.img" > "$tmp/out"
+        grep -Fx 'extent-free replay: intents=1 extents=2 blocks=4' "$tmp/out"
+        cp "$tmp/$kind.img" "$tmp/expected.img"
+        if [ "$kind" = free-eager ]; then
+                printf '\012' |
+                    dd of="$tmp/expected.img" bs=1 seek=151 conv=notrunc status=none
+        fi
+        printf '\000\000\000\010\000\000\000\007' |
+            dd of="$tmp/expected.img" bs=1 seek=$((512 + 52)) conv=notrunc status=none
+        printf '\000\000\000\011\000\000\000\007\000\000\000\024\000\000\000\001' |
+            dd of="$tmp/expected.img" bs=1 seek=$((5 * 4096 + 16)) conv=notrunc status=none
+        printf '\000\000\000\024\000\000\000\001\000\000\000\011\000\000\000\007' |
+            dd of="$tmp/expected.img" bs=1 seek=$((6 * 4096 + 16)) conv=notrunc status=none
+        cmp "$tmp/expected.img" "$tmp/$kind-replayed.img"
+done
+
+for kind in free-overlap free-reserved free-bad-tree free-multilevel; do
+        case $kind in
+        free-overlap) pattern='pending extent overlaps existing free space' ;;
+        free-reserved) pattern='pending extent touches reserved space' ;;
+        free-bad-tree) pattern='free-space trees disagree' ;;
+        free-multilevel) pattern='extent free requires single-level free-space trees' ;;
+        esac
+        "$fixture" "$tmp/$kind.img" "$kind"
+        if "$check" --apply-intents --replay "$tmp/rejected.img" "$tmp/$kind.img" > "$tmp/out" 2> "$tmp/err"; then
+                echo "extent free accepted $kind" >&2
+                exit 1
+        fi
+        grep -F "$pattern" "$tmp/err"
+        test ! -e "$tmp/rejected.img"
+done
+
 test "$("$check" "$tmp/clean.img")" = "clean: head=1:2"
 "$check" "$tmp/dirty.img" > "$tmp/out"
 grep -Fx 'dirty: tail=1:0 head=1:4' "$tmp/out"
