@@ -9,7 +9,8 @@
 #include <sys/synch.h>
 #include <sys/vnode.h>
 
-#define XFS_BLOCK_SIZE  4096
+#include "fs/xfs/xfs_format.h"
+
 #define XFS_INODE_CORE  100
 #define XFS_DIR_SPACE   (UINT64_C(1) << 35)
 #define XFS_HASH_SIZE   64
@@ -54,24 +55,6 @@ struct xfs_extent {
         uint32_t count;
         int unwritten;
 };
-
-static inline uint16_t
-xfs_be16(const unsigned char *p)
-{
-        return (uint16_t)((uint16_t)p[0] << 8 | p[1]);
-}
-
-static inline uint32_t
-xfs_be32(const unsigned char *p)
-{
-        return (uint32_t)xfs_be16(p) << 16 | xfs_be16(p + 2);
-}
-
-static inline uint64_t
-xfs_be64(const unsigned char *p)
-{
-        return (uint64_t)xfs_be32(p) << 32 | xfs_be32(p + 4);
-}
 
 int xfs_super(struct xfs_mount *);
 int xfs_clean_log(struct xfs_mount *);

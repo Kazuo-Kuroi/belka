@@ -12,15 +12,13 @@
 
 #include "fs/xfs/xfs.h"
 
-#define LOG_MAGIC       0xfeedbabe
 #define LOG_CHUNK       (64 * 1024)
-#define LOG_BASIC       512
 
 struct log_end {
         uint32_t cycle;
         uint64_t at;
         uint64_t last;
-        unsigned char header[LOG_BASIC];
+        unsigned char header[XFS_LOG_BASIC];
 };
 
 static int
@@ -38,14 +36,11 @@ scan_log(struct xfs_mount *xm, struct log_end *end, unsigned char *buf)
 
                 if (error != 0)
                         return error;
-                for (size_t i = 0; i < n; i += LOG_BASIC) {
+                for (size_t i = 0; i < n; i += XFS_LOG_BASIC) {
                         const unsigned char *p = buf + i;
-                        uint32_t stamp = xfs_be32(p);
-                        int header = stamp == LOG_MAGIC;
-
-                        if (header)
-                                stamp = xfs_be32(p + 4);
-                        if (stamp >= LOG_MAGIC)
+                        uint32_t stamp = xfs_log_stamp(p);
+                        int header = xfs_be32(p) == XFS_LOG_MAGIC;
+                        if (stamp >= XFS_LOG_MAGIC)
                                 return EIO; /* cycle counter rollover */
                         if (stamp < cycle)
                                 continue;
@@ -60,13 +55,13 @@ scan_log(struct xfs_mount *xm, struct log_end *end, unsigned char *buf)
                         }
                         if (stamp == 0)
                                 continue;
-                        if (pos + i != 0 && pos + i != end->last + LOG_BASIC)
+                        if (pos + i != 0 && pos + i != end->last + XFS_LOG_BASIC)
                                 return EIO;
                         end->last = pos + i;
                         if (header) {
                                 end->cycle = stamp;
                                 end->at = pos + i;
-                                memcpy(end->header, p, LOG_BASIC);
+                                memcpy(end->header, p, XFS_LOG_BASIC);
                         }
                 }
         }
@@ -78,46 +73,38 @@ xfs_clean_log(struct xfs_mount *xm)
 {
         struct log_end end = { 0 };
         unsigned char *scratch = kmem_alloc(LOG_CHUNK, KM_SLEEP);
-        const unsigned char *h = end.header;
-        uint64_t data, base, len, padded, headers, log_bytes;
-        uint32_t format, size;
+        struct xfs_log_record rec;
+        uint64_t log_bytes, device_offset;
+        unsigned char *record;
+        size_t record_bytes;
         int error = scan_log(xm, &end, scratch);
 
         if (error != 0)
                 goto out;
-        len = xfs_be32(h + 12);
-        size = xfs_be32(h + 320);
-        headers = ((uint64_t)size + 32767) / 32768 * LOG_BASIC;
-        data = end.at + headers;
-        padded = (headers + len + xm->sector_size - 1) &
-            ~(uint64_t)(xm->sector_size - 1);
-        format = xfs_be32(h + 300);
         log_bytes = (uint64_t)xm->log_blocks * XFS_BLOCK_SIZE;
         error = EIO;
-        if (end.cycle == 0 || xfs_be32(h + 8) != 2 ||
-            xfs_be32(h + 16) != end.cycle ||
-            xfs_be32(h + 20) != end.at / LOG_BASIC ||
-            xfs_be32(h + 40) != 1 || memcmp(h + 304, xm->uuid, 16) != 0 ||
-            (format != 1 && format != 2 && format != 3) ||
-            size < 16384 || size > 262144 || len < 20 || len > size ||
-            end.at + padded > log_bytes ||
-            end.at + padded - LOG_BASIC != end.last)
+        if (log_bytes / XFS_LOG_BASIC > UINT32_MAX ||
+            xfs_log_decode(end.header, xm->uuid, xm->sector_size,
+                (uint32_t)(log_bytes / XFS_LOG_BASIC),
+                (uint32_t)(end.at / XFS_LOG_BASIC), &rec) != 0 ||
+            rec.operations != 1 ||
+            end.at + (uint64_t)rec.disk_blocks * XFS_LOG_BASIC !=
+                end.last + XFS_LOG_BASIC)
                 goto out;
-        base = xm->log_start * (XFS_BLOCK_SIZE / xm->dev->bd_secsize);
-        error = blkdev_read(xm->dev, base + data / xm->dev->bd_secsize, scratch, 1);
-        if (error == 0) {
-                const unsigned char *p = scratch + data % xm->dev->bd_secsize;
-                uint16_t magic = xfs_be16(p + 12);
 
-                uint32_t payload = xfs_be32(p + 4);
-
-                /* Linux leaves the length zero for its unmount item.
-                 * mkfs.xfs records the eight bytes explicitly. */
-                if (xfs_be32(p) != end.cycle || (payload != 0 && payload != 8) ||
-                    p[8] != 0xaa || p[9] != 0x20 ||
-                    magic != (format == 1 ? 0x6e55 : 0x556e))
-                        error = EIO;
-        }
+        record_bytes = (size_t)rec.disk_blocks * XFS_LOG_BASIC;
+        record = kmem_alloc(record_bytes, KM_SLEEP);
+        device_offset = (xm->log_start * XFS_BLOCK_SIZE + end.at) /
+            xm->dev->bd_secsize;
+        error = blkdev_read(xm->dev, device_offset, record,
+            record_bytes / xm->dev->bd_secsize);
+        if (error == 0 &&
+            (xfs_log_unpack(&rec, record, record + rec.header_bytes,
+                (uint32_t)(log_bytes / XFS_LOG_BASIC)) != 0 ||
+            !xfs_log_unmount(record + rec.header_bytes, rec.data_bytes,
+                rec.format)))
+                error = EIO;
+        kmem_free(record, record_bytes);
 out:
         kmem_free(scratch, LOG_CHUNK);
         return error;

@@ -187,6 +187,25 @@ log checksum can be considered independently of home metadata.
 [XFS allocation groups](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/728d229c0c67ee41f8ac9e67ec7356d0235d8d0a/design/XFS_Filesystem_Structure/allocation_groups.asciidoc)
 [XFS delayed logging](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/delayed_logging.asciidoc)
 
+### Recovery parser in Stage 2
+
+The kernel and host inspector share the V2 record header decoder,
+CRC32C verification, and cycle-word restoration. The kernel uses
+these for the final clean-unmount record. The host inspector opens an
+offline image read-only, locates the active tail-to-head span, and
+follows the record chain across the end of the ring. For little-endian
+Linux checkpoints it assembles split regions by transaction ID and
+counts buffer and inode items only after a complete commit. A modern
+Linux checkpoint header counts log vectors, including a buffer item's
+data regions. [XFS checkpoint header writer](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux.git/+/85cdaca6970028bf6f544c355c90035586836ddf/fs/xfs/xfs_log_cil.c)
+
+Run `make test-xfs-log` for the host-only format tests. Use
+`build/tools/xfs-logcheck path/to/image` to compare head, tail, and
+item counts against `xfs_logprint -t`. The inspector requires a
+complete final journal record. The next recovery step is to turn
+validated, committed regions into ordered writes to a test backing
+store, including cancellation and inode-specific replay.
+
 ## Integration stages
 
 The initial read-only implementation lives in

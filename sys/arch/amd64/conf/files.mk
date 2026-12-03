@@ -87,6 +87,7 @@ MI_SRCS         := sys/kern/init_main.c \
                    sys/fs/ext2fs/ext2fs_vnops.c \
                    sys/fs/xfs/xfs_disk.c \
                    sys/fs/xfs/xfs_log.c \
+                   sys/fs/xfs/xfs_logfmt.c \
                    sys/fs/xfs/xfs_dir.c \
                    sys/fs/xfs/xfs_vfs.c \
                    sys/fs/fifofs/fifo_vnops.c \

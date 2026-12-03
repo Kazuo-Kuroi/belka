@@ -710,12 +710,31 @@ test-console: $(BOOT_ISO) $(ROOT_DEPS) $(CONDRIVE) usr/tests/console.script \
 	    $(QEMU) $(call QEMU_ROOT_FLAGS,$(ROOT_CON_IMG)) -cdrom $(BOOT_ISO)
 	$(E2FSCK) -fn $(ROOT_CON_IMG)
 
+# Host-only journal format regressions and an offline image inspector.
+XFS_LOGCHECK    := build/tools/xfs-logcheck
+XFS_LOG_FIXTURE := build/tools/xfs-log-fixture
+XFS_FORMAT_HDR  := sys/fs/xfs/xfs_format.h
+
+$(XFS_LOGCHECK): tools/xfs-logcheck.c sys/fs/xfs/xfs_logfmt.c $(XFS_FORMAT_HDR)
+	@mkdir -p $(dir $@)
+	$(HOSTCC) -std=c99 -O2 -Wall -Wextra -Werror -iquote sys \
+	    -o $@ $(filter %.c,$^)
+
+$(XFS_LOG_FIXTURE): tools/xfs-log-fixture.c $(XFS_FORMAT_HDR)
+	@mkdir -p $(dir $@)
+	$(HOSTCC) -std=c99 -O2 -Wall -Wextra -Werror -iquote sys -o $@ $<
+
+.PHONY: test-xfs-log
+test-xfs-log: $(XFS_LOGCHECK) $(XFS_LOG_FIXTURE) tools/test-xfs-log.sh
+	sh tools/test-xfs-log.sh $(XFS_LOGCHECK) $(XFS_LOG_FIXTURE)
+
 # XFS fixtures need a host mkfs.xfs with V4 support.
 MKFS_XFS        ?= mkfs.xfs
 XFS_TEST_DIR    := $(BUILD)/xfs-test
 
 .PHONY: test-xfs
-test-xfs: $(BOOT_ISO) $(ROOT_DEPS) $(CONDRIVE) usr/tests/xfs-console.script \
+test-xfs: test-xfs-log $(BOOT_ISO) $(ROOT_DEPS) $(CONDRIVE) \
+          usr/tests/xfs-console.script \
           tools/mkxfs-test.sh tools/console-test.sh
 	MKFS_XFS=$(MKFS_XFS) sh tools/mkxfs-test.sh $(XFS_TEST_DIR)
 	sh tools/mkroot.sh $(XFS_TEST_DIR)/root.img $(SYS_DIR) $(LIBC_SODIR)
