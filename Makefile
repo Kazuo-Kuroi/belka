@@ -710,6 +710,29 @@ test-console: $(BOOT_ISO) $(ROOT_DEPS) $(CONDRIVE) usr/tests/console.script \
 	    $(QEMU) $(call QEMU_ROOT_FLAGS,$(ROOT_CON_IMG)) -cdrom $(BOOT_ISO)
 	$(E2FSCK) -fn $(ROOT_CON_IMG)
 
+# XFS fixtures need a host mkfs.xfs with V4 support.
+MKFS_XFS        ?= mkfs.xfs
+XFS_TEST_DIR    := $(BUILD)/xfs-test
+
+.PHONY: test-xfs
+test-xfs: $(BOOT_ISO) $(ROOT_DEPS) $(CONDRIVE) usr/tests/xfs-console.script \
+          tools/mkxfs-test.sh tools/console-test.sh
+	MKFS_XFS=$(MKFS_XFS) sh tools/mkxfs-test.sh $(XFS_TEST_DIR)
+	sh tools/mkroot.sh $(XFS_TEST_DIR)/root.img $(SYS_DIR) $(LIBC_SODIR)
+	cd $(XFS_TEST_DIR) && sha256sum v4.img v5.img v4-4k.img > preboot.sha
+	sh tools/console-test.sh $(CONDRIVE) usr/tests/xfs-console.script \
+	    $(BUILD)/test-xfs-serial.log $(QEMU) \
+	    $(call QEMU_ROOT_FLAGS,$(XFS_TEST_DIR)/root.img) -cdrom $(BOOT_ISO) \
+	    -drive file=$(XFS_TEST_DIR)/v4.img,if=none,id=vd1,format=raw \
+	    -device virtio-blk-pci,drive=vd1,disable-legacy=on \
+	    -drive file=$(XFS_TEST_DIR)/v5.img,if=none,id=vd2,format=raw \
+	    -device virtio-blk-pci,drive=vd2,disable-legacy=on \
+	    -drive file=$(XFS_TEST_DIR)/v4-4k.img,if=none,id=xfs4k,format=raw \
+	    -device nvme,serial=belka-xfs,id=xfsnvme \
+	    -device nvme-ns,bus=xfsnvme,drive=xfs4k,logical_block_size=4096,physical_block_size=4096
+	cd $(XFS_TEST_DIR) && sha256sum -c preboot.sha
+	$(E2FSCK) -fn $(XFS_TEST_DIR)/root.img
+
 # A panic shown on a display a user-mode driver lent the console: the
 # normal root image, booted from the normal ISO (no debugexit, so the
 # kernel stays halted after it), with QEMU's RV100 beside the standard

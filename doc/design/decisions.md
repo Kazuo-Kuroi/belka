@@ -2092,6 +2092,8 @@ The real-time option is superseded by [Real-time signals](#real-time-signals-202
 3. **XFS**, specified from the published XFS design documents: on-disk
    format version 4 with version 2 directories. The Linux implementation
    is not followed.
+   The [V4 compatibility and extended timestamps proposal](xfs-v4.md)
+   develops this direction and describes the integration stages.
 
 ## ABI
 

@@ -11,9 +11,9 @@
  *   umount(file)
  *
  * mflag must have MS_DATA, so that fstype names the type ("ext2fs",
- * "tmpfs"); System V's older form, with a type number, is not taken.
- * spec is a disk's block device (/dev/vd1) for ext2fs and ignored for
- * tmpfs; dir must be an absolute path. dataptr and datalen are ignored:
+ * "dosfs", "xfs", "tmpfs"). System V's older form uses a type number.
+ * spec names a block device for ext2fs, dosfs or xfs, or a label for
+ * tmpfs. dir must be absolute. dataptr and datalen are ignored:
  * no file system takes options yet. umount takes the mount point or,
  * for a disk, its block device. Only the superuser may do either.
  */

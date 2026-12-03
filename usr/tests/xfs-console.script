@@ -1,0 +1,39 @@
+# Copyright (c) 2026 Setsuna Software L.C.
+# Created: 2026-12-03
+# SPDX-License-Identifier: MIT
+
+expect login:\x20 60000
+send root\r
+expect #\x20 15000
+
+send mkdir -p /mnt/xfs; mount -F xfs -o ro /dev/vd1 /mnt/xfs; echo mounted-$?\r
+expect \r\nmounted-0\r\n 30000
+send cat /mnt/xfs/small/local\r
+expect \r\nBelka XFS V4\r\n
+send readlink /mnt/xfs/small/remote | wc -c\r
+expect \r\n201\r\n
+send ls /mnt/xfs/block | wc -l; ls /mnt/xfs/leaf | wc -l; ls /mnt/xfs/node | wc -l\r
+expect \r\n25\r\n160\r\n1200\r\n 30000
+send cat /mnt/xfs/node/entry-1199-with-a-long-name\r
+expect \r\nBelka XFS V4\r\n
+send touch /mnt/xfs/fail; echo write-$?\r
+expect Read-only file system
+expect \r\nwrite-1\r\n
+send umount /mnt/xfs; echo unmounted-$?\r
+expect \r\nunmounted-0\r\n
+
+send mount -F xfs -o ro /dev/vd2 /mnt/xfs; echo v5-ro-$?\r
+expect xfs: vd2: unsupported XFS on-disk format version\x205 15000
+expect v5-ro-1\r\n
+send mount -F xfs -o rw /dev/vd2 /mnt/xfs; echo v5-rw-$?\r
+expect xfs: vd2: unsupported XFS on-disk format version\x205 15000
+expect v5-rw-1\r\n
+
+send mount -F xfs -o ro /dev/nvd0 /mnt/xfs; echo mounted-4k-$?\r
+expect \r\nmounted-4k-0\r\n 30000
+send cat /mnt/xfs/small/local; ls /mnt/xfs/node | wc -l\r
+expect \r\nBelka XFS V4\r\n1200\r\n 30000
+send umount /mnt/xfs; echo unmounted-4k-$?\r
+expect \r\nunmounted-4k-0\r\n
+send halt\r
+expect halted 30000

@@ -36,6 +36,7 @@ make test-boot          # boot the test root image: init, rc, getty, login
 make test-console       # type a session at the serial console, as a person
 make test-audio         # verify AC'97, Intel HDA and USB audio test tones
 make test-all           # every test above
+make test-xfs           # read-only XFS V4 fixtures; needs V4-capable mkfs.xfs
 make live-image         # a USB stick image: write it with dd, boot it
 ```
 
@@ -211,7 +212,7 @@ downloads a pinned, checksummed Limine release into `build/`.
 | `sys/dev/ic` | drivers for chips, independent of the bus |
 | `sys/dev/acpi`, `sys/dev/pci` | ACPI tables, PCI bus support |
 | `sys/dev/virtio` | virtio transport, virtqueues, and drivers |
-| `sys/fs` | file systems: tmpfs, ext2, and FAT (dosfs) |
+| `sys/fs` | file systems: tmpfs, ext2, FAT (dosfs), and read-only XFS V4 |
 | `sys/netinet` | IPv4, ICMP and ARP, as the `/dev/ip` STREAMS driver, and UDP and TCP as `/dev/udp` and `/dev/tcp` |
 | `sys/arch/amd64/amd64` | amd64 machine-dependent code |
 | `sys/arch/amd64/include/machine` | amd64 headers (`<machine/...>`) |

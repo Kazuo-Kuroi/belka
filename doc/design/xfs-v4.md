@@ -1,0 +1,247 @@
+# XFS V4 compatibility and extended timestamps
+
+Design proposal, 2026-12-02. This develops the
+[filesystem direction](decisions.md#file-systems) in Belka's design record.
+It specifies a format direction and integration stages. Numeric assignments
+for the native format remain provisional until the format review.
+
+## Two disk formats, one filesystem implementation
+
+Keep the XFS V4 allocation groups, free-space and inode B+trees, inode forks,
+extent records, version 2 directories, and internal version 2 journal
+geometry. Implement a common engine with separate format validation,
+timestamp codecs, and log item codecs. Use original MIT-licensed code
+written from the public disk-format documentation and observations of
+fixtures. Use stock XFS implementations and tools as interoperability
+oracles. [XFS disk-format documentation](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/)
+
+| Volume on disk | Belka's target behavior | Stock V4 software |
+| --- | --- | --- |
+| Stock XFS V4, `XFSB` and version 4 | Read and write the supported feature profile with stock encodings and journal items. | Can mount, replay, and check that profile. |
+| Belka's V4-derived format, private superblock magic | Read and write with extended inode timestamps and Belka's tagged journal codec. | Ordinary mounts and repair probes must reject the format. |
+| Stock XFS V5 | Reject during format detection with `EOPNOTSUPP` and a diagnostic that names V5. | Governed by the stock implementation. |
+
+The superblock identifies the codec for the entire mount. A mount option
+may restrict the accepted format or set a legacy timestamp policy. It
+cannot reinterpret timestamp bytes or upgrade the filesystem. Keep the
+existing V4 superblock offsets and geometry. Assign a distinct magic at
+offset zero in **every** AG superblock, including the primary. For the
+first native revision, the magic alone selects this version of the
+timestamp format. Check primary and secondary format identity together
+and reject an inconsistent volume. Test that stock repair cannot recover
+an extended volume by finding a secondary superblock after damage to
+the primary. Audit the format signature before assigning its value.
+[xfsprogs superblock validation](https://kernel.googlesource.com/pub/scm/fs/xfs/xfsprogs-dev/+/refs/heads/master/libxfs/xfs_sb.c)
+[xfs_repair superblock validation](https://kernel.googlesource.com/pub/scm/linux/kernel/git/dgc/xfsprogs-dev/+/refs/tags/v5.14.0-rc1/repair/sb.c)
+
+When the kernel reads a primary superblock with stock `XFSB` magic and
+version 5, return `EOPNOTSUPP` and log
+`xfs: <device>: unsupported XFS on-disk format version 5`.
+Apply this to both read-only and read-write mount requests. Classify
+the volume from the common superblock header before interpreting V4
+metadata, attempting journal replay, or issuing any disk writes.
+Keep the diagnostic distinct from an invalid superblock or an
+unsupported feature on a V4 volume. The mount frontend should preserve
+this distinction when reporting a detected V5 volume.
+
+The first migration path is a filesystem-aware copy or dump and restore
+into a newly made volume. Verify hard links, sparse ranges, IDs, modes,
+symlink targets, and supported attributes and ACLs. State the tool's
+ability to preserve each timestamp, especially ctime, which ordinary file
+copying cannot set. Require a separate design for offline, restartable
+in-place conversion. Changing the magic or flipping a feature bit by
+itself would leave existing inodes and journal records encoded with the
+old epoch.
+
+## The inode timestamp change
+
+Stock V4 stores each of atime, mtime, and ctime as big-endian signed
+32-bit seconds and a 32-bit nanosecond field. The 96-byte V4 inode core
+is followed by the four-byte AG inode-unlink pointer. The legacy
+data fork starts at byte 100. The extended format occupies the same
+three eight-byte slots in a version 2 inode, with the same inode stride,
+fork placement, and inline capacities.
+
+| Field | Byte offset in V2 disk inode | Stock V4 | Belka extension |
+| --- | ---: | --- | --- |
+| `di_atime` | 32 | Seconds and nanoseconds | Big-endian unsigned 64-bit nanoseconds |
+| `di_mtime` | 40 | Seconds and nanoseconds | Big-endian unsigned 64-bit nanoseconds |
+| `di_ctime` | 48 | Seconds and nanoseconds | Big-endian unsigned 64-bit nanoseconds |
+
+Use 1901-12-13 20:45:52 UTC, the earliest stock V4 instant, as the
+extended epoch. Borrow this packing idea from the published XFS
+timestamp design. It fits the V4 slots and needs neither extra inode
+space nor an attribute fork lookup. Specify the full unsigned range
+for this format, through **2486-07-02 20:20:25.709551615 UTC**. Native
+zero is the extended epoch and Unix epoch has a nonzero encoding.
+Every in-use inode in a native volume uses this encoding.
+[XFS inode layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/ondisk_inode.asciidoc)
+[XFS timestamp design](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/32259aaddabfb6296494f564e75cad8f4845b8aa/design/XFS_Filesystem_Structure/timestamps.asciidoc)
+
+```text
+raw = (unix_seconds + 2147483648) * 1000000000 + nanoseconds
+unix_seconds = raw / 1000000000 - 2147483648
+nanoseconds = raw % 1000000000
+```
+
+Before encoding, check the signed seconds range and require nanoseconds
+from 0 through 999999999. Check that the epoch-relative seconds fit
+`(UINT64_MAX - nanoseconds) / 1000000000` before multiplication. Decode
+the quotient into signed 64-bit arithmetic before subtracting the epoch
+offset. Use explicit endian loads and stores. Keep `struct timespec`
+in memory. Belka's kernel `time_t` and native `stat` already have
+64-bit seconds.
+
+| Unix seconds | Nanoseconds | Native bytes, big-endian hex |
+| ---: | ---: | --- |
+| -2147483648 | 0 | `0000000000000000` |
+| -1 | 999999999 | `1dcd64ffffffffff` |
+| 0 | 0 | `1dcd650000000000` |
+| 2147483647 | 999999999 | `3b9ac9ffffffffff` |
+| 2147483648 | 0 | `3b9aca0000000000` |
+| 16299260425 | 709551615 | `ffffffffffffffff` |
+
+Quota expiration is a separate disk field, with an unsigned 32-bit
+legacy seconds counter and a 2106 boundary. Initial native volumes
+have quotas disabled. Define quota timer encoding and recovery
+separately before enabling quotas. Keep ctime's status-change meaning.
+[XFS quota timers](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/32259aaddabfb6296494f564e75cad8f4845b8aa/design/XFS_Filesystem_Structure/timestamps.asciidoc)
+
+### Stock V4 writes after the rollover
+
+For a stock V4 volume, explicit timestamps outside
+`INT32_MIN..INT32_MAX` seconds fail with `EOVERFLOW` without changing
+the file. Validate all timestamps and other changes in a compound
+operation before mutating anything. Invalid nanoseconds are a separate
+input error.
+
+- **Default policy.** With the clock outside the disk format's range,
+  refuse a stock V4 read-write mount. If the clock crosses the boundary
+  after mount, reject new mutations that require an automatic timestamp.
+  Reads can continue without refreshing atime. Sync and unmount must
+  still drain previously accepted work and its already validated times.
+- **Explicit legacy compatibility policy.** A later mount option can
+  saturate filesystem-generated times to the nearest representable
+  endpoint, keeping stock V4 writable after 2038 for interchange. An
+  explicit out-of-range time still fails. Report the policy at mount.
+  Operations near the boundary must validate the timestamp selected for
+  the transaction, including delayed writeback. Do not silently wrap
+  or round an application-supplied timestamp.
+
+Belka's `vn_utimes` resolves `UTIME_NOW` before the filesystem receives
+the attribute update. Keep the initial strict behavior for
+`VOP_SETATTR`. When adding saturation, carry timestamp intent across
+that boundary if `UTIME_NOW` is to participate. Audit shared writable
+mappings before enabling them for legacy volumes. A page already
+writable to userspace has no synchronous syscall in which to reject a
+new out-of-range mtime.
+
+### Journal compatibility and durability
+
+Legacy read-write mounts must emit stock V4 log records, including
+the approved log ABI's inode items and endianness. The inode item is a
+separate logged representation from the big-endian home inode. The
+initial interop target is Linux little-endian V4 with an internal log
+v2. Add other dirty-log ABIs, such as IRIX, only against reproducible
+replay fixtures. Clean volumes are evaluated against the disk feature
+matrix independently of the dirty-log ABI.
+
+For native volumes, retain the V2 journal envelope and recovery
+model. Assign a private log format identifier and specify a
+fixed little-endian inode log item with the same packed timestamp
+values in its timestamp slots. Specify each logged field explicitly.
+Validate log format, volume UUID, cycles, lengths, and supported item
+types before replay. Do not feed native inode log items to a stock
+V4 replay path. Stock checkers are oracles for stock V4, and native
+volumes need matching Belka formatter, checker, and recovery tooling.
+[XFS journal format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc)
+
+Reserve log space and metadata blocks before publishing a change.
+Prevent ordinary buffer writeback and eviction from writing uncommitted
+metadata. Make the commit durable before home metadata writeback, and
+checkpoint home writes before reclaiming their space in the log.
+Reservation waits and log forces must not deadlock against pageout,
+buffer reclamation, or a lock needed by the commit worker. Start with
+serialized metadata transactions. Writeback through `bdwrite` and
+`bflush` alone supplies neither log pinning nor media ordering.
+Belka's `blkdev_flush` currently succeeds when a flush callback is
+absent. Establish a checked durability contract for a writable XFS
+device, including partitions and devices without volatile caches.
+Treat flush failures as filesystem errors. A read-only mount in the
+first stage issues no disk writes, so require a clean journal.
+
+## Improvements using the V4 structures
+
+| Area | Implementation opportunity | Measure or verify |
+| --- | --- | --- |
+| Allocation | Spread independent directories and their files across AGs. Pick an AG with locality and free space, then search the existing by-block and by-size free-space trees. Reserve blocks for metadata progress near ENOSPC. | Parallel create scaling, free-space fragmentation and allocation retries at high occupancy. |
+| Contention | Put inode/extent maps and allocation work behind per-inode and per-AG locks once transaction ordering is stable. Define lock order for cross-AG changes and rename. | 1, 2, 4, and 8 workers, same-directory and separate-directory cases, lock wait time and tail latency. |
+| Data I/O | Use Belka's unified page cache for regular file data. Map runs of extents, coalesce I/O and read ahead. Add delayed allocation and unwritten extent conversion after reservations and replay work. Select alignment from validated geometry. | Sequential throughput, I/O sizes, write amplification, extent count and absence of stale data after a crash. |
+| Metadata I/O | Cache hot AG and B+tree blocks. Batch independent commits and checkpoint asynchronously. Support existing V4 lazy superblock counters where the profile uses them. | Flushes per commit, fsync latency, recovery time, and live space accounting. |
+| Validation | Check geometry, arithmetic, pointers, tree levels, forks, and extent invariants while reading. Add offline cross-checks for AG space, inode allocation, and directory references. | Reject damaged fixtures without modifying them. V4 home metadata has no per-block CRC or self-identifying ownership fields. |
+
+Measure the simple implementation first and compare changes against the
+same media and images. Reflink, reverse mapping, and V5 metadata
+checksums would require a separate on-disk design. A versioned native
+log checksum can be considered independently of home metadata.
+[XFS allocation groups](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/728d229c0c67ee41f8ac9e67ec7356d0235d8d0a/design/XFS_Filesystem_Structure/allocation_groups.asciidoc)
+[XFS delayed logging](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/delayed_logging.asciidoc)
+
+## Integration stages
+
+The initial read-only implementation lives in
+[`sys/fs/xfs`](../../sys/fs/xfs). Mount it with
+`mount -F xfs -o ro /dev/<device> /mountpoint`. It accepts regular files,
+directories, and symlinks with V2 inodes. Inodes with populated attribute
+forks and special-file inodes return `EOPNOTSUPP`. It checks the journal's
+current cycle for a valid final unmount record. A journal ending in a
+record whose header and payload straddle the ring boundary is outside
+this initial reader's supported clean-log profile.
+
+`make test-xfs MKFS_XFS=/path/to/mkfs.xfs` generates disposable stock
+images with a V4-capable version of xfsprogs, tests both sector sizes
+and both V5 rejection paths, and compares pre- and post-boot hashes.
+It is an opt-in target because it depends on a V4-capable host formatter.
+
+| Stage | Belka work | Exit gate |
+| --- | --- | --- |
+| 0. Format and fixtures | Create original endian-safe parsers and a host inspector. Start with 4 KiB blocks, checked 512-byte and 4 KiB device sectors, V2 inodes and directories, one data device, an internal V2 log, and no realtime or quota state. Record shipped V4 flag sets, including `ftype`, `attr2`, unwritten extents, and lazy counters, and gate unsupported cases by feature and operation. | Parse stock images built with a pinned V4-capable `mkfs.xfs`. Compare geometry, inode identity, fork contents and directory entries against `xfs_db`. Reject unknown flags and malformed geometry. Include a stock V5 fixture. |
+| 1. Read-only stock V4 | Put machine-independent code in `sys/fs/xfs`, register in `vfssw` and amd64 `files.mk`, and extend the block-device mount dispatch for an explicit `mount -F xfs -o ro`. Add `VFS_MOUNT`, `ROOT`, `STATVFS`, `SYNC` and `UNMOUNT`. Implement `VOP_LOOKUP`, `READDIR`, `GETATTR`, `ACCESS`, `READLINK`, `READ`, `GETPAGE`, `INACTIVE` and `RECLAIM`. | Mount clean stock images with shortform, block, leaf and node directories, inline and remote symlinks, extent lists, B+tree forks, sparse holes and unwritten extents. Verify all VOP mutations fail `EROFS`, read-only mmap works, and whole images hash identically after use. The V5 fixture must return `EOPNOTSUPP` with the version-specific kernel diagnostic in both mount modes, with zero block writes. |
+| 2. Recovery and transaction substrate | Implement log scanning, replay into a test backing store, log reservations and ordered metadata buffer ownership. Cover inode buffer replay, stale/cancelled buffers, unlinked inode recovery, tail advancement, and I/O failure handling. Establish exclusive block-device ownership and verified flush support. | Crash and recover stock fixture transactions in both directions on the supported log ABI. Test power cuts around log writes, barriers, commit, checkpoint and clean unmount. Keep production mounts read-only until writer gates pass. |
+| 3. Stock V4 writer | Implement free-space and inode tree updates, extent growth and truncation, directory mutation and inode deletion. Connect `WRITE`, `SETATTR`, `CREATE`, `REMOVE`, `LINK`, `RENAME`, `MKDIR`, `RMDIR`, `SYMLINK`, `PUTPAGE` and `FSYNC`. Maintain link counts, AG orphan chains and namespace atomicity. Enable exported writes only for the complete supported profile. | Exchange clean volumes with stock Linux in both directions. On disposable images have each side replay the other's dirty log, then run `xfs_repair -n` after clean unmount. Cover ENOSPC, fsync, open-unlink, hard links, rename replacement, range errors, and shared mmap before enabling it. |
+| 4. Native format | Add the private volume and log identifiers and extended timestamp codec. Add native image creation and checking, including all secondary superblocks and journal state. Keep stock V4 as an independent mount path. | Verify codec boundary vectors, reads and writes past 2038, crash replay of extended times, and refusal by stock tools. Verify the migration path and explicit handling of times that exceed the destination range. |
+| 5. Concurrency and adoption | Introduce per-AG parallelism, extent-aware writeback, delayed allocation and commit batching individually. Consider boot-root selection and installer integration once recovery and repair are usable. | Publish comparative workloads and crash regressions for each optimization. Keep ext2 available in the installer and recovery environment. |
+
+For vnode identity, cache by mount and full inode number. Reuse the
+shared vnode lifecycle and the generic name cache, and invalidate names
+at namespace changes. Keep directory cookies stable under the VOP
+contract and expose full inode numbers through `vattr` and `dirent`.
+Keep regular data in the vnode page cache and give metadata buffers
+one canonical cache key per disk range to avoid aliasing. Align the
+locking plan with the VM fault path, which can enter `VOP_GETPAGE`
+under the address-space lock. Document ordering and the unmount drain
+before adding locks. An initial implementation can use Belka's
+existing mount ABI and `MS_RDONLY`. If the legacy policy later needs
+an option payload, extend the existing mount data argument with a
+versioned, validated structure.
+[Belka VFS operations](../../sys/sys/vfs.h)
+[Belka vnode operations](../../sys/sys/vnode.h)
+[Belka lock order](lock-order.md)
+
+For the first legacy writer, create an explicit allowlist of accepted
+superblock flags and permitted inode formats. Preserve recognized data
+whose writer is deferred, and reject write access when the driver
+cannot preserve it. ACLs are permission inputs. Support them before
+accepting ACL-bearing volumes, or reject those volumes. Read-only
+mounts also need correct access checks. Other candidates for later
+profile expansion include V1 inodes, external logs, realtime volumes,
+quotas, and uncommon historical feature combinations.
+
+The compatibility suite should include multi-AG images with a short
+last AG, both V4 directory type settings, inode and directory tree
+splits, dirty internal log fixtures, and synthetic bad metadata. Store
+fixture recipes and expected results. Keep sector-level fault injection
+on disposable images and run normal mount and syscall tests in QEMU.
+Validate the legacy path with explicitly pinned tools and a kernel
+that still supports V4.
+[Stock Linux V4 support and deprecation](https://www.kernel.org/doc/html/latest/admin-guide/xfs.html)

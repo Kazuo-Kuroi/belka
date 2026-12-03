@@ -25,10 +25,10 @@
  *   special  fsckdev  mount_point  type  fsckpass  at_boot  options
  *
  * where at_boot is "yes" or "no"; fsckdev and fsckpass are for fsck,
- * which Belka does not have yet. A type of ext2fs or dosfs (FAT) needs a
+ * which Belka does not have yet. The ext2fs, dosfs (FAT), and xfs types need a
  * disk's block device (/dev/vd1) as special; tmpfs takes any name
  * ("swap"). A disk with no type given is what its first sectors say
- * (ext2 or FAT), else taken to be ext2.
+ * (XFS, ext2, or FAT), else taken to be ext2.
  */
 
 #define _DEFAULT_SOURCE
@@ -171,23 +171,26 @@ parse_opts(char *opts, int *rdonly)
 }
 
 /*
- * What a disk holds, by its first sectors: "ext2fs" (its magic at byte
- * 1080), "dosfs" (a FAT boot sector: a jump, a sector size of 512 to 4096,
- * the 0x55 0xaa signature), or NULL if neither can be read or told.
+ * Identify XFS, ext2 or FAT by their on-disk signatures. A full 4 KiB
+ * read also covers block devices with 4 KiB logical sectors.
  */
 static const char *
-probe(const char *special)
+probe(const char *special, unsigned int *xfs_version)
 {
-        unsigned char b[2048];
+        unsigned char b[4096];
         const char *type = NULL;
         unsigned int bps;
         int fd;
 
         if ((fd = open(special, O_RDONLY)) < 0)
                 return NULL;
-        if (read(fd, b, sizeof(b)) == (ssize_t)sizeof(b)) {
+        if (read(fd, b, sizeof(b)) >= 1082) {
                 bps = b[11] | (unsigned int)b[12] << 8;
-                if (b[1080] == 0x53 && b[1081] == 0xef)
+                if (memcmp(b, "XFSB", 4) == 0) {
+                        type = "xfs";
+                        if (xfs_version != NULL)
+                                *xfs_version = b[101] & 15u;
+                } else if (b[1080] == 0x53 && b[1081] == 0xef)
                         type = "ext2fs";
                 else if ((b[0] == 0xeb || b[0] == 0xe9) && b[510] == 0x55 &&
                     b[511] == 0xaa && bps >= 512 && bps <= 4096 &&
@@ -207,7 +210,7 @@ do_mount(const char *special, const char *mountp, const char *fstype,
         if (fstype == NULL) {
                 /* A disk is what it holds, else ext2; others are named. */
                 if (stat(special, &st) == 0 && S_ISBLK(st.st_mode)) {
-                        if ((fstype = probe(special)) == NULL)
+                        if ((fstype = probe(special, NULL)) == NULL)
                                 fstype = "ext2fs";
                 } else {
                         fprintf(stderr, "%s: %s: give its type with -F\n",
@@ -217,8 +220,17 @@ do_mount(const char *special, const char *mountp, const char *fstype,
         }
         if (mount(special, mountp, MS_DATA | (rdonly ? MS_RDONLY : 0),
             fstype, NULL, 0) != 0) {
+                int error = errno;
+                unsigned int version = 0;
+                const char *reason = strerror(error);
+
+                if (error == EOPNOTSUPP && strcmp(fstype, "xfs") == 0) {
+                        (void)probe(special, &version);
+                        if (version == 5)
+                                reason = "unsupported XFS on-disk format version 5";
+                }
                 fprintf(stderr, "%s: %s on %s: %s\n", prog, special, mountp,
-                    strerror(errno));
+                    reason);
                 return 1;
         }
         return 0;

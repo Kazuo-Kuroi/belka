@@ -36,6 +36,7 @@
 
 #include <fs/dosfs/dosfs.h>
 #include <fs/ext2fs/ext2fs.h>
+#include <fs/xfs/xfs.h>
 
 /*
  * A user path, copied in, and the directory a relative one starts at:
@@ -741,7 +742,7 @@ sys_utimensat(const uint64_t *args, uint64_t *rv __unused)
 
 /*
  * mount(spec, dir, mflag, fstype, dataptr, datalen): see <sys/mount.h>.
- * ext2fs, dosfs and tmpfs may be mounted; devfs and /proc are the
+ * ext2fs, dosfs, xfs and tmpfs may be mounted; devfs and /proc are the
  * kernel's.
  */
 int
@@ -751,6 +752,7 @@ sys_mount(const uint64_t *args, uint64_t *rv __unused)
         char fstype[FSTYPSZ], special[VFS_SPECSZ] = "";
         struct ext2fs_args ea;
         struct dosfs_args da;
+        struct xfs_args xa;
         struct blkdev *bd;
         struct upath dir;
         struct vnode *vp;
@@ -765,7 +767,8 @@ sys_mount(const uint64_t *args, uint64_t *rv __unused)
         if ((error = copyinstr((const char *)(uintptr_t)args[3], fstype,
             sizeof(fstype), NULL)) != 0)
                 return error == ENAMETOOLONG ? EINVAL : error;
-        if (strcmp(fstype, "ext2fs") == 0 || strcmp(fstype, "dosfs") == 0) {
+        if (strcmp(fstype, "ext2fs") == 0 || strcmp(fstype, "dosfs") == 0 ||
+            strcmp(fstype, "xfs") == 0) {
                 if ((error = upath_lookup(AT_FDCWD, args[0], FOLLOW,
                     &vp)) != 0)
                         return error;
@@ -779,8 +782,13 @@ sys_mount(const uint64_t *args, uint64_t *rv __unused)
                 ea.ea_rdonly = (mflag & MS_RDONLY) != 0;
                 da.da_dev = ea.ea_dev;
                 da.da_rdonly = ea.ea_rdonly;
-                data = fstype[0] == 'e' ? (const void *)&ea :
-                    (const void *)&da;
+                xa.dev = bd;
+                xa.rdonly = ea.ea_rdonly;
+                if (fstype[0] == 'x')
+                        data = &xa;
+                else
+                        data = fstype[0] == 'e' ? (const void *)&ea :
+                            (const void *)&da;
         } else if (strcmp(fstype, "tmpfs") == 0) {
                 /* Any name; the mount table records it ("swap"). */
                 if ((mflag & MS_RDONLY) != 0)
