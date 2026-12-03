@@ -20,6 +20,7 @@
 #include "fs/xfs/xfs_format.h"
 #include "xfs-log-replay.h"
 
+#define XFS_BLF_INODE_BUF       0x0001u
 #define XFS_BLF_CANCEL          0x0002u
 #define XFS_BLFT_SHIFT          11
 #define XFS_BLFT_BTREE          4
@@ -40,6 +41,7 @@
 #define XFS_ILOG_DATA           (XFS_ILOG_DDATA | XFS_ILOG_DEXT | XFS_ILOG_DBROOT)
 #define XFS_ILOG_ATTR           (XFS_ILOG_ADATA | XFS_ILOG_AEXT | XFS_ILOG_ABROOT)
 #define XFS_INODE_MAGIC         0x494eu
+#define XFS_NULL_AGINO          UINT32_MAX
 #define XFS_FORK_LOCAL          1
 #define XFS_FORK_EXTENTS        2
 #define XFS_FORK_BTREE          3
@@ -58,6 +60,7 @@ struct replay_item {
         uint64_t block;
         unsigned sectors;
         int cancelled;
+        int inode_links;
         int skip;
         unsigned type;
         union {
@@ -98,6 +101,30 @@ valid_destination(const struct xfs_replay *rp, uint64_t block, unsigned sectors)
                 block >= rp->log_sector + rp->log_sectors);
 }
 
+static int
+valid_inode_geometry(const struct xfs_replay *rp)
+{
+        return rp->inode_size >= 256 && rp->inode_size <= 2048 &&
+            rp->inop_shift >= 1 && rp->inop_shift <= 4 &&
+            (rp->inode_size << rp->inop_shift) == XFS_BLOCK_SIZE;
+}
+
+static void
+check_inode_buffer(const struct xfs_replay *rp, uint64_t block,
+    unsigned sectors, uint32_t tid)
+{
+        uint64_t ag_sectors = (uint64_t)rp->ag_blocks *
+            (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
+        uint64_t ag_offset = block % ag_sectors;
+
+        if (!valid_inode_geometry(rp) ||
+            block * XFS_LOG_BASIC % rp->inode_size != 0 ||
+            sectors * XFS_LOG_BASIC % rp->inode_size != 0 ||
+            ag_offset < 4 * rp->sector_step || sectors > ag_sectors - ag_offset)
+                errx(1, "invalid inode buffer destination in checkpoint %" PRIx32,
+                    tid);
+}
+
 static struct replay_item *
 decode_buffer(const struct xfs_replay *rp, uint32_t tid,
     const struct xfs_log_region **region)
@@ -120,13 +147,17 @@ decode_buffer(const struct xfs_replay *rp, uint32_t tid,
         block = xfs_le64(p + 8);
         words = xfs_le32(p + 16);
         chunks = buffer_chunks(sectors);
-        if ((flags & ((1u << XFS_BLFT_SHIFT) - 1) & ~XFS_BLF_CANCEL) != 0 ||
-            type == XFS_BLFT_DINO || type > XFS_BLFT_SB ||
+        if ((flags & ((1u << XFS_BLFT_SHIFT) - 1) &
+                ~(XFS_BLF_CANCEL | XFS_BLF_INODE_BUF)) != 0 ||
+            ((flags & XFS_BLF_INODE_BUF) != 0 && type != 0 &&
+                type != XFS_BLFT_DINO) || type > XFS_BLFT_SB ||
             (type != 0 && type < XFS_BLFT_BTREE))
                 errx(1, "unsupported buffer flags %#x in checkpoint %" PRIx32,
                     flags, tid);
         if (!valid_destination(rp, block, sectors))
                 errx(1, "invalid buffer destination in checkpoint %" PRIx32, tid);
+        if (!cancelled && (type == XFS_BLFT_DINO || (flags & XFS_BLF_INODE_BUF)))
+                check_inode_buffer(rp, block, sectors, tid);
         if (words != (chunks + 31) / 32 || length != 20 + (size_t)words * 4)
                 errx(1, "invalid buffer map size in checkpoint %" PRIx32, tid);
         for (unsigned i = 0; i < words * 32; i++) {
@@ -148,6 +179,7 @@ decode_buffer(const struct xfs_replay *rp, uint32_t tid,
         buf->block = block;
         buf->sectors = sectors;
         buf->cancelled = cancelled;
+        buf->inode_links = (flags & XFS_BLF_INODE_BUF) != 0;
         for (unsigned i = 0; i < words; i++)
                 buf->payload.map[i] = xfs_le32(p + 20 + i * 4);
 
@@ -167,10 +199,18 @@ decode_buffer(const struct xfs_replay *rp, uint32_t tid,
                 if (count > chunks - bit)
                         errx(1, "buffer data exceeds bitmap in checkpoint %" PRIx32,
                             tid);
-                for (unsigned j = 0; j < count; j++)
+                for (unsigned j = 0; j < count; j++) {
+                        const unsigned char *chunk = run->bytes + j * XFS_BUF_CHUNK;
+
                         if (!dirty_bit(buf, bit + j))
                                 errx(1, "buffer data spans a bitmap gap in checkpoint %"
                                     PRIx32, tid);
+                        if (type == XFS_BLFT_DINO && !buf->inode_links &&
+                            (bit + j) * XFS_BUF_CHUNK % rp->inode_size == 0 &&
+                            (xfs_be16(chunk) != XFS_INODE_MAGIC || chunk[4] != 2))
+                                errx(1, "invalid logged inode allocation in checkpoint %"
+                                    PRIx32, tid);
+                }
                 memcpy(buf->data + (size_t)copied * XFS_BUF_CHUNK, run->bytes,
                     run->length);
                 bit += count;
@@ -189,9 +229,7 @@ inode_address(const struct xfs_replay *rp, uint64_t ino, uint64_t *address)
         unsigned shift = rp->ag_shift + rp->inop_shift;
         uint64_t ag, slot;
 
-        if (ino == 0 || rp->inode_size < 256 || rp->inode_size > 2048 ||
-            rp->inop_shift < 1 || rp->inop_shift > 4 ||
-            (rp->inode_size << rp->inop_shift) != XFS_BLOCK_SIZE)
+        if (ino == 0 || !valid_inode_geometry(rp))
                 return 0;
         ag = ino >> shift;
         slot = ino & ((UINT64_C(1) << shift) - 1);
@@ -400,7 +438,7 @@ xfs_replay_commit(struct xfs_replay *rp, uint32_t tid,
     const struct xfs_log_region *region)
 {
         struct xfs_replay_tx *tx = calloc(1, sizeof(*tx));
-        struct replay_item *inodes = NULL;
+        struct replay_item *inodes = NULL, *links = NULL;
         struct replay_item **buffers, **inode_link = &inodes;
 
         if (tx == NULL)
@@ -410,8 +448,15 @@ xfs_replay_commit(struct xfs_replay *rp, uint32_t tid,
                 unsigned type = region->length >= 2 ? xfs_le16(region->bytes) : 0;
 
                 if (type == XFS_LI_BUF) {
-                        *buffers = decode_buffer(rp, tid, &region);
-                        buffers = &(*buffers)->next;
+                        struct replay_item *buf = decode_buffer(rp, tid, &region);
+
+                        if (buf->inode_links && !buf->cancelled) {
+                                buf->next = links;
+                                links = buf;
+                        } else {
+                                *buffers = buf;
+                                buffers = &buf->next;
+                        }
                 } else if (type == XFS_LI_INODE) {
                         *inode_link = decode_inode(rp, tid, &region);
                         inode_link = &(*inode_link)->next;
@@ -420,6 +465,8 @@ xfs_replay_commit(struct xfs_replay *rp, uint32_t tid,
                             type, tid);
                 }
         }
+        /* Initialize buffers before inode cores, then apply unlink pointers. */
+        *inode_link = links;
         *buffers = inodes;
         tx->next = rp->committed;
         rp->committed = tx;
@@ -459,6 +506,51 @@ apply_inode(const struct replay_item *item, unsigned char *image)
         apply_fork(dst + XFS_INODE_CORE + split, item->data + XFS_INODE_CORE + split,
             item->payload.inode.attr);
         return 1;
+}
+
+static void
+apply_inode_link(const struct xfs_replay *rp, const struct replay_item *buf,
+    unsigned offset, unsigned char *home, const unsigned char *logged)
+{
+        uint64_t ag_sectors = (uint64_t)rp->ag_blocks *
+            (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
+        uint64_t ag_start = buf->block - buf->block % ag_sectors;
+        uint64_t ag_bytes = (rp->fs_sectors - ag_start < ag_sectors ?
+            rp->fs_sectors - ag_start : ag_sectors) * XFS_LOG_BASIC;
+        uint64_t agino = ((buf->block - ag_start) * XFS_LOG_BASIC + offset) /
+            rp->inode_size;
+        uint32_t next = xfs_be32(logged + XFS_DINODE_CORE);
+        uint64_t next_byte = (uint64_t)next * rp->inode_size;
+
+        if (xfs_be16(home) != XFS_INODE_MAGIC || home[4] != 2)
+                errx(1, "unsupported or uninitialized inode buffer target");
+        if (next != XFS_NULL_AGINO &&
+            (next == agino ||
+                next_byte < 4 * rp->sector_step * XFS_LOG_BASIC ||
+                next_byte >= ag_bytes))
+                errx(1, "invalid next unlinked inode in buffer at sector %" PRIu64,
+                    buf->block);
+        memcpy(home + XFS_DINODE_CORE, logged + XFS_DINODE_CORE, sizeof(next));
+}
+
+static void
+apply_buffer(const struct xfs_replay *rp, const struct replay_item *buf,
+    unsigned char *image)
+{
+        unsigned char *dst = image + buf->block * XFS_LOG_BASIC;
+        const unsigned char *src = buf->data;
+
+        for (unsigned i = 0; i < buffer_chunks(buf->sectors); i++) {
+                unsigned offset = i * XFS_BUF_CHUNK;
+
+                if (!dirty_bit(buf, i))
+                        continue;
+                if (!buf->inode_links)
+                        memcpy(dst + offset, src, XFS_BUF_CHUNK);
+                else if (offset % rp->inode_size == 0)
+                        apply_inode_link(rp, buf, offset, dst + offset, src);
+                src += XFS_BUF_CHUNK;
+        }
 }
 
 /*
@@ -516,16 +608,7 @@ xfs_replay_apply(struct xfs_replay *rp, unsigned char *image)
                                 else
                                         newer++;
                         } else if (!b->cancelled) {
-                                unsigned char *dst = image + b->block * XFS_LOG_BASIC;
-                                const unsigned char *src = b->data;
-
-                                for (unsigned i = 0; i < buffer_chunks(b->sectors); i++) {
-                                        if (dirty_bit(b, i)) {
-                                                memcpy(dst + i * XFS_BUF_CHUNK, src,
-                                                    XFS_BUF_CHUNK);
-                                                src += XFS_BUF_CHUNK;
-                                        }
-                                }
+                                apply_buffer(rp, b, image);
                                 applied++;
                         }
                         free(b);

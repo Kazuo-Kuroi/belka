@@ -136,6 +136,7 @@ buffer_format(unsigned char *p, unsigned tid, unsigned block,
                 0,0,0,0,0,0,0,0, 1,0,0,0 };
         header[2] = (unsigned char)vectors;
         header[4] = (unsigned char)flags;
+        header[5] = (unsigned char)(flags >> 8);
         putle32(header + 8, block);
         putle32(header + 20, bitmap);
         return op(p, tid, 0, header, sizeof(header));
@@ -211,6 +212,42 @@ invalid_buffer(const char *kind)
 }
 
 static void
+inode_links(const char *kind)
+{
+        unsigned char data[512] = { 0 }, first[128], last[256];
+        unsigned char *home = image + 48 * XFS_LOG_BASIC;
+        unsigned char *p = checkpoint(data, 1, 3);
+        int bad_home = strcmp(kind, "inode-links-home") == 0;
+        int zero = strcmp(kind, "inode-links-zero") == 0;
+        int cancel = strcmp(kind, "inode-links-cancel") == 0;
+
+        image[104] = 1;
+        image[123] = 4;
+        memset(home, 0xcc, XFS_LOG_BASIC);
+        memcpy(home, "IN", 2);
+        home[4] = 2;
+        if (!bad_home) {
+                memcpy(home + 256, "IN", 2);
+                home[260] = 2;
+        }
+        memset(first, 'a', sizeof(first));
+        memset(last, 'b', sizeof(last));
+        put32(first + 96, UINT32_MAX);
+        put32(last + 96, zero ? 0 : 96);
+        p = buffer_format(p, 1, 48, 3, 0x4001, 13);
+        p = op(p, 1, 0, first, sizeof(first));
+        p = op(p, 1, 0, last, sizeof(last));
+        p = op(p, 1, XFS_LOG_COMMIT, NULL, 0);
+        record(0, 1, 0, 1, data, (unsigned)(p - data), 6);
+        if (cancel) {
+                p = checkpoint(data, 2, 1);
+                p = buffer_format(p, 2, 48, 1, 0x4002, 0);
+                p = op(p, 2, XFS_LOG_COMMIT, NULL, 0);
+                record(2, 1, 0, 1, data, (unsigned)(p - data), 4);
+        }
+}
+
+static void
 inode_checkpoint(const char *kind)
 {
         unsigned char data[512] = { 0 }, core[96] = { 0 }, format[56] = { 0 };
@@ -220,7 +257,8 @@ inode_checkpoint(const char *kind)
         unsigned char data_root[88] = { 0 }, attr_root[40] = { 0 };
         unsigned char *home = image + 97 * 256;
         unsigned char *p;
-        int mixed = strcmp(kind, "inode-mixed") == 0;
+        int alloc = strcmp(kind, "inode-allocated") == 0;
+        int mixed = alloc || strcmp(kind, "inode-mixed") == 0;
         int cancel = strcmp(kind, "inode-cancel") == 0;
         int stale = strcmp(kind, "inode-stale") == 0;
         int wrap = strcmp(kind, "inode-wrap") == 0;
@@ -319,7 +357,11 @@ inode_checkpoint(const char *kind)
                 before[97] = 0xad;
                 before[98] = 0xbe;
                 before[99] = 0xef;
-                p = buffer_format(p, 1, 48, 2, 0, 4);
+                if (alloc) {
+                        home[0] = 0;   /* only the logged buffer initializes it */
+                        put32(before + 96, UINT32_MAX);
+                }
+                p = buffer_format(p, 1, 48, 2, alloc ? 0x4000 : 0, 4);
                 p = op(p, 1, 0, before, sizeof(before));
                 nops += 2;
         }
@@ -370,7 +412,13 @@ main(int argc, char **argv)
                 cancellation();
         } else if (strcmp(argv[2], "scatter") == 0) {
                 scatter();
+        } else if (strcmp(argv[2], "inode-links") == 0 ||
+            strcmp(argv[2], "inode-links-cancel") == 0 ||
+            strcmp(argv[2], "inode-links-home") == 0 ||
+            strcmp(argv[2], "inode-links-zero") == 0) {
+                inode_links(argv[2]);
         } else if (strcmp(argv[2], "inode-mixed") == 0 ||
+            strcmp(argv[2], "inode-allocated") == 0 ||
             strcmp(argv[2], "inode-stale") == 0 ||
             strcmp(argv[2], "inode-wrap") == 0 ||
             strcmp(argv[2], "inode-cancel") == 0 ||

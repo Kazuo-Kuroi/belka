@@ -233,13 +233,24 @@ produced the same 256-byte inode and all 16 extent mappings as Linux
 recovery. Synthetic checkpoints cover the attribute root and malformed
 keys and child pointers.
 
-The replay subset rejects special inode types, extent intents, quota
-records, and buffers requiring inode-specific recovery. Inode buffer
-and intent replay, writing a clean journal, and kernel media ordering
-remain Stage 2 work.
+Replay installs logged inode allocation buffers before the inode items
+that use them. It applies buffers carrying the inode-unlink flag after
+inode items, taking only the four-byte next-unlinked field from each
+marked inode core. The buffer must lie within one allocation group, and
+each next pointer must be null or address another inode slot in that
+group. The usual buffer cancellation rules apply. Two newly allocated
+inode buffers from a stock V4 checkpoint matched Linux recovery
+byte-for-byte. A separate stock checkpoint restored the allocation
+group's unlinked bucket head and the link between two open, unlinked
+inodes. Linux also reclaimed those inodes during mount recovery.
+
+The replay subset rejects special inode types, extent intents, and quota
+records. Walking and reclaiming the unlinked chains, intent replay,
+writing a clean journal, and kernel media ordering remain Stage 2 work.
 [XFS inode item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Inode_Log_Item)
 [XFS extent B+tree layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/data_extents.asciidoc)
 [XFS V2 flush-counter semantics](https://kernel.googlesource.com/pub/scm/linux/kernel/git/stable/linux-stable/+/141b97433d77e39ac3ac111a7b3852192035259c/fs/xfs/xfs_log_recover.c)
+[XFS inode buffer ordering and replay](https://kernel.googlesource.com/pub/scm/linux/kernel/git/stable/linux-stable/+/141b97433d77e39ac3ac111a7b3852192035259c/fs/xfs/xfs_log_recover.c#1639)
 [XFS buffer item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Buffer_Log_Item)
 [XFS cancellation ordering](https://kernel.googlesource.com/pub/scm/linux/kernel/git/iommu/linux/+/702a47ce6dde72f6e247b3c3c00a0fc521f9b1c6/fs/xfs/xfs_buf_item_recover.c)
 

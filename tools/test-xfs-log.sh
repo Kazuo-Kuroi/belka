@@ -63,12 +63,15 @@ printf '%0128d' 0 | tr '0' R |
 grep -Fx 'replay: applied=1 suppressed=2' "$tmp/out"
 cmp "$tmp/expected.img" "$tmp/cancel-replayed.img"
 
-for kind in bitmap target unsupported crc sequence inode-target inode-btree-order inode-btree-target; do
+for kind in bitmap target unsupported crc sequence inode-target inode-btree-order \
+    inode-btree-target inode-links-home inode-links-zero; do
         case $kind in
         bitmap) pattern='buffer data spans a bitmap gap' ;;
         target) pattern='invalid buffer destination' ;;
         inode-target) pattern='invalid inode destination' ;;
         inode-btree-*) pattern='invalid inode B+tree root' ;;
+        inode-links-home) pattern='unsupported or uninitialized inode buffer target' ;;
+        inode-links-zero) pattern='invalid next unlinked inode' ;;
         unsupported) pattern='unsupported replay item' ;;
         crc) pattern='invalid cycle stamp or checksum' ;;
         sequence) pattern='missing continuation' ;;
@@ -90,7 +93,8 @@ if "$check" --replay "$tmp/dirty.img" "$tmp/dirty.img" > "$tmp/out" 2> "$tmp/err
 fi
 cmp "$tmp/original.img" "$tmp/dirty.img"
 
-for kind in inode-mixed inode-stale inode-wrap inode-cancel inode-extents inode-btree; do
+for kind in inode-mixed inode-stale inode-wrap inode-cancel inode-extents \
+    inode-btree inode-allocated; do
         "$fixture" "$tmp/$kind.img" "$kind"
         "$check" --replay "$tmp/$kind-replayed.img" "$tmp/$kind.img" > "$tmp/out"
         case $kind in
@@ -122,6 +126,10 @@ for kind in inode-mixed inode-stale inode-wrap inode-cancel inode-extents inode-
         printf '\000\000\000\000\000a\000\000' |
             dd of="$tmp/expected.img" bs=1 seek=$((off + 100)) conv=notrunc status=none
         case $kind in
+        inode-allocated)
+                printf '\377\377\377\377' |
+                    dd of="$tmp/expected.img" bs=1 seek=$((off + 96)) conv=notrunc status=none
+                ;;
         inode-extents)
                 printf '\201\244\002\002' |
                     dd of="$tmp/expected.img" bs=1 seek=$((off + 2)) conv=notrunc status=none
@@ -157,3 +165,18 @@ for kind in inode-mixed inode-stale inode-wrap inode-cancel inode-extents inode-
         fi
         cmp "$tmp/expected.img" "$tmp/$kind-replayed.img"
 done
+
+"$fixture" "$tmp/inode-links.img" inode-links
+cp "$tmp/inode-links.img" "$tmp/expected.img"
+printf '\377\377\377\377' |
+    dd of="$tmp/expected.img" bs=1 seek=$((48 * 512 + 96)) conv=notrunc status=none
+printf '\000\000\000\140' |
+    dd of="$tmp/expected.img" bs=1 seek=$((48 * 512 + 256 + 96)) conv=notrunc status=none
+"$check" --replay "$tmp/links-replayed.img" "$tmp/inode-links.img" > "$tmp/out"
+grep -Fx 'replay: applied=1 suppressed=0' "$tmp/out"
+cmp "$tmp/expected.img" "$tmp/links-replayed.img"
+
+"$fixture" "$tmp/links-cancel.img" inode-links-cancel
+"$check" --replay "$tmp/links-cancel-replayed.img" "$tmp/links-cancel.img" > "$tmp/out"
+grep -Fx 'replay: applied=0 suppressed=1' "$tmp/out"
+cmp "$tmp/links-cancel.img" "$tmp/links-cancel-replayed.img"
