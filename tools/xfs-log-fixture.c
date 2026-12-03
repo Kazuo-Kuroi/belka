@@ -206,10 +206,62 @@ invalid_buffer(const char *kind)
 
         p = buffer_format(p, 1, block, 2, 0, 5);
         if (strcmp(kind, "unsupported") == 0)
-                format[0] = 0x36;
+                format[0] = 0x3d;
         p = op(p, 1, 0, bytes, sizeof(bytes));
         p = op(p, 1, XFS_LOG_COMMIT, NULL, 0);
         record(0, 1, 0, 1, data, (unsigned)(p - data), 5);
+}
+
+static void
+extent_intents(const char *kind)
+{
+        unsigned char data[512] = { 0 }, efi[48] = { 0 }, efd[40] = { 0 };
+        unsigned char bytes[128] = { 'E', 'F', 'D' };
+        int done_only = strcmp(kind, "efi-done-only") == 0;
+        int pending = strcmp(kind, "efi-pending") == 0;
+        int duplicate = strcmp(kind, "efi-duplicate") == 0;
+        int reuse = strcmp(kind, "efi-reuse") == 0;
+        unsigned char *p = checkpoint(data, 1, 1);
+        unsigned nops;
+
+        putle32(efi, XFS_LI_EFI | (1u << 16));
+        putle32(efi + 4, strcmp(kind, "efi-size") == 0 ? 4 : 2);
+        putle32(efi + 8, 0xdeadbeef);
+        putle32(efi + 12, 0x12345678);
+        putle32(efi + 16, strcmp(kind, "efi-range") == 0 ? 4 : 5);
+        putle32(efi + 24, 1);
+        putle32(efi + 32, 6);
+        putle32(efi + 40, 2);
+        putle32(efd, XFS_LI_EFD | (1u << 16));
+        memcpy(efd + 4, efi + 4, 12);
+        memcpy(efd + 16, efi + 16, 12);
+        memcpy(efd + 28, efi + 32, 12);
+
+        if (done_only)
+                p = op(p, 1, 0, efd, sizeof(efd));
+        else
+                p = op(p, 1, 0, efi, sizeof(efi));
+        p = op(p, 1, XFS_LOG_COMMIT, NULL, 0);
+        record(0, 1, 0, 1, data, (unsigned)(p - data), 4);
+        if (done_only)
+                return;
+
+        memset(data, 0, sizeof(data));
+        p = checkpoint(data, 2, 3 + reuse);
+        if (duplicate)
+                p = op(p, 2, 0, efi, sizeof(efi));
+        else
+                p = op(p, 2, 0, efd, sizeof(efd));
+        if (reuse)
+                p = op(p, 2, 0, efi, sizeof(efi));
+        p = buffer_format(p, 2, 56, 2, 0, 1);
+        p = op(p, 2, 0, bytes, sizeof(bytes));
+        nops = 5 + reuse;
+        if (!pending) {
+                p = op(p, 2, XFS_LOG_COMMIT, NULL, 0);
+                nops++;
+        }
+        record(2, 1, 0, 1, data, (unsigned)(p - data), nops);
 }
 
 static void
@@ -482,6 +534,14 @@ main(int argc, char **argv)
                 cancellation();
         } else if (strcmp(argv[2], "scatter") == 0) {
                 scatter();
+        } else if (strcmp(argv[2], "efi-matched") == 0 ||
+            strcmp(argv[2], "efi-pending") == 0 ||
+            strcmp(argv[2], "efi-done-only") == 0 ||
+            strcmp(argv[2], "efi-duplicate") == 0 ||
+            strcmp(argv[2], "efi-range") == 0 ||
+            strcmp(argv[2], "efi-size") == 0 ||
+            strcmp(argv[2], "efi-reuse") == 0) {
+                extent_intents(argv[2]);
         } else if (strcmp(argv[2], "unlinked") == 0 ||
             strcmp(argv[2], "unlinked-cycle") == 0 ||
             strcmp(argv[2], "unlinked-bucket") == 0 ||

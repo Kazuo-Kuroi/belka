@@ -22,6 +22,10 @@
 
 #define XFS_TRANS_MAGIC 0x5452414eu
 #define XFS_CHECKPOINT  40
+#define XFS_EFI_HEADER  16
+#define XFS_EFI_32      12
+#define XFS_EFI_64      16
+#define INTENT_BUCKETS  128
 
 /* Journal position in basic blocks, counted through the cycle boundary. */
 struct journal {
@@ -43,9 +47,26 @@ struct transaction {
         struct xfs_log_region *first, **last;
 };
 
+struct extent_intent {
+        struct extent_intent *next;
+        uint64_t id;
+        uint32_t count;
+        struct {
+                uint64_t fsb;
+                uint32_t blocks;
+        } extents[];
+};
+
+struct extent_intents {
+        struct extent_intent *buckets[INTENT_BUCKETS];
+        uint64_t pending, matched, unmatched;
+};
+
 struct scan {
         struct transaction *active;
         struct xfs_replay *replay;
+        const struct xfs_replay *geometry;
+        struct extent_intents *intents;
         uint64_t committed, buffers, inodes;
 };
 
@@ -260,6 +281,128 @@ free_transaction(struct transaction *tx)
         free(tx);
 }
 
+static int
+valid_efi_extent(const struct xfs_replay *rp, uint64_t fsb, uint32_t blocks)
+{
+        uint64_t ag = fsb >> rp->ag_shift;
+        uint64_t agb = fsb & ((UINT64_C(1) << rp->ag_shift) - 1);
+        unsigned sectors = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
+        uint64_t first, length = (uint64_t)blocks * sectors;
+
+        if (ag >= rp->ag_count || agb >= rp->ag_blocks || blocks == 0 ||
+            blocks > rp->ag_blocks - agb || agb * sectors < 4 * rp->sector_step)
+                return 0;
+        first = (ag * rp->ag_blocks + agb) * sectors;
+        return first < rp->fs_sectors && length <= rp->fs_sectors - first &&
+            (first + length <= rp->log_sector ||
+                first >= rp->log_sector + rp->log_sectors);
+}
+
+static void
+extent_intent_item(const struct scan *scan, uint32_t tid,
+    const struct xfs_log_region *r, unsigned type)
+{
+        struct extent_intents *table = scan->intents;
+        const unsigned char *p = r->bytes;
+        struct extent_intent **link, *item;
+        uint64_t id;
+        uint32_t count;
+        size_t payload, stride;
+
+        if (r->length < XFS_EFI_HEADER || xfs_le16(p + 2) != 1)
+                errx(1, "invalid extent-free item header in checkpoint %" PRIx32, tid);
+        count = xfs_le32(p + 4);
+        payload = r->length - XFS_EFI_HEADER;
+        if (count == 0 || payload % count != 0)
+                errx(1, "invalid extent-free item length in checkpoint %" PRIx32, tid);
+        stride = payload / count;
+        if (stride != XFS_EFI_32 && stride != XFS_EFI_64)
+                errx(1, "invalid extent-free item length in checkpoint %" PRIx32, tid);
+        id = xfs_le64(p + 8);
+        link = &table->buckets[(id ^ (id >> 7) ^ (id >> 32)) % INTENT_BUCKETS];
+        while (*link != NULL && (*link)->id != id)
+                link = &(*link)->next;
+
+        if (type == XFS_LI_EFD) {
+                /* The corresponding intent may precede the active log tail. */
+                if (*link == NULL) {
+                        table->unmatched++;
+                        return;
+                }
+                item = *link;
+                *link = item->next;
+                free(item);
+                table->matched++;
+                table->pending--;
+                return;
+        }
+        if (*link != NULL)
+                errx(1, "duplicate active extent-free intent %#" PRIx64, id);
+        if ((uint64_t)count * sizeof(item->extents[0]) > SIZE_MAX - sizeof(*item))
+                errx(1, "extent-free intent too large");
+        item = malloc(sizeof(*item) + count * sizeof(item->extents[0]));
+        if (item == NULL)
+                err(1, "allocate extent-free intent");
+        item->next = NULL;
+        item->id = id;
+        item->count = count;
+        p += XFS_EFI_HEADER;
+        for (uint32_t i = 0; i < count; i++, p += stride) {
+                uint64_t fsb = xfs_le64(p);
+                uint32_t blocks = xfs_le32(p + 8);
+
+                if (!valid_efi_extent(scan->geometry, fsb, blocks))
+                        errx(1, "invalid extent in EFI %#" PRIx64 " in checkpoint %"
+                            PRIx32, id, tid);
+                item->extents[i].fsb = fsb;
+                item->extents[i].blocks = blocks;
+        }
+        *link = item;
+        table->pending++;
+}
+
+static void
+extent_intent_commit(const struct scan *scan, const struct transaction *tx)
+{
+        const struct xfs_log_region *region = tx->first;
+
+        while (region != NULL) {
+                unsigned type = xfs_le16(region->bytes);
+                unsigned vectors = xfs_le16(region->bytes + 2);
+
+                if (type == XFS_LI_EFI || type == XFS_LI_EFD)
+                        extent_intent_item(scan, tx->tid, region, type);
+                while (vectors-- != 0)
+                        region = region->next;
+        }
+}
+
+static void
+report_intents(struct extent_intents *table, int show, int replay)
+{
+        if (show)
+                printf("extent-free: matched=%" PRIu64 " unmatched-completions=%"
+                    PRIu64 " pending=%" PRIu64 "\n", table->matched, table->unmatched,
+                    table->pending);
+        for (unsigned i = 0; i < INTENT_BUCKETS; i++) {
+                while (table->buckets[i] != NULL) {
+                        struct extent_intent *item = table->buckets[i];
+
+                        if (show) {
+                                for (uint32_t j = 0; j < item->count; j++)
+                                        printf("pending EFI %#" PRIx64 " fsb=%" PRIu64
+                                            " blocks=%u\n", item->id,
+                                            item->extents[j].fsb, item->extents[j].blocks);
+                        }
+                        table->buckets[i] = item->next;
+                        free(item);
+                }
+        }
+        if (replay && table->pending != 0)
+                errx(1, "%" PRIu64 " pending extent-free intent(s) require recovery",
+                    table->pending);
+}
+
 static void
 transaction_op(struct scan *scan, const struct xfs_log_op *op)
 {
@@ -289,6 +432,8 @@ transaction_op(struct scan *scan, const struct xfs_log_op *op)
                 if (!tx->header || tx->regions != tx->promised ||
                     tx->regions_left != 0 || tx->split || op->length != 0)
                         errx(1, "incomplete committed transaction %" PRIx32, tx->tid);
+                if (scan->intents != NULL)
+                        extent_intent_commit(scan, tx);
                 if (scan->replay != NULL)
                         xfs_replay_commit(scan->replay, tx->tid, tx->first);
                 scan->committed++;
@@ -312,7 +457,7 @@ transaction_op(struct scan *scan, const struct xfs_log_op *op)
         default:
                 errx(1, "unexpected operation flags %#x", op->flags);
         }
-        save = scan->replay != NULL && tx->header;
+        save = (scan->replay != NULL || scan->intents != NULL) && tx->header;
         append_region(tx, op, save);
         tx->split = (op->flags & XFS_LOG_CONTINUE) != 0;
         if (!tx->split)
@@ -320,14 +465,15 @@ transaction_op(struct scan *scan, const struct xfs_log_op *op)
 }
 
 static void
-inspect(struct journal *j, struct xfs_replay *replay)
+inspect(struct journal *j, struct xfs_replay *replay,
+    const struct xfs_replay *geometry, struct extent_intents *intents)
 {
         struct xfs_log_record last;
         uint64_t head = log_head(j, &last);
         uint64_t at = position(j, last.tail);
         unsigned incomplete = 0;
         uint32_t previous = UINT32_MAX;
-        struct scan scan = { .replay = replay };
+        struct scan scan = { .replay = replay, .geometry = geometry, .intents = intents };
 
         unpack(j, position(j, last.lsn), &last);
         if (last.operations == 1 &&
@@ -383,12 +529,19 @@ main(int argc, char **argv)
         struct stat st;
         struct xfs_replay replay = { 0 };
         struct xfs_replay *rp = NULL;
+        struct extent_intents intents = { 0 };
         unsigned char *image;
         const char *path, *output = NULL;
         int fd, prot = PROT_READ;
-        int check_unlinked = argc > 1 && strcmp(argv[1], "--check-unlinked") == 0;
+        int check_unlinked = 0, check_intents = 0;
 
-        if (check_unlinked) {
+        while (argc > 1) {
+                if (strcmp(argv[1], "--check-unlinked") == 0)
+                        check_unlinked = 1;
+                else if (strcmp(argv[1], "--check-intents") == 0)
+                        check_intents = 1;
+                else
+                        break;
                 argc--;
                 argv++;
         }
@@ -400,7 +553,8 @@ main(int argc, char **argv)
         } else if (argc == 2) {
                 path = argv[1];
         } else {
-                errx(1, "usage: xfs-logcheck [--check-unlinked] [--replay output-image] image");
+                errx(1, "usage: xfs-logcheck [--check-unlinked] [--check-intents] "
+                    "[--replay output-image] image");
         }
         fd = open(path, O_RDONLY);
         if (fd < 0 || fstat(fd, &st) != 0)
@@ -412,9 +566,10 @@ main(int argc, char **argv)
         if (image == MAP_FAILED)
                 err(1, "%s", path);
         close(fd);
-        read_geometry(&j, check_unlinked ? &replay : rp, image,
+        read_geometry(&j, (check_unlinked || check_intents) ? &replay : rp, image,
             (uint64_t)st.st_size);
-        inspect(&j, rp);
+        inspect(&j, rp, &replay, (rp != NULL || check_intents) ? &intents : NULL);
+        report_intents(&intents, check_intents, rp != NULL);
         if (rp != NULL)
                 xfs_replay_apply(rp, image);
         if (check_unlinked)

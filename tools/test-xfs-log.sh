@@ -14,6 +14,53 @@ for kind in clean dirty wrap crc sequence; do
         "$fixture" "$tmp/$kind.img" "$kind"
 done
 
+for kind in efi-matched efi-done-only efi-pending efi-reuse; do
+        "$fixture" "$tmp/$kind.img" "$kind"
+        "$check" --check-intents "$tmp/$kind.img" > "$tmp/out"
+        case $kind in
+        efi-matched) counts='matched=1 unmatched-completions=0 pending=0' ;;
+        efi-done-only) counts='matched=0 unmatched-completions=1 pending=0' ;;
+        efi-pending) counts='matched=0 unmatched-completions=0 pending=1' ;;
+        efi-reuse) counts='matched=1 unmatched-completions=0 pending=1' ;;
+        esac
+        grep -Fx "extent-free: $counts" "$tmp/out"
+        case $kind in
+        efi-pending|efi-reuse)
+                grep -Fx 'pending EFI 0x12345678deadbeef fsb=5 blocks=1' "$tmp/out"
+                grep -Fx 'pending EFI 0x12345678deadbeef fsb=6 blocks=2' "$tmp/out"
+                if "$check" --replay "$tmp/rejected.img" "$tmp/$kind.img" > "$tmp/out" 2> "$tmp/err"; then
+                        echo "replay accepted $kind" >&2
+                        exit 1
+                fi
+                grep -F 'pending extent-free intent(s) require recovery' "$tmp/err"
+                test ! -e "$tmp/rejected.img"
+                ;;
+        *)
+                "$check" --replay "$tmp/$kind-replayed.img" "$tmp/$kind.img" > "$tmp/out"
+                cp "$tmp/$kind.img" "$tmp/expected.img"
+                if [ "$kind" = efi-matched ]; then
+                        printf 'EFD' | dd of="$tmp/expected.img" bs=1 seek=$((56 * 512)) \
+                            conv=notrunc status=none
+                fi
+                cmp "$tmp/expected.img" "$tmp/$kind-replayed.img"
+                ;;
+        esac
+done
+
+for kind in efi-duplicate efi-range efi-size; do
+        case $kind in
+        efi-duplicate) pattern='duplicate active extent-free intent' ;;
+        efi-range) pattern='invalid extent in EFI' ;;
+        efi-size) pattern='invalid extent-free item length' ;;
+        esac
+        "$fixture" "$tmp/$kind.img" "$kind"
+        if "$check" --check-intents "$tmp/$kind.img" > "$tmp/out" 2> "$tmp/err"; then
+                echo "intent check accepted $kind" >&2
+                exit 1
+        fi
+        grep -F "$pattern" "$tmp/err"
+done
+
 test "$("$check" "$tmp/clean.img")" = "clean: head=1:2"
 "$check" "$tmp/dirty.img" > "$tmp/out"
 grep -Fx 'dirty: tail=1:0 head=1:4' "$tmp/out"

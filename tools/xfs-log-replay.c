@@ -466,6 +466,9 @@ xfs_replay_commit(struct xfs_replay *rp, uint32_t tid,
                 } else if (type == XFS_LI_INODE) {
                         *inode_link = decode_inode(rp, tid, &region);
                         inode_link = &(*inode_link)->next;
+                } else if (type == XFS_LI_EFI || type == XFS_LI_EFD) {
+                        /* The journal scan validates and matches these items. */
+                        region = region->next;
                 } else {
                         errx(1, "unsupported replay item %#x in checkpoint %" PRIx32,
                             type, tid);
