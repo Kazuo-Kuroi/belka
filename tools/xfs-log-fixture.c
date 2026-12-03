@@ -683,6 +683,72 @@ unlinked_image(const char *kind)
 }
 
 static void
+unlinked_chunks(void)
+{
+        unsigned char data[512] = { 0 }, chunk[128];
+        unsigned char *agi = image + 2 * XFS_LOG_BASIC, *agf = image + XFS_LOG_BASIC;
+        unsigned char *root = image + 5 * XFS_BLOCK_SIZE;
+        unsigned char *p = checkpoint(data, 1, 2);
+
+        put32(image + 12, LARGE_IMAGE_BLOCKS);
+        put32(image + 84, LARGE_IMAGE_BLOCKS);
+        put32(image + 132, 128);
+        put32(image + 140, 126);
+        put32(image + 148, 7);
+        image[104] = 1;
+        image[123] = 4;
+        image[124] = 5;
+        memcpy(agf, "XAGF", 4);
+        put32(agf + 4, 1);
+        put32(agf + 12, LARGE_IMAGE_BLOCKS);
+        put32(agf + 16, 6);
+        put32(agf + 20, 7);
+        put32(agf + 28, 1);
+        put32(agf + 32, 1);
+        put32(agf + 44, 127);
+        put32(agf + 52, 7);
+        put32(agf + 56, 7);
+        put32(agi, XFS_AGI_MAGIC);
+        put32(agi + 4, 1);
+        put32(agi + 12, LARGE_IMAGE_BLOCKS);
+        put32(agi + 16, 128);
+        put32(agi + 20, 5);
+        put32(agi + 24, 1);
+        put32(agi + 28, 126);
+        put32(agi + 32, 208);
+        memset(agi + XFS_AGI_UNLINK, 0xff, 256);
+        put32(root, XFS_IBT_MAGIC);
+        put32(root + 4, 2);
+        memset(root + 8, 0xff, 8);
+        for (unsigned i = 0; i < 2; i++) {
+                unsigned first = 144 + i * 64;
+                unsigned char *r = root + 16 + i * 16;
+                unsigned char *inode = image + first * 256;
+                unsigned char *tree = image + (6 + i) * XFS_BLOCK_SIZE;
+
+                put32(r, first);
+                put32(r + 4, 63);
+                memset(r + 8, 0xff, 8);
+                r[15] = 0xfe;
+                memcpy(inode, "IN", 2);
+                inode[2] = 0x81;
+                inode[4] = inode[5] = 2;
+                put32(inode + XFS_DINODE_CORE, i == 0 ? 208 : UINT32_MAX);
+                memcpy(tree, i == 0 ? "ABTB" : "ABTC", 4);
+                put32(tree + 4, 1);
+                memset(tree + 8, 0xff, 8);
+                put32(tree + 16, 17);
+                put32(tree + 20, 7);
+        }
+        memcpy(chunk, agi, sizeof(chunk));
+        put32(chunk + XFS_AGI_UNLINK + 16 * 4, 144);
+        p = buffer_format(p, 1, 2, 2, 0x3800, 1);
+        p = op(p, 1, 0, chunk, sizeof(chunk));
+        p = op(p, 1, XFS_LOG_COMMIT, NULL, 0);
+        record(0, 1, 0, 1, data, (unsigned)(p - data), 5);
+}
+
+static void
 fixture_superblock(unsigned blocks)
 {
         memcpy(image, "XFSB", 4);
@@ -883,6 +949,9 @@ main(int argc, char **argv)
             strcmp(argv[2], "efi-size") == 0 ||
             strcmp(argv[2], "efi-reuse") == 0) {
                 extent_intents(argv[2]);
+        } else if (strcmp(argv[2], "unlinked-chunks") == 0) {
+                unlinked_chunks();
+                image_blocks = LARGE_IMAGE_BLOCKS;
         } else if (strcmp(argv[2], "unlinked") == 0 ||
             strcmp(argv[2], "unlinked-cycle") == 0 ||
             strcmp(argv[2], "unlinked-bucket") == 0 ||

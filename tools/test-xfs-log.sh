@@ -395,6 +395,33 @@ grep -Fx 'reclaimed: chains=1 inodes=2' "$tmp/out"
 grep -Fx 'unlinked: chains=0 inodes=0' "$tmp/out"
 cmp "$tmp/expected.img" "$tmp/reclaimed.img"
 
+# Remove the first of two chunks, then the final record in the root leaf.
+"$fixture" "$tmp/chunks.img" unlinked-chunks
+"$check" --reclaim-unlinked --check-unlinked --replay "$tmp/chunks-out.img" "$tmp/chunks.img" > "$tmp/out"
+grep -Fx 'reclaimed: chains=1 inodes=2' "$tmp/out"
+grep -Fx 'unlinked: chains=0 inodes=0' "$tmp/out"
+check_word() {
+        actual=$(od -An -v -tx1 -j "$1" -N 4 "$tmp/chunks-out.img" | tr -d ' ')
+        test "$actual" = "$2"
+}
+for offset in 132 140 $((1024 + 16)) $((1024 + 28)) $((5 * 4096 + 4)); do
+        check_word "$offset" 00000000
+done
+check_word $((1024 + 32)) 000000d0
+check_word 148 0000000f
+for tree in 6 7; do
+        check_word $((tree * 4096 + 4)) 00000001
+        check_word $((tree * 4096 + 16)) 00000009
+        check_word $((tree * 4096 + 20)) 0000000f
+done
+# The bitmap in a corrupt chunk could mark an internal inode free.
+printf '\000\000\000\321' | dd of="$tmp/chunks.img" bs=1 seek=60 conv=notrunc status=none
+if "$check" --reclaim-unlinked --replay "$tmp/rejected.img" "$tmp/chunks.img" > "$tmp/out" 2> "$tmp/err"; then
+        exit 1
+fi
+grep -F 'internal inode in reclaimable chunk' "$tmp/err"
+test ! -e "$tmp/rejected.img"
+
 # An unsupported second orphan must prevent publication of the first reclaim.
 cp "$tmp/unlinked.img" "$tmp/bad-fork.img"
 printf '\003' | dd of="$tmp/bad-fork.img" bs=1 seek=$((176 * 256 + 5)) conv=notrunc status=none

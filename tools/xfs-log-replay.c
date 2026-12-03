@@ -684,26 +684,161 @@ orphan_record(const struct xfs_replay *rp, const struct replay_ag *ag,
         return NULL;
 }
 
+static int
+contains_internal_inode(const unsigned char *image, uint64_t first, unsigned count)
+{
+        /* Root directory, realtime bitmap and summary, user and group quota. */
+        static const unsigned offsets[] = { 56, 64, 72, 160, 168 };
+
+        for (unsigned i = 0; i < sizeof(offsets) / sizeof(offsets[0]); i++) {
+                uint64_t ino = xfs_be64(image + offsets[i]);
+
+                if (ino != UINT64_MAX && ino >= first && ino - first < count)
+                        return 1;
+        }
+        return 0;
+}
+
+static unsigned
+free_inode_bits(uint64_t mask)
+{
+        unsigned bits = 0;
+
+        for (; mask; mask &= mask - 1)
+                bits++;
+        return bits;
+}
+
+struct inode_tree_scan {
+        const struct replay_ag *ag;
+        const struct xfs_replay *rp;
+        unsigned char *image, *record, *leaf, *keys[8];
+        uint32_t prev[8], right[8], first, chunk_block, chunk_blocks;
+        uint64_t end, count, avail;
+};
+
 static void
-reclaim_inode(const struct xfs_replay *rp, unsigned char *image,
-    unsigned char *p, unsigned char *record, uint32_t agino)
+scan_inode_tree(struct inode_tree_scan *scan, uint32_t block, unsigned level,
+    unsigned char *parent_key)
+{
+        unsigned char *p = ag_block(scan->rp, scan->ag, scan->image, block);
+        unsigned max = (XFS_BLOCK_SIZE - 16) / (level ? 8 : 16);
+        unsigned n;
+
+        if (p == NULL || xfs_be32(p) != XFS_IBT_MAGIC || xfs_be16(p + 4) != level ||
+            (block >= scan->chunk_block && block - scan->chunk_block < scan->chunk_blocks))
+                errx(1, "invalid inode tree block during chunk removal");
+        n = xfs_be16(p + 6);
+        if (n == 0 || n > max || (parent_key && n < max / 2) ||
+            (parent_key && xfs_be32(parent_key) != xfs_be32(p + 16)) ||
+            xfs_be32(p + 8) != scan->prev[level] ||
+            (scan->prev[level] != UINT32_MAX && scan->right[level] != block))
+                errx(1, "invalid inode tree keys, occupancy or sibling chain");
+        scan->prev[level] = block;
+        scan->right[level] = xfs_be32(p + 12);
+        if (parent_key && xfs_be32(parent_key) == scan->first)
+                scan->keys[level] = parent_key;
+        for (unsigned i = 0; i < n; i++) {
+                if (level) {
+                        uint32_t child = xfs_be32(p + 16 + (max + i) * 4);
+
+                        scan_inode_tree(scan, child, level - 1, p + 16 + i * 4);
+                        continue;
+                }
+                unsigned char *r = p + 16 + i * 16;
+                uint32_t start = xfs_be32(r);
+                unsigned bits = free_inode_bits(xfs_be64(r + 8));
+                unsigned per_block = 1u << scan->rp->inop_shift;
+
+                if (start < scan->end || start % per_block ||
+                    (uint64_t)start + 64 > (uint64_t)scan->ag->blocks * per_block ||
+                    bits != xfs_be32(r + 4))
+                        errx(1, "inconsistent inode chunk in tree");
+                scan->end = (uint64_t)start + 64;
+                scan->count += 64;
+                scan->avail += bits;
+                if (r == scan->record) {
+                        if (parent_key && n <= max / 2)
+                                errx(1, "inode chunk removal requires leaf rebalancing");
+                        scan->leaf = p;
+                }
+        }
+}
+
+static void
+release_chunk(const struct xfs_replay *rp, const struct replay_ag *ag,
+    unsigned char *image, unsigned char *record)
+{
+        uint32_t first = xfs_be32(record), depth = xfs_be32(ag->agi + 24);
+        uint64_t agbase = (uint64_t)xfs_be32(ag->agi + 8) << rp->ag_shift;
+        uint64_t first_ino = (agbase << rp->inop_shift) | first;
+        struct inode_tree_scan scan = { .rp = rp, .ag = ag, .image = image,
+            .record = record, .first = first, .chunk_block = first >> rp->inop_shift,
+            .chunk_blocks = 64u >> rp->inop_shift };
+        uint64_t fsb = agbase | scan.chunk_block;
+
+        memset(scan.prev, 0xff, sizeof(scan.prev));
+        scan_inode_tree(&scan, xfs_be32(ag->agi + 20), depth - 1, NULL);
+        for (unsigned level = 0; level < depth; level++)
+                if (scan.right[level] != UINT32_MAX)
+                        errx(1, "unterminated inode tree sibling chain");
+        if (!scan.leaf || scan.count != xfs_be32(ag->agi + 16) ||
+            scan.avail != xfs_be32(ag->agi + 28) ||
+            !xfs_valid_extent(rp, fsb, scan.chunk_blocks))
+                errx(1, "invalid inode chunk geometry or counts");
+        unsigned char *root = scan.leaf;
+        unsigned n = xfs_be16(root + 6);
+
+        if (contains_internal_inode(image, first_ino, 64))
+                errx(1, "internal inode in reclaimable chunk");
+        memmove(record, record + 16, (size_t)(root + 16 * n - record));
+        store_be32(root + 4, n - 1);
+        for (unsigned level = 0; level < depth; level++)
+                if (scan.keys[level])
+                        store_be32(scan.keys[level], xfs_be32(root + 16));
+        xfs_replay_free_extent(rp, image, fsb, scan.chunk_blocks);
+}
+
+static void
+update_inode_counts(unsigned char *image, unsigned char *agi, int release)
+{
+        uint32_t count = xfs_be32(agi + 16), avail = xfs_be32(agi + 28);
+        uint64_t total = xfs_be64(image + 128), free_total = xfs_be64(image + 136);
+        unsigned removed = release ? 64 : 0;
+
+        if (avail >= count || count < removed || avail + 1 < removed)
+                errx(1, "invalid AGI inode counts during reclaim");
+        store_be32(agi + 16, count - removed);
+        store_be32(agi + 28, avail + 1 - removed);
+        if (xfs_lazy_counts(image))
+                return;
+        if (free_total >= total || total < removed || free_total + 1 < removed)
+                errx(1, "invalid superblock free inode count");
+        total -= removed;
+        free_total = free_total + 1 - removed;
+        store_be32(image + 128, (uint32_t)(total >> 32));
+        store_be32(image + 132, (uint32_t)total);
+        store_be32(image + 136, (uint32_t)(free_total >> 32));
+        store_be32(image + 140, (uint32_t)free_total);
+}
+
+static void
+reclaim_inode(const struct xfs_replay *rp, const struct replay_ag *ag,
+    unsigned char *image, unsigned char *p, unsigned char *record, uint32_t agino)
 {
         uint64_t bitmap = xfs_be64(record + 8), blocks = 0, logical_end = 0;
         unsigned capacity = rp->inode_size - XFS_INODE_CORE;
         unsigned split = p[82] ? p[82] * 8u : capacity;
         uint32_t count = xfs_be32(p + 76), first = xfs_be32(record);
         uint32_t free_count = xfs_be32(record + 4);
-        unsigned bits = 0;
 
         if (!S_ISREG(xfs_be16(p + 2)) || p[5] != XFS_FORK_EXTENTS ||
             xfs_be16(p + 90) != 0 || xfs_be16(p + 80) != 0 ||
             (p[82] && (split >= capacity || p[83] != XFS_FORK_EXTENTS)) ||
             count > split / 16)
                 errx(1, "unsupported unlinked inode forks or flags");
-        for (uint64_t mask = bitmap; mask; mask &= mask - 1)
-                bits++;
-        if (first % 64 != 0 || bits != free_count || free_count >= 63)
-                errx(1, "invalid or fully reclaimable inode chunk");
+        if (first % (1u << rp->inop_shift) != 0 || free_inode_bits(bitmap) != free_count)
+                errx(1, "invalid inode chunk alignment or free count");
         for (uint32_t i = 0; i < count; i++) {
                 unsigned char *entry = p + XFS_INODE_CORE + 16 * i;
                 uint64_t hi = xfs_be64(entry), lo = xfs_be64(entry + 8);
@@ -720,10 +855,17 @@ reclaim_inode(const struct xfs_replay *rp, unsigned char *image,
         if (blocks != xfs_be64(p + 64))
                 errx(1, "unlinked inode block count disagrees with extents");
 
-        bitmap |= UINT64_C(1) << (agino - first);
-        store_be32(record + 4, free_count + 1);
-        store_be32(record + 8, (uint32_t)(bitmap >> 32));
-        store_be32(record + 12, (uint32_t)bitmap);
+        if (free_count == 63) {
+                release_chunk(rp, ag, image, record);
+        } else {
+                bitmap |= UINT64_C(1) << (agino - first);
+                store_be32(record + 4, free_count + 1);
+                store_be32(record + 8, (uint32_t)(bitmap >> 32));
+                store_be32(record + 12, (uint32_t)bitmap);
+        }
+        update_inode_counts(image, ag->agi, free_count == 63);
+        if (free_count == 63)
+                return;
         p[2] = p[3] = 0;
         if (++p[31] == 0)
                 p[30]++;
@@ -763,11 +905,9 @@ walk_unlinked_chain(const struct xfs_replay *rp, const struct replay_ag *ag,
                 found++;
                 next = xfs_be32(p + XFS_DINODE_CORE);
                 if (reclaim) {
-                        if (ino == xfs_be64(image + 56) || ino == xfs_be64(image + 64) ||
-                            ino == xfs_be64(image + 72) || ino == xfs_be64(image + 160) ||
-                            ino == xfs_be64(image + 168))
+                        if (contains_internal_inode(image, ino, 1))
                                 errx(1, "internal inode on unlinked list");
-                        reclaim_inode(rp, image, p, record, agino);
+                        reclaim_inode(rp, ag, image, p, record, agino);
                 }
                 agino = next;
 
@@ -831,18 +971,7 @@ xfs_replay_unlinked(const struct xfs_replay *rp, unsigned char *image, int recla
                 if (found > count - free_count)
                         errx(1, "unlinked inode count exceeds allocated inodes in AG %u",
                             agno);
-                if (reclaim && found != 0)
-                        store_be32(ag.agi + 28, free_count + (uint32_t)found);
                 orphans += found;
-        }
-        if (reclaim && orphans != 0 && !xfs_lazy_counts(image)) {
-                uint64_t total = xfs_be64(image + 128), avail = xfs_be64(image + 136);
-
-                if (avail > total || orphans > total - avail)
-                        errx(1, "invalid superblock free inode count");
-                avail += orphans;
-                store_be32(image + 136, (uint32_t)(avail >> 32));
-                store_be32(image + 140, (uint32_t)avail);
         }
         printf("%s: chains=%" PRIu64 " inodes=%" PRIu64 "\n",
             reclaim ? "reclaimed" : "unlinked", chains, orphans);
