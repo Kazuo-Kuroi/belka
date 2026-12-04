@@ -259,11 +259,12 @@ umass_flush(struct blkdev *bd)
 {
         struct umass *m = bd->bd_softc;
         uint8_t cdb[10] = { SCSI_SYNC_CACHE10 };
+        int error;
 
         mutex_lock(&m->m_cmdlock);
-        (void)umass_cmd1(m, cdb, sizeof(cdb), NULL, 0, 0);
+        error = umass_cmd1(m, cdb, sizeof(cdb), NULL, 0, 0);
         mutex_unlock(&m->m_cmdlock);
-        return usb_gone(m->m_dev) ? EIO : 0;
+        return usb_gone(m->m_dev) ? EIO : error;
 }
 
 static const struct blkdev_ops umass_ops = {

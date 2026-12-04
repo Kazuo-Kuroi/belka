@@ -776,8 +776,6 @@ sys_mount(const uint64_t *args, uint64_t *rv __unused)
                 VN_RELE(vp);
                 if (bd == NULL)
                         return ENOTBLK;
-                if (swap_busy(bd))
-                        return EBUSY;   /* swapped on */
                 ea.ea_dev = bd->bd_name;
                 ea.ea_rdonly = (mflag & MS_RDONLY) != 0;
                 da.da_dev = ea.ea_dev;

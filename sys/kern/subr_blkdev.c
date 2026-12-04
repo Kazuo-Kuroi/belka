@@ -81,6 +81,8 @@ blkdev_add(struct blkdev *bd, const char *prefix)
                                 return EEXIST;
                         }
         }
+        bd->bd_claim = BLKDEV_UNCLAIMED;
+        bd->bd_raw_readers = 0;
         blkdevs[nblkdevs++] = bd;
         mutex_unlock(&blkdev_lock);
         printf("%s: %ju sectors of %u bytes (%ju MB)%s\n", bd->bd_name,
@@ -118,6 +120,64 @@ blkdev_lookup(const char *name)
         }
         mutex_unlock(&blkdev_lock);
         return bd;
+}
+
+static int
+blkdev_overlaps(const struct blkdev *a, const struct blkdev *b)
+{
+        if (a == b || a->bd_parent == b || b->bd_parent == a)
+                return 1;
+        if (a->bd_parent == NULL || a->bd_parent != b->bd_parent)
+                return 0;
+        if (a->bd_start < b->bd_start)
+                return b->bd_start - a->bd_start < a->bd_nsectors;
+        return a->bd_start - b->bd_start < b->bd_nsectors;
+}
+
+int
+blkdev_claim(struct blkdev *bd, enum blkdev_claim claim)
+{
+        int error = 0;
+
+        if (claim <= BLKDEV_UNCLAIMED || claim > BLKDEV_RAW_WRITE)
+                return EINVAL;
+        mutex_lock(&blkdev_lock);
+        for (int i = 0; i < nblkdevs; i++) {
+                const struct blkdev *other = blkdevs[i];
+
+                if (!blkdev_overlaps(bd, other))
+                        continue;
+                if ((other->bd_claim != BLKDEV_UNCLAIMED &&
+                        (claim != BLKDEV_RAW_READ || other->bd_claim == BLKDEV_EXCLUSIVE)) ||
+                    (claim == BLKDEV_EXCLUSIVE && other->bd_raw_readers != 0)) {
+                        error = EBUSY;
+                        break;
+                }
+        }
+        if (error == 0) {
+                if (claim == BLKDEV_RAW_READ)
+                        bd->bd_raw_readers++;
+                else
+                        bd->bd_claim = claim;
+        }
+        mutex_unlock(&blkdev_lock);
+        return error;
+}
+
+void
+blkdev_unclaim(struct blkdev *bd, enum blkdev_claim claim)
+{
+        mutex_lock(&blkdev_lock);
+        if (claim == BLKDEV_RAW_READ) {
+                if (bd->bd_raw_readers == 0)
+                        panic("blkdev_unclaim: no reader on %s", bd->bd_name);
+                bd->bd_raw_readers--;
+        } else {
+                if (bd->bd_claim != claim || claim == BLKDEV_UNCLAIMED)
+                        panic("blkdev_unclaim: wrong claim on %s", bd->bd_name);
+                bd->bd_claim = BLKDEV_UNCLAIMED;
+        }
+        mutex_unlock(&blkdev_lock);
 }
 
 static int
@@ -177,7 +237,7 @@ blkdev_write(struct blkdev *bd, uint64_t sector, const void *buf, size_t nsec)
 int
 blkdev_flush(struct blkdev *bd)
 {
-        return bd->bd_ops->bo_flush != NULL ? bd->bd_ops->bo_flush(bd) : 0;
+        return bd->bd_ops->bo_flush != NULL ? bd->bd_ops->bo_flush(bd) : EOPNOTSUPP;
 }
 
 /* The i'th device registered, or NULL: devfs's block nodes. */

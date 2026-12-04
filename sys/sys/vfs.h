@@ -22,6 +22,7 @@
 #include <sys/statvfs.h>
 #include <sys/types.h>
 
+struct blkdev;
 struct cred;
 struct vnode;
 
@@ -36,6 +37,7 @@ struct vfs {
         int             vfs_fstype;     /* index in vfssw */
         uint64_t        vfs_fsid;
         void            *vfs_data;
+        struct blkdev   *vfs_blkdev;     /* claimed through unmount */
 
         /* For the mount table (/dev/mnttab), set at mount. */
         char            vfs_special[VFS_SPECSZ]; /* device, or the type */
@@ -68,6 +70,7 @@ struct vfssw {
 extern const struct vfssw vfssw[];
 extern struct vfs *rootvfs;
 
+int vfs_claim_device(struct vfs *, struct blkdev *);
 void vfs_init(void);
 int vfs_mountroot(const char *, const void *);
 void vfs_syncall(void);

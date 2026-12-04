@@ -486,13 +486,10 @@ dosfs_mount(struct vfs *vfsp, const void *data, struct cred *cr __unused)
                 return EINVAL;
         if ((dev = blkdev_lookup(args->da_dev)) == NULL)
                 return ENXIO;
-        /* One mount per disk, as for ext2fs. vfs_mutex is held. */
-        for (struct vfs *v = rootvfs; v != NULL; v = v->vfs_next)
-                if (v->vfs_op == &dosfs_vfsops &&
-                    ((struct dosmount *)v->vfs_data)->dm_dev == dev)
-                        return EBUSY;
         if (dev->bd_secsize > 4096)
                 return EINVAL;
+        if ((error = vfs_claim_device(vfsp, dev)) != 0)
+                return error;
         if ((error = bread(dev, 0, dev->bd_secsize < 512 ? 512 :
             dev->bd_secsize, &bp)) != 0)
                 return error;
@@ -609,6 +606,8 @@ dosfs_unmount(struct vfs *vfsp, struct cred *cr __unused)
         mutex_unlock(&dm->dm_lock);
         if (error == 0)
                 error = bflush(dm->dm_dev);
+        if (error != 0)
+                return error;
         binval(dm->dm_dev);
         kmem_free(dm, sizeof(*dm));
         return error;

@@ -12,6 +12,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <sys/blkdev.h>
 #include <sys/cred.h>
 #include <sys/dnlc.h>
 #include <sys/errno.h>
@@ -110,6 +111,25 @@ vfs_note(struct vfs *vfsp, const char *path)
         vfsp->vfs_mtime = ts.tv_sec;
 }
 
+int
+vfs_claim_device(struct vfs *vfsp, struct blkdev *bd)
+{
+        int error = blkdev_claim(bd, BLKDEV_IN_USE);
+
+        if (error == 0)
+                vfsp->vfs_blkdev = bd;
+        return error;
+}
+
+static void
+vfs_drop_device(struct vfs *vfsp)
+{
+        if (vfsp->vfs_blkdev != NULL) {
+                blkdev_unclaim(vfsp->vfs_blkdev, BLKDEV_IN_USE);
+                vfsp->vfs_blkdev = NULL;
+        }
+}
+
 /* Make a file system of type fstype the root, and set rootdir. */
 int
 vfs_mountroot(const char *fstype, const void *data)
@@ -124,8 +144,11 @@ vfs_mountroot(const char *fstype, const void *data)
         vfsp->vfs_op = vfssw[t].vsw_vfsops;
         vfsp->vfs_fstype = t;
         vfsp->vfs_fsid = vfs_next_fsid++;
-        if ((error = VFS_MOUNT(vfsp, data, kcred)) != 0 ||
-            (error = VFS_ROOT(vfsp, &rootdir)) != 0) {
+        if ((error = VFS_MOUNT(vfsp, data, kcred)) == 0 &&
+            (error = VFS_ROOT(vfsp, &rootdir)) != 0)
+                (void)VFS_UNMOUNT(vfsp, kcred);
+        if (error != 0) {
+                vfs_drop_device(vfsp);
                 kmem_free(vfsp, sizeof(*vfsp));
                 return error;
         }
@@ -181,6 +204,7 @@ vfs_mount_named(const char *fstype, const char *path, const void *data,
         vfsp->vfs_fstype = t;
         vfsp->vfs_fsid = vfs_next_fsid++;
         if ((error = VFS_MOUNT(vfsp, data, kcred)) != 0) {
+                vfs_drop_device(vfsp);
                 mutex_unlock(&vfs_mutex);
                 kmem_free(vfsp, sizeof(*vfsp));
                 VN_RELE(vp);
@@ -257,6 +281,7 @@ vfs_unmount(const char *path)
         }
         covered = vfsp->vfs_vnodecovered;
         covered->v_vfsmountedhere = NULL;
+        vfs_drop_device(vfsp);
         mutex_unlock(&vfs_mutex);
         VN_RELE(covered);
         kmem_free(vfsp->vfs_mntpt, strlen(vfsp->vfs_mntpt) + 1);

@@ -10,6 +10,13 @@ send mkdir -p /mnt/xfs; mount -F xfs -o ro /dev/vd1 /mnt/xfs; echo mounted-$?\r
 expect \r\nmounted-0\r\n 30000
 send cat /mnt/xfs/small/local\r
 expect \r\nBelka XFS V4\r\n
+send mkdir -p /mnt/duplicate; mount -F xfs -o ro /dev/vd1 /mnt/duplicate; echo duplicate-$?\r
+expect \r\nduplicate-1\r\n
+send dd if=/dev/vd1 of=/dev/null bs=512 count=1 2>/dev/null; echo raw-read-$?\r
+expect \r\nraw-read-0\r\n
+send dd if=/dev/zero of=/dev/vd1 bs=512 count=1 2>/dev/null; echo raw-write-$?\r
+expect \r\nraw-write-1\r\n
+
 send readlink /mnt/xfs/small/remote | wc -c\r
 expect \r\n201\r\n
 send ls /mnt/xfs/block | wc -l; ls /mnt/xfs/leaf | wc -l; ls /mnt/xfs/node | wc -l\r
@@ -21,6 +28,9 @@ expect Read-only file system
 expect \r\nwrite-1\r\n
 send umount /mnt/xfs; echo unmounted-$?\r
 expect \r\nunmounted-0\r\n
+
+send mount -F xfs -o ro /dev/vd1 /mnt/duplicate; echo remount-$?; umount /mnt/duplicate\r
+expect \r\nremount-0\r\n
 
 send mount -F xfs -o ro /dev/vd2 /mnt/xfs; echo v5-ro-$?\r
 expect xfs: vd2: unsupported XFS on-disk format version\x205 15000

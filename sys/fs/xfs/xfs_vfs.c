@@ -100,10 +100,8 @@ xfs_mountfs(struct vfs *vfsp, const void *data, struct cred *cr __unused)
         if (args == NULL || args->dev == NULL)
                 return EINVAL;
         snprintf(special, sizeof(special), "/dev/%s", args->dev->bd_name);
-        /* vfs_mount_named holds the mount list mutex. */
-        for (const struct vfs *v = rootvfs; v != NULL; v = v->vfs_next)
-                if (strcmp(special, v->vfs_special) == 0)
-                        return EBUSY;
+        if ((error = vfs_claim_device(vfsp, args->dev)) != 0)
+                return error;
         xm = kmem_zalloc(sizeof(*xm), KM_SLEEP);
         xm->dev = args->dev;
         xm->vfs = vfsp;

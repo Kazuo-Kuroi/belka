@@ -292,7 +292,13 @@ out:
 int
 blkdev_gpt_probe(struct blkdev *disk, int *backup)
 {
-        return gpt_scan(disk, 0, backup);
+        int parts;
+
+        if (blkdev_claim(disk, BLKDEV_RAW_READ) != 0)
+                return -1;
+        parts = gpt_scan(disk, 0, backup);
+        blkdev_unclaim(disk, BLKDEV_RAW_READ);
+        return parts;
 }
 
 /*
@@ -309,10 +315,12 @@ static int gpt_scanned;
 static void
 gpt_scan_once(struct blkdev *disk)
 {
-        if (disk->bd_parent == NULL && !disk->bd_scanned) {
-                disk->bd_scanned = 1;
-                (void)gpt_scan(disk, 1, NULL);
-        }
+        if (disk->bd_parent != NULL || disk->bd_scanned ||
+            blkdev_claim(disk, BLKDEV_RAW_READ) != 0)
+                return;
+        disk->bd_scanned = 1;
+        (void)gpt_scan(disk, 1, NULL);
+        blkdev_unclaim(disk, BLKDEV_RAW_READ);
 }
 
 void

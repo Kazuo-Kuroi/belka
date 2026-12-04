@@ -364,15 +364,8 @@ ext2fs_mount(struct vfs *vfsp, const void *data, struct cred *cr __unused)
                 return EINVAL;
         if ((dev = blkdev_lookup(args->ea_dev)) == NULL)
                 return ENXIO;
-        /*
-         * A disk holds one mounted file system: a second would keep its
-         * own copy of the superblock, bitmaps and inodes. vfs_mutex is
-         * held (vfs_mount_named), or nothing else is mounted yet.
-         */
-        for (struct vfs *v = rootvfs; v != NULL; v = v->vfs_next)
-                if (v->vfs_op == &ext2fs_vfsops &&
-                    ((struct ext2mount *)v->vfs_data)->em_dev == dev)
-                        return EBUSY;
+        if ((error = vfs_claim_device(vfsp, dev)) != 0)
+                return error;
         ext2fs_sbloc(dev, &sbblk, &sbsize, &sboff);
         if ((error = bread(dev, sbblk, sbsize, &bp)) != 0)
                 return error;
@@ -537,6 +530,8 @@ ext2fs_unmount(struct vfs *vfsp, struct cred *cr __unused)
         mutex_unlock(&em->em_lock);
         if (error == 0)
                 error = bflush(em->em_dev);
+        if (error != 0)
+                return error;
         binval(em->em_dev);
         kmem_free(em->em_gd, (size_t)em->em_gdblocks * em->em_bsize);
         kmem_free(em, sizeof(*em));

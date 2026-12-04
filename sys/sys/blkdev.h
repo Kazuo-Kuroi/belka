@@ -33,6 +33,14 @@ struct blkdev_ops {
         int     (*bo_flush)(struct blkdev *);
 };
 
+enum blkdev_claim {
+        BLKDEV_UNCLAIMED,
+        BLKDEV_IN_USE,          /* a mounted filesystem or swap */
+        BLKDEV_EXCLUSIVE,       /* also excludes raw reads */
+        BLKDEV_RAW_READ,
+        BLKDEV_RAW_WRITE
+};
+
 struct blkdev {
         char                    bd_name[BLKDEV_NAMELEN];
         uint32_t                bd_secsize;
@@ -43,6 +51,8 @@ struct blkdev {
         void                    *bd_softc;
         struct blkdev           *bd_parent;     /* a partition's disk, or NULL */
         uint64_t                bd_start;       /* its first sector there */
+        enum blkdev_claim       bd_claim;
+        unsigned                bd_raw_readers;
         int                     bd_scanned;     /* its partitions looked for */
 };
 
@@ -87,9 +97,19 @@ extern long blkdev_timeout;
 extern volatile uint32_t blkdev_lose;
 int blkdev_lose_one(void);
 
+/*
+ * Serialize use of a registered device and its overlapping aliases.
+ * Claims are held by the caller across I/O. Low-level I/O does not
+ * acquire claims, since partition and buffer-cache I/O run under a
+ * claim on behalf of their caller.
+ */
+int blkdev_claim(struct blkdev *, enum blkdev_claim);
+void blkdev_unclaim(struct blkdev *, enum blkdev_claim);
+
 /* Range-checked operations; nsec sectors starting at sector. */
 int blkdev_read(struct blkdev *, uint64_t, void *, size_t);
 int blkdev_write(struct blkdev *, uint64_t, const void *, size_t);
+/* Return EOPNOTSUPP if the driver cannot confirm durability. */
 int blkdev_flush(struct blkdev *);
 
 #endif /* _SYS_BLKDEV_H_ */

@@ -212,6 +212,30 @@ test_partitions(void)
         CHECK(p2->bd_start == 4096 && p2->bd_nsectors == 8192);
         CHECK(p4->bd_start == 12288 && p4->bd_nsectors == 16000 - 12288 + 1);
 
+        static const struct blkdev_ops no_flush_ops = { 0 };
+        struct blkdev no_flush = { .bd_ops = &no_flush_ops };
+
+        CHECK(blkdev_flush(&no_flush) == EOPNOTSUPP);
+        CHECK(blkdev_claim(p1, BLKDEV_IN_USE) == 0);
+        CHECK(blkdev_claim(d, BLKDEV_RAW_WRITE) == EBUSY);
+        CHECK(blkdev_claim(p1, BLKDEV_IN_USE) == EBUSY);
+        CHECK(blkdev_claim(p2, BLKDEV_IN_USE) == 0);
+        blkdev_unclaim(p2, BLKDEV_IN_USE);
+        CHECK(blkdev_claim(d, BLKDEV_RAW_READ) == 0);
+        CHECK(blkdev_claim(d, BLKDEV_RAW_READ) == 0);
+        blkdev_unclaim(p1, BLKDEV_IN_USE);
+        CHECK(blkdev_claim(p1, BLKDEV_EXCLUSIVE) == EBUSY);
+        blkdev_unclaim(d, BLKDEV_RAW_READ);
+        CHECK(blkdev_claim(p1, BLKDEV_EXCLUSIVE) == EBUSY);
+        blkdev_unclaim(d, BLKDEV_RAW_READ);
+        CHECK(blkdev_claim(p1, BLKDEV_EXCLUSIVE) == 0);
+        CHECK(blkdev_claim(d, BLKDEV_RAW_READ) == EBUSY);
+        CHECK(blkdev_gpt_probe(d, &backup) == -1);
+        blkdev_unclaim(p1, BLKDEV_EXCLUSIVE);
+        CHECK(blkdev_claim(d, BLKDEV_RAW_WRITE) == 0);
+        CHECK(blkdev_claim(p1, BLKDEV_IN_USE) == EBUSY);
+        blkdev_unclaim(d, BLKDEV_RAW_WRITE);
+
         CHECK(blkdev_read(p1, 0, buf, 4) == 0 && pattern_ok(buf, 2048, 4));
         CHECK(blkdev_read(p2, 100, buf, 1) == 0 && pattern_ok(buf, 4196, 1));
         CHECK(blkdev_read(p2, 8190, buf, 2) == 0 &&

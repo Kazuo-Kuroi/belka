@@ -138,7 +138,7 @@ vioblk_flush(struct blkdev *bd)
         struct vioblk_softc *vb = bd->bd_softc;
 
         if (!virtio_has_feature(vb->vb_virtio, VIRTIO_BLK_F_FLUSH))
-                return 0;
+                return EOPNOTSUPP;
         return vioblk_io(vb, VIRTIO_BLK_T_FLUSH, 0, NULL, 0);
 }
 

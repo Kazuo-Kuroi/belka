@@ -394,8 +394,23 @@ boundary. Belka mounted that copy and the recovered 4 KiB sector image
 read-only in QEMU. The host suite covers eager and lazy counters,
 ring wrap, pending intents, and failure before publication.
 
-Kernel recovery, exclusive device ownership, transaction reservations,
-and on-device write and flush ordering remain Stage 2 work.
+The block-device registry now serializes claims by disk range. A mount,
+swap activation or raw write excludes conflicting claims on the same
+disk or an overlapping partition. Disjoint sibling partitions can be
+used independently. The VFS acquires a claim before probing a
+filesystem and holds it through buffer teardown. The exclusive recovery
+claim also excludes raw reads and partition probing. Normal mounts
+continue to permit raw reads.
+
+The block flush API reports unsupported operations and propagates
+device errors. VirtIO requires its negotiated FLUSH feature, and USB
+mass storage returns the command status. NVMe can complete without a
+command when the controller advertises no volatile write cache. Future
+on-device recovery must use the exclusive claim and treat any failed
+flush as a failed durability boundary.
+
+Kernel replay, transaction reservations and the on-device write and
+flush sequence remain Stage 2 work.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)
 [XFS short-form attribute layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/extended_attributes.asciidoc)
 [XFS inode item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Inode_Log_Item)

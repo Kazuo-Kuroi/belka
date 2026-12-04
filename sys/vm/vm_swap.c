@@ -30,7 +30,6 @@
 #include <sys/swap.h>
 #include <sys/synch.h>
 #include <sys/systm.h>
-#include <sys/vfs.h>
 #include <sys/vnode.h>
 
 #include <machine/param.h>
@@ -222,23 +221,6 @@ swap_lookup(const char *upath, char **pathp, struct blkdev **bdp)
         return 0;
 }
 
-/* Whether a file system is mounted on bd, a part of it or its disk. */
-static int
-swap_mounted(const struct blkdev *bd)
-{
-        char *path = kmem_alloc(MAXPATHLEN, KM_SLEEP);
-        int busy = vfs_mntpt_of(bd->bd_name, path, MAXPATHLEN) == 0 ||
-            (bd->bd_parent != NULL &&
-            vfs_mntpt_of(bd->bd_parent->bd_name, path, MAXPATHLEN) == 0);
-        struct blkdev *p;
-
-        for (int i = 0; !busy && (p = blkdev_index(i)) != NULL; i++)
-                busy = p->bd_parent == bd &&
-                    vfs_mntpt_of(p->bd_name, path, MAXPATHLEN) == 0;
-        kmem_free(path, MAXPATHLEN);
-        return busy;
-}
-
 /*
  * Swap on bd from block start for length blocks (0: to its end), named
  * path (MAXPATHLEN bytes of kmem, which the device keeps, or which is
@@ -259,8 +241,6 @@ swap_add_disk(struct blkdev *bd, char *path, off_t start, off_t length)
                 error = EINVAL;
         else if (bd->bd_readonly)
                 error = EROFS;
-        else if (swap_mounted(bd))
-                error = EBUSY;
         room = disk_blocks - (uint64_t)start;
         if (length == 0 || (uint64_t)length > room)
                 length = (off_t)room;
@@ -269,6 +249,8 @@ swap_add_disk(struct blkdev *bd, char *path, off_t start, off_t length)
                 npages = SLOT_IDXMASK;
         if (error == 0 && npages == 0)
                 error = EINVAL;
+        if (error == 0)
+                error = blkdev_claim(bd, BLKDEV_IN_USE);
         if (error != 0) {
                 kmem_free(path, MAXPATHLEN);
                 return error;
@@ -284,16 +266,7 @@ swap_add_disk(struct blkdev *bd, char *path, off_t start, off_t length)
         sd->sd_map = kmem_zalloc(mapsize, KM_SLEEP);
         sd->sd_owner = kmem_zalloc(npages * sizeof(*sd->sd_owner), KM_SLEEP);
 
-        /* Once it is in the table, under the lock: no disk twice. */
         mutex_lock(&swap_lock);
-        for (d = 0; d < SWAP_MAXDEV && error == 0; d++) {
-                const struct blkdev *s = swapdevs[d] != NULL ?
-                    swapdevs[d]->sd_bd : NULL;
-
-                if (s != NULL && (s == bd || s->bd_parent == bd ||
-                    bd->bd_parent == s))
-                        error = EBUSY;
-        }
         for (d = 0; error == 0 && d < SWAP_MAXDEV && swapdevs[d] != NULL;
             d++)
                 continue;
@@ -305,6 +278,7 @@ swap_add_disk(struct blkdev *bd, char *path, off_t start, off_t length)
         }
         mutex_unlock(&swap_lock);
         if (error != 0) {
+                blkdev_unclaim(bd, BLKDEV_IN_USE);
                 kmem_free(sd->sd_map, mapsize);
                 kmem_free(sd->sd_owner, npages * sizeof(*sd->sd_owner));
                 kmem_free(path, MAXPATHLEN);
@@ -405,6 +379,7 @@ swap_remove_disk(struct blkdev *bd, off_t start)
         }
         mutex_unlock(&swap_lock);
         if (sd != NULL) {
+                blkdev_unclaim(bd, BLKDEV_IN_USE);
                 kmem_free(sd->sd_map, (sd->sd_npages + 63) / 64 *
                     sizeof(uint64_t));
                 kmem_free(sd->sd_owner, sd->sd_npages * sizeof(*sd->sd_owner));

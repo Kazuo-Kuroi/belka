@@ -41,7 +41,6 @@
 #include <sys/random.h>
 #include <sys/specvn.h>
 #include <sys/strsubr.h>
-#include <sys/swap.h>
 #include <sys/systm.h>
 #include <sys/trace.h>
 #include <sys/uether.h>
@@ -831,42 +830,24 @@ blk_of(struct vnode *vp)
 }
 
 static int
-blk_mounted(struct blkdev *bd)
-{
-        char *path = kmem_alloc(MAXPATHLEN, KM_SLEEP);
-        int busy = vfs_mntpt_of(bd->bd_name, path, MAXPATHLEN) == 0 ||
-            (bd->bd_parent != NULL &&
-            vfs_mntpt_of(bd->bd_parent->bd_name, path, MAXPATHLEN) == 0);
-
-        for (int i = 0; i < dv_nblk && !busy; i++) {
-                struct blkdev *p = blkdev_index(i);
-
-                busy = p->bd_parent == bd &&
-                    vfs_mntpt_of(p->bd_name, path, MAXPATHLEN) == 0;
-        }
-        kmem_free(path, MAXPATHLEN);
-        return busy || swap_busy(bd);
-}
-
-static int
 blk_rw(struct vnode *vp, struct uio *uio, int ioflag __unused,
     struct cred *cr __unused)
 {
         struct blkdev *bd = blk_of(vp);
         uint64_t size = bd->bd_nsectors * bd->bd_secsize;
         ssize_t start = uio->uio_resid;
+        enum blkdev_claim claim = uio->uio_rw == UIO_WRITE ?
+            BLKDEV_RAW_WRITE : BLKDEV_RAW_READ;
         size_t ss = bd->bd_secsize;
         char *buf;
         int error = 0;
 
         if (uio->uio_offset < 0)
                 return EINVAL;
-        if (uio->uio_rw == UIO_WRITE) {
-                if (bd->bd_readonly)
-                        return EROFS;
-                if (blk_mounted(bd))
-                        return EBUSY;
-        }
+        if (claim == BLKDEV_RAW_WRITE && bd->bd_readonly)
+                return EROFS;
+        if ((error = blkdev_claim(bd, claim)) != 0)
+                return error;
         buf = kmem_alloc(BLK_CHUNK, KM_SLEEP);
         while (uio->uio_resid > 0 && (uint64_t)uio->uio_offset < size &&
             error == 0) {
@@ -893,6 +874,7 @@ blk_rw(struct vnode *vp, struct uio *uio, int ioflag __unused,
                         error = blkdev_write(bd, first, buf, nsec);
         }
         kmem_free(buf, BLK_CHUNK);
+        blkdev_unclaim(bd, claim);
         /* At the end: a short write, or none at all. */
         if (error == 0 && uio->uio_rw == UIO_WRITE && uio->uio_resid == start &&
             start > 0)

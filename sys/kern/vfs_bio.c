@@ -379,20 +379,32 @@ bflush(struct blkdev *dev)
         return error;
 }
 
+/* The caller has stopped new users and flushed this device's dirty buffers. */
 void
 binval(struct blkdev *dev)
 {
-        int s = spin_lock(&bc_lock);
+        int s;
 
-        for (struct buf *bp = bc_free_head; bp != NULL; bp = bp->b_fnext) {
-                if (bp->b_dev != dev)
-                        continue;
-                if ((bp->b_flags & (B_BUSY | B_DELWRI)) != 0)
-                        panic("binval: buffer for %s still in use",
-                            dev->bd_name);
-                bc_hash_remove(bp);
-                bp->b_dev = NULL;
-                bp->b_flags = B_INVAL | B_ONFREE;
+again:
+        s = spin_lock(&bc_lock);
+        for (unsigned i = 0; i < BC_HASHSIZE; i++) {
+                struct buf *next;
+
+                for (struct buf *bp = bc_hash[i]; bp != NULL; bp = next) {
+                        next = bp->b_hnext;
+                        if (bp->b_dev != dev)
+                                continue;
+                        if ((bp->b_flags & B_BUSY) != 0) {
+                                /* Drain writeback already picked up by bdflush. */
+                                sv_wait(&bc_wait, &bc_lock, s);
+                                goto again;
+                        }
+                        if ((bp->b_flags & B_DELWRI) != 0)
+                                panic("binval: dirty buffer for %s", dev->bd_name);
+                        bc_hash_remove(bp);
+                        bp->b_dev = NULL;
+                        bp->b_flags = B_INVAL | B_ONFREE;
+                }
         }
         spin_unlock(&bc_lock, s);
 }
