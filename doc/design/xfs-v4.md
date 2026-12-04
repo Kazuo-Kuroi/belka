@@ -547,16 +547,19 @@ extent and recalculates both indexes' occupancy. A refill can remove a
 whole extent and make a split unnecessary. The same checkpoint updates
 both indexes, the AGFL and the AGF counters. The refill transfers
 already free blocks, so the global free count increases only by the
-space returned by the completed intents. When an index needs one fewer leaf,
-recovery can merge adjacent leaves that fit in one block if the retiring
-leaf's parent can lose a pointer. If the parent is at minimum occupancy,
+space returned by the completed intents. When an index needs fewer leaves,
+recovery merges adjacent leaves that fit in one block until the remaining
+leaves can meet minimum occupancy. If a retiring leaf's parent can lose
+a pointer, recovery removes that pointer directly. If the parent is at minimum occupancy,
 recovery can instead merge it with an adjacent parent when their
 remaining child pointers fit together. If these are the root's only two
 children, recovery moves the leaf pointers directly into the original
 root block, retires both intermediate blocks and lowers that index's
 depth in the AGF. It returns the retired blocks to the AGFL and cancels
-older logged writes to those blocks in the same checkpoint. The
-checkpoint includes the AGF, roots and changed descendants. A small
+older logged writes to those blocks in the same checkpoint. A block
+staged during one merge can be retired by a later merge. Its cancellation
+is retained and its obsolete afterimage is discarded. The checkpoint
+includes the AGF, roots and changed descendants. A small
 free can fit within one journal record even when the trees contain
 hundreds of blocks. The same path supports an allocation group with
 a three-level index and a shallower index.
@@ -581,9 +584,8 @@ allocation groups, including a short final group, and exercise restart
 after the checkpoint body flush and after the home flush.
 [XFS summary counter recovery](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/xfs_mount.c)
 
-The write path has no mount caller. Growing beyond three levels, retiring
-several leaves per index in one recovery batch, and batches needing
-multiple checkpoints or orphan reclaim remain Stage 2 work. The AGFL
+The write path has no mount caller. Growing beyond three levels, batches
+needing multiple checkpoints and orphan reclaim remain Stage 2 work. The AGFL
 refill budgets new leaves, root promotions and immediate parent splits.
 Further internal splits need additional blocks already on the AGFL.
 A torn header or body that fails the stamp and byte checks is rejected.

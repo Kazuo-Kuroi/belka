@@ -3517,6 +3517,200 @@ done:
         kmem_free(media, bytes);
 }
 
+#define RECOVERY_BATCH_RETIRE_EXTENTS 509
+#define RECOVERY_BATCH_RETIRE_LOG (RECOVERY_DEEP_BLOCKS + 2)
+#define RECOVERY_BATCH_RETIRE_LOG_BLOCKS 20
+
+static void
+recovery_batch_retire_image(int lazy, unsigned leaves, unsigned reserve, unsigned stale)
+{
+        unsigned char *media = recovery_disk.large;
+        unsigned char *agf = media + XFS_LOG_BASIC;
+        unsigned char *agfl = media + 3 * XFS_LOG_BASIC;
+        unsigned char *log = media + RECOVERY_BATCH_RETIRE_LOG * XFS_BLOCK_SIZE;
+        const uint64_t lsn = UINT64_C(1) << 32;
+        const size_t bytes = 16 + RECOVERY_BATCH_RETIRE_EXTENTS * 12;
+        unsigned char *efi = kmem_zalloc(bytes, KM_SLEEP);
+        unsigned char *buffer = kmem_alloc(XFS_BLOCK_SIZE, KM_SLEEP);
+        unsigned char format[24];
+        int len = xfs_log_encode_full_buffer(format, sizeof(format), stale * 8, 8, XFS_BLFT_BTREE);
+        const struct xfs_log_emit emit = {
+                .uuid = media + 32, .lsn = lsn, .tail = lsn, .previous = UINT64_MAX,
+                .ring_blocks = RECOVERY_BATCH_RETIRE_LOG_BLOCKS * (XFS_BLOCK_SIZE / XFS_LOG_BASIC),
+                .size = 65536, .alignment = 512
+        };
+
+        recovery_deep_alloc_image(lazy, 0, 255, leaves, 0);
+        recovery_test_be32(media + 52, RECOVERY_BATCH_RETIRE_LOG);
+        recovery_test_be32(media + 96, RECOVERY_BATCH_RETIRE_LOG_BLOCKS);
+        recovery_test_be32(agf + 40, 127);
+        recovery_test_be32(agf + 44, (126 + reserve) % 128);
+        recovery_test_be32(agf + 48, reserve);
+        for (unsigned i = 0; i < reserve; i++)
+                recovery_test_be32(agfl + ((127 + i) % 128) * 4, 200000 + i);
+        if (!lazy)
+                recovery_test_be32(media + 148, xfs_be32(media + 148) + reserve);
+        recovery_test_le32(efi, XFS_LI_EFI | (1u << 16));
+        recovery_test_le32(efi + 4, RECOVERY_BATCH_RETIRE_EXTENTS);
+        recovery_test_le32(efi + 8, 7);
+        for (unsigned i = 0; i < RECOVERY_BATCH_RETIRE_EXTENTS; i++) {
+                recovery_test_le32(efi + 16 + i * 12, 2001 + i * 2);
+                recovery_test_le32(efi + 24 + i * 12, 1);
+        }
+        memcpy(buffer, media + stale * XFS_BLOCK_SIZE, XFS_BLOCK_SIZE);
+        buffer[XFS_BLOCK_SIZE - 1] = 0x6e;
+        CHECK(len > 0);
+        if (len > 0) {
+                const struct xfs_log_vector vectors[] = {
+                        { format, (size_t)len }, { buffer, XFS_BLOCK_SIZE }, { efi, bytes }
+                };
+
+                CHECK(xfs_log_encode_checkpoint(log, RECOVERY_BATCH_RETIRE_LOG_BLOCKS * XFS_BLOCK_SIZE,
+                    &emit, 1, vectors, 3) > 0);
+        }
+        kmem_free(buffer, XFS_BLOCK_SIZE);
+        kmem_free(efi, bytes);
+}
+
+static void
+check_batch_retired_index(const unsigned char *media, unsigned index, unsigned leaves)
+{
+        const unsigned first = RECOVERY_DEEP_DATA + index * leaves;
+        const unsigned char *root = media + (index + 1) * XFS_BLOCK_SIZE;
+        const unsigned char *leaf = media + first * XFS_BLOCK_SIZE;
+        const unsigned char *after = media + (first + 3) * XFS_BLOCK_SIZE;
+        const unsigned char *last = media + (first + leaves - 1) * XFS_BLOCK_SIZE;
+        const uint64_t joined = UINT64_C(2000) << 32 | (2 * RECOVERY_BATCH_RETIRE_EXTENTS + 1);
+
+        CHECK(xfs_be32(root + 4) == (0x00010000 | (leaves - 2)));
+        CHECK(xfs_be32(root + 8) == UINT32_MAX && xfs_be32(root + 12) == UINT32_MAX);
+        CHECK(xfs_be32(root + 2736) == first && xfs_be32(root + 2740) == first + 3);
+        CHECK(xfs_be32(root + 2736 + (leaves - 3) * 4) == first + leaves - 1);
+        CHECK(xfs_be32(root + 16) == xfs_be32(leaf + 16));
+        CHECK(xfs_be32(root + 24) == xfs_be32(after + 16));
+        CHECK(xfs_be32(leaf + 12) == first + 3 && xfs_be32(after + 8) == first);
+        CHECK(xfs_be16(leaf + 6) == (index == 0 ? 256 : 255));
+        if (index == 0) {
+                CHECK(xfs_be64(leaf + 16) == joined);
+        } else {
+                CHECK(xfs_be32(root + 20) == xfs_be32(leaf + 20));
+                CHECK(xfs_be32(root + 28) == xfs_be32(after + 20));
+                CHECK(xfs_be64(leaf + 16) == (UINT64_C(3020) << 32 | 1));
+                CHECK(xfs_be16(last + 6) == 256);
+                CHECK(xfs_be64(last + 16 + 255 * 8) == joined);
+        }
+}
+
+static void
+test_xfs_batch_leaf_retirement(struct xfs_mount *xm)
+{
+        const uint64_t sectors = xm->dev->bd_nsectors;
+        const size_t bytes = (RECOVERY_BATCH_RETIRE_LOG + RECOVERY_BATCH_RETIRE_LOG_BLOCKS) * XFS_BLOCK_SIZE;
+        unsigned char *media = kmem_alloc(bytes, KM_SLEEP);
+        unsigned char *durable = kmem_alloc(bytes, KM_SLEEP);
+        const unsigned char *agf = media + XFS_LOG_BASIC;
+        const unsigned char *agfl = media + 3 * XFS_LOG_BASIC;
+        unsigned header_step = 0;
+
+        recovery_disk.large = media;
+        recovery_disk.large_durable = durable;
+        recovery_disk.large_size = bytes;
+        xm->dev->bd_nsectors = (uint64_t)RECOVERY_DEEP_VOLUME * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
+        for (unsigned n = 0; n < 4; n++) {
+                int collapse_first = n == 0;
+                int lazy = n == 1 || n == 2, retry = n == 2;
+                unsigned leaves = RECOVERY_DEEP_LEAVES + !collapse_first;
+                unsigned old_free = leaves * 255, old_tree = 2 * leaves + 4;
+                unsigned reserve = n == 3 ? 121 : 0;
+                unsigned stale = collapse_first ? RECOVERY_DEEP_DATA + 2 : 16;
+                struct xfs_recovery *r = NULL;
+                struct xfs_replay_free *plan = NULL;
+                struct xfs_replay_buffers *redo = NULL;
+                const struct xfs_log_vector *vectors;
+                size_t count;
+
+                recovery_batch_retire_image(lazy, leaves, reserve, stale);
+                memcpy(durable, media, bytes);
+                CHECK(xfs_recovery_begin(xm, &r) == 0);
+                if (r == NULL)
+                        continue;
+                int error = xfs_recovery_prepare_free(r, &plan, &vectors, &count);
+
+                CHECK(error == (reserve != 0 ? ENOSPC : 0));
+                CHECK(recovery_disk.step == 0);
+                if (reserve != 0) {
+                        CHECK(memcmp(media, durable, bytes) == 0);
+                        CHECK(xfs_recovery_write(r, NULL, 0) == EINVAL);
+                        goto done;
+                }
+                if (error != 0)
+                        goto done;
+                CHECK(count == (lazy ? 27u : 29u));
+                if (retry) {
+                        CHECK(header_step != 0);
+                        recovery_disk.fail = header_step;
+                }
+                error = xfs_recovery_publish_checkpoint(r, vectors, count);
+                CHECK(error == (retry ? EIO : 0));
+                CHECK(xfs_be32(durable + XFS_LOG_BASIC + 28) == 3);
+                CHECK(xfs_be32(durable + XFS_LOG_BASIC + 32) == 3);
+                if (n == 1 && error == 0)
+                        header_step = recovery_disk.step - 1;
+                xfs_recovery_end(r);
+                r = NULL;
+                xfs_recovery_free_extent_plan(plan);
+                plan = NULL;
+                memcpy(media, durable, bytes);
+                recovery_disk.fail = recovery_disk.step = 0;
+                if (retry)
+                        CHECK(xfs_recovery_resume_checkpoint(xm, rebuild_root_free, &plan, &r) == 0);
+                else
+                        CHECK(xfs_recovery_begin(xm, &r) == 0);
+                if (r == NULL)
+                        goto done;
+                CHECK(xfs_recovery_stage_buffers(r, &redo) == 0);
+                if (redo != NULL) {
+                        const struct xfs_recovery_write *writes = xfs_recovery_buffer_writes(redo, &count);
+
+                        CHECK(count == 59);
+                        CHECK(xfs_recovery_write(r, writes, count) == 0);
+                        CHECK(xfs_clean_log(xm) == 0);
+                        CHECK(xfs_be32(agf + 16) == 1 && xfs_be32(agf + 20) == 2);
+                        CHECK(xfs_be32(agf + 28) == 2 && xfs_be32(agf + 32) == 2);
+                        CHECK(xfs_be32(agf + 40) == 127 && xfs_be32(agf + 44) == 6);
+                        CHECK(xfs_be32(agf + 48) == 8 && xfs_be32(agf + 60) == old_tree - 8);
+                        CHECK(xfs_be32(agf + 52) == old_free + RECOVERY_BATCH_RETIRE_EXTENTS);
+                        CHECK(xfs_be32(agf + 56) == 2 * RECOVERY_BATCH_RETIRE_EXTENTS + 1);
+                        CHECK(xfs_be64(media + 144) == old_free + old_tree + RECOVERY_BATCH_RETIRE_EXTENTS);
+                        CHECK(media[(stale + 1) * XFS_BLOCK_SIZE - 1] == 0);
+                        for (unsigned i = 0; i < 2; i++) {
+                                unsigned first_leaf = RECOVERY_DEEP_DATA + i * leaves + 1;
+                                unsigned first_parent = 16 + 2 * i;
+                                unsigned second_leaf = collapse_first ? 3 : 1;
+                                unsigned parent_slot = collapse_first ? 1 : 2;
+                                unsigned slot = 127 + 4 * i;
+
+                                CHECK(xfs_be32(agfl + (slot % 128) * 4) == first_leaf);
+                                CHECK(xfs_be32(agfl + ((slot + second_leaf) % 128) * 4) == first_leaf + 1);
+                                CHECK(xfs_be32(agfl + ((slot + parent_slot) % 128) * 4) == first_parent);
+                                CHECK(xfs_be32(agfl + ((slot + parent_slot + 1) % 128) * 4) == first_parent + 1);
+                                check_batch_retired_index(media, i, leaves);
+                        }
+                        xfs_recovery_free_buffers(redo);
+                }
+done:
+                if (r != NULL)
+                        xfs_recovery_end(r);
+                xfs_recovery_free_extent_plan(plan);
+                recovery_disk.fail = 0;
+        }
+        xm->dev->bd_nsectors = sectors;
+        recovery_disk.large = recovery_disk.large_durable = NULL;
+        recovery_disk.large_size = 0;
+        kmem_free(durable, bytes);
+        kmem_free(media, bytes);
+}
+
 static void
 recovery_parent_retire_image(int lazy, int merge_last, unsigned reserve)
 {
@@ -4145,6 +4339,7 @@ test_xfs_recovery_io(void)
         test_xfs_deep_root_growth(xm, 1);
         test_xfs_batch_leaf_growth(xm);
         test_xfs_deep_retirement(xm);
+        test_xfs_batch_leaf_retirement(xm);
         test_xfs_deep_parent_retirement(xm);
         test_xfs_cross_group_free(xm);
         test_xfs_lazy_counts(xm);
