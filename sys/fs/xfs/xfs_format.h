@@ -49,6 +49,8 @@
 #define XFS_LOG_END      0x10
 #define XFS_LOG_UNMOUNT  0x20
 
+#define XFS_TRANS_MAGIC 0x5452414eu
+#define XFS_CHECKPOINT  40
 #define XFS_LI_EFI       0x1236u
 #define XFS_LI_EFD       0x1237u
 #define XFS_LI_INODE     0x123bu

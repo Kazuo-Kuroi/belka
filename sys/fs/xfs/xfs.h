@@ -59,6 +59,14 @@ int xfs_super(struct xfs_mount *);
 int xfs_clean_log(struct xfs_mount *);
 
 struct xfs_recovery;
+struct xfs_log_region {
+        struct xfs_log_region *next;
+        size_t length, capacity;
+        unsigned char bytes[];
+};
+
+typedef int (*xfs_recovery_checkpoint_fn)(void *, uint32_t,
+    const struct xfs_log_region *);
 struct xfs_recovery_write {
         uint64_t sector;
         size_t sectors;
@@ -72,6 +80,11 @@ struct xfs_recovery_write {
  * End releases the claim on either success or failure.
  */
 int xfs_recovery_begin(struct xfs_mount *, struct xfs_recovery **);
+/*
+ * Checkpoints are delivered in commit order. The callback may stage only
+ * in memory, and its region pointers are valid only during the call.
+ */
+int xfs_recovery_walk(struct xfs_recovery *, xfs_recovery_checkpoint_fn, void *);
 int xfs_recovery_write(struct xfs_recovery *, const struct xfs_recovery_write *,
     size_t);
 void xfs_recovery_end(struct xfs_recovery *);

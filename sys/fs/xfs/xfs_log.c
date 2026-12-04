@@ -25,9 +25,11 @@ struct log_end {
 struct xfs_recovery {
         struct blkdev *dev;
         uint64_t blocks, log_first, log_sectors, marker_first;
+        uint64_t head, tail;
+        unsigned char uuid[16];
         unsigned log_sector_step;
         size_t marker_sectors;
-        int attempted;
+        int walked, attempted;
         unsigned char marker[XFS_LOG_MAXHDR + XFS_BLOCK_SIZE];
 };
 
@@ -91,14 +93,27 @@ scan_log(struct xfs_mount *xm, struct log_end *end, unsigned char *buf,
 }
 
 static int
+read_log_span(struct blkdev *dev, uint64_t base, uint64_t ring, uint64_t at,
+    void *data, size_t sectors)
+{
+        size_t first = ring - at < sectors ? (size_t)(ring - at) : sectors;
+        int error = blkdev_read(dev, base + at, data, first);
+
+        if (error == 0 && first < sectors)
+                error = blkdev_read(dev, base, (unsigned char *)data +
+                    first * dev->bd_secsize, sectors - first);
+        return error;
+}
+
+static int
 read_log_end(struct xfs_mount *xm, struct xfs_log_record *rec, uint32_t *size,
     int *clean, int find_header, const struct xfs_recovery *skip_body)
 {
         struct log_end end = { 0 };
         unsigned char *scratch;
-        uint64_t log_bytes, device_offset;
+        uint64_t log_bytes;
         unsigned char *record;
-        size_t record_bytes, first;
+        size_t record_bytes;
         uint64_t frontier;
         int error;
 
@@ -122,17 +137,11 @@ read_log_end(struct xfs_mount *xm, struct xfs_log_record *rec, uint32_t *size,
                 frontier += log_bytes;
         if (!find_header && end.at + record_bytes != frontier)
                 goto out;
-        first = log_bytes - end.at < record_bytes ?
-            (size_t)(log_bytes - end.at) : record_bytes;
         record = kmem_alloc(record_bytes, KM_SLEEP);
-        device_offset = (xm->log_start * XFS_BLOCK_SIZE + end.at) /
-            xm->dev->bd_secsize;
-        error = blkdev_read(xm->dev, device_offset, record,
-            first / xm->dev->bd_secsize);
-        if (error == 0 && first < record_bytes)
-                error = blkdev_read(xm->dev, xm->log_start * XFS_BLOCK_SIZE /
-                    xm->dev->bd_secsize, record + first,
-                    (record_bytes - first) / xm->dev->bd_secsize);
+        unsigned ss = xm->dev->bd_secsize;
+
+        error = read_log_span(xm->dev, xm->log_start * XFS_BLOCK_SIZE / ss,
+            log_bytes / ss, end.at / ss, record, record_bytes / ss);
         if (error == 0) {
                 if (xfs_log_unpack(rec, record, record + rec->header_bytes,
                     (uint32_t)(log_bytes / XFS_LOG_BASIC)) != 0) {
@@ -187,6 +196,9 @@ prepare_clean_record(struct xfs_mount *xm, struct xfs_recovery *r,
         if ((uint64_t)count > ring - (head - tail))
                 return ENOSPC;
 
+        r->head = head;
+        r->tail = tail;
+        memcpy(r->uuid, xm->uuid, sizeof(r->uuid));
         r->blocks = xm->blocks * (XFS_BLOCK_SIZE / r->dev->bd_secsize);
         r->log_first = xm->log_start * (XFS_BLOCK_SIZE / r->dev->bd_secsize);
         r->log_sectors = ring / step;
@@ -283,6 +295,222 @@ xfs_recovery_end(struct xfs_recovery *r)
         kmem_free(r, sizeof(*r));
 }
 
+#define LOG_TX_BUCKETS 64
+
+struct log_tx {
+        struct log_tx *next;
+        struct xfs_log_region *first, **append, *fragment;
+        uint32_t tid, promised, regions, remaining;
+        int header;
+};
+
+static void
+free_log_tx(struct log_tx *tx)
+{
+        while (tx->first != NULL) {
+                struct xfs_log_region *region = tx->first;
+
+                tx->first = region->next;
+                kmem_free(region, sizeof(*region) + region->capacity);
+        }
+        if (tx->fragment != NULL)
+                kmem_free(tx->fragment, sizeof(*tx->fragment) + tx->fragment->capacity);
+        kmem_free(tx, sizeof(*tx));
+}
+
+static int
+append_fragment(struct log_tx *tx, const struct xfs_log_op *op)
+{
+        struct xfs_log_region *r = tx->fragment;
+        size_t length = r != NULL ? r->length : 0;
+
+        if (op->length == 0 || op->length > SIZE_MAX - sizeof(*r) - length)
+                return EIO;
+        size_t needed = length + op->length;
+
+        if (r == NULL || needed > r->capacity) {
+                size_t capacity = needed;
+                struct xfs_log_region *grown;
+
+                if (r != NULL && r->capacity <= (SIZE_MAX - sizeof(*r)) / 2 &&
+                    r->capacity * 2 > capacity)
+                        capacity = r->capacity * 2;
+                grown = kmem_alloc(sizeof(*r) + capacity, KM_NOSLEEP);
+                if (grown == NULL)
+                        return ENOMEM;
+                grown->next = NULL;
+                grown->capacity = capacity;
+                if (r != NULL) {
+                        memcpy(grown->bytes, r->bytes, length);
+                        kmem_free(r, sizeof(*r) + r->capacity);
+                }
+                tx->fragment = r = grown;
+        }
+        memcpy(r->bytes + length, op->data, op->length);
+        r->length = needed;
+        return 0;
+}
+
+static int
+finish_log_region(struct log_tx *tx)
+{
+        struct xfs_log_region *r = tx->fragment;
+
+        if (!tx->header) {
+                if (r->length != 16 || xfs_le32(r->bytes) != XFS_TRANS_MAGIC ||
+                    xfs_le32(r->bytes + 4) != XFS_CHECKPOINT)
+                        return EIO;
+                tx->promised = xfs_le32(r->bytes + 12);
+                tx->header = 1;
+                kmem_free(r, sizeof(*r) + r->capacity);
+        } else {
+                if (tx->regions == tx->promised)
+                        return EIO;
+                tx->regions++;
+                if (tx->remaining != 0) {
+                        tx->remaining--;
+                } else {
+                        unsigned vectors = r->length >= 4 ? xfs_le16(r->bytes + 2) : 0;
+
+                        if (vectors == 0 || vectors - 1 > tx->promised - tx->regions)
+                                return EIO;
+                        tx->remaining = vectors - 1;
+                }
+                *tx->append = r;
+                tx->append = &r->next;
+        }
+        tx->fragment = NULL;
+        return 0;
+}
+
+static int
+log_transaction_op(struct log_tx **table, const struct xfs_log_op *op,
+    xfs_recovery_checkpoint_fn visit, void *arg)
+{
+        struct log_tx **link = &table[op->tid % LOG_TX_BUCKETS], *tx;
+        int error;
+
+        if (op->client != XFS_LOG_TRANS)
+                return EIO;
+        while (*link != NULL && (*link)->tid != op->tid)
+                link = &(*link)->next;
+        tx = *link;
+        if (op->flags == XFS_LOG_START) {
+                if (tx != NULL || op->length != 0)
+                        return EIO;
+                tx = kmem_zalloc(sizeof(*tx), KM_NOSLEEP);
+                if (tx == NULL)
+                        return ENOMEM;
+                tx->tid = op->tid;
+                tx->append = &tx->first;
+                *link = tx;
+                return 0;
+        }
+        if (tx == NULL)
+                return EIO;
+        if (op->flags == XFS_LOG_COMMIT) {
+                if (op->length != 0 || tx->fragment != NULL || !tx->header ||
+                    tx->regions != tx->promised || tx->remaining != 0)
+                        return EIO;
+                error = visit(arg, tx->tid, tx->first);
+                *link = tx->next;
+                free_log_tx(tx);
+                return error;
+        }
+        switch (op->flags) {
+        case 0:
+        case XFS_LOG_CONTINUE:
+                if (tx->fragment != NULL)
+                        return EIO;
+                break;
+        case XFS_LOG_RESUME | XFS_LOG_CONTINUE:
+        case XFS_LOG_RESUME | XFS_LOG_END:
+                if (tx->fragment == NULL)
+                        return EIO;
+                break;
+        default:
+                return EIO;
+        }
+        error = append_fragment(tx, op);
+        if (error == 0 && !(op->flags & XFS_LOG_CONTINUE))
+                error = finish_log_region(tx);
+        return error;
+}
+
+int
+xfs_recovery_walk(struct xfs_recovery *r, xfs_recovery_checkpoint_fn visit,
+    void *arg)
+{
+        struct log_tx *table[LOG_TX_BUCKETS] = { 0 };
+        unsigned ss = r->dev->bd_secsize, step = ss / XFS_LOG_BASIC;
+        uint32_t ring = (uint32_t)(r->log_sectors * step), previous = UINT32_MAX;
+        unsigned alignment = r->log_sector_step * ss;
+        size_t capacity = (XFS_LOG_MAXHDR + XFS_LOG_MAXDATA + alignment - 1) &
+            ~(size_t)(alignment - 1);
+        unsigned char *buffer;
+        int error = 0;
+
+        if (r->attempted)
+                return EALREADY;
+        r->walked = 0;
+        if (visit == NULL)
+                return EINVAL;
+        buffer = kmem_alloc(capacity, KM_NOSLEEP);
+        if (buffer == NULL)
+                return ENOMEM;
+        for (uint64_t at = r->tail; at < r->head && error == 0;) {
+                struct xfs_log_record rec;
+                uint32_t block = (uint32_t)(at % ring);
+                size_t cursor = 0;
+
+                error = blkdev_read(r->dev, r->log_first + block / step, buffer, 1);
+                if (error != 0)
+                        break;
+                if (xfs_log_decode(buffer, r->uuid, alignment, ring, block, &rec) != 0 ||
+                    rec.lsn != (at / ring << 32 | block) || rec.disk_blocks > r->head - at ||
+                    (previous != UINT32_MAX && rec.previous != previous) ||
+                    (size_t)rec.disk_blocks * XFS_LOG_BASIC > capacity) {
+                        error = EIO;
+                        break;
+                }
+                if (rec.format != XFS_LOG_LINUX_LE) {
+                        error = EOPNOTSUPP;
+                        break;
+                }
+                error = read_log_span(r->dev, r->log_first, r->log_sectors,
+                    block / step, buffer, rec.disk_blocks / step);
+                if (error != 0)
+                        break;
+                unsigned char *data = buffer + rec.header_bytes;
+
+                if (xfs_log_unpack(&rec, buffer, data, ring) != 0) {
+                        error = EIO;
+                        break;
+                }
+                for (uint32_t i = 0; i < rec.operations && error == 0; i++) {
+                        struct xfs_log_op op;
+
+                        if (xfs_log_next(data, rec.data_bytes, &cursor, &op) != 0)
+                                error = EIO;
+                        else
+                                error = log_transaction_op(table, &op, visit, arg);
+                }
+                previous = block;
+                at += rec.disk_blocks;
+        }
+        for (unsigned i = 0; i < LOG_TX_BUCKETS; i++) {
+                while (table[i] != NULL) {
+                        struct log_tx *tx = table[i];
+
+                        table[i] = tx->next;
+                        free_log_tx(tx);
+                }
+        }
+        kmem_free(buffer, capacity);
+        r->walked = error == 0;
+        return error;
+}
+
 static int
 write_marker(struct xfs_recovery *r)
 {
@@ -317,7 +545,7 @@ xfs_recovery_write(struct xfs_recovery *r, const struct xfs_recovery_write *map,
 
         if (r->attempted)
                 return EALREADY;
-        if (count != 0 && map == NULL)
+        if (!r->walked || (count != 0 && map == NULL))
                 return EINVAL;
         for (size_t i = 0; i < count; i++) {
                 const struct xfs_recovery_write *w = &map[i];

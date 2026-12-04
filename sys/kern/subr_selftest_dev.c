@@ -470,6 +470,54 @@ recovery_test_be32(unsigned char *p, uint32_t value)
                 p[i] = (unsigned char)(value >> (24 - 8 * i));
 }
 
+static unsigned char *
+recovery_test_op(unsigned char *p, uint32_t tid, unsigned flags,
+    const void *bytes, unsigned length)
+{
+        recovery_test_be32(p, tid);
+        recovery_test_be32(p + 4, length);
+        p[8] = XFS_LOG_TRANS;
+        p[9] = (unsigned char)flags;
+        if (length != 0)
+                memcpy(p + 12, bytes, length);
+        return p + 12 + length;
+}
+
+static const unsigned char recovery_test_checkpoint[16] = {
+        'N', 'A', 'R', 'T', XFS_CHECKPOINT, 0, 0, 0, 0, 0, 0, 0, 2
+};
+
+static const unsigned char recovery_test_item[] = {
+        XFS_LI_BUF & 255, XFS_LI_BUF >> 8, 2, 0
+};
+
+static void
+recovery_test_record(unsigned char *log, unsigned ss, uint64_t lsn,
+    uint64_t tail, uint32_t previous, const unsigned char *data,
+    size_t length, unsigned ops)
+{
+        unsigned char record[XFS_BLOCK_SIZE];
+        unsigned ring = RECOVERY_LOG_BLOCKS * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
+        unsigned slot = (uint32_t)lsn;
+        int count = xfs_log_encode_clean(record, sizeof(record),
+            recovery_disk.volatile_data + 32, ss, ring, 32768, lsn, tail);
+
+        CHECK(count > 0);
+        if (count < 0)
+                return;
+        recovery_test_be32(record + 36, previous);
+        recovery_test_be32(record + 40, ops);
+        memcpy(record + 44, data, 4);
+        memcpy(record + XFS_LOG_BASIC, data, length);
+        recovery_test_be32(record + XFS_LOG_BASIC,
+            (uint32_t)(lsn >> 32) + (slot + 1 == ring));
+        /* The synthetic transaction payload uses V4's optional zero checksum. */
+        memset(record + 32, 0, 4);
+        for (int i = 0; i < count; i++)
+                memcpy(log + ((slot + i) % ring) * XFS_LOG_BASIC,
+                    record + i * XFS_LOG_BASIC, XFS_LOG_BASIC);
+}
+
 static void
 recovery_test_image(unsigned ss, int full, int wrap)
 {
@@ -478,7 +526,7 @@ recovery_test_image(unsigned ss, int full, int wrap)
         unsigned ring = RECOVERY_LOG_BLOCKS * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
         unsigned slot = ss == 512 ? ring - (wrap ? 3 : 5) : ring - 16;
         uint64_t lsn = (UINT64_C(1) << 32) | slot;
-        unsigned char *rec = log + slot * XFS_LOG_BASIC;
+        unsigned char payload[128] = { 0 }, *p = payload;
 
         memset(sb, 0, sizeof(recovery_disk.volatile_data));
         memcpy(sb, "XFSB", 4);
@@ -499,13 +547,82 @@ recovery_test_image(unsigned ss, int full, int wrap)
         sb[123] = sb[124] = 4;
         for (unsigned i = 0; i < slot; i++)
                 recovery_test_be32(log + i * XFS_LOG_BASIC, 1);
-        CHECK(xfs_log_encode_clean(rec, 2 * XFS_BLOCK_SIZE, sb + 32, ss, ring,
-            32768, lsn, full ? UINT64_C(1) << 32 : lsn) == (ss == 512 ? 2 : 8));
-        /* Seed a dirty last record. The write path does not interpret its transaction. */
-        rec[XFS_LOG_BASIC + 9] = 0;
-        memset(rec + 32, 0, 4);
+        p = recovery_test_op(p, 1, XFS_LOG_START, NULL, 0);
+        p = recovery_test_op(p, 1, 0, recovery_test_checkpoint, 16);
+        p = recovery_test_op(p, 1, 0, recovery_test_item, 4);
+        p = recovery_test_op(p, 1, 0, "redoitem", 8);
+        p = recovery_test_op(p, 1, XFS_LOG_COMMIT, NULL, 0);
+        recovery_test_record(log, ss, lsn, full ? UINT64_C(1) << 32 : lsn,
+            UINT32_MAX, payload, (size_t)(p - payload), 5);
         memcpy(recovery_disk.durable, sb, sizeof(recovery_disk.durable));
         recovery_disk.step = 0;
+}
+
+struct recovery_test_visits {
+        unsigned count;
+        int fail;
+};
+
+static int
+recovery_test_visit(void *arg, uint32_t tid, const struct xfs_log_region *r)
+{
+        struct recovery_test_visits *visits = arg;
+
+        visits->count++;
+        if (tid != 1 || r == NULL || r->length != sizeof(recovery_test_item) ||
+            memcmp(r->bytes, recovery_test_item, sizeof(recovery_test_item)) != 0 ||
+            r->next == NULL || r->next->length != 8 || r->next->next != NULL ||
+            memcmp(r->next->bytes, "redoitem", 8) != 0)
+                return EINVAL;
+        return visits->fail;
+}
+
+static void
+test_xfs_log_walk(struct xfs_mount *xm)
+{
+        unsigned char *log = recovery_disk.volatile_data + RECOVERY_LOG_FIRST * XFS_BLOCK_SIZE;
+        unsigned ring = RECOVERY_LOG_BLOCKS * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
+        uint64_t tail = (UINT64_C(1) << 32) | (ring - 1);
+        uint64_t last = (UINT64_C(2) << 32) | 1;
+
+        for (unsigned fault = 0; fault < 5; fault++) {
+                unsigned char payload[128] = { 0 }, *p = payload;
+                struct recovery_test_visits visits = { 0, fault == 4 ? ENOMEM : 0 };
+                struct xfs_recovery *r;
+
+                recovery_test_image(512, 0, 1);
+                memset(log, 0, ring * XFS_LOG_BASIC);
+                for (unsigned i = 3; i < ring; i++)
+                        recovery_test_be32(log + i * XFS_LOG_BASIC, 1);
+
+                p = recovery_test_op(p, 1, XFS_LOG_START, NULL, 0);
+                p = recovery_test_op(p, 1, 0, recovery_test_checkpoint, 16);
+                p = recovery_test_op(p, 1, 0, recovery_test_item, 4);
+                p = recovery_test_op(p, 1, XFS_LOG_CONTINUE, "redo", 4);
+                recovery_test_record(log, 512, tail, tail, UINT32_MAX,
+                    payload, (size_t)(p - payload), 4);
+
+                memset(payload, 0, sizeof(payload));
+                p = recovery_test_op(payload, 2, XFS_LOG_START, NULL, 0);
+                p = recovery_test_op(p, 1, fault == 3 ? 0 :
+                    XFS_LOG_RESUME | XFS_LOG_END, "item", 4);
+                p = recovery_test_op(p, 1, XFS_LOG_COMMIT, NULL, 0);
+                recovery_test_record(log, 512, last, tail,
+                    fault == 1 ? ring - 2 : ring - 1, payload, (size_t)(p - payload), 3);
+                if (fault == 2)
+                        log[(ring - 1) * XFS_LOG_BASIC + 32] = 1;
+
+                CHECK(xfs_recovery_begin(xm, &r) == 0);
+                if (r == NULL)
+                        continue;
+                CHECK(xfs_recovery_walk(r, recovery_test_visit, &visits) ==
+                    (fault == 0 ? 0 : fault == 4 ? ENOMEM : EIO));
+                CHECK(visits.count == (fault == 0 || fault == 4 ? 1u : 0u));
+                if (fault != 0)
+                        CHECK(xfs_recovery_write(r, NULL, 0) == EINVAL);
+                CHECK(recovery_disk.step == 0);
+                xfs_recovery_end(r);
+        }
 }
 
 static void
@@ -525,6 +642,7 @@ test_xfs_recovery_io(void)
         testdev.bd_nsectors = RECOVERY_BLOCKS * XFS_BLOCK_SIZE / 512;
         xm->dev = &testdev;
         CHECK(blkdev_register_name(&testdev) == 0);
+        test_xfs_log_walk(xm);
         for (unsigned scenario = 0; scenario < 3; scenario++) {
                 unsigned ss = scenario == 2 ? 4096 : 512;
                 int wrap = scenario == 0;
@@ -559,6 +677,11 @@ test_xfs_recovery_io(void)
                                 break;
                         CHECK(blkdev_claim(&testdev, BLKDEV_RAW_READ) == EBUSY);
                         struct xfs_recovery_write bad = { base / ss, 1, data };
+                        struct recovery_test_visits visits = { 0, 0 };
+
+                        CHECK(xfs_recovery_write(r, &write, 1) == EINVAL);
+                        CHECK(xfs_recovery_walk(r, recovery_test_visit, &visits) == 0);
+                        CHECK(visits.count == 1);
 
                         CHECK(xfs_recovery_write(r, &bad, 1) == EINVAL);
                         CHECK(recovery_disk.step == 0);
@@ -591,6 +714,8 @@ test_xfs_recovery_io(void)
                         CHECK(xfs_recovery_begin(xm, &r) == 0);
                         if (r == NULL)
                                 continue;
+                        CHECK(xfs_recovery_walk(r, recovery_test_visit, &visits) == 0);
+                        CHECK(visits.count == 2);
                         CHECK(xfs_recovery_write(r, &write, 1) == 0);
                         CHECK(recovery_disk.step == steps);
                         xfs_recovery_end(r);

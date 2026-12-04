@@ -20,8 +20,6 @@
 #include "fs/xfs/xfs_format.h"
 #include "xfs-log-replay.h"
 
-#define XFS_TRANS_MAGIC 0x5452414eu
-#define XFS_CHECKPOINT  40
 #define XFS_EFI_HEADER  16
 #define XFS_EFI_32      12
 #define XFS_EFI_64      16

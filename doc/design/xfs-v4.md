@@ -189,7 +189,8 @@ log checksum can be considered independently of home metadata.
 
 The kernel and host inspector share the V2 record header decoder,
 CRC32C verification, and cycle-word restoration. The kernel uses
-these for the final clean-unmount record. The host inspector opens an
+these for both the final clean-unmount record and the active recovery
+window. The host inspector opens an
 offline image read-only, locates the active tail-to-head span, and
 follows the record chain across the end of the ring. For little-endian
 Linux checkpoints it assembles split regions by transaction ID and
@@ -427,11 +428,23 @@ record.
 
 Kernel self-tests model volatile and durable writes and exercise restart
 both with and without ring wrap. They also reject a changed body and a
-header sector that already carries the new stamp. The write path has no
-mount caller. The caller must supply validated, idempotent redo and
-establish that no extent intents or orphan work remain. Partial marker
-bodies, torn headers, kernel transaction replay, durable logging of
-deferred work, and live transaction reservations remain Stage 2 work.
+header sector that already carries the new stamp.
+
+Before it will write, the kernel recovery path must walk the active V2
+journal under the same exclusive claim. It validates record order,
+cycle stamps and checksums, and assembles little-endian Linux
+checkpoints by transaction ID. It delivers complete checkpoints to an
+in-memory staging callback in commit order and discards incomplete
+transactions at the head. If any record or callback fails, the caller
+discards the staged result and the writer remains disabled. Tests cover
+split regions across a ring wrap, an interleaved incomplete transaction,
+and invalid record linkage, checksums and continuations.
+
+The write path has no mount caller. Item-level kernel replay still has
+to produce validated, idempotent home writes and establish that no
+extent intents or orphan work remain. Partial marker bodies, torn
+headers, deferred recovery work and live transaction reservations
+remain Stage 2 work.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)
 [XFS short-form attribute layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/extended_attributes.asciidoc)
 [XFS inode item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Inode_Log_Item)
