@@ -501,11 +501,26 @@ with just the reserved body sectors masked before retrying publication.
 Tests cover a complete body, a partially persisted wrapped body, a
 changed on-disk body and a different reconstruction.
 
-The write path has no mount caller. Kernel allocator and orphan
-reclaim still need to produce deterministic deferred after-images.
-A torn header or body that fails the stamp and byte checks is rejected.
-Recovery of those cases and live transaction reservations remain
-Stage 2 work.
+The kernel allocator can prepare an extent-free checkpoint for one
+outstanding EFI with one extent on a V4 filesystem with eager counters.
+It reads the staged metadata from previous checkpoints, checks that both
+free-space trees are root leaves with matching records and that the
+extent avoids existing free space, AG headers, tree roots, blocks on the
+AGFL and the journal, then coalesces adjacent records. The new checkpoint
+contains the two leaves, the AGF, the primary superblock and the matching
+EFD. Recovery rebuilds the same
+vectors after an unpublished append and stages the journal again before
+writing home sectors. The self-test covers stale home AGF counters,
+coalescing on both sides, rejection of malformed metadata and restart
+after the body flush.
+[XFS allocation-group layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/728d229c0c67ee41f8ac9e67ec7356d0235d8d0a/design/XFS_Filesystem_Structure/allocation_groups.asciidoc)
+[XFS journal buffer type values](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/libxfs/xfs_log_format.h)
+
+The write path has no mount caller. Multiple pending extents, lazy
+counter reconciliation, free-space tree growth and orphan reclaim
+remain Stage 2 work. A torn header or body that fails the stamp and byte
+checks is rejected. Recovery of those cases and live transaction
+reservations remain open.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)
 [XFS short-form attribute layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/extended_attributes.asciidoc)
 [XFS inode item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Inode_Log_Item)

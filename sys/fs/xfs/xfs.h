@@ -66,7 +66,7 @@ struct xfs_recovery {
         unsigned log_sector_step, inode_size, inop_shift, ag_shift;
         uint32_t ag_blocks, ag_count, record_size, checkpoint_tid;
         size_t marker_sectors;
-        int walked, attempted, needs_staging, tentative;
+        int walked, attempted, needs_staging, tentative, pending_deferred;
         unsigned char marker[XFS_LOG_MAXHDR + XFS_BLOCK_SIZE];
 };
 
@@ -121,6 +121,11 @@ int xfs_recovery_stage_buffers(struct xfs_recovery *, struct xfs_replay_buffers 
 const struct xfs_recovery_write *xfs_recovery_buffer_writes(
     const struct xfs_replay_buffers *, size_t *);
 void xfs_recovery_free_buffers(struct xfs_replay_buffers *);
+/* Build a root-leaf extent-free checkpoint. Vectors live in the returned plan. */
+struct xfs_replay_free;
+int xfs_recovery_prepare_free(struct xfs_recovery *, struct xfs_replay_free **,
+    const struct xfs_log_vector **, size_t *);
+void xfs_recovery_free_extent_plan(struct xfs_replay_free *);
 
 int xfs_read_inode(struct xfs_mount *, uint64_t, struct xfs_inode **);
 void xfs_free_inode(struct xfs_inode *);

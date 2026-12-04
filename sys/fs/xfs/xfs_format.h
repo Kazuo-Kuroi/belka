@@ -71,6 +71,7 @@
 #define XFS_BLF_CANCEL          0x0002u
 #define XFS_BLFT_SHIFT          11
 #define XFS_BLFT_BTREE          4
+#define XFS_BLFT_AGF            5
 #define XFS_BLFT_AGI            7
 #define XFS_BLFT_DINO           8
 #define XFS_BLFT_SB             18

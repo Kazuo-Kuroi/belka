@@ -755,7 +755,7 @@ xfs_recovery_write(struct xfs_recovery *r, const struct xfs_recovery_write *map,
 
         if (r->attempted)
                 return EALREADY;
-        if (!r->walked || r->needs_staging || r->tentative ||
+        if (!r->walked || r->needs_staging || r->tentative || r->pending_deferred ||
             (count != 0 && map == NULL))
                 return EINVAL;
         for (size_t i = 0; i < count; i++) {
