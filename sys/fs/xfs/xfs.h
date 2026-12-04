@@ -63,7 +63,8 @@ struct xfs_recovery {
         uint64_t blocks, log_first, log_sectors, marker_first;
         uint64_t head, tail;
         unsigned char uuid[16];
-        unsigned log_sector_step;
+        unsigned log_sector_step, inode_size, inop_shift, ag_shift;
+        uint32_t ag_blocks, ag_count;
         size_t marker_sectors;
         int walked, attempted;
         unsigned char marker[XFS_LOG_MAXHDR + XFS_BLOCK_SIZE];

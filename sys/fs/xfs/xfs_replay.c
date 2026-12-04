@@ -8,11 +8,16 @@
 #include <sys/blkdev.h>
 #include <sys/errno.h>
 #include <sys/kmem.h>
+#include <sys/stat.h>
 #include <sys/systm.h>
 
 #include "fs/xfs/xfs.h"
 
 #define REPLAY_BUCKETS 128
+#define NULL_AGINO UINT32_MAX
+#define BMAP_MAGIC 0x424d4150u
+#define BMAP_LONG_HEADER 24
+#define BMAP_ROOT_HEADER 4
 
 struct buffer_cancel {
         struct buffer_cancel *next;
@@ -82,8 +87,8 @@ is_cancelled(const struct buffer_scan *s, uint64_t block, unsigned sectors)
 }
 
 static int
-apply_chunk(struct buffer_scan *s, uint64_t block, unsigned offset,
-    const unsigned char *data)
+get_sector(struct buffer_scan *s, uint64_t block, unsigned offset,
+    unsigned char **out)
 {
         struct blkdev *dev = s->r->dev;
         unsigned size = s->r->log_sector_step * dev->bd_secsize;
@@ -111,7 +116,79 @@ apply_chunk(struct buffer_scan *s, uint64_t block, unsigned offset,
                 s->staged[slot] = p;
                 s->count++;
         }
-        memcpy(p->data + bytes, data, XFS_BUF_CHUNK);
+        *out = p->data + bytes;
+        return 0;
+}
+
+static int
+stage_bytes(struct buffer_scan *s, uint64_t block, unsigned offset,
+    const unsigned char *src, unsigned length)
+{
+        unsigned size = s->r->log_sector_step * s->r->dev->bd_secsize;
+
+        while (length != 0) {
+                unsigned chunk = size - offset % size;
+                unsigned char *dst;
+                int error = get_sector(s, block, offset, &dst);
+
+                if (error != 0)
+                        return error;
+                if (chunk > length)
+                        chunk = length;
+                memcpy(dst, src, chunk);
+                length -= chunk;
+                offset += chunk;
+                src += chunk;
+        }
+        return 0;
+}
+
+static uint64_t
+volume_basic_blocks(const struct xfs_recovery *r)
+{
+        return r->blocks * (r->dev->bd_secsize / XFS_LOG_BASIC);
+}
+
+static int
+valid_destination(const struct xfs_recovery *r, uint64_t block, uint32_t sectors)
+{
+        const unsigned device_step = r->dev->bd_secsize / XFS_LOG_BASIC;
+        const unsigned step = r->log_sector_step * device_step;
+        const uint64_t limit = volume_basic_blocks(r);
+        const uint64_t log = r->log_first * device_step;
+        const uint64_t log_end = log + r->log_sectors * device_step;
+
+        return sectors != 0 && sectors <= XFS_BUF_MAX_BYTES / XFS_LOG_BASIC &&
+            block < limit && sectors <= limit - block && block % step == 0 &&
+            sectors % step == 0 && (block >= log_end || block + sectors <= log);
+}
+
+static int
+stage_inode_link(struct buffer_scan *s, uint64_t block, unsigned offset,
+    const unsigned char *data)
+{
+        const struct xfs_recovery *r = s->r;
+        uint64_t ag_sectors = (uint64_t)r->ag_blocks * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
+        uint64_t ag = block - block % ag_sectors;
+        uint64_t remain = volume_basic_blocks(r) - ag;
+        uint64_t agino = ((block - ag) * XFS_LOG_BASIC + offset) / r->inode_size;
+        uint32_t next = xfs_be32(data + XFS_DINODE_CORE);
+        uint64_t next_bytes = (uint64_t)next * r->inode_size;
+        unsigned char *home;
+        int error;
+
+        if (remain < ag_sectors)
+                ag_sectors = remain;
+        if (next != NULL_AGINO && (next == agino ||
+            next_bytes < 4u * r->log_sector_step * r->dev->bd_secsize ||
+            next_bytes >= ag_sectors * XFS_LOG_BASIC))
+                return EIO;
+        error = get_sector(s, block, offset, &home);
+        if (error != 0)
+                return error;
+        if (xfs_be16(home) != XFS_INODE_MAGIC || home[4] != 2)
+                return EIO;
+        memcpy(home + XFS_DINODE_CORE, data + XFS_DINODE_CORE, 4);
         return 0;
 }
 
@@ -128,13 +205,8 @@ stage_buffer(struct buffer_scan *s, const struct xfs_log_region **cursor)
         const unsigned char *p = r->bytes;
         unsigned flags, type, vectors, sectors, words, chunks;
         uint64_t block;
-        const unsigned device_step = s->r->dev->bd_secsize / XFS_LOG_BASIC;
-        const unsigned step = s->r->log_sector_step * device_step;
-        const uint64_t limit = s->r->blocks * device_step;
-        const uint64_t log = s->r->log_first * device_step;
-        const uint64_t log_end = log + s->r->log_sectors * device_step;
         unsigned marked = 0, bit = 0, copied = 0;
-        int cancelled, apply;
+        int cancelled, apply, links;
 
         if (r->length < 20)
                 return EIO;
@@ -151,11 +223,22 @@ stage_buffer(struct buffer_scan *s, const struct xfs_log_region **cursor)
             type > XFS_BLFT_SB || (type != 0 && type < XFS_BLFT_BTREE) ||
             ((flags & XFS_BLF_INODE_BUF) && type != 0 && type != XFS_BLFT_DINO))
                 return EOPNOTSUPP;
-        if (sectors == 0 || sectors > XFS_BUF_MAX_BYTES / XFS_LOG_BASIC ||
-            block >= limit || sectors > limit - block || block % step ||
-            sectors % step || (block < log_end && block + sectors > log) ||
+        if (!valid_destination(s->r, block, sectors) ||
             words != (chunks + 31) / 32 || r->length != 20 + words * 4u)
                 return EIO;
+        links = (flags & XFS_BLF_INODE_BUF) != 0;
+        if (!cancelled && (type == XFS_BLFT_DINO || links)) {
+                uint64_t ag_sectors = (uint64_t)s->r->ag_blocks *
+                    (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
+                uint64_t offset = block % ag_sectors;
+                unsigned sector_size = s->r->log_sector_step * s->r->dev->bd_secsize;
+
+                if (offset * XFS_LOG_BASIC < 4u * sector_size ||
+                    sectors > ag_sectors - offset ||
+                    block * XFS_LOG_BASIC % s->r->inode_size ||
+                    sectors * XFS_LOG_BASIC % s->r->inode_size)
+                        return EIO;
+        }
         const unsigned char *map = p + 20;
 
         for (unsigned i = 0; i < words * 32; i++) {
@@ -174,8 +257,6 @@ stage_buffer(struct buffer_scan *s, const struct xfs_log_region **cursor)
         if (vectors < 2 || marked == 0)
                 return EIO;
         apply = !s->collect_cancels && !is_cancelled(s, block, sectors);
-        if (apply && (type == XFS_BLFT_DINO || (flags & XFS_BLF_INODE_BUF)))
-                return EOPNOTSUPP;
         for (unsigned i = 1; i < vectors; i++) {
                 r = *cursor;
                 if (r == NULL || r->length == 0 || r->length % XFS_BUF_CHUNK ||
@@ -190,9 +271,16 @@ stage_buffer(struct buffer_scan *s, const struct xfs_log_region **cursor)
                 for (unsigned j = 0; j < count; j++) {
                         if (!chunk_marked(map, bit + j))
                                 return EIO;
-                        if (apply) {
-                                int error = apply_chunk(s, block, (bit + j) * XFS_BUF_CHUNK,
-                                    r->bytes + j * XFS_BUF_CHUNK);
+                        const unsigned char *chunk = r->bytes + j * XFS_BUF_CHUNK;
+                        unsigned offset = (bit + j) * XFS_BUF_CHUNK;
+                        int first = offset % s->r->inode_size == 0;
+
+                        if (type == XFS_BLFT_DINO && !links && first &&
+                            (xfs_be16(chunk) != XFS_INODE_MAGIC || chunk[4] != 2))
+                                return EIO;
+                        if (apply && (!links || first)) {
+                                int error = links ? stage_inode_link(s, block, offset, chunk) :
+                                    stage_bytes(s, block, offset, chunk, XFS_BUF_CHUNK);
 
                                 if (error != 0)
                                         return error;
@@ -205,19 +293,224 @@ stage_buffer(struct buffer_scan *s, const struct xfs_log_region **cursor)
         return copied == marked ? 0 : EIO;
 }
 
+struct logged_fork {
+        const unsigned char *data, *ptrs;
+        unsigned length, ptr_offset, ptr_length;
+};
+
 static int
-stage_checkpoint(void *arg, uint32_t tid __unused, const struct xfs_log_region *r)
+decode_fork(const struct xfs_recovery *r, const struct xfs_log_region **cursor,
+    unsigned bytes, unsigned capacity, unsigned format, struct logged_fork *fork)
+{
+        const struct xfs_log_region *region = *cursor;
+        unsigned padded = (bytes + 3u) & ~3u;
+        unsigned level, count, src_slots, dst_slots;
+        uint64_t previous = 0;
+        const unsigned char *data, *keys;
+
+        if (region == NULL || bytes == 0 || region->length != padded)
+                return EIO;
+        *cursor = region->next;
+        data = region->bytes;
+        if (format != XFS_BTREE) {
+                if (padded > capacity)
+                        return EIO;
+                fork->data = data;
+                fork->length = padded;
+                return 0;
+        }
+
+        if (bytes < BMAP_LONG_HEADER || capacity < BMAP_ROOT_HEADER ||
+            (bytes - BMAP_LONG_HEADER) % 16)
+                return EIO;
+        level = xfs_be16(data + 4);
+        count = xfs_be16(data + 6);
+        src_slots = (bytes - BMAP_LONG_HEADER) / 16;
+        dst_slots = (capacity - BMAP_ROOT_HEADER) / 16;
+        if (xfs_be32(data) != BMAP_MAGIC || level == 0 || level > 8 ||
+            count == 0 || count > src_slots || count > dst_slots ||
+            xfs_be64(data + 8) != UINT64_MAX || xfs_be64(data + 16) != UINT64_MAX)
+                return EIO;
+        keys = data + BMAP_LONG_HEADER;
+        fork->data = data + 4;
+        fork->length = BMAP_ROOT_HEADER;
+        fork->ptrs = keys + src_slots * 8;
+        fork->ptr_offset = BMAP_ROOT_HEADER + dst_slots * 8;
+        fork->ptr_length = count * 8;
+        for (unsigned i = 0; i < count; i++) {
+                uint64_t key = xfs_be64(keys + i * 8);
+                uint64_t fsb = xfs_be64(fork->ptrs + i * 8);
+                uint64_t ag = fsb >> r->ag_shift;
+                uint64_t agb = fsb & ((UINT64_C(1) << r->ag_shift) - 1);
+                unsigned sectors = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
+
+                if (key >= (UINT64_C(1) << 54) || (i != 0 && key <= previous) ||
+                    ag >= r->ag_count || agb >= r->ag_blocks ||
+                    agb * XFS_BLOCK_SIZE < 4u * r->log_sector_step * r->dev->bd_secsize ||
+                    !valid_destination(r, (ag * r->ag_blocks + agb) * sectors, sectors))
+                        return EIO;
+                previous = key;
+        }
+        return 0;
+}
+
+static int
+stage_fork(struct buffer_scan *s, uint64_t block, unsigned offset,
+    const struct logged_fork *fork)
+{
+        int error;
+
+        if (fork->length == 0)
+                return 0;
+        error = stage_bytes(s, block, offset, fork->data, fork->length);
+        if (error == 0 && fork->ptr_length != 0) {
+                error = stage_bytes(s, block, offset + BMAP_ROOT_HEADER,
+                    fork->data + (BMAP_LONG_HEADER - 4), fork->ptr_length);
+                if (error == 0)
+                        error = stage_bytes(s, block, offset + fork->ptr_offset,
+                            fork->ptrs, fork->ptr_length);
+        }
+        return error;
+}
+
+static int
+stage_inode(struct buffer_scan *s, const struct xfs_log_region **cursor)
+{
+        const struct xfs_recovery *r = s->r;
+        const struct xfs_log_region *format = *cursor, *core = format->next;
+        const unsigned char *p = format->bytes, *d;
+        struct logged_fork data = { 0 }, attr = { 0 };
+        uint64_t ino, ag, agino, block, size, blocks, home_sector;
+        unsigned inblock;
+        unsigned fields, df, af, sectors, offset, split, capacity, ibytes, abytes;
+        unsigned mode, shift = r->ag_shift + r->inop_shift;
+        int error;
+
+        if (format->length != 56 || core == NULL || core->length != XFS_DINODE_CORE)
+                return EIO;
+        fields = xfs_le32(p + 4);
+        df = fields & XFS_ILOG_DATA;
+        af = fields & XFS_ILOG_ATTR;
+        ibytes = xfs_le16(p + 10);
+        abytes = xfs_le16(p + 8);
+        if ((fields & ~(XFS_ILOG_CORE | XFS_ILOG_DATA | XFS_ILOG_ATTR)) != 0 ||
+            !(fields & XFS_ILOG_CORE) || (df & (df - 1)) || (af & (af - 1)) ||
+            xfs_le16(p + 2) != 2u + (df != 0) + (af != 0) ||
+            (df == 0 && ibytes != 0) || (af == 0 && abytes != 0))
+                return EOPNOTSUPP;
+        ino = xfs_le64(p + 16);
+        ag = ino >> shift;
+        agino = ino & ((UINT64_C(1) << shift) - 1);
+        block = xfs_le64(p + 40);
+        sectors = xfs_le32(p + 48);
+        offset = xfs_le32(p + 52);
+        if (!valid_destination(r, block, sectors) || ino == 0 || ag >= r->ag_count ||
+            agino >= ((uint64_t)r->ag_blocks << r->inop_shift) ||
+            agino * r->inode_size < 4u * r->log_sector_step * r->dev->bd_secsize ||
+            offset % r->inode_size || offset > sectors * XFS_LOG_BASIC ||
+            r->inode_size > sectors * XFS_LOG_BASIC - offset)
+                return EIO;
+        inblock = (agino & ((1u << r->inop_shift) - 1)) * r->inode_size;
+        home_sector = (ag * r->ag_blocks + (agino >> r->inop_shift)) *
+            (XFS_BLOCK_SIZE / XFS_LOG_BASIC) + inblock / XFS_LOG_BASIC;
+        if (block + offset / XFS_LOG_BASIC != home_sector ||
+            offset % XFS_LOG_BASIC != inblock % XFS_LOG_BASIC)
+                return EIO;
+        d = core->bytes;
+        mode = xfs_le16(d + 2) & S_IFMT;
+        size = xfs_le64(d + 56);
+        blocks = xfs_le64(d + 64);
+        capacity = r->inode_size - XFS_INODE_CORE;
+        split = d[82] ? d[82] * 8u : capacity;
+        if (xfs_le16(d) != XFS_INODE_MAGIC || d[4] != 2 ||
+            (xfs_le16(d + 90) & 1) || size > INT64_MAX ||
+            blocks > volume_basic_blocks(r) / (XFS_BLOCK_SIZE / XFS_LOG_BASIC) ||
+            (uint64_t)xfs_le32(d + 76) + xfs_le16(d + 80) > blocks ||
+            d[5] < XFS_LOCAL || d[5] > XFS_BTREE || split > capacity ||
+            (d[82] && (split == capacity || d[83] < XFS_LOCAL || d[83] > XFS_BTREE)) ||
+            (!d[82] && (af || xfs_le16(d + 80))) ||
+            xfs_le32(d + 36) >= 1000000000 || xfs_le32(d + 44) >= 1000000000 ||
+            xfs_le32(d + 52) >= 1000000000 ||
+            (mode != S_IFREG && mode != S_IFDIR && mode != S_IFLNK) ||
+            (d[5] == XFS_LOCAL && (mode == S_IFREG || size > split || xfs_le32(d + 76))) ||
+            (df == XFS_ILOG_DDATA && ibytes != size) ||
+            (df == XFS_ILOG_DEXT && ibytes != (uint64_t)xfs_le32(d + 76) * 16) ||
+            (af == XFS_ILOG_AEXT && abytes != xfs_le16(d + 80) * 16u))
+                return EIO;
+        *cursor = core->next;
+        if (df != 0) {
+                unsigned kind = df == XFS_ILOG_DBROOT ? XFS_BTREE :
+                    df == XFS_ILOG_DEXT ? XFS_EXTENTS : XFS_LOCAL;
+                if (d[5] != kind)
+                        return EIO;
+                error = decode_fork(r, cursor, ibytes, split, kind, &data);
+                if (error != 0)
+                        return error;
+        }
+        if (af != 0) {
+                unsigned kind = af == XFS_ILOG_ABROOT ? XFS_BTREE :
+                    af == XFS_ILOG_AEXT ? XFS_EXTENTS : XFS_LOCAL;
+                if (d[83] != kind)
+                        return EIO;
+                error = decode_fork(r, cursor, abytes, capacity - split, kind, &attr);
+                if (error != 0)
+                        return error;
+        }
+        if (s->collect_cancels || is_cancelled(s, block, sectors))
+                return 0;
+        unsigned char *home;
+
+        error = get_sector(s, block, offset, &home);
+        if (error != 0)
+                return error;
+        if (xfs_be16(home) != XFS_INODE_MAGIC || home[4] != 2)
+                return EIO;
+        unsigned flushed = xfs_be16(home + 30), logged = xfs_le16(d + 30);
+
+        if (logged < flushed && !(flushed == UINT16_MAX && logged < UINT16_MAX / 2))
+                return 0;
+        xfs_log_inode_core(home, d);
+        error = stage_fork(s, block, offset + XFS_INODE_CORE, &data);
+        if (error == 0)
+                error = stage_fork(s, block, offset + XFS_INODE_CORE + split, &attr);
+        return error;
+}
+
+static int
+stage_checkpoint(void *arg, uint32_t tid __unused, const struct xfs_log_region *first)
 {
         struct buffer_scan *s = arg;
 
         s->checkpoint++;
-        while (r != NULL) {
-                if (r->length < 2 || xfs_le16(r->bytes) != XFS_LI_BUF)
-                        return EOPNOTSUPP;
-                int error = stage_buffer(s, &r);
+        /* Allocation buffers precede inode cores, and unlinked pointers go last. */
+        for (unsigned pass = 0; pass < (s->collect_cancels ? 1u : 3u); pass++) {
+                const struct xfs_log_region *r = first;
 
-                if (error != 0)
-                        return error;
+                while (r != NULL) {
+                        unsigned kind, vectors, order;
+                        int error;
+
+                        if (r->length < 4)
+                                return EIO;
+                        kind = xfs_le16(r->bytes);
+                        vectors = xfs_le16(r->bytes + 2);
+                        if (kind == XFS_LI_INODE) {
+                                order = 1;
+                        } else if (kind == XFS_LI_BUF && r->length >= 20) {
+                                order = (xfs_le16(r->bytes + 4) & XFS_BLF_INODE_BUF) ? 2 : 0;
+                        } else {
+                                return EOPNOTSUPP;
+                        }
+                        if (!s->collect_cancels && pass != order) {
+                                while (vectors-- != 0)
+                                        r = r->next;
+                                continue;
+                        }
+                        error = kind == XFS_LI_INODE ? stage_inode(s, &r) :
+                            stage_buffer(s, &r);
+                        if (error != 0)
+                                return error;
+                }
         }
         return 0;
 }

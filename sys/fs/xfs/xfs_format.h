@@ -56,6 +56,17 @@
 #define XFS_LI_INODE     0x123bu
 #define XFS_LI_BUF       0x123cu
 
+#define XFS_ILOG_CORE           0x001u
+#define XFS_ILOG_DDATA          0x002u
+#define XFS_ILOG_DEXT           0x004u
+#define XFS_ILOG_DBROOT         0x008u
+#define XFS_ILOG_ADATA          0x040u
+#define XFS_ILOG_AEXT           0x080u
+#define XFS_ILOG_ABROOT         0x100u
+#define XFS_ILOG_DATA           (XFS_ILOG_DDATA | XFS_ILOG_DEXT | XFS_ILOG_DBROOT)
+#define XFS_ILOG_ATTR           (XFS_ILOG_ADATA | XFS_ILOG_AEXT | XFS_ILOG_ABROOT)
+#define XFS_INODE_MAGIC         0x494eu
+
 #define XFS_BLF_INODE_BUF       0x0001u
 #define XFS_BLF_CANCEL          0x0002u
 #define XFS_BLFT_SHIFT          11
@@ -157,6 +168,7 @@ struct xfs_log_op {
         const unsigned char *data;
 };
 
+void xfs_log_inode_core(unsigned char *, const unsigned char *);
 uint32_t xfs_log_stamp(const unsigned char *);
 int xfs_log_decode(const unsigned char *, const unsigned char *,
     unsigned, uint32_t, uint32_t, struct xfs_log_record *);

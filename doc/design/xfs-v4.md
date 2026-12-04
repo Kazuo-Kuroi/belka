@@ -449,9 +449,19 @@ buffer shapes share the same staged sectors. Clean 128-byte chunks
 within a touched sector retain their home bytes. A malformed item or a
 failed staging read leaves recovery writes disabled.
 
-The write path has no mount caller. Kernel inode item and inode-buffer
-replay, extent intent and orphan recovery, partial marker bodies, torn
-headers and live transaction reservations remain Stage 2 work.
+Kernel staging also handles Linux V2 inode items and inode buffers. It
+checks the inode number against the logged home address and honors
+the V4 flush counter. Within a checkpoint it stages inode-allocation
+buffers first, inode cores and forks next, and unlinked pointers last.
+Inode items share their endian codec with the offline tool. Staging
+accepts local and extent-list forks and translates logged long B+tree
+roots to compact on-disk roots. Tests exercise an inode allocation
+followed by a core update and unlink pointer in the same checkpoint,
+as well as stale cores, invalid addresses and malformed unlink pointers.
+
+The write path has no mount caller. Kernel extent intent and orphan
+recovery, partial marker bodies, torn headers and live transaction
+reservations remain Stage 2 work.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)
 [XFS short-form attribute layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/extended_attributes.asciidoc)
 [XFS inode item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Inode_Log_Item)

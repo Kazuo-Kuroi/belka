@@ -194,6 +194,11 @@ prepare_clean_record(struct xfs_mount *xm, struct xfs_recovery *r,
         r->marker_first = offset / step;
         r->marker_sectors = (unsigned)count / step;
         r->log_sector_step = xm->sector_size / r->dev->bd_secsize;
+        r->inode_size = xm->inode_size;
+        r->inop_shift = xm->inop_shift;
+        r->ag_shift = xm->ag_shift;
+        r->ag_blocks = xm->agblocks;
+        r->ag_count = xm->agcount;
         return 0;
 }
 

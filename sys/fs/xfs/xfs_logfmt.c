@@ -224,3 +224,24 @@ xfs_log_encode_clean(unsigned char *p, size_t capacity, const unsigned char *uui
                 p[32 + i] = (unsigned char)(crc >> (8 * i));
         return (int)rec.disk_blocks;
 }
+
+void
+xfs_log_inode_core(unsigned char *disk, const unsigned char *log)
+{
+        /* Field widths in byte order, including the V2 padding at 24. */
+        static const unsigned char widths[] = {
+                2, 2, 1, 1, 2, 4, 4, 4, 2, 2,
+                1, 1, 1, 1, 1, 1, 2,
+                4, 4, 4, 4, 4, 4, 8, 8, 4, 4, 2, 1, 1, 4, 2, 2, 4
+        };
+
+        for (unsigned i = 0, off = 0; i < sizeof(widths); i++) {
+                unsigned width = widths[i];
+
+                for (unsigned j = 0; j < width; j++)
+                        disk[off + j] = log[off + width - 1 - j];
+                off += width;
+        }
+        /* Recovery starts the home flush counter over. */
+        disk[30] = disk[31] = 0;
+}

@@ -23,16 +23,6 @@
 #define XFS_BUF_MAP_WORDS       (XFS_BUF_MAX_BYTES / XFS_BUF_CHUNK / 32)
 #define CANCEL_BUCKETS          64
 
-#define XFS_ILOG_CORE           0x001u
-#define XFS_ILOG_DDATA          0x002u
-#define XFS_ILOG_DEXT           0x004u
-#define XFS_ILOG_DBROOT         0x008u
-#define XFS_ILOG_ADATA          0x040u
-#define XFS_ILOG_AEXT           0x080u
-#define XFS_ILOG_ABROOT         0x100u
-#define XFS_ILOG_DATA           (XFS_ILOG_DDATA | XFS_ILOG_DEXT | XFS_ILOG_DBROOT)
-#define XFS_ILOG_ATTR           (XFS_ILOG_ADATA | XFS_ILOG_AEXT | XFS_ILOG_ABROOT)
-#define XFS_INODE_MAGIC         0x494eu
 #define XFS_NULL_AGINO          UINT32_MAX
 #define XFS_FORK_LOCAL          1
 #define XFS_FORK_EXTENTS        2
@@ -237,27 +227,6 @@ inode_address(const struct xfs_replay *rp, uint64_t ino, uint64_t *address)
         return 1;
 }
 
-static void
-encode_core(unsigned char *disk, const unsigned char *log)
-{
-        /* Field widths in byte order, including the V2 padding at 24. */
-        static const unsigned char widths[] = {
-                2, 2, 1, 1, 2, 4, 4, 4, 2, 2,
-                1, 1, 1, 1, 1, 1, 2,
-                4, 4, 4, 4, 4, 4, 8, 8, 4, 4, 2, 1, 1, 4, 2, 2, 4
-        };
-
-        for (unsigned i = 0, off = 0; i < sizeof(widths); i++) {
-                unsigned width = widths[i];
-
-                for (unsigned j = 0; j < width; j++)
-                        disk[off + j] = log[off + width - 1 - j];
-                off += width;
-        }
-        /* Recovery starts the home flush counter over. */
-        disk[30] = disk[31] = 0;
-}
-
 static int
 valid_bmap_child(const struct xfs_replay *rp, uint64_t fsb)
 {
@@ -415,7 +384,7 @@ decode_inode(const struct xfs_replay *rp, uint32_t tid,
         item->payload.inode.offset = offset;
         item->payload.inode.split = split;
         item->payload.inode.flushiter = xfs_le16(d + 30);
-        encode_core(item->data, d);
+        xfs_log_inode_core(item->data, d);
 
         *region = core->next;
         if (df != 0)

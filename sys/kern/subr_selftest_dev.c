@@ -714,7 +714,7 @@ test_xfs_buffer_replay(struct xfs_mount *xm)
                 if (r == NULL)
                         continue;
                 CHECK(xfs_recovery_stage_buffers(r, &plan) ==
-                    (fault == 0 ? 0 : fault == 1 ? EOPNOTSUPP : EIO));
+                    (fault == 0 ? 0 : EIO));
                 CHECK(recovery_disk.step == 0);
                 if (plan != NULL) {
                         size_t count;
@@ -747,6 +747,141 @@ test_xfs_buffer_replay(struct xfs_mount *xm)
 }
 
 static void
+recovery_test_le32(unsigned char *p, uint32_t value)
+{
+        for (unsigned i = 0; i < 4; i++)
+                p[i] = (unsigned char)(value >> (8 * i));
+}
+
+static void
+recovery_test_inode_image(unsigned scenario)
+{
+        unsigned char *media = recovery_disk.volatile_data;
+        unsigned char *log = media + RECOVERY_LOG_FIRST * XFS_BLOCK_SIZE;
+        const unsigned home = RECOVERY_HOME * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
+        uint64_t tail = UINT64_C(1) << 32;
+        unsigned char payload[512] = { 0 }, *p = payload;
+        unsigned char checkpoint[sizeof(recovery_test_checkpoint)];
+        unsigned char inode_format[56] = { 0 }, core[XFS_DINODE_CORE] = { 0 };
+        unsigned char bytes[XFS_BUF_CHUNK] = { 0 }, fork[40] = { 0 };
+        static const unsigned char short_attr[12] = {
+                0, 9, 1, 0, 1, 1, 0, 'n', 'v'
+        };
+        int btree = scenario == 0, local = scenario == 5;
+
+        recovery_test_image(512, 0, 1);
+        memset(log, 0, RECOVERY_LOG_BLOCKS * XFS_BLOCK_SIZE);
+        memcpy(checkpoint, recovery_test_checkpoint, sizeof(checkpoint));
+        checkpoint[12] = local ? 8 : 7;
+        p = recovery_test_op(p, 1, XFS_LOG_START, NULL, 0);
+        p = recovery_test_op(p, 1, 0, checkpoint, sizeof(checkpoint));
+        p = recovery_test_buffer(p, 2, XFS_BLF_INODE_BUF, 1, home, 1);
+        recovery_test_be32(bytes + XFS_DINODE_CORE, scenario == 3 ? home * 2 : home * 2 + 2);
+        p = recovery_test_op(p, 1, 0, bytes, sizeof(bytes));
+
+        recovery_test_le32(inode_format, XFS_LI_INODE | ((local ? 4u : 3u) << 16));
+        recovery_test_le32(inode_format + 4, XFS_ILOG_CORE |
+            (local ? XFS_ILOG_DDATA | XFS_ILOG_ADATA :
+                btree ? XFS_ILOG_DBROOT : XFS_ILOG_DEXT));
+        recovery_test_le32(inode_format + 8, ((local ? 6u : btree ? 40u : 16u) << 16) | (local ? 9u : 0));
+        recovery_test_le32(inode_format + 16, home * 2 + (scenario == 4));
+        recovery_test_le32(inode_format + 40, home);
+        recovery_test_le32(inode_format + 48, 1);
+        p = recovery_test_op(p, 1, 0, inode_format, sizeof(inode_format));
+        recovery_test_record(log, 512, tail, tail, UINT32_MAX,
+            payload, (size_t)(p - payload), 5);
+
+        memset(payload, 0, sizeof(payload));
+        recovery_test_le32(core, XFS_INODE_MAGIC | ((local ? 0120777u : 0100644u) << 16));
+        core[4] = 2;
+        core[5] = local ? XFS_LOCAL : btree ? XFS_BTREE : XFS_EXTENTS;
+        core[30] = 9;
+        recovery_test_le32(core + 56, local ? 6 : XFS_BLOCK_SIZE);
+        recovery_test_le32(core + 64, local ? 0 : btree ? 2 : 1);
+        recovery_test_le32(core + 76, local ? 0 : 1);
+        if (local) {
+                core[82] = 15;
+                core[83] = XFS_LOCAL;
+        }
+        p = recovery_test_op(payload, 1, 0, core, sizeof(core));
+        if (local) {
+                memcpy(fork, "target", 6);
+        } else if (btree) {
+                memcpy(fork, "BMAP", 4);
+                recovery_test_be32(fork + 4, (1u << 16) | 1);
+                memset(fork + 8, 0xff, 16);
+                recovery_test_be32(fork + 36, 11);
+        } else {
+                recovery_test_be32(fork + 12, (11u << 21) | 1);
+        }
+        p = recovery_test_op(p, 1, 0, fork, local ? 8 : btree ? 40 : 16);
+        if (local)
+                p = recovery_test_op(p, 1, 0, short_attr, sizeof(short_attr));
+        p = recovery_test_buffer(p, 2, XFS_BLFT_DINO << XFS_BLFT_SHIFT, 1, home, 1);
+        memset(bytes, 0, sizeof(bytes));
+        recovery_test_be32(bytes, (XFS_INODE_MAGIC << 16) | 0100600u);
+        bytes[4] = 2;
+        bytes[5] = XFS_EXTENTS;
+        bytes[31] = scenario == 2 ? 10 : 0;
+        recovery_test_be32(bytes + XFS_DINODE_CORE, UINT32_MAX);
+        p = recovery_test_op(p, 1, 0, bytes, sizeof(bytes));
+        p = recovery_test_op(p, 1, XFS_LOG_COMMIT, NULL, 0);
+        recovery_test_record(log, 512, tail | 2, tail, 0,
+            payload, (size_t)(p - payload), local ? 6 : 5);
+        memcpy(recovery_disk.durable, media, sizeof(recovery_disk.durable));
+}
+
+static void
+test_xfs_inode_replay(struct xfs_mount *xm)
+{
+        const unsigned home = RECOVERY_HOME * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
+
+        for (unsigned scenario = 0; scenario < 6; scenario++) {
+                struct xfs_recovery *r;
+                struct xfs_replay_buffers *plan;
+
+                recovery_test_inode_image(scenario);
+                recovery_disk.fail = 0;
+                CHECK(xfs_recovery_begin(xm, &r) == 0);
+                if (r == NULL)
+                        continue;
+                CHECK(xfs_recovery_stage_buffers(r, &plan) == (scenario < 3 || scenario == 5 ? 0 : EIO));
+                CHECK(recovery_disk.step == 0);
+                if (plan != NULL) {
+                        size_t count;
+                        const struct xfs_recovery_write *writes =
+                            xfs_recovery_buffer_writes(plan, &count);
+
+                        CHECK(count == 1);
+                        if (count == 1) {
+                                const unsigned char *inode = writes[0].data;
+
+                                CHECK(writes[0].sector == home && writes[0].sectors == 1);
+                                CHECK(xfs_be16(inode + 2) == (scenario == 2 ? 0100600 : scenario == 5 ? 0120777 : 0100644));
+                                CHECK(xfs_be16(inode + 30) == (scenario == 2 ? 10 : 0));
+                                CHECK(xfs_be32(inode + XFS_DINODE_CORE) == home * 2 + 2);
+                                CHECK(inode[5] == (scenario == 0 ? XFS_BTREE : scenario == 5 ? XFS_LOCAL : XFS_EXTENTS));
+                                if (scenario == 0) {
+                                        CHECK(xfs_be32(inode + 100) == ((1u << 16) | 1));
+                                        CHECK(xfs_be64(inode + 176) == 11);
+                                }
+                                if (scenario == 1)
+                                        CHECK(xfs_be32(inode + 112) == ((11u << 21) | 1));
+                                if (scenario == 5) {
+                                        CHECK(memcmp(inode + 100, "target", 6) == 0);
+                                        CHECK(inode[227] == 'n' && inode[228] == 'v');
+                                }
+                        }
+                        xfs_recovery_free_buffers(plan);
+                } else {
+                        CHECK(xfs_recovery_write(r, NULL, 0) == EINVAL);
+                        CHECK(recovery_disk.step == 0);
+                }
+                xfs_recovery_end(r);
+        }
+}
+
+static void
 test_xfs_recovery_io(void)
 {
         static const struct blkdev_ops ops = {
@@ -765,6 +900,7 @@ test_xfs_recovery_io(void)
         CHECK(blkdev_register_name(&testdev) == 0);
         test_xfs_log_walk(xm);
         test_xfs_buffer_replay(xm);
+        test_xfs_inode_replay(xm);
         for (unsigned scenario = 0; scenario < 3; scenario++) {
                 unsigned ss = scenario == 2 ? 4096 : 512;
                 int wrap = scenario == 0;
