@@ -533,10 +533,12 @@ If either tree has three levels, recovery validates the full trees. It
 preserves existing leaf boundaries where occupancy allows, writes changed
 leaves and propagates new separator keys through their ancestors. When
 an index needs one additional leaf, recovery can split an overflowing
-leaf whose parent has a spare pointer slot. It takes the new block from
-the existing AGFL reserve and updates the leaf sibling links, parent and
-AGF in the same checkpoint. When an index needs one fewer leaf, recovery
-can merge adjacent leaves that fit in one block, provided the retiring
+leaf. It prefers a parent with a spare pointer. If the parent is full
+and the root has room, recovery splits the parent first and moves half
+of its child pointers to a new internal block. Growth uses the existing
+AGFL reserve. The checkpoint updates sibling links, separator keys and
+AGF counters for the new blocks. When an index needs one fewer leaf,
+recovery can merge adjacent leaves that fit in one block if the retiring
 leaf's parent can lose a pointer. It returns the retired block to the
 AGFL and cancels older logged writes to that block. The checkpoint
 includes the AGF, roots and changed descendants. A small free can fit
@@ -564,9 +566,9 @@ allocation groups, including a short final group, and exercise restart
 after the checkpoint body flush and after the home flush.
 [XFS summary counter recovery](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/xfs_mount.c)
 
-The write path has no mount caller. Reshaping three-level internal nodes,
-adding or retiring several leaves per index in one recovery batch,
-replenishing the AGFL reserve for three-level trees, deeper trees,
+The write path has no mount caller. Retiring three-level internal nodes,
+splitting full roots, adding or retiring several leaves per index in one
+recovery batch, replenishing the AGFL reserve for three-level trees, deeper trees,
 batches needing multiple checkpoints and orphan reclaim remain Stage 2
 work.
 A torn header or body that fails the stamp and byte checks is rejected.
