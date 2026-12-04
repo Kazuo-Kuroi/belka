@@ -529,8 +529,10 @@ block gets a buffer cancellation so earlier logged writes to it are
 skipped during replay.
 [XFS buffer invalidation](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/xfs_trans_buf.c)
 
-If either tree has three levels, recovery validates the full trees. It
-preserves existing leaf boundaries where occupancy allows, writes changed
+When either tree has three levels or the merged records exceed the
+capacity of both full two-level roots, recovery uses a traversal that
+validates the full trees and stages only changed blocks. It preserves
+existing leaf boundaries where occupancy allows, writes changed
 leaves and propagates new separator keys through their ancestors. When
 an index needs one additional leaf, recovery can split an overflowing
 leaf. It prefers a parent with a spare pointer. If the parent is full
@@ -538,7 +540,8 @@ and the root has room, recovery splits the parent first and moves half
 of its child pointers to a new internal block. If a two-level index has
 a full root, recovery moves its pointers into two new intermediate
 blocks, then splits the overflowing leaf. The AGF records the new depth
-and keeps the original root block. Growth uses the AGFL reserve. If it
+and keeps the original root block. Both indexes can grow to three
+levels in the same checkpoint. Growth uses the AGFL reserve. If it
 falls short, recovery takes blocks from the largest previously free
 extent and recalculates both indexes' occupancy. A refill can remove a
 whole extent and make a split unnecessary. The same checkpoint updates
@@ -578,10 +581,9 @@ allocation groups, including a short final group, and exercise restart
 after the checkpoint body flush and after the home flush.
 [XFS summary counter recovery](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/xfs_mount.c)
 
-The write path has no mount caller. Growing an allocation group with
-two full two-level indexes, growing beyond three levels, adding or
-retiring several leaves per index in one recovery batch, batches needing
-multiple checkpoints and orphan reclaim remain Stage 2 work.
+The write path has no mount caller. Growing beyond three levels, adding
+or retiring several leaves per index in one recovery batch, batches
+needing multiple checkpoints and orphan reclaim remain Stage 2 work.
 A torn header or body that fails the stamp and byte checks is rejected.
 Recovery of those cases and live transaction reservations remain open.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)

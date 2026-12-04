@@ -1412,6 +1412,10 @@ retire_alloc_leaves(unsigned char *agfl, unsigned slots, unsigned *last,
         }
 }
 
+static int rewrite_deep_alloc(struct buffer_scan *, const struct alloc_ag *,
+    struct free_ag_images *, const uint64_t *, size_t, struct xfs_replay_free *,
+    uint64_t *, size_t *);
+
 static int
 rewrite_alloc_trees(struct buffer_scan *s, const struct alloc_ag *ag,
     struct free_ag_images *images, const uint64_t *pending_ranges, size_t pending,
@@ -1422,12 +1426,12 @@ rewrite_alloc_trees(struct buffer_scan *s, const struct alloc_ag *ag,
         const unsigned sector_size = ag->slots * 4;
         unsigned first = xfs_be32(agf + 40), last = xfs_be32(agf + 44);
         unsigned fl_count = xfs_be32(agf + 48), nbno, ncnt, new_bno, new_cnt;
-        const uint32_t old_free = xfs_be32(agf + 52);
+        const uint32_t old_free = xfs_be32(agf + 52), old_longest = xfs_be32(agf + 56);
         struct alloc_ag staged_ag = *ag;
         uint64_t *ranges = NULL, *original;
         size_t old_count = 0, count;
         unsigned taken;
-        int error;
+        int error, grow_roots = 0;
 
         error = alloc_root_children(bno, xfs_be32(agf + 28), ABTB_MAGIC, &nbno);
         if (error == 0)
@@ -1478,6 +1482,11 @@ rewrite_alloc_trees(struct buffer_scan *s, const struct alloc_ag *ag,
 
         images->agfl_dirty = 0;
         for (;;) {
+                if (nbno == ALLOC_NODE_MAX && ncnt == ALLOC_NODE_MAX &&
+                    count > (size_t)ALLOC_NODE_MAX * ALLOC_LEAF_MAX) {
+                        grow_roots = 1;
+                        goto out;
+                }
                 error = alloc_leaf_count(count, nbno, &new_bno);
                 if (error == 0)
                         error = alloc_leaf_count(count, ncnt, &new_cnt);
@@ -1553,6 +1562,13 @@ rewrite_alloc_trees(struct buffer_scan *s, const struct alloc_ag *ag,
 out:
         kmem_free(ranges, bytes);
         kmem_free(old, old_bytes);
+        if (grow_roots) {
+                /* Restart from the original counters and AGFL before reserving log space. */
+                store_be32(agf + 52, old_free);
+                store_be32(agf + 56, old_longest);
+                return rewrite_deep_alloc(s, ag, images, pending_ranges, pending,
+                    plan, freed, payload);
+        }
         return error;
 }
 
@@ -2283,6 +2299,7 @@ rewrite_deep_alloc(struct buffer_scan *s, const struct alloc_ag *ag,
         size_t count, refill_bytes = 0;
         int error = ENOMEM;
 
+        images->agfl_dirty = 0;
         if (scratch == NULL)
                 return error;
         for (unsigned i = 0; i < 2; i++) {
@@ -2556,7 +2573,6 @@ prepare_group_free(struct buffer_scan *s, uint64_t ag, const uint64_t *ranges,
         const struct alloc_ag geometry = { ag_fsb, base, agf, agfl, slots, xfs_be32(agi + 20) };
 
         if (bno_depth == ALLOC_FIXED_DEPTH || cnt_depth == ALLOC_FIXED_DEPTH) {
-                images->agfl_dirty = 0;
                 error = rewrite_deep_alloc(s, &geometry, images, ranges, pending,
                     plan, freed, payload);
         } else {
