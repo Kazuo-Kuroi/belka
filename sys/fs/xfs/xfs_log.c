@@ -187,6 +187,8 @@ prepare_clean_record(struct xfs_mount *xm, struct xfs_recovery *r,
 
         r->head = head;
         r->tail = tail;
+        r->last_lsn = last->lsn;
+        r->record_size = size;
         memcpy(r->uuid, xm->uuid, sizeof(r->uuid));
         r->blocks = xm->blocks * (XFS_BLOCK_SIZE / r->dev->bd_secsize);
         r->log_first = xm->log_start * (XFS_BLOCK_SIZE / r->dev->bd_secsize);
@@ -431,6 +433,20 @@ log_transaction_op(struct log_tx **table, const struct xfs_log_op *op,
         return error;
 }
 
+static uint32_t
+unused_tid(struct log_tx **table)
+{
+        /* Committed IDs can be reused. A new START must not alias a live one. */
+        for (uint32_t tid = 1;; tid++) {
+                struct log_tx *tx = table[tid % LOG_TX_BUCKETS];
+
+                while (tx != NULL && tx->tid != tid)
+                        tx = tx->next;
+                if (tx == NULL)
+                        return tid;
+        }
+}
+
 int
 xfs_recovery_walk(struct xfs_recovery *r, xfs_recovery_checkpoint_fn visit,
     void *arg)
@@ -492,6 +508,8 @@ xfs_recovery_walk(struct xfs_recovery *r, xfs_recovery_checkpoint_fn visit,
                 previous = block;
                 at += rec.disk_blocks;
         }
+        if (error == 0)
+                r->checkpoint_tid = unused_tid(table);
         for (unsigned i = 0; i < LOG_TX_BUCKETS; i++) {
                 while (table[i] != NULL) {
                         struct log_tx *tx = table[i];
@@ -506,28 +524,86 @@ xfs_recovery_walk(struct xfs_recovery *r, xfs_recovery_checkpoint_fn visit,
 }
 
 static int
-write_marker(struct xfs_recovery *r)
+publish_log_record(const struct xfs_recovery *r, uint64_t start,
+    const unsigned char *record, size_t sectors)
 {
         struct blkdev *dev = r->dev;
         unsigned ss = dev->bd_secsize;
-        size_t left = r->marker_sectors - 1;
+        size_t left = sectors - 1;
         int error;
 
         /* Keep the header out of the device until the body is durable. */
         if (left != 0) {
-                uint64_t offset = (r->marker_first + 1) % r->log_sectors;
+                uint64_t offset = (start + 1) % r->log_sectors;
                 size_t first = r->log_sectors - offset < left ?
                     (size_t)(r->log_sectors - offset) : left;
 
-                error = blkdev_write(dev, r->log_first + offset, r->marker + ss, first);
+                error = blkdev_write(dev, r->log_first + offset, record + ss, first);
                 if (error == 0 && first < left)
                         error = blkdev_write(dev, r->log_first,
-                            r->marker + (1 + first) * ss, left - first);
+                            record + (1 + first) * ss, left - first);
                 if (error != 0 || (error = blkdev_flush(dev)) != 0)
                         return error;
         }
-        error = blkdev_write(dev, r->log_first + r->marker_first, r->marker, 1);
+        error = blkdev_write(dev, r->log_first + start, record, 1);
         return error == 0 ? blkdev_flush(dev) : error;
+}
+
+int
+xfs_recovery_publish_checkpoint(struct xfs_recovery *r,
+    const struct xfs_log_vector *vectors, size_t count)
+{
+        const unsigned ss = r->dev->bd_secsize, step = ss / XFS_LOG_BASIC;
+        const uint32_t ring = (uint32_t)(r->log_sectors * step);
+        const size_t capacity = XFS_LOG_MAXHDR + XFS_LOG_MAXDATA + XFS_BLOCK_SIZE;
+        const struct xfs_log_emit emit = {
+                .uuid = r->uuid,
+                .lsn = (r->head / ring << 32) | (r->head % ring),
+                .tail = (r->tail / ring << 32) | (r->tail % ring),
+                .previous = r->last_lsn,
+                .ring_blocks = ring,
+                .size = r->record_size,
+                .alignment = r->log_sector_step * ss
+        };
+        struct xfs_log_recovery_records encoded;
+        const size_t clean_capacity = sizeof(r->marker);
+        unsigned char *record, *clean;
+        int error;
+
+        if (r->attempted)
+                return EALREADY;
+        if (!r->walked || r->needs_staging)
+                return EINVAL;
+        record = kmem_alloc(capacity + clean_capacity, KM_NOSLEEP);
+        if (record == NULL)
+                return ENOMEM;
+        clean = record + capacity;
+        error = xfs_log_encode_recovery(record, capacity, clean, clean_capacity,
+            &emit, r->checkpoint_tid, vectors, count, &encoded);
+        if (error != 0) {
+                error = error == XFS_LOG_RESERVE_NOSPC ? ENOSPC : EINVAL;
+                goto out;
+        }
+
+        /* Once I/O starts, a failed attempt requires reopening the log. */
+        r->walked = 0;
+        r->attempted = 1;
+        error = blkdev_flush(r->dev);
+        if (error == 0)
+                error = publish_log_record(r, r->marker_first, record,
+                    encoded.checkpoint_blocks / step);
+        if (error == 0) {
+                r->head += encoded.checkpoint_blocks;
+                r->last_lsn = emit.lsn;
+                r->marker_first = (uint32_t)encoded.clean_lsn / step;
+                r->marker_sectors = encoded.clean_blocks / step;
+                memcpy(r->marker, clean, r->marker_sectors * ss);
+                r->needs_staging = 1;
+                r->attempted = 0;
+        }
+out:
+        kmem_free(record, capacity + clean_capacity);
+        return error;
 }
 
 int
@@ -539,7 +615,7 @@ xfs_recovery_write(struct xfs_recovery *r, const struct xfs_recovery_write *map,
 
         if (r->attempted)
                 return EALREADY;
-        if (!r->walked || (count != 0 && map == NULL))
+        if (!r->walked || r->needs_staging || (count != 0 && map == NULL))
                 return EINVAL;
         for (size_t i = 0; i < count; i++) {
                 const struct xfs_recovery_write *w = &map[i];
@@ -563,5 +639,5 @@ xfs_recovery_write(struct xfs_recovery *r, const struct xfs_recovery_write *map,
         }
         if ((error = blkdev_flush(r->dev)) != 0)
                 return error;
-        return write_marker(r);
+        return publish_log_record(r, r->marker_first, r->marker, r->marker_sectors);
 }

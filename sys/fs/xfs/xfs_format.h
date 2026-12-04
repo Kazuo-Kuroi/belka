@@ -197,6 +197,8 @@ struct xfs_log_vector {
         size_t length;
 };
 
+#define XFS_LOG_RESERVE_NOSPC (-2)
+
 struct xfs_log_recovery_records {
         unsigned checkpoint_blocks, clean_blocks;
         uint64_t clean_lsn;

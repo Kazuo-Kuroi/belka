@@ -335,14 +335,16 @@ xfs_log_encode_recovery(unsigned char *checkpoint, size_t checkpoint_capacity,
         head = (emit->lsn >> 32) * ring + (uint32_t)emit->lsn;
         tail = (emit->tail >> 32) * ring + (uint32_t)emit->tail;
         if (head - tail > ring || (uint64_t)redo > ring - (head - tail))
-                return -1;
+                return XFS_LOG_RESERVE_NOSPC;
         at = head + (unsigned)redo;
         clean_lsn = (at / ring << 32) | (at % ring);
         marker = xfs_log_encode_clean(clean, clean_capacity, emit->uuid, emit->alignment,
             ring, emit->size, clean_lsn, emit->lsn);
         /* The checkpoint and clean marker must leave the original active log intact. */
-        if (marker < 0 || (uint64_t)marker > ring - (at - tail))
+        if (marker < 0)
                 return -1;
+        if ((uint64_t)marker > ring - (at - tail))
+                return XFS_LOG_RESERVE_NOSPC;
         records->checkpoint_blocks = (unsigned)redo;
         records->clean_blocks = (unsigned)marker;
         records->clean_lsn = clean_lsn;

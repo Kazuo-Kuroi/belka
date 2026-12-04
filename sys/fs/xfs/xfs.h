@@ -61,12 +61,12 @@ int xfs_clean_log(struct xfs_mount *);
 struct xfs_recovery {
         struct blkdev *dev;
         uint64_t blocks, log_first, log_sectors, marker_first;
-        uint64_t head, tail;
+        uint64_t head, tail, last_lsn;
         unsigned char uuid[16];
         unsigned log_sector_step, inode_size, inop_shift, ag_shift;
-        uint32_t ag_blocks, ag_count;
+        uint32_t ag_blocks, ag_count, record_size, checkpoint_tid;
         size_t marker_sectors;
-        int walked, attempted;
+        int walked, attempted, needs_staging;
         unsigned char marker[XFS_LOG_MAXHDR + XFS_BLOCK_SIZE];
 };
 
@@ -96,6 +96,13 @@ int xfs_recovery_begin(struct xfs_mount *, struct xfs_recovery **);
  * in memory, and its region pointers are valid only during the call.
  */
 int xfs_recovery_walk(struct xfs_recovery *, xfs_recovery_checkpoint_fn, void *);
+/*
+ * Publish a validated deferred checkpoint under the current claim. The
+ * vectors describe redo after-images and their intent completions.
+ * Successful publication requires restaging before home writes.
+ */
+int xfs_recovery_publish_checkpoint(struct xfs_recovery *,
+    const struct xfs_log_vector *, size_t);
 int xfs_recovery_write(struct xfs_recovery *, const struct xfs_recovery_write *,
     size_t);
 void xfs_recovery_end(struct xfs_recovery *);

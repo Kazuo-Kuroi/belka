@@ -757,6 +757,7 @@ xfs_recovery_stage_buffers(struct xfs_recovery *r, struct xfs_replay_buffers **o
                 plan->writes[i++] = (struct xfs_recovery_write){
                     p->block / step, r->log_sector_step, p->data
                 };
+        r->needs_staging = 0;
         *out = plan;
         return 0;
 }

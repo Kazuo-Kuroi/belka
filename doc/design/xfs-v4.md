@@ -480,10 +480,21 @@ verify the clean record emitted after its home write. Linux recovered
 generated AGI buffer updates on disposable stock V4 images of both
 sector sizes, and both images passed `xfs_repair -n`.
 
-The write path has no mount caller. Next, deferred recovery needs to
-stage allocator changes and publish their checkpoint before writing
-those home buffers. Recovery of partially written records and live
-transaction reservations also remain Stage 2 work.
+The kernel recovery interface can publish a prepared checkpoint while
+holding the exclusive claim. It selects a transaction ID that does
+not collide with an incomplete transaction, reserves the checkpoint
+and following clean marker together, then flushes the checkpoint body
+before writing and flushing its header. It invalidates the old staging
+result and requires metadata to be staged again from the updated log
+before any home writes. Tests inject failures at all append steps,
+exercise a wrapped checkpoint, and verify that a reopened log replays
+the durable completion before it writes or cleans the home image.
+
+The write path has no mount caller. Kernel allocator and orphan
+reclaim still need to prepare the deferred after-images. An interrupted
+checkpoint whose body has reached disk but whose header is absent is
+rejected on reopen. Recovery of partially written checkpoints and
+live transaction reservations also remain Stage 2 work.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)
 [XFS short-form attribute layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/extended_attributes.asciidoc)
 [XFS inode item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Inode_Log_Item)
