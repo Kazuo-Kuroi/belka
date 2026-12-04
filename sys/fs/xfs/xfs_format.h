@@ -71,6 +71,7 @@
 #define XFS_BLF_CANCEL          0x0002u
 #define XFS_BLFT_SHIFT          11
 #define XFS_BLFT_BTREE          4
+#define XFS_BLFT_AGI            7
 #define XFS_BLFT_DINO           8
 #define XFS_BLFT_SB             18
 #define XFS_BUF_CHUNK           128
@@ -184,6 +185,32 @@ int xfs_log_decode(const unsigned char *, const unsigned char *,
 int xfs_log_unpack(const struct xfs_log_record *, const unsigned char *,
     unsigned char *, uint32_t);
 int xfs_log_next(const unsigned char *, size_t, size_t *, struct xfs_log_op *);
+struct xfs_log_emit {
+        const unsigned char *uuid;
+        uint64_t lsn, tail, previous;
+        uint32_t ring_blocks, size;
+        unsigned alignment;
+};
+
+struct xfs_log_vector {
+        const unsigned char *bytes;
+        size_t length;
+};
+
+struct xfs_log_recovery_records {
+        unsigned checkpoint_blocks, clean_blocks;
+        uint64_t clean_lsn;
+};
+
+/* Encode complete Linux little-endian checkpoints and reserve their clean tail. */
+int xfs_log_encode_full_buffer(unsigned char *, size_t, uint64_t, unsigned,
+    unsigned);
+int xfs_log_encode_efd(unsigned char *, size_t, const struct xfs_log_extent_item *);
+int xfs_log_encode_checkpoint(unsigned char *, size_t, const struct xfs_log_emit *,
+    uint32_t, const struct xfs_log_vector *, size_t);
+int xfs_log_encode_recovery(unsigned char *, size_t, unsigned char *, size_t,
+    const struct xfs_log_emit *, uint32_t, const struct xfs_log_vector *, size_t,
+    struct xfs_log_recovery_records *);
 int xfs_log_encode_clean(unsigned char *, size_t, const unsigned char *,
     unsigned, uint32_t, uint32_t, uint64_t, uint64_t);
 int xfs_log_unmount(const unsigned char *, size_t, uint32_t);

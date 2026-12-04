@@ -675,7 +675,7 @@ unlinked_image(const char *kind)
 
         /* The checkpoint publishes the bucket head into the second AGI chunk. */
         memcpy(sector_chunk, agi + 128, sizeof(sector_chunk));
-        put32(sector_chunk + bucket_off - 128, 112);
+        put32(sector_chunk + (bucket_off - 128), 112);
         p = buffer_format(p, 1, 2, 2, 0x3800, 2);
         p = op(p, 1, 0, sector_chunk, sizeof(sector_chunk));
         p = op(p, 1, XFS_LOG_COMMIT, NULL, 0);
@@ -974,6 +974,90 @@ free_deep_image(const char *path, int shrink)
                 err(1, "%s", path);
 }
 
+static void
+emit_record(unsigned slots, uint64_t lsn, const unsigned char *record, unsigned blocks)
+{
+        unsigned start = (uint32_t)lsn;
+
+        for (unsigned i = 0; i < blocks; i++)
+                memcpy(ring + ((start + i) % slots) * XFS_LOG_BASIC,
+                    record + i * XFS_LOG_BASIC, XFS_LOG_BASIC);
+}
+
+static unsigned
+encoded_checkpoint_image(const char *kind)
+{
+        static unsigned char record[80 * XFS_LOG_BASIC], bytes[72 * XFS_LOG_BASIC];
+        unsigned char clean[XFS_LOG_MAXHDR + XFS_BLOCK_SIZE];
+        unsigned char efi[28] = { 0 }, efd[32], buf[64];
+        struct xfs_log_extent_item item;
+        struct xfs_log_recovery_records reservation;
+        int extended = strcmp(kind, "encoded-extended") == 0;
+        int publish = strcmp(kind, "encoded-clean") == 0;
+        unsigned slots = extended ? 128 : RING_BLOCKS;
+        unsigned ss = extended ? 4096 : 512, sectors = extended ? 72 : 1;
+        unsigned volume = extended ? 40 : IMAGE_BLOCKS;
+        unsigned target = extended ? 168 : 48;
+        uint64_t cycle = UINT64_C(1) << 32;
+        uint64_t head = cycle | (extended ? 120 : 31);
+        uint64_t tail = head - (extended ? 8 : 2);
+        struct xfs_log_emit emit = {
+                .uuid = uuid, .lsn = tail, .tail = tail, .previous = UINT64_MAX,
+                .ring_blocks = slots, .alignment = ss, .size = extended ? 65536 : 32768
+        };
+        struct xfs_log_vector before = { efi, sizeof(efi) };
+        struct xfs_log_vector vectors[] = {
+                { buf, 0 }, { bytes, sectors * XFS_LOG_BASIC }, { efd, sizeof(efd) }
+        };
+
+        fixture_superblock(volume);
+        put32(image + 96, slots / (XFS_BLOCK_SIZE / XFS_LOG_BASIC));
+        image[102] = (unsigned char)(ss >> 8);
+        image[103] = (unsigned char)ss;
+        image[124] = extended ? 6 : 3;
+        for (unsigned i = 0; i < slots; i++)
+                put32(ring + i * XFS_LOG_BASIC, 1);
+
+        putle32(efi, XFS_LI_EFI | (1u << 16));
+        putle32(efi + 4, 1);
+        putle32(efi + 8, 0xdeadbeef);
+        putle32(efi + 12, 0x12345678);
+        putle32(efi + 16, extended ? 32 : 7);
+        putle32(efi + 24, 1);
+        int count = xfs_log_encode_checkpoint(record, sizeof(record), &emit, 11, &before, 1);
+
+        if (count < 0 || tail + (unsigned)count != head ||
+            xfs_log_extent_decode(efi, sizeof(efi), &item) != 0 ||
+            xfs_log_encode_efd(efd, sizeof(efd), &item) != (int)sizeof(efd))
+                abort();
+        emit_record(slots, tail, record, (unsigned)count);
+        count = xfs_log_encode_full_buffer(buf, sizeof(buf), target, sectors, 0);
+        if (count < 0)
+                abort();
+        vectors[0].length = (size_t)count;
+        memset(bytes, 'r', vectors[1].length);
+        emit.lsn = head;
+        emit.previous = tail;
+        if (xfs_log_encode_recovery(record, sizeof(record), clean, sizeof(clean),
+            &emit, 12, vectors, 3, &reservation) != 0)
+                abort();
+        emit_record(slots, head, record, reservation.checkpoint_blocks);
+        if (publish) {
+                memcpy(image + target * XFS_LOG_BASIC, bytes, vectors[1].length);
+                emit_record(slots, reservation.clean_lsn, clean, reservation.clean_blocks);
+        }
+
+        /* The checkpoint alone fits, but the clean marker would overwrite the tail. */
+        emit.tail = head - (slots - reservation.checkpoint_blocks);
+        if (xfs_log_encode_recovery(record, sizeof(record), clean, sizeof(clean),
+            &emit, 12, vectors, 3, &reservation) == 0)
+                abort();
+        vectors[2].length--;
+        if (xfs_log_encode_checkpoint(record, sizeof(record), &emit, 12, vectors, 3) >= 0)
+                abort();
+        return volume;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -989,7 +1073,11 @@ main(int argc, char **argv)
         }
         fixture_superblock(image_blocks);
 
-        if (strcmp(argv[2], "clean") == 0) {
+        if (strcmp(argv[2], "encoded-checkpoint") == 0 ||
+            strcmp(argv[2], "encoded-extended") == 0 ||
+            strcmp(argv[2], "encoded-clean") == 0) {
+                image_blocks = encoded_checkpoint_image(argv[2]);
+        } else if (strcmp(argv[2], "clean") == 0) {
                 unsigned char payload[20] = { [8] = XFS_LOG_CLIENT,
                         [9] = XFS_LOG_UNMOUNT, [12] = 0x6e, [13] = 0x55 };
                 record(0, 1, 0, 1, payload, sizeof(payload), 1);

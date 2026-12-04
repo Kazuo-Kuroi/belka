@@ -996,6 +996,73 @@ test_xfs_deferred_replay(struct xfs_mount *xm)
 }
 
 static void
+test_xfs_generated_checkpoint(struct xfs_mount *xm)
+{
+        unsigned char *media = recovery_disk.volatile_data;
+        const unsigned log_base = RECOVERY_LOG_FIRST * XFS_BLOCK_SIZE;
+        const uint64_t tail = UINT64_C(1) << 32;
+        unsigned char *record = kmem_alloc(2 * XFS_BLOCK_SIZE, KM_SLEEP);
+        unsigned char *clean = record + XFS_BLOCK_SIZE;
+        unsigned char home[XFS_LOG_BASIC], format[24], efd[32], extent[12] = { 0 };
+        const struct xfs_log_extent_item intent = {
+                .id = UINT64_C(0x1234567800000007), .count = 1, .stride = 12,
+                .extents = extent
+        };
+        const struct xfs_log_emit emit = {
+                .uuid = media + 32, .lsn = tail | 2, .tail = tail, .previous = tail,
+                .ring_blocks = RECOVERY_LOG_BLOCKS * (XFS_BLOCK_SIZE / XFS_LOG_BASIC),
+                .size = 32768, .alignment = 512
+        };
+        const struct xfs_log_vector vectors[] = {
+                { format, sizeof(format) }, { home, sizeof(home) }, { efd, sizeof(efd) }
+        };
+        struct xfs_log_recovery_records encoded;
+        struct xfs_recovery *r;
+        struct xfs_replay_buffers *plan;
+        int error;
+
+        recovery_test_intent_image("i", 0, 0);
+        recovery_disk.fail = 0;
+        recovery_test_le32(extent, RECOVERY_HOME);
+        recovery_test_le32(extent + 8, 1);
+        memcpy(home, media + 2 * XFS_LOG_BASIC, sizeof(home));
+        recovery_test_be32(home + 32, UINT32_MAX);
+        CHECK(xfs_log_encode_full_buffer(format, sizeof(format), 2, 1,
+            XFS_BLFT_AGI) == (int)sizeof(format));
+        CHECK(xfs_log_encode_efd(efd, sizeof(efd), &intent) == (int)sizeof(efd));
+        error = xfs_log_encode_recovery(record, XFS_BLOCK_SIZE, clean, XFS_BLOCK_SIZE,
+            &emit, 2, vectors, sizeof(vectors) / sizeof(vectors[0]), &encoded);
+        CHECK(error == 0);
+        if (error != 0)
+                goto out;
+        memcpy(media + log_base + 2 * XFS_LOG_BASIC, record,
+            encoded.checkpoint_blocks * XFS_LOG_BASIC);
+        memcpy(recovery_disk.durable, media, sizeof(recovery_disk.durable));
+        CHECK(xfs_recovery_begin(xm, &r) == 0);
+        if (r != NULL) {
+                CHECK(xfs_recovery_stage_buffers(r, &plan) == 0);
+                if (plan != NULL) {
+                        size_t count;
+                        const struct xfs_recovery_write *writes =
+                            xfs_recovery_buffer_writes(plan, &count);
+
+                        CHECK(count == 1 && writes[0].sector == 2);
+                        CHECK(xfs_recovery_write(r, writes, count) == 0);
+                        CHECK(xfs_be32(recovery_disk.durable + 2 * XFS_LOG_BASIC + 32)
+                            == UINT32_MAX);
+                        CHECK(memcmp(recovery_disk.durable + log_base +
+                            (uint32_t)encoded.clean_lsn * XFS_LOG_BASIC, clean,
+                            encoded.clean_blocks * XFS_LOG_BASIC) == 0);
+                        CHECK(xfs_clean_log(xm) == 0);
+                        xfs_recovery_free_buffers(plan);
+                }
+                xfs_recovery_end(r);
+        }
+out:
+        kmem_free(record, 2 * XFS_BLOCK_SIZE);
+}
+
+static void
 test_xfs_recovery_io(void)
 {
         static const struct blkdev_ops ops = {
@@ -1016,6 +1083,7 @@ test_xfs_recovery_io(void)
         test_xfs_buffer_replay(xm);
         test_xfs_inode_replay(xm);
         test_xfs_deferred_replay(xm);
+        test_xfs_generated_checkpoint(xm);
         for (unsigned scenario = 0; scenario < 3; scenario++) {
                 unsigned ss = scenario == 2 ? 4096 : 512;
                 int wrap = scenario == 0;

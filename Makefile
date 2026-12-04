@@ -721,9 +721,10 @@ $(XFS_LOGCHECK): tools/xfs-logcheck.c tools/xfs-log-replay.c tools/xfs-log-free.
 	$(HOSTCC) -std=c99 -O2 -Wall -Wextra -Werror -iquote sys \
 	    -o $@ $(filter %.c,$^)
 
-$(XFS_LOG_FIXTURE): tools/xfs-log-fixture.c $(XFS_FORMAT_HDR)
+$(XFS_LOG_FIXTURE): tools/xfs-log-fixture.c sys/fs/xfs/xfs_logfmt.c $(XFS_FORMAT_HDR)
 	@mkdir -p $(dir $@)
-	$(HOSTCC) -std=c99 -O2 -Wall -Wextra -Werror -iquote sys -o $@ $<
+	$(HOSTCC) -std=c99 -O2 -Wall -Wextra -Werror -iquote sys \
+	    -o $@ $(filter %.c,$^)
 
 .PHONY: test-xfs-log
 test-xfs-log: $(XFS_LOGCHECK) $(XFS_LOG_FIXTURE) tools/test-xfs-log.sh

@@ -469,10 +469,21 @@ decision reflects recovered metadata. Kernel self-tests cover matched
 and pending intents, reused IDs, incomplete transactions and journal
 updates that add or clear an unlinked bucket.
 
-The write path has no mount caller. Applying outstanding extent frees
-and reclaiming unlinked inodes in the kernel require durable deferred
-updates. Partial marker bodies, torn headers and live transaction
-reservations also remain Stage 2 work.
+The shared V2 codec can encode a complete Linux little-endian
+checkpoint containing full metadata buffers and extent-free completions.
+It packs cycle words across extended headers and ring wrap, and reserves
+room for both the checkpoint and its subsequent clean record outside the
+original active log. Host fixtures cover 512-byte and 4 KiB alignment,
+extended headers, failed reservation and checksum errors. Kernel tests
+replay a generated completion checkpoint against an earlier intent and
+verify the clean record emitted after its home write. Linux recovered
+generated AGI buffer updates on disposable stock V4 images of both
+sector sizes, and both images passed `xfs_repair -n`.
+
+The write path has no mount caller. Next, deferred recovery needs to
+stage allocator changes and publish their checkpoint before writing
+those home buffers. Recovery of partially written records and live
+transaction reservations also remain Stage 2 work.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)
 [XFS short-form attribute layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/extended_attributes.asciidoc)
 [XFS inode item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Inode_Log_Item)

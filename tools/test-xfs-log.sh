@@ -623,3 +623,28 @@ grep -Fx 'extent-free replay: intents=1 extents=2 blocks=4' "$tmp/out"
 "$check" "$tmp/pending-clean.img" > "$tmp/out"
 grep -Fx 'clean: head=1:4' "$tmp/out"
 test "$(read_be32 "$tmp/pending-clean.img" 148)" = 10
+
+# Encode a completion checkpoint, including a wrap with an extended cycle header.
+for kind in encoded-checkpoint encoded-extended encoded-clean; do
+        "$fixture" "$tmp/$kind.img" "$kind"
+        "$check" --check-intents --replay "$tmp/$kind-out.img" "$tmp/$kind.img" > "$tmp/out"
+        case $kind in
+        encoded-checkpoint) head='dirty: tail=1:29 head=2:2'; sector=48; blocks=1 ;;
+        encoded-extended) head='dirty: tail=1:112 head=2:72'; sector=168; blocks=72 ;;
+        encoded-clean) head='clean: head=2:4'; sector=48; blocks=0 ;;
+        esac
+        grep -Fx "$head" "$tmp/out"
+        cp "$tmp/$kind.img" "$tmp/expected.img"
+        if [ "$blocks" -ne 0 ]; then
+                grep -Fx 'extent-free: matched=1 unmatched-completions=0 pending=0' "$tmp/out"
+                dd if=/dev/zero bs=512 count="$blocks" status=none | tr '\000' r |
+                    dd of="$tmp/expected.img" bs=512 seek="$sector" conv=notrunc status=none
+        fi
+        cmp "$tmp/expected.img" "$tmp/$kind-out.img"
+done
+printf '\377' | dd of="$tmp/encoded-extended.img" bs=1 seek=$((4096 + 121 * 512 + 4)) conv=notrunc status=none
+if "$check" --replay "$tmp/rejected.img" "$tmp/encoded-extended.img" > "$tmp/out" 2> "$tmp/err"; then
+        exit 1
+fi
+grep -F 'invalid cycle stamp or checksum' "$tmp/err"
+test ! -e "$tmp/rejected.img"
