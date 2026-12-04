@@ -28,7 +28,7 @@ struct xfs_mount {
         struct xfs_inode *inodes[XFS_HASH_SIZE];
         uint64_t blocks, root, log_start, icount, ifree, fdblocks;
         uint32_t agblocks, agcount, log_blocks, sector_size, inode_size;
-        uint8_t ag_shift, inop_shift, dir_shift, ftype;
+        uint8_t ag_shift, inop_shift, dir_shift, ftype, lazy_counts;
         uint8_t uuid[16];
 };
 
@@ -67,6 +67,7 @@ struct xfs_recovery {
         uint32_t ag_blocks, ag_count, record_size, checkpoint_tid;
         size_t marker_sectors;
         int walked, attempted, needs_staging, tentative, pending_deferred;
+        int lazy_counts, counts_staged;
         unsigned char marker[XFS_LOG_MAXHDR + XFS_BLOCK_SIZE];
 };
 

@@ -104,6 +104,7 @@ xfs_super(struct xfs_mount *xm)
         xm->ag_shift = p[124];
         xm->dir_shift = p[192];
         xm->ftype = (features & XFS_V4_FTYPE) != 0;
+        xm->lazy_counts = (features & XFS_V4_LAZYSB) != 0;
         xm->blocks = xfs_be64(p + 8);
         xm->root = xfs_be64(p + 56);
         xm->agblocks = xfs_be32(p + 84);

@@ -212,6 +212,7 @@ prepare_clean_record(struct xfs_mount *xm, struct xfs_recovery *r,
         r->ag_shift = xm->ag_shift;
         r->ag_blocks = xm->agblocks;
         r->ag_count = xm->agcount;
+        r->lazy_counts = xm->lazy_counts;
         return 0;
 }
 
@@ -653,6 +654,7 @@ publish_checkpoint(struct xfs_recovery *r, const struct prepared_checkpoint *p)
                 r->marker_sectors = p->encoded.clean_blocks / step;
                 memcpy(r->marker, p->record + CHECKPOINT_CAPACITY, r->marker_sectors * ss);
                 r->needs_staging = 1;
+                r->counts_staged = 0;
                 r->attempted = 0;
         }
         return error;
@@ -756,6 +758,7 @@ xfs_recovery_write(struct xfs_recovery *r, const struct xfs_recovery_write *map,
         if (r->attempted)
                 return EALREADY;
         if (!r->walked || r->needs_staging || r->tentative || r->pending_deferred ||
+            (r->lazy_counts && !r->counts_staged) ||
             (count != 0 && map == NULL))
                 return EINVAL;
         for (size_t i = 0; i < count; i++) {

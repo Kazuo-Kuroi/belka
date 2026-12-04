@@ -15,6 +15,8 @@
 
 #define REPLAY_BUCKETS 128
 #define NULL_AGINO UINT32_MAX
+#define AGF_MAGIC 0x58414746u
+#define SB_MAGIC 0x58465342u
 #define BMAP_MAGIC 0x424d4150u
 #define BMAP_LONG_HEADER 24
 #define BMAP_ROOT_HEADER 4
@@ -604,60 +606,131 @@ stage_checkpoint(void *arg, uint32_t tid __unused, const struct xfs_log_region *
         return 0;
 }
 
+static void
+store_be32(unsigned char *p, uint32_t value)
+{
+        p[0] = (unsigned char)(value >> 24);
+        p[1] = (unsigned char)(value >> 16);
+        p[2] = (unsigned char)(value >> 8);
+        p[3] = (unsigned char)value;
+}
+
+/* Read from the replay view without retaining sectors that will not be written. */
 static int
-check_orphans(const struct buffer_scan *s)
+recovery_sector(const struct buffer_scan *s, uint64_t block, unsigned char *scratch,
+    const unsigned char **out)
 {
         const struct xfs_recovery *r = s->r;
-        const unsigned sector_size = r->log_sector_step * r->dev->bd_secsize;
         const unsigned device_step = r->dev->bd_secsize / XFS_LOG_BASIC;
-        const unsigned step = sector_size / XFS_LOG_BASIC;
+
+        if (!valid_destination(r, block, r->log_sector_step * device_step))
+                return EIO;
+        const struct replay_sector *staged = find_sector(s, block);
+
+        *out = staged != NULL ? staged->data : scratch;
+        return staged != NULL ? 0 : blkdev_read(r->dev, block / device_step,
+            scratch, r->log_sector_step);
+}
+
+static int
+scan_ag_headers(const struct buffer_scan *s, unsigned char *scratch, uint64_t counts[3])
+{
+        const struct xfs_recovery *r = s->r;
+        const unsigned size = r->log_sector_step * r->dev->bd_secsize;
+        const unsigned step = size / XFS_LOG_BASIC;
         const unsigned fs_step = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
-        const uint64_t limit = volume_basic_blocks(r);
-        unsigned char *scratch = kmem_alloc(sector_size, KM_NOSLEEP);
-        int error = 0;
+        const uint64_t fs_blocks = volume_basic_blocks(r) / fs_step;
 
-        if (scratch == NULL)
-                return ENOMEM;
         for (uint32_t ag = 0; ag < r->ag_count; ag++) {
-                uint64_t start = (uint64_t)ag * r->ag_blocks * fs_step;
-                uint32_t length = (uint32_t)((limit - start) / fs_step);
-                uint64_t block = start + 2 * step;
-                const struct replay_sector *staged = find_sector(s, block);
-                const unsigned char *agi = scratch;
+                uint64_t start = (uint64_t)ag * r->ag_blocks;
+                uint32_t length = fs_blocks - start < r->ag_blocks ?
+                    (uint32_t)(fs_blocks - start) : r->ag_blocks;
+                uint64_t block = start * fs_step;
+                const unsigned char *agi, *agf;
+                int error;
 
-                if ((limit - start) / fs_step > r->ag_blocks)
-                        length = r->ag_blocks;
-                if ((uint64_t)length * fs_step < 4 * step ||
-                    !valid_destination(r, block, step)) {
-                        error = EIO;
-                        break;
-                }
-                if (staged != NULL) {
-                        agi = staged->data;
-                } else {
-                        error = blkdev_read(r->dev, block / device_step,
-                            scratch, r->log_sector_step);
-                        if (error != 0)
-                                break;
-                }
-                uint32_t count = xfs_be32(agi + 16);
+                if ((uint64_t)length * fs_step < 4 * step)
+                        return EIO;
+                error = recovery_sector(s, block + 2 * step, scratch, &agi);
+                if (error != 0)
+                        return error;
+                uint32_t inodes = xfs_be32(agi + 16), ifree = xfs_be32(agi + 28);
 
                 if (xfs_be32(agi) != XFS_AGI_MAGIC || xfs_be32(agi + 4) != 1 ||
                     xfs_be32(agi + 8) != ag || xfs_be32(agi + 12) != length ||
-                    count > ((uint64_t)length << r->inop_shift) ||
-                    xfs_be32(agi + 28) > count) {
-                        error = EIO;
-                        break;
-                }
+                    inodes > ((uint64_t)length << r->inop_shift) || ifree > inodes)
+                        return EIO;
                 for (unsigned i = 0; i < XFS_AGI_BUCKETS; i++)
-                        if (xfs_be32(agi + XFS_AGI_UNLINK + i * 4) != NULL_AGINO) {
-                                error = EOPNOTSUPP;
-                                break;
-                        }
+                        if (xfs_be32(agi + XFS_AGI_UNLINK + i * 4) != NULL_AGINO)
+                                return EOPNOTSUPP;
+
+                if (!r->lazy_counts)
+                        continue;
+                error = recovery_sector(s, block + step, scratch, &agf);
                 if (error != 0)
-                        break;
+                        return error;
+                unsigned slots = size / 4;
+                uint32_t first = xfs_be32(agf + 40), last = xfs_be32(agf + 44);
+                uint32_t fl = xfs_be32(agf + 48), free = xfs_be32(agf + 52);
+                uint64_t ag_free = (uint64_t)free + fl + xfs_be32(agf + 60);
+
+                if (xfs_be32(agf) != AGF_MAGIC || xfs_be32(agf + 4) != 1 ||
+                    xfs_be32(agf + 8) != ag || xfs_be32(agf + 12) != length ||
+                    first >= slots || last >= slots || fl > slots ||
+                    (first + fl + slots - 1) % slots != last ||
+                    ag_free > length || xfs_be32(agf + 56) > free)
+                        return EIO;
+                counts[0] += inodes;
+                counts[1] += ifree;
+                counts[2] += ag_free;
         }
-        kmem_free(scratch, sector_size);
+        return 0;
+}
+
+static int
+finish_scan(struct buffer_scan *s, int deferred)
+{
+        const struct xfs_recovery *r = s->r;
+        const unsigned size = r->log_sector_step * r->dev->bd_secsize;
+        unsigned char *scratch = kmem_alloc(size, KM_NOSLEEP);
+        unsigned char counters[24];
+        const unsigned char *sb;
+        uint64_t counts[3] = { 0 }, old[3];
+        int error;
+
+        if (scratch == NULL)
+                return ENOMEM;
+        error = recovery_sector(s, 0, scratch, &sb);
+        if (error != 0)
+                goto out;
+        uint32_t features = xfs_be32(sb + 200) | xfs_be32(sb + 204);
+
+        if (xfs_be32(sb) != SB_MAGIC || (xfs_be16(sb + 100) & 15u) != 4 ||
+            xfs_be64(sb + 8) != volume_basic_blocks(r) / (XFS_BLOCK_SIZE / XFS_LOG_BASIC) ||
+            xfs_be32(sb + 84) != r->ag_blocks || xfs_be32(sb + 88) != r->ag_count ||
+            !!(features & XFS_V4_LAZYSB) != r->lazy_counts) {
+                error = EIO;
+                goto out;
+        }
+        for (unsigned i = 0; i < 3; i++)
+                old[i] = xfs_be64(sb + 128 + i * 8);
+        error = scan_ag_headers(s, scratch, counts);
+        if (error != 0 || !r->lazy_counts)
+                goto out;
+        if (counts[0] == 0) {
+                error = EIO;
+                goto out;
+        }
+        if (!deferred && (counts[0] != old[0] || counts[1] != old[1] ||
+            counts[2] != old[2])) {
+                for (unsigned i = 0; i < 3; i++) {
+                        store_be32(counters + i * 8, (uint32_t)(counts[i] >> 32));
+                        store_be32(counters + i * 8 + 4, (uint32_t)counts[i]);
+                }
+                error = stage_bytes(s, 0, 128, counters, sizeof(counters));
+        }
+out:
+        kmem_free(scratch, size);
         return error;
 }
 
@@ -705,7 +778,7 @@ scan_replay(struct xfs_recovery *r, struct buffer_scan *s, int deferred)
         s->collect_cancels = 0;
         s->checkpoint = 0;
         error = xfs_recovery_walk(r, stage_checkpoint, s);
-        return error != 0 ? error : check_orphans(s);
+        return error != 0 ? error : finish_scan(s, deferred);
 }
 
 static void
@@ -751,6 +824,7 @@ xfs_recovery_stage_buffers(struct xfs_recovery *r, struct xfs_replay_buffers **o
 
         *out = NULL;
         r->walked = 0;
+        r->counts_staged = 0;
         if (s == NULL)
                 return error;
         plan = kmem_zalloc(sizeof(*plan), KM_NOSLEEP);
@@ -782,6 +856,7 @@ xfs_recovery_stage_buffers(struct xfs_recovery *r, struct xfs_replay_buffers **o
                     p->block / step, r->log_sector_step, p->data
                 };
         r->needs_staging = 0;
+        r->counts_staged = 1;
         *out = plan;
         return 0;
 }
@@ -807,8 +882,6 @@ xfs_recovery_free_buffers(struct xfs_replay_buffers *plan)
         kmem_free(plan, sizeof(*plan));
 }
 
-#define AGF_MAGIC 0x58414746u
-#define SB_MAGIC 0x58465342u
 #define ABTB_MAGIC 0x41425442u
 #define ABTC_MAGIC 0x41425443u
 #define ALLOC_HEADER 16
@@ -817,20 +890,12 @@ xfs_recovery_free_buffers(struct xfs_replay_buffers *plan)
 #define FREE_BUFFERS 4
 
 struct xfs_replay_free {
+        size_t count;
         struct xfs_log_vector vectors[2 * FREE_BUFFERS + 1];
         unsigned char format[FREE_BUFFERS][24];
         unsigned char efd[32];
         unsigned char data[FREE_BUFFERS][XFS_BLOCK_SIZE];
 };
-
-static void
-store_be32(unsigned char *p, uint32_t value)
-{
-        p[0] = (unsigned char)(value >> 24);
-        p[1] = (unsigned char)(value >> 16);
-        p[2] = (unsigned char)(value >> 8);
-        p[3] = (unsigned char)value;
-}
 
 static int
 read_afterimage(struct buffer_scan *s, uint64_t block, unsigned bytes,
@@ -1039,19 +1104,16 @@ prepare_root_free(struct buffer_scan *s, const struct active_intent *intent,
 
         if (intent->count != 1)
                 return EOPNOTSUPP;
-        error = read_afterimage(s, 0, ss, sb);
-        if (error != 0)
-                return error;
-        if (xfs_be32(sb) != SB_MAGIC || (xfs_be16(sb + 100) & 15u) != 4 ||
-            xfs_be64(sb + 8) != fs_blocks)
-                return EIO;
-        if ((xfs_be16(sb + 100) & XFS_V4_MOREBITS) &&
-            ((xfs_be32(sb + 200) | xfs_be32(sb + 204)) & 2u))
-                return EOPNOTSUPP;
-        uint64_t fdblocks = xfs_be64(sb + 144);
+        uint64_t fdblocks = 0;
 
-        if (fdblocks > fs_blocks - length)
-                return EIO;
+        if (!r->lazy_counts) {
+                error = read_afterimage(s, 0, ss, sb);
+                if (error != 0)
+                        return error;
+                fdblocks = xfs_be64(sb + 144);
+                if (fdblocks > fs_blocks - length)
+                        return EIO;
+        }
         error = read_afterimage(s, blocks[1], ss, agf);
         if (error != 0)
                 return error;
@@ -1061,6 +1123,9 @@ prepare_root_free(struct buffer_scan *s, const struct active_intent *intent,
                 return EIO;
         if (xfs_be32(agf + 28) != 1 || xfs_be32(agf + 32) != 1)
                 return EOPNOTSUPP;
+
+        if (r->lazy_counts && xfs_be32(agf + 60) != 0)
+                return EIO;
 
         unsigned first = xfs_be32(agf + 40), last = xfs_be32(agf + 44);
         unsigned fl_count = xfs_be32(agf + 48);
@@ -1095,24 +1160,27 @@ prepare_root_free(struct buffer_scan *s, const struct active_intent *intent,
                 error = insert_free_range(bno, cnt, agf, start, length);
         if (error != 0)
                 return error;
-        fdblocks += length;
-        store_be32(sb + 144, (uint32_t)(fdblocks >> 32));
-        store_be32(sb + 148, (uint32_t)fdblocks);
-        for (unsigned i = 0; i < FREE_BUFFERS; i++) {
+        if (!r->lazy_counts) {
+                fdblocks += length;
+                store_be32(sb + 144, (uint32_t)(fdblocks >> 32));
+                store_be32(sb + 148, (uint32_t)fdblocks);
+        }
+        plan->count = 0;
+        for (unsigned i = r->lazy_counts ? 1 : 0; i < FREE_BUFFERS; i++) {
                 int bytes = xfs_log_encode_full_buffer(plan->format[i],
                     sizeof(plan->format[i]), blocks[i], sizes[i] / XFS_LOG_BASIC, types[i]);
 
                 if (bytes < 0)
                         return EIO;
-                plan->vectors[2 * i] = (struct xfs_log_vector){ plan->format[i], bytes };
-                plan->vectors[2 * i + 1] = (struct xfs_log_vector){ plan->data[i], sizes[i] };
+                plan->vectors[plan->count++] = (struct xfs_log_vector){ plan->format[i], bytes };
+                plan->vectors[plan->count++] = (struct xfs_log_vector){ plan->data[i], sizes[i] };
         }
         const struct xfs_log_extent_item item = { intent->id, 1, 12, intent->first_extent };
         int bytes = xfs_log_encode_efd(plan->efd, sizeof(plan->efd), &item);
 
         if (bytes < 0)
                 return EIO;
-        plan->vectors[2 * FREE_BUFFERS] = (struct xfs_log_vector){ plan->efd, bytes };
+        plan->vectors[plan->count++] = (struct xfs_log_vector){ plan->efd, bytes };
         return 0;
 }
 
@@ -1152,7 +1220,7 @@ xfs_recovery_prepare_free(struct xfs_recovery *r, struct xfs_replay_free **out,
         }
         *out = plan;
         *vectors = plan->vectors;
-        *count = 2 * FREE_BUFFERS + 1;
+        *count = plan->count;
         return 0;
 }
 
