@@ -901,7 +901,6 @@ xfs_recovery_free_buffers(struct xfs_replay_buffers *plan)
 #define FREE_FORMAT_SIZE 24
 #define FREE_BUFFER_OVERHEAD (2 * XFS_LOG_OP_SIZE + FREE_FORMAT_SIZE)
 #define FREE_AG_BUFFERS 3
-#define FREE_SPLIT_BLOCKS 4
 
 struct free_leaf_image {
         uint32_t agb;
@@ -999,33 +998,6 @@ sort_keys(uint64_t *keys, size_t count)
         }
 }
 
-/* Verify the count tree in (extent length, start block) order. */
-static int
-check_count_leaf(const unsigned char *bno, const unsigned char *cnt)
-{
-        const unsigned count = xfs_be16(bno + 6);
-        const unsigned char *rec = bno + ALLOC_HEADER;
-        const unsigned char *dst = cnt + ALLOC_HEADER;
-        uint64_t *keys = kmem_alloc(ALLOC_LEAF_MAX * sizeof(*keys), KM_NOSLEEP);
-        int error = 0;
-
-        if (keys == NULL)
-                return ENOMEM;
-        for (unsigned i = 0; i < count; i++, rec += ALLOC_RECORD)
-                keys[i] = (uint64_t)xfs_be32(rec + 4) << 32 | xfs_be32(rec);
-        sort_keys(keys, count);
-        for (unsigned i = 0; i < count; i++, dst += ALLOC_RECORD) {
-                uint32_t start = (uint32_t)keys[i], length = (uint32_t)(keys[i] >> 32);
-
-                if (xfs_be32(dst) != start || xfs_be32(dst + 4) != length) {
-                        error = EIO;
-                        break;
-                }
-        }
-        kmem_free(keys, ALLOC_LEAF_MAX * sizeof(*keys));
-        return error;
-}
-
 static int
 check_free_ranges(const struct xfs_recovery *r, const struct alloc_ag *ag,
     const uint64_t *ranges, size_t count,
@@ -1033,7 +1005,7 @@ check_free_ranges(const struct xfs_recovery *r, const struct alloc_ag *ag,
 {
         const unsigned char *agf = ag->agf;
         const unsigned fl_first = xfs_be32(agf + 40), fl_count = xfs_be32(agf + 48);
-        const unsigned children = leaves != NULL ? leaves->count : 0;
+        const unsigned children = leaves->count;
         const unsigned nreserved = 3 + children + fl_count;
         size_t bytes = nreserved * sizeof(uint64_t);
         uint64_t *reserved = kmem_alloc(bytes, KM_NOSLEEP);
@@ -1160,33 +1132,12 @@ sort_count_ranges(uint64_t *ranges, size_t count)
 }
 
 static void
-split_alloc_root(unsigned char *root, unsigned char *left, unsigned char *right,
-    const uint32_t *children, const uint64_t *ranges, size_t count, int by_count)
+init_alloc_block(unsigned char *block, uint32_t magic)
 {
-        uint32_t magic = xfs_be32(root);
-        size_t middle = count / 2;
-
-        memset(left, 0, XFS_BLOCK_SIZE);
-        store_be32(left, magic);
-        store_be32(left + 8, UINT32_MAX);
-        store_be32(left + 12, children[1]);
-        write_alloc_records(left, ranges, middle, by_count);
-
-        memset(right, 0, XFS_BLOCK_SIZE);
-        store_be32(right, magic);
-        store_be32(right + 8, children[0]);
-        store_be32(right + 12, UINT32_MAX);
-        write_alloc_records(right, ranges + middle, count - middle, by_count);
-
-        memset(root, 0, XFS_BLOCK_SIZE);
-        store_be32(root, magic);
-        store_be32(root + 4, (1u << 16) | 2);
-        store_be32(root + 8, UINT32_MAX);
-        store_be32(root + 12, UINT32_MAX);
-        memcpy(root + ALLOC_HEADER, left + ALLOC_HEADER, ALLOC_RECORD);
-        memcpy(root + ALLOC_HEADER + ALLOC_RECORD, right + ALLOC_HEADER, ALLOC_RECORD);
-        store_be32(root + ALLOC_PTR_OFFSET, children[0]);
-        store_be32(root + ALLOC_PTR_OFFSET + 4, children[1]);
+        memset(block, 0, XFS_BLOCK_SIZE);
+        store_be32(block, magic);
+        store_be32(block + 8, UINT32_MAX);
+        store_be32(block + 12, UINT32_MAX);
 }
 
 static size_t
@@ -1228,6 +1179,22 @@ alloc_internal_root(const unsigned char *root, uint32_t magic)
 }
 
 static int
+alloc_root_children(const unsigned char *root, unsigned depth, uint32_t magic,
+    unsigned *count)
+{
+        if (depth == 1) {
+                if (!alloc_leaf(root, magic))
+                        return EIO;
+                *count = 0;
+        } else {
+                if (!alloc_internal_root(root, magic))
+                        return EIO;
+                *count = xfs_be16(root + 6);
+        }
+        return 0;
+}
+
+static int
 read_alloc_children(struct buffer_scan *s, const struct alloc_ag *ag,
     const unsigned char *root, struct free_leaf_image *leaves, unsigned nleaves)
 {
@@ -1265,13 +1232,14 @@ read_alloc_children(struct buffer_scan *s, const struct alloc_ag *ag,
 }
 
 static int
-check_count_children(const struct free_leaf_image *leaves, unsigned nleaves,
-    const uint64_t *keys, size_t count)
+check_count_tree(const unsigned char *root, const struct free_leaf_image *leaves,
+    unsigned nleaves, const uint64_t *keys, size_t count)
 {
         size_t used = 0;
+        unsigned blocks = nleaves == 0 ? 1 : nleaves;
 
-        for (unsigned i = 0; i < nleaves; i++) {
-                const unsigned char *leaf = leaves[i].data;
+        for (unsigned i = 0; i < blocks; i++) {
+                const unsigned char *leaf = nleaves == 0 ? root : leaves[i].data;
                 const unsigned char *rec = leaf + ALLOC_HEADER;
                 unsigned nr = xfs_be16(leaf + 6);
 
@@ -1294,8 +1262,8 @@ alloc_leaf_count(size_t records, unsigned old, unsigned *out)
         size_t min = (records + ALLOC_LEAF_MAX - 1) / ALLOC_LEAF_MAX;
         size_t max = records / ALLOC_LEAF_MIN;
 
-        /* Below the minimum for two children, the root holds all records. */
-        if (max < 2 && records <= ALLOC_LEAF_MAX) {
+        /* Keep a root leaf that fits, and collapse underfull internal roots. */
+        if (records <= ALLOC_LEAF_MAX && (old == 0 || max < 2)) {
                 *out = 0;
                 return 0;
         }
@@ -1317,11 +1285,9 @@ resize_alloc_leaves(unsigned char *root, const struct free_leaf_image *old,
 {
         uint32_t magic = xfs_be32(root);
 
+        if ((old_count == 0) != (nleaves == 0))
+                init_alloc_block(root, magic);
         if (nleaves == 0) {
-                memset(root, 0, XFS_BLOCK_SIZE);
-                store_be32(root, magic);
-                store_be32(root + 8, UINT32_MAX);
-                store_be32(root + 12, UINT32_MAX);
                 write_alloc_records(root, ranges, count, by_count);
                 return;
         }
@@ -1334,8 +1300,7 @@ resize_alloc_leaves(unsigned char *root, const struct free_leaf_image *old,
                 } else {
                         leaf->agb = xfs_be32(ag->agfl + *first * 4);
                         *first = (*first + 1) % ag->slots;
-                        memset(leaf->data, 0, XFS_BLOCK_SIZE);
-                        store_be32(leaf->data, magic);
+                        init_alloc_block(leaf->data, magic);
                 }
         }
         store_be32(root + 4, (1u << 16) | nleaves);
@@ -1374,22 +1339,29 @@ retire_alloc_leaves(unsigned char *agfl, unsigned slots, unsigned *last,
 }
 
 static int
-rewrite_two_level(struct buffer_scan *s, const struct alloc_ag *ag,
+rewrite_alloc_trees(struct buffer_scan *s, const struct alloc_ag *ag,
     struct free_ag_images *images, const uint64_t *pending_ranges, size_t pending,
     struct xfs_replay_free *plan, size_t *payload, struct free_leaf_images **out)
 {
         unsigned char *agf = images->data[0], *bno = images->data[1], *cnt = images->data[2];
-        const unsigned nbno = xfs_be16(bno + 6), ncnt = xfs_be16(cnt + 6);
         const unsigned sector_size = ag->slots * 4;
         unsigned first = xfs_be32(agf + 40), last = xfs_be32(agf + 44);
-        unsigned fl_count = xfs_be32(agf + 48), new_bno, new_cnt;
-        size_t old_bytes = free_leaf_images_size(nbno + ncnt);
-        struct free_leaf_images *old = kmem_alloc(old_bytes, KM_NOSLEEP);
-        size_t max = (size_t)nbno * ALLOC_LEAF_MAX;
-        size_t bytes = (pending + 2 * max) * sizeof(uint64_t);
+        unsigned fl_count = xfs_be32(agf + 48), nbno, ncnt, new_bno, new_cnt;
         uint64_t *ranges = NULL, *keys;
         size_t old_count = 0, count;
         int error;
+
+        error = alloc_root_children(bno, xfs_be32(agf + 28), ABTB_MAGIC, &nbno);
+        if (error == 0)
+                error = alloc_root_children(cnt, xfs_be32(agf + 32), ABTC_MAGIC, &ncnt);
+        if (error != 0)
+                return error;
+        if (s->r->lazy_counts && xfs_be32(agf + 60) != nbno + ncnt)
+                return EIO;
+        size_t old_bytes = free_leaf_images_size(nbno + ncnt);
+        struct free_leaf_images *old = kmem_alloc(old_bytes, KM_NOSLEEP);
+        size_t max = (size_t)(nbno == 0 ? 1 : nbno) * ALLOC_LEAF_MAX;
+        size_t bytes = (pending + 2 * max) * sizeof(uint64_t);
 
         if (old == NULL)
                 return ENOMEM;
@@ -1408,11 +1380,13 @@ rewrite_two_level(struct buffer_scan *s, const struct alloc_ag *ag,
         }
         keys = ranges + pending + max;
         memcpy(ranges, pending_ranges, pending * sizeof(*ranges));
+        if (nbno == 0)
+                old_count = read_alloc_records(bno, ranges + pending);
         for (unsigned i = 0; i < nbno; i++)
                 old_count += read_alloc_records(bno_leaves[i].data, ranges + pending + old_count);
         memcpy(keys, ranges + pending, old_count * sizeof(*keys));
         sort_count_ranges(keys, old_count);
-        error = check_count_children(cnt_leaves, ncnt, keys, old_count);
+        error = check_count_tree(cnt, cnt_leaves, ncnt, keys, old_count);
         if (error == 0)
                 error = merge_free_ranges(agf, ranges, pending, old_count, &count);
         if (error == 0)
@@ -1483,7 +1457,7 @@ encode_free_buffer(struct xfs_log_vector *vectors, unsigned char *format,
 }
 
 static int
-prepare_group_free(struct buffer_scan *s, uint64_t ag, uint64_t *ranges,
+prepare_group_free(struct buffer_scan *s, uint64_t ag, const uint64_t *ranges,
     size_t pending, struct free_ag_images *images, struct xfs_replay_free *plan,
     uint64_t *freed, size_t *payload)
 {
@@ -1499,7 +1473,7 @@ prepare_group_free(struct buffer_scan *s, uint64_t ag, uint64_t *ranges,
         const unsigned sizes[] = { ss, XFS_BLOCK_SIZE, XFS_BLOCK_SIZE };
         const unsigned types[] = { XFS_BLFT_AGF, XFS_BLFT_BTREE, XFS_BLFT_BTREE };
         const unsigned slots = ss / 4;
-        unsigned char *agf = images->data[0], *bno = images->data[1], *cnt = images->data[2];
+        unsigned char *agf = images->data[0];
         unsigned char *agi, *agfl;
         struct free_leaf_images *leaves = NULL;
         int error;
@@ -1511,12 +1485,10 @@ prepare_group_free(struct buffer_scan *s, uint64_t ag, uint64_t *ranges,
             xfs_be32(agf + 8) != ag ||
             xfs_be32(agf + 12) != (remaining < r->ag_blocks ? remaining : r->ag_blocks))
                 return EIO;
-        unsigned depth = xfs_be32(agf + 28);
+        unsigned bno_depth = xfs_be32(agf + 28), cnt_depth = xfs_be32(agf + 32);
 
-        if ((depth != 1 && depth != 2) || xfs_be32(agf + 32) != depth)
+        if (bno_depth < 1 || bno_depth > 2 || cnt_depth < 1 || cnt_depth > 2)
                 return EOPNOTSUPP;
-        if (depth == 1 && r->lazy_counts && xfs_be32(agf + 60) != 0)
-                return EIO;
 
         unsigned first = xfs_be32(agf + 40), last = xfs_be32(agf + 44);
         unsigned fl_count = xfs_be32(agf + 48);
@@ -1543,63 +1515,10 @@ prepare_group_free(struct buffer_scan *s, uint64_t ag, uint64_t *ranges,
         const struct alloc_ag geometry = { ag_fsb, base, agf, agfl, slots, xfs_be32(agi + 20) };
         uint32_t old_free = xfs_be32(agf + 52);
 
-        if (depth == 2) {
-                if (!alloc_internal_root(bno, ABTB_MAGIC) || !alloc_internal_root(cnt, ABTC_MAGIC))
-                        return EIO;
-                unsigned nbno = xfs_be16(bno + 6), ncnt = xfs_be16(cnt + 6);
-
-                if (r->lazy_counts && xfs_be32(agf + 60) != nbno + ncnt)
-                        return EIO;
-                error = rewrite_two_level(s, &geometry, images, ranges, pending,
-                    plan, payload, &leaves);
-                if (error != 0)
-                        return error;
-        } else {
-                size_t count;
-
-                if (!alloc_leaf(bno, ABTB_MAGIC) || !alloc_leaf(cnt, ABTC_MAGIC) ||
-                    xfs_be16(bno + 6) != xfs_be16(cnt + 6))
-                        return EIO;
-                error = check_count_leaf(bno, cnt);
-                if (error == 0) {
-                        unsigned old_count = read_alloc_records(bno, ranges + pending);
-
-                        error = merge_free_ranges(agf, ranges, pending, old_count, &count);
-                }
-                if (error == 0)
-                        error = check_free_ranges(r, &geometry, ranges, count, NULL);
-                if (error != 0)
-                        return error;
-                if (count > 2 * ALLOC_LEAF_MAX)
-                        return EOPNOTSUPP;
-                if (count > ALLOC_LEAF_MAX) {
-                        uint32_t children[FREE_SPLIT_BLOCKS];
-
-                        if (fl_count < FREE_SPLIT_BLOCKS)
-                                return ENOSPC;
-                        error = reserve_free_leaves(r, plan, FREE_SPLIT_BLOCKS, 0, payload, &leaves);
-                        if (error != 0)
-                                return error;
-                        for (unsigned i = 0; i < FREE_SPLIT_BLOCKS; i++) {
-                                children[i] = xfs_be32(agfl + ((first + i) % slots) * 4);
-                                leaves->leaf[i].agb = children[i];
-                        }
-                        split_alloc_root(bno, leaves->leaf[0].data, leaves->leaf[1].data, children,
-                            ranges, count, 0);
-                        sort_count_ranges(ranges, count);
-                        split_alloc_root(cnt, leaves->leaf[2].data, leaves->leaf[3].data,
-                            children + 2, ranges, count, 1);
-                        store_be32(agf + 28, 2);
-                        store_be32(agf + 32, 2);
-                        store_be32(agf + 40, (first + FREE_SPLIT_BLOCKS) % slots);
-                        store_be32(agf + 48, fl_count - FREE_SPLIT_BLOCKS);
-                        store_be32(agf + 60, FREE_SPLIT_BLOCKS);
-                } else {
-                        write_alloc_records(bno, ranges, count, 0);
-                        sort_count_ranges(ranges, count);
-                        write_alloc_records(cnt, ranges, count, 1);
-                }
-        }
+        error = rewrite_alloc_trees(s, &geometry, images, ranges, pending,
+            plan, payload, &leaves);
+        if (error != 0)
+                return error;
         for (unsigned i = 0; i < FREE_AG_BUFFERS; i++) {
                 error = encode_free_buffer(plan->vectors + plan->count, images->format[i],
                     images->data[i], blocks[i], sizes[i], types[i]);
@@ -1731,7 +1650,7 @@ prepare_free_batch(struct buffer_scan *s, struct xfs_replay_free **out)
 
         size_t extra = (r->record_size - payload) / (XFS_LOG_OP_SIZE + FREE_FORMAT_SIZE);
         size_t capacity = sb_vectors + 2 * FREE_AG_BUFFERS * n_groups + extra + s->pending;
-        size_t range_bytes = (extents + ALLOC_LEAF_MAX) * sizeof(uint64_t);
+        size_t range_bytes = extents * sizeof(uint64_t);
         size_t plan_bytes = sizeof(struct xfs_replay_free) +
             capacity * sizeof(struct xfs_log_vector) +
             n_groups * sizeof(struct free_ag_images) + completion_bytes;

@@ -506,25 +506,20 @@ outstanding EFIs and extents across V4 allocation groups. It reads staged
 metadata and validates both free-space trees in each affected group. It
 rejects overlap between pending extents or with existing free space, AG
 headers, tree roots, blocks on the AGFL or the journal. It merges each
-group's pending extents before checking leaf capacity. If two child
-leaves per tree suffice, it can convert the original root leaves into
-internal roots and take four blocks from the head of the AGFL. The
-checkpoint carries the split children, the updated roots and the AGF.
-The AGF moves those four blocks from its freelist count to its tree
-block count.
+group's pending extents before checking leaf capacity.
 
-When both trees already have two levels, recovery validates the child
-pointers, sibling chains, separator keys and leaf occupancy. It compares
-both ordered indexes and checks that the tree blocks do not overlap free
-space or AGFL entries. It redistributes the merged records and keeps the
-existing leaf counts where occupancy permits. A tree that needs more
-leaves takes blocks from the AGFL head. A tree that needs fewer returns
-trailing leaves at the AGFL tail. Once the records fall below the minimum
-occupancy for two children, recovery turns both original roots into
-leaves and returns all their children to the AGFL. It keeps both levels
-at exactly the minimum occupancy. The two indexes can have different
-leaf counts above that threshold. The checkpoint includes the updated
-links, keys and counters. When leaves retire, it also includes
+Recovery supports each index at one or two levels. For internal roots,
+it validates child pointers, sibling chains, separator keys and leaf
+occupancy. It compares both ordered indexes and checks that tree blocks do
+not overlap free space or AGFL entries. It redistributes the merged
+records and chooses each tree's shape independently. A root leaf grows
+children only when its records exceed leaf capacity. A tree that needs
+more leaves takes blocks from the AGFL head. A tree that needs fewer
+returns trailing leaves at the AGFL tail. An internal root collapses
+when its records fall below the minimum occupancy for two children.
+At exactly that minimum, an allocation group can retain a root leaf in
+one index and an internal root in the other. The checkpoint includes
+the updated links, keys and AGF counters. When leaves retire, it includes
 the changed AGFL sector and a buffer cancellation for each retired block
 so earlier logged writes to those blocks are skipped during replay.
 [XFS buffer invalidation](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/xfs_trans_buf.c)
@@ -549,9 +544,9 @@ allocation groups, including a short final group, and exercise restart
 after the checkpoint body flush and after the home flush.
 [XFS summary counter recovery](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/xfs_mount.c)
 
-The write path has no mount caller. Mixed or deeper tree levels, AGFL
-replenishment, batches needing multiple checkpoints and orphan reclaim
-remain Stage 2 work.
+The write path has no mount caller. Deeper trees, AGFL replenishment,
+batches needing multiple checkpoints and orphan reclaim remain Stage 2
+work.
 A torn header or body that fails the stamp and byte checks is rejected.
 Recovery of those cases and live transaction reservations remain open.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)
