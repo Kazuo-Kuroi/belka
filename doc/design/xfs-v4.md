@@ -503,7 +503,7 @@ changed on-disk body and a different reconstruction.
 
 The kernel allocator can prepare one extent-free checkpoint for multiple
 outstanding EFIs and extents across V4 allocation groups. It reads staged
-metadata and validates both free-space roots in each affected group. It
+metadata and validates both free-space trees in each affected group. It
 rejects overlap between pending extents or with existing free space, AG
 headers, tree roots, blocks on the AGFL or the journal. It merges each
 group's pending extents before checking leaf capacity. If two child
@@ -512,6 +512,14 @@ internal roots and take four blocks from the head of the AGFL. The
 checkpoint carries the split children, the updated roots and the AGF.
 The AGF moves those four blocks from its freelist count to its tree
 block count.
+
+When both trees already have two levels, recovery validates the child
+pointers, sibling chains, separator keys and leaf occupancy. It compares
+both ordered indexes and checks that the tree blocks do not overlap free
+space or AGFL entries. If the merged records fit the original leaf counts
+of both trees, it redistributes the records among those leaves and updates
+the root keys. The two indexes can have different leaf counts. These
+updates keep the existing blocks and AGFL accounting.
 
 The checkpoint emits the allocator buffers in group number order,
 followed by an EFD for each EFI with its original ID and extent list.
@@ -533,11 +541,11 @@ allocation groups, including a short final group, and exercise restart
 after the checkpoint body flush and after the home flush.
 [XFS summary counter recovery](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/xfs_mount.c)
 
-The write path has no mount caller. Existing multi-level tree updates,
-AGFL replenishment, batches needing multiple checkpoints and orphan
-reclaim remain Stage 2 work. A torn header or body that fails the stamp
-and byte checks is rejected. Recovery of those cases and live transaction
-reservations remain open.
+The write path has no mount caller. Mixed or deeper tree levels, growth
+or collapse of existing internal trees, AGFL replenishment, batches
+needing multiple checkpoints and orphan reclaim remain Stage 2 work.
+A torn header or body that fails the stamp and byte checks is rejected.
+Recovery of those cases and live transaction reservations remain open.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)
 [XFS short-form attribute layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/extended_attributes.asciidoc)
 [XFS inode item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Inode_Log_Item)
