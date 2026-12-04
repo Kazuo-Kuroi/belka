@@ -75,6 +75,7 @@
 #define XFS_BLFT_SHIFT          11
 #define XFS_BLFT_BTREE          4
 #define XFS_BLFT_AGF            5
+#define XFS_BLFT_AGFL           6
 #define XFS_BLFT_AGI            7
 #define XFS_BLFT_DINO           8
 #define XFS_BLFT_SB             18
@@ -211,6 +212,7 @@ struct xfs_log_recovery_records {
 /* Encode complete Linux little-endian checkpoints and reserve their clean tail. */
 int xfs_log_encode_full_buffer(unsigned char *, size_t, uint64_t, unsigned,
     unsigned);
+int xfs_log_encode_cancel_buffer(unsigned char *, size_t, uint64_t, unsigned);
 int xfs_log_encode_efd(unsigned char *, size_t, const struct xfs_log_extent_item *);
 int xfs_log_encode_checkpoint(unsigned char *, size_t, const struct xfs_log_emit *,
     uint32_t, const struct xfs_log_vector *, size_t);

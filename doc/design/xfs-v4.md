@@ -516,10 +516,15 @@ block count.
 When both trees already have two levels, recovery validates the child
 pointers, sibling chains, separator keys and leaf occupancy. It compares
 both ordered indexes and checks that the tree blocks do not overlap free
-space or AGFL entries. If the merged records fit the original leaf counts
-of both trees, it redistributes the records among those leaves and updates
-the root keys. The two indexes can have different leaf counts. These
-updates keep the existing blocks and AGFL accounting.
+space or AGFL entries. It redistributes the merged records and keeps the
+existing leaf counts where occupancy permits. A tree that needs more
+leaves takes blocks from the AGFL head. A tree that needs fewer returns
+trailing leaves at the AGFL tail. Both roots stay internal, and the two
+indexes can have different leaf counts. The checkpoint includes the
+updated links, keys and counters. When leaves retire, it also includes
+the changed AGFL sector and a buffer cancellation for each retired block
+so earlier logged writes to those blocks are skipped during replay.
+[XFS buffer invalidation](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/xfs_trans_buf.c)
 
 The checkpoint emits the allocator buffers in group number order,
 followed by an EFD for each EFI with its original ID and extent list.
@@ -541,9 +546,9 @@ allocation groups, including a short final group, and exercise restart
 after the checkpoint body flush and after the home flush.
 [XFS summary counter recovery](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/xfs_mount.c)
 
-The write path has no mount caller. Mixed or deeper tree levels, growth
-or collapse of existing internal trees, AGFL replenishment, batches
-needing multiple checkpoints and orphan reclaim remain Stage 2 work.
+The write path has no mount caller. Mixed or deeper tree levels, internal
+root collapse, AGFL replenishment, batches needing multiple checkpoints
+and orphan reclaim remain Stage 2 work.
 A torn header or body that fails the stamp and byte checks is rejected.
 Recovery of those cases and live transaction reservations remain open.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)

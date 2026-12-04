@@ -395,31 +395,47 @@ xfs_log_extent_decode(const unsigned char *p, size_t length,
         return 0;
 }
 
-/* One format vector, followed by a vector with the full buffer contents. */
-int
-xfs_log_encode_full_buffer(unsigned char *p, size_t capacity, uint64_t block,
-    unsigned sectors, unsigned type)
+static int
+encode_buffer_format(unsigned char *p, size_t capacity, uint64_t block,
+    unsigned sectors, unsigned flags, int cancelled)
 {
-        if (sectors == 0 || sectors > XFS_BUF_MAX_BYTES / XFS_LOG_BASIC ||
-            (type != 0 && (type < XFS_BLFT_BTREE || type > XFS_BLFT_SB)))
+        if (sectors == 0 || sectors > XFS_BUF_MAX_BYTES / XFS_LOG_BASIC)
                 return -1;
         unsigned chunks = sectors * (XFS_LOG_BASIC / XFS_BUF_CHUNK);
         unsigned words = (chunks + 31) / 32, bytes = 20 + words * 4;
 
         if (bytes > capacity)
                 return -1;
-        log_store_le32(p, XFS_LI_BUF | (2u << 16));
-        log_store_le32(p + 4, (sectors << 16) | (type << XFS_BLFT_SHIFT));
+        log_store_le32(p, XFS_LI_BUF | ((cancelled ? 1u : 2u) << 16));
+        log_store_le32(p + 4, (sectors << 16) | flags);
         log_store_le32(p + 8, (uint32_t)block);
         log_store_le32(p + 12, (uint32_t)(block >> 32));
         log_store_le32(p + 16, words);
         for (unsigned i = 0; i < words; i++) {
                 unsigned bits = chunks - i * 32;
 
-                log_store_le32(p + 20 + i * 4, bits < 32 ?
-                    (UINT32_C(1) << bits) - 1 : UINT32_MAX);
+                uint32_t map = bits < 32 ? (UINT32_C(1) << bits) - 1 : UINT32_MAX;
+
+                log_store_le32(p + 20 + i * 4, cancelled ? 0 : map);
         }
         return (int)bytes;
+}
+
+/* One format vector, followed by a vector with the full buffer contents. */
+int
+xfs_log_encode_full_buffer(unsigned char *p, size_t capacity, uint64_t block,
+    unsigned sectors, unsigned type)
+{
+        if (type != 0 && (type < XFS_BLFT_BTREE || type > XFS_BLFT_SB))
+                return -1;
+        return encode_buffer_format(p, capacity, block, sectors, type << XFS_BLFT_SHIFT, 0);
+}
+
+int
+xfs_log_encode_cancel_buffer(unsigned char *p, size_t capacity, uint64_t block,
+    unsigned sectors)
+{
+        return encode_buffer_format(p, capacity, block, sectors, XFS_BLF_CANCEL, 1);
 }
 
 /* Emit the Linux 64-bit completion for a decoded 32-bit or 64-bit intent. */
