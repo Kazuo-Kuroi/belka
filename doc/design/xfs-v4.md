@@ -535,13 +535,16 @@ leaves and propagates new separator keys through their ancestors. When
 an index needs one additional leaf, recovery can split an overflowing
 leaf. It prefers a parent with a spare pointer. If the parent is full
 and the root has room, recovery splits the parent first and moves half
-of its child pointers to a new internal block. Growth uses the AGFL
-reserve. If it falls short, recovery takes blocks from the largest
-previously free extent and recalculates both indexes' occupancy. A
-refill can remove a whole extent and make a split unnecessary. The
-same checkpoint updates both indexes, the AGFL and the AGF counters.
-The refill transfers already free blocks, so the global free count
-increases only by the space returned by the completed intents. When an index needs one fewer leaf,
+of its child pointers to a new internal block. If a two-level index has
+a full root, recovery moves its pointers into two new intermediate
+blocks, then splits the overflowing leaf. The AGF records the new depth
+and keeps the original root block. Growth uses the AGFL reserve. If it
+falls short, recovery takes blocks from the largest previously free
+extent and recalculates both indexes' occupancy. A refill can remove a
+whole extent and make a split unnecessary. The same checkpoint updates
+both indexes, the AGFL and the AGF counters. The refill transfers
+already free blocks, so the global free count increases only by the
+space returned by the completed intents. When an index needs one fewer leaf,
 recovery can merge adjacent leaves that fit in one block if the retiring
 leaf's parent can lose a pointer. If the parent is at minimum occupancy,
 recovery can instead merge it with an adjacent parent when their
@@ -575,10 +578,10 @@ allocation groups, including a short final group, and exercise restart
 after the checkpoint body flush and after the home flush.
 [XFS summary counter recovery](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/xfs_mount.c)
 
-The write path has no mount caller. Splitting full roots, adding or
-retiring several leaves per index in one recovery batch, deeper trees,
-batches needing multiple checkpoints and orphan reclaim remain Stage 2
-work.
+The write path has no mount caller. Growing an allocation group with
+two full two-level indexes, growing beyond three levels, adding or
+retiring several leaves per index in one recovery batch, batches needing
+multiple checkpoints and orphan reclaim remain Stage 2 work.
 A torn header or body that fails the stamp and byte checks is rejected.
 Recovery of those cases and live transaction reservations remain open.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)

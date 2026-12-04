@@ -2412,7 +2412,8 @@ recovery_deep_start(unsigned leaf, unsigned rec, unsigned records, unsigned leav
         unsigned start = 2000 + 2 * (leaf * records + rec);
 
         /* Leave room for an isolated free in the right half of the full parent. */
-        if (leaves == RECOVERY_PARENT_LEAVES && (leaf > 200 || (leaf == 200 && rec != 0)))
+        if ((leaves == RECOVERY_PARENT_LEAVES || records == 510) &&
+            (leaf > 200 || (leaf == 200 && rec != 0)))
                 start += 2;
         return start;
 }
@@ -2620,25 +2621,31 @@ done:
         kmem_free(media, bytes);
 }
 
+enum recovery_growth {
+        RECOVERY_GROW_LEAF,
+        RECOVERY_GROW_PARENT,
+        RECOVERY_GROW_ROOT
+};
+
 static void
 recovery_deep_growth_image(int lazy, unsigned reserve, unsigned record_size,
-    int parent_split, int split_right, int refill)
+    enum recovery_growth shape, int split_right, int refill)
 {
         unsigned char *media = recovery_disk.large;
         unsigned char *agf = media + XFS_LOG_BASIC;
         unsigned char *agfl = media + 3 * XFS_LOG_BASIC;
-        unsigned log_first = parent_split ? RECOVERY_PARENT_LOG : RECOVERY_LOG_FIRST;
-        unsigned log_blocks = parent_split ? RECOVERY_PARENT_LOG_BLOCKS : 12;
+        unsigned leaves = shape == RECOVERY_GROW_PARENT ? RECOVERY_PARENT_LEAVES : RECOVERY_DEEP_LEAVES;
+        unsigned log_first = shape == RECOVERY_GROW_LEAF ? RECOVERY_LOG_FIRST : RECOVERY_PARENT_LOG;
+        unsigned log_blocks = shape == RECOVERY_GROW_LEAF ? 12 : RECOVERY_PARENT_LOG_BLOCKS;
         unsigned char *log = media + log_first * XFS_BLOCK_SIZE;
         unsigned char payload[512] = { 0 }, item[32] = { 0 };
         unsigned char header[sizeof(recovery_test_checkpoint)], *p = payload;
         const uint64_t lsn = UINT64_C(1) << 32;
 
-        recovery_deep_alloc_image(lazy, 0, 510,
-            parent_split ? RECOVERY_PARENT_LEAVES : RECOVERY_DEEP_LEAVES, refill);
+        recovery_deep_alloc_image(lazy, shape == RECOVERY_GROW_ROOT, 510, leaves, refill);
         recovery_test_be32(media + 52, log_first);
         recovery_test_be32(media + 96, log_blocks);
-        unsigned first = parent_split ? 126 : 127;
+        unsigned first = shape == RECOVERY_GROW_LEAF ? 127 : 126;
 
         recovery_test_be32(agf + 40, first);
         recovery_test_be32(agf + 44, (first + reserve - 1) % 128);
@@ -2654,8 +2661,7 @@ recovery_deep_growth_image(int lazy, unsigned reserve, unsigned record_size,
         recovery_test_le32(item, XFS_LI_EFI | (1u << 16));
         recovery_test_le32(item + 4, 1);
         recovery_test_le32(item + 8, 7);
-        recovery_test_le32(item + 16, split_right ? recovery_deep_start(200, 0, 510,
-            RECOVERY_PARENT_LEAVES) + 2 : 1997);
+        recovery_test_le32(item + 16, split_right ? recovery_deep_start(200, 0, 510, leaves) + 2 : 1997);
         recovery_test_le32(item + 24, 1);
         p = recovery_test_op(p, 1, XFS_LOG_START, NULL, 0);
         p = recovery_test_op(p, 1, 0, header, sizeof(header));
@@ -2717,7 +2723,7 @@ test_xfs_deep_growth(struct xfs_mount *xm)
                 const struct xfs_log_vector *vectors;
                 size_t count;
 
-                recovery_deep_growth_image(lazy, n == 3 ? 1 : 2, n == 4 ? 32768 : 65536, 0, 0, 0);
+                recovery_deep_growth_image(lazy, n == 3 ? 1 : 2, n == 4 ? 32768 : 65536, RECOVERY_GROW_LEAF, 0, 0);
                 memcpy(durable, media, bytes);
                 CHECK(xfs_recovery_begin(xm, &r) == 0);
                 if (r == NULL)
@@ -2866,7 +2872,7 @@ test_xfs_deep_parent_split(struct xfs_mount *xm)
                 size_t count;
 
                 recovery_deep_growth_image(lazy, reserve, n == 4 ? 32768 : 65536,
-                    1, split_right, refill);
+                    RECOVERY_GROW_PARENT, split_right, refill);
                 memcpy(durable, media, bytes);
                 CHECK(xfs_recovery_begin(xm, &r) == 0);
                 if (r == NULL)
@@ -2947,6 +2953,144 @@ test_xfs_deep_parent_split(struct xfs_mount *xm)
                                 check_deep_parent_split(media, 0, split_right);
                                 check_deep_parent_split(media, 1, split_right);
                         }
+                        xfs_recovery_free_buffers(redo);
+                }
+done:
+                if (r != NULL)
+                        xfs_recovery_end(r);
+                xfs_recovery_free_extent_plan(plan);
+                recovery_disk.fail = 0;
+        }
+        xm->dev->bd_nsectors = sectors;
+        recovery_disk.large = recovery_disk.large_durable = NULL;
+        recovery_disk.large_size = 0;
+        kmem_free(durable, bytes);
+        kmem_free(media, bytes);
+}
+
+static void
+check_lifted_alloc_root(const unsigned char *media, unsigned first_parent, unsigned target)
+{
+        const unsigned first_leaf = RECOVERY_DEEP_DATA + RECOVERY_DEEP_LEAVES;
+        const unsigned new_leaf = first_parent + 2;
+        const unsigned char *root = media + 2 * XFS_BLOCK_SIZE;
+        unsigned visited = 0, previous = UINT32_MAX;
+
+        CHECK(xfs_be32(root + 4) == 0x00020002);
+        CHECK(xfs_be32(root + 8) == UINT32_MAX && xfs_be32(root + 12) == UINT32_MAX);
+        CHECK(xfs_be32(root + 2736) == first_parent && xfs_be32(root + 2740) == first_parent + 1);
+        CHECK(xfs_be32(root + 2744) == 0);
+        for (unsigned j = 0; j < 2; j++) {
+                const unsigned char *parent = media + (first_parent + j) * XFS_BLOCK_SIZE;
+                unsigned children = RECOVERY_DEEP_LEAVES / 2 + (j == (target >= RECOVERY_DEEP_LEAVES / 2));
+
+                CHECK(xfs_be32(parent + 4) == (0x00010000 | children));
+                CHECK(xfs_be32(parent + 8) == (j == 0 ? UINT32_MAX : first_parent));
+                CHECK(xfs_be32(parent + 12) == (j == 0 ? first_parent + 1 : UINT32_MAX));
+                CHECK(xfs_be64(root + 16 + j * 8) == xfs_be64(parent + 16));
+                for (unsigned i = 0; i < children; i++, visited++) {
+                        unsigned agb = visited == target + 1 ? new_leaf :
+                            first_leaf + visited - (visited > target);
+                        const unsigned char *leaf = media + agb * XFS_BLOCK_SIZE;
+
+                        CHECK(xfs_be32(parent + 2736 + i * 4) == agb);
+                        CHECK(xfs_be64(parent + 16 + i * 8) == xfs_be64(leaf + 16));
+                        CHECK(xfs_be32(leaf + 8) == previous);
+                        if (previous != UINT32_MAX)
+                                CHECK(xfs_be32(media + previous * XFS_BLOCK_SIZE + 12) == agb);
+                        unsigned records = visited == target ? 255 : visited == target + 1 ? 256 : 510;
+
+                        CHECK(xfs_be16(leaf + 6) == records);
+                        previous = agb;
+                }
+        }
+        CHECK(visited == RECOVERY_DEEP_LEAVES + 1);
+        CHECK(xfs_be32(media + previous * XFS_BLOCK_SIZE + 12) == UINT32_MAX);
+}
+
+static void
+test_xfs_deep_root_growth(struct xfs_mount *xm)
+{
+        const uint64_t sectors = xm->dev->bd_nsectors;
+        size_t bytes = (RECOVERY_REFILL_START + RECOVERY_REFILL_LEN) * XFS_BLOCK_SIZE;
+        unsigned char *media = kmem_alloc(bytes, KM_SLEEP);
+        unsigned char *durable = kmem_alloc(bytes, KM_SLEEP);
+        const unsigned char *agf = media + XFS_LOG_BASIC;
+        const unsigned old_tree = 2 * RECOVERY_DEEP_LEAVES + 2;
+        const unsigned old_free = RECOVERY_DEEP_LEAVES * 510;
+        unsigned header_step = 0;
+
+        recovery_disk.large = media;
+        recovery_disk.large_durable = durable;
+        recovery_disk.large_size = bytes;
+        xm->dev->bd_nsectors = (uint64_t)RECOVERY_DEEP_VOLUME * 2 *
+            (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
+        for (unsigned n = 0; n < 4; n++) {
+                int refill = n != 0, retry = n == 2;
+                unsigned reserve = refill ? 1 : 4;
+                unsigned parent = refill ? RECOVERY_REFILL_START : 21;
+                int expected = n == 3 ? ENOSPC : 0;
+                struct xfs_recovery *r = NULL;
+                struct xfs_replay_free *plan = NULL;
+                struct xfs_replay_buffers *redo = NULL;
+                const struct xfs_log_vector *vectors;
+                size_t count;
+
+                recovery_deep_growth_image(refill, reserve, n == 3 ? 32768 : 65536,
+                    RECOVERY_GROW_ROOT, refill, refill);
+                memcpy(durable, media, bytes);
+                CHECK(xfs_recovery_begin(xm, &r) == 0);
+                if (r == NULL)
+                        continue;
+                int error = xfs_recovery_prepare_free(r, &plan, &vectors, &count);
+
+                CHECK(error == expected);
+                CHECK(recovery_disk.step == 0);
+                if (expected != 0) {
+                        CHECK(memcmp(media, durable, bytes) == 0);
+                        CHECK(xfs_recovery_write(r, NULL, 0) == EINVAL);
+                        goto done;
+                }
+                if (error != 0)
+                        goto done;
+                if (retry) {
+                        CHECK(header_step != 0);
+                        recovery_disk.fail = header_step;
+                }
+                error = xfs_recovery_publish_checkpoint(r, vectors, count);
+                CHECK(error == (retry ? EIO : 0));
+                CHECK(xfs_be32(durable + XFS_LOG_BASIC + 32) == 2);
+                CHECK(xfs_be32(durable + parent * XFS_BLOCK_SIZE) == 0);
+                if (n == 1 && error == 0)
+                        header_step = recovery_disk.step - 1;
+                xfs_recovery_end(r);
+                r = NULL;
+                xfs_recovery_free_extent_plan(plan);
+                plan = NULL;
+                memcpy(media, durable, bytes);
+                recovery_disk.fail = recovery_disk.step = 0;
+                if (retry)
+                        CHECK(xfs_recovery_resume_checkpoint(xm, rebuild_root_free, &plan, &r) == 0);
+                else
+                        CHECK(xfs_recovery_begin(xm, &r) == 0);
+                if (r == NULL)
+                        goto done;
+                CHECK(xfs_recovery_stage_buffers(r, &redo) == 0);
+                if (redo != NULL) {
+                        const struct xfs_recovery_write *writes = xfs_recovery_buffer_writes(redo, &count);
+
+                        CHECK(xfs_recovery_write(r, writes, count) == 0);
+                        CHECK(xfs_clean_log(xm) == 0);
+                        CHECK(xfs_be32(agf + 16) == 1 && xfs_be32(agf + 20) == 2);
+                        CHECK(xfs_be32(agf + 28) == 3 && xfs_be32(agf + 32) == 3);
+                        CHECK(xfs_be32(agf + 40) == 2 && xfs_be32(agf + 44) == 1);
+                        CHECK(xfs_be32(agf + 48) == 0 && xfs_be32(agf + 60) == old_tree + 4);
+                        CHECK(xfs_be32(agf + 52) == old_free + (refill ? RECOVERY_REFILL_LEN - 3 : 1));
+                        CHECK(xfs_be64(media + 144) == old_free + old_tree +
+                            (refill ? RECOVERY_REFILL_LEN + 1 : 5));
+                        check_lifted_alloc_root(media, parent, refill ? 199 : 0);
+                        if (!refill)
+                                check_deep_leaf_growth(media, 0);
                         xfs_recovery_free_buffers(redo);
                 }
 done:
@@ -3792,6 +3936,7 @@ test_xfs_recovery_io(void)
         test_xfs_free_deep(xm);
         test_xfs_deep_growth(xm);
         test_xfs_deep_parent_split(xm);
+        test_xfs_deep_root_growth(xm);
         test_xfs_deep_retirement(xm);
         test_xfs_deep_parent_retirement(xm);
         test_xfs_cross_group_free(xm);
