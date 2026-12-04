@@ -490,11 +490,22 @@ before any home writes. Tests inject failures at all append steps,
 exercise a wrapped checkpoint, and verify that a reopened log replays
 the durable completion before it writes or cleans the home image.
 
+If an interrupted append left the checkpoint header unpublished, the
+restart interface can rebuild the checkpoint under an exclusive claim
+from the previous active window. Until verification succeeds the
+planner can only stage in memory. At least one body sector must match
+the rebuilt record exactly. Each other body sector must either match
+or still carry the old cycle stamps, and the header sector must carry
+the old stamps. Recovery then rechecks the original journal frontier
+with just the reserved body sectors masked before retrying publication.
+Tests cover a complete body, a partially persisted wrapped body, a
+changed on-disk body and a different reconstruction.
+
 The write path has no mount caller. Kernel allocator and orphan
-reclaim still need to prepare the deferred after-images. An interrupted
-checkpoint whose body has reached disk but whose header is absent is
-rejected on reopen. Recovery of partially written checkpoints and
-live transaction reservations also remain Stage 2 work.
+reclaim still need to produce deterministic deferred after-images.
+A torn header or body that fails the stamp and byte checks is rejected.
+Recovery of those cases and live transaction reservations remain
+Stage 2 work.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)
 [XFS short-form attribute layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/extended_attributes.asciidoc)
 [XFS inode item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Inode_Log_Item)

@@ -22,9 +22,21 @@ struct log_end {
         unsigned char header[XFS_LOG_BASIC];
 };
 
+struct log_append {
+        uint64_t first;
+        size_t sectors;
+        const unsigned char *record;
+};
+
+static uint32_t
+old_append_stamp(const struct log_append *append, uint64_t sector)
+{
+        return xfs_be32(append->record + 4) - (sector >= append->first);
+}
+
 static int
 scan_log(struct xfs_mount *xm, struct log_end *end, unsigned char *buf,
-    int find_header, const struct xfs_recovery *skip_body)
+    int find_header, const struct log_append *skip_body)
 {
         uint64_t base = xm->log_start * (XFS_BLOCK_SIZE / xm->dev->bd_secsize);
         uint64_t bytes = (uint64_t)xm->log_blocks * XFS_BLOCK_SIZE;
@@ -43,14 +55,13 @@ scan_log(struct xfs_mount *xm, struct log_end *end, unsigned char *buf,
                         uint32_t stamp = xfs_log_stamp(p);
                         int header = xfs_be32(p) == XFS_LOG_MAGIC;
                         if (skip_body != NULL) {
-                                uint64_t start = skip_body->marker_first * xm->dev->bd_secsize;
+                                unsigned ss = xm->dev->bd_secsize;
+                                uint64_t start = skip_body->first * ss;
                                 uint64_t at = pos + i;
                                 uint64_t distance = (at + bytes - start) % bytes;
 
-                                if (distance >= xm->dev->bd_secsize &&
-                                    distance < skip_body->marker_sectors * xm->dev->bd_secsize) {
-                                        /* Recover the previous cycle at these free slots. */
-                                        stamp = xfs_be32(skip_body->marker + 4) - (at >= start);
+                                if (distance >= ss && distance < skip_body->sectors * ss) {
+                                        stamp = old_append_stamp(skip_body, at / ss);
                                         header = 0;
                                 }
                         }
@@ -96,7 +107,7 @@ read_log_span(struct blkdev *dev, uint64_t base, uint64_t ring, uint64_t at,
 
 static int
 read_log_end(struct xfs_mount *xm, struct xfs_log_record *rec, uint32_t *size,
-    int *clean, int find_header, const struct xfs_recovery *skip_body)
+    int *clean, int find_header, const struct log_append *skip_body)
 {
         struct log_end end = { 0 };
         unsigned char *scratch;
@@ -205,29 +216,43 @@ prepare_clean_record(struct xfs_mount *xm, struct xfs_recovery *r,
 }
 
 static int
-check_unpublished_body(const struct xfs_recovery *r)
+check_unpublished_body(const struct xfs_recovery *r, const struct log_append *append,
+    int allow_unwritten)
 {
         unsigned ss = r->dev->bd_secsize;
         unsigned char *sector;
+        unsigned written = 0;
         int error = EIO;
 
-        if (r->marker_sectors < 2)
+        if (append->sectors < 2)
                 return EIO;
         sector = kmem_alloc(ss, KM_SLEEP);
-        for (size_t i = 0; i < r->marker_sectors; i++) {
-                uint64_t at = (r->marker_first + i) % r->log_sectors;
+        for (size_t i = 0; i < append->sectors; i++) {
+                uint64_t at = (append->first + i) % r->log_sectors;
+                uint32_t old = old_append_stamp(append, at);
 
                 error = blkdev_read(r->dev, r->log_first + at, sector, 1);
                 if (error != 0)
                         break;
-                if (i == 0 ? xfs_log_stamp(sector) != xfs_be32(r->marker + 4) - 1 :
-                    memcmp(sector, r->marker + i * ss, ss) != 0) {
+                if (i != 0 && memcmp(sector, append->record + i * ss, ss) == 0) {
+                        written++;
+                        continue;
+                }
+                if (i != 0 && !allow_unwritten) {
                         error = EIO;
                         break;
                 }
+                /* A sector that was never published still carries the old cycle. */
+                for (unsigned j = 0; j < ss; j += XFS_LOG_BASIC)
+                        if (xfs_log_stamp(sector + j) != old) {
+                                error = EIO;
+                                break;
+                        }
+                if (error != 0)
+                        break;
         }
         kmem_free(sector, ss);
-        return error;
+        return error != 0 ? error : written != 0 ? 0 : EIO;
 }
 
 static int
@@ -249,16 +274,19 @@ reserve_clean_record(struct xfs_mount *xm, struct xfs_recovery *r)
          * Then revalidate the original frontier with those free slots masked.
          */
         if (read_log_end(xm, &last, &size, &clean, 1, NULL) != 0 || clean ||
-            prepare_clean_record(xm, r, &last, size) != 0 ||
-            check_unpublished_body(r) != 0 ||
-            read_log_end(xm, &intact, &size, &clean, 0, r) != 0 ||
+            prepare_clean_record(xm, r, &last, size) != 0)
+                return EIO;
+        const struct log_append append = { r->marker_first, r->marker_sectors, r->marker };
+
+        if (check_unpublished_body(r, &append, 0) != 0 ||
+            read_log_end(xm, &intact, &size, &clean, 0, &append) != 0 ||
             intact.lsn != last.lsn || clean)
                 return EIO;
         return 0;
 }
 
-int
-xfs_recovery_begin(struct xfs_mount *xm, struct xfs_recovery **out)
+static int
+claim_recovery(struct xfs_mount *xm, struct xfs_recovery **out)
 {
         struct blkdev *dev = xm->dev;
         struct xfs_recovery *r;
@@ -274,8 +302,24 @@ xfs_recovery_begin(struct xfs_mount *xm, struct xfs_recovery **out)
         /* The superblock probe is the only cached I/O in this path. */
         error = xfs_super(xm);
         binval(dev);
-        if (error == 0)
-                error = reserve_clean_record(xm, r);
+        if (error != 0) {
+                xfs_recovery_end(r);
+                return error;
+        }
+        *out = r;
+        return 0;
+}
+
+int
+xfs_recovery_begin(struct xfs_mount *xm, struct xfs_recovery **out)
+{
+        struct xfs_recovery *r;
+        int error = claim_recovery(xm, &r);
+
+        *out = NULL;
+        if (error != 0)
+                return error;
+        error = reserve_clean_record(xm, r);
         if (error != 0) {
                 xfs_recovery_end(r);
                 return error;
@@ -549,13 +593,21 @@ publish_log_record(const struct xfs_recovery *r, uint64_t start,
         return error == 0 ? blkdev_flush(dev) : error;
 }
 
-int
-xfs_recovery_publish_checkpoint(struct xfs_recovery *r,
-    const struct xfs_log_vector *vectors, size_t count)
+#define CHECKPOINT_CAPACITY (XFS_LOG_MAXHDR + XFS_LOG_MAXDATA + XFS_BLOCK_SIZE)
+#define CLEAN_CAPACITY (XFS_LOG_MAXHDR + XFS_BLOCK_SIZE)
+
+struct prepared_checkpoint {
+        unsigned char *record;
+        uint64_t lsn;
+        struct xfs_log_recovery_records encoded;
+};
+
+static int
+prepare_checkpoint(const struct xfs_recovery *r, const struct xfs_log_vector *vectors,
+    size_t count, struct prepared_checkpoint *p)
 {
         const unsigned ss = r->dev->bd_secsize, step = ss / XFS_LOG_BASIC;
         const uint32_t ring = (uint32_t)(r->log_sectors * step);
-        const size_t capacity = XFS_LOG_MAXHDR + XFS_LOG_MAXDATA + XFS_BLOCK_SIZE;
         const struct xfs_log_emit emit = {
                 .uuid = r->uuid,
                 .lsn = (r->head / ring << 32) | (r->head % ring),
@@ -565,44 +617,132 @@ xfs_recovery_publish_checkpoint(struct xfs_recovery *r,
                 .size = r->record_size,
                 .alignment = r->log_sector_step * ss
         };
-        struct xfs_log_recovery_records encoded;
-        const size_t clean_capacity = sizeof(r->marker);
-        unsigned char *record, *clean;
         int error;
 
-        if (r->attempted)
-                return EALREADY;
-        if (!r->walked || r->needs_staging)
-                return EINVAL;
-        record = kmem_alloc(capacity + clean_capacity, KM_NOSLEEP);
-        if (record == NULL)
+        p->record = kmem_alloc(CHECKPOINT_CAPACITY + CLEAN_CAPACITY, KM_NOSLEEP);
+        if (p->record == NULL)
                 return ENOMEM;
-        clean = record + capacity;
-        error = xfs_log_encode_recovery(record, capacity, clean, clean_capacity,
-            &emit, r->checkpoint_tid, vectors, count, &encoded);
+        error = xfs_log_encode_recovery(p->record, CHECKPOINT_CAPACITY,
+            p->record + CHECKPOINT_CAPACITY, CLEAN_CAPACITY, &emit,
+            r->checkpoint_tid, vectors, count, &p->encoded);
+        p->lsn = emit.lsn;
         if (error != 0) {
-                error = error == XFS_LOG_RESERVE_NOSPC ? ENOSPC : EINVAL;
-                goto out;
+                kmem_free(p->record, CHECKPOINT_CAPACITY + CLEAN_CAPACITY);
+                return error == XFS_LOG_RESERVE_NOSPC ? ENOSPC : EINVAL;
         }
+        return 0;
+}
+
+static int
+publish_checkpoint(struct xfs_recovery *r, const struct prepared_checkpoint *p)
+{
+        const unsigned ss = r->dev->bd_secsize, step = ss / XFS_LOG_BASIC;
+        int error;
 
         /* Once I/O starts, a failed attempt requires reopening the log. */
         r->walked = 0;
         r->attempted = 1;
         error = blkdev_flush(r->dev);
         if (error == 0)
-                error = publish_log_record(r, r->marker_first, record,
-                    encoded.checkpoint_blocks / step);
+                error = publish_log_record(r, r->marker_first, p->record,
+                    p->encoded.checkpoint_blocks / step);
         if (error == 0) {
-                r->head += encoded.checkpoint_blocks;
-                r->last_lsn = emit.lsn;
-                r->marker_first = (uint32_t)encoded.clean_lsn / step;
-                r->marker_sectors = encoded.clean_blocks / step;
-                memcpy(r->marker, clean, r->marker_sectors * ss);
+                r->head += p->encoded.checkpoint_blocks;
+                r->last_lsn = p->lsn;
+                r->marker_first = (uint32_t)p->encoded.clean_lsn / step;
+                r->marker_sectors = p->encoded.clean_blocks / step;
+                memcpy(r->marker, p->record + CHECKPOINT_CAPACITY, r->marker_sectors * ss);
                 r->needs_staging = 1;
                 r->attempted = 0;
         }
-out:
-        kmem_free(record, capacity + clean_capacity);
+        return error;
+}
+
+int
+xfs_recovery_publish_checkpoint(struct xfs_recovery *r,
+    const struct xfs_log_vector *vectors, size_t count)
+{
+        struct prepared_checkpoint p;
+        int error;
+
+        if (r->attempted)
+                return EALREADY;
+        if (!r->walked || r->needs_staging || r->tentative)
+                return EINVAL;
+        error = prepare_checkpoint(r, vectors, count, &p);
+        if (error != 0)
+                return error;
+        error = publish_checkpoint(r, &p);
+        kmem_free(p.record, CHECKPOINT_CAPACITY + CLEAN_CAPACITY);
+        return error;
+}
+
+int
+xfs_recovery_resume_checkpoint(struct xfs_mount *xm, xfs_recovery_rebuild_fn rebuild,
+    void *arg, struct xfs_recovery **out)
+{
+        struct xfs_recovery *r;
+        struct xfs_log_record last, intact;
+        struct prepared_checkpoint p;
+        const struct xfs_log_vector *vectors = NULL;
+        size_t count = 0;
+        uint32_t size;
+        int clean, error;
+
+        *out = NULL;
+        if (rebuild == NULL)
+                return EINVAL;
+        error = claim_recovery(xm, &r);
+        if (error != 0)
+                return error;
+        error = reserve_clean_record(xm, r);
+        if (error != EIO) {
+                if (error == 0)
+                        error = EALREADY;
+                goto fail;
+        }
+        error = read_log_end(xm, &last, &size, &clean, 1, NULL);
+        if (error != 0 || clean) {
+                error = EIO;
+                goto fail;
+        }
+        error = prepare_clean_record(xm, r, &last, size);
+        if (error != 0)
+                goto fail;
+
+        /* The candidate is readable for planning, but is not yet trusted. */
+        r->tentative = 1;
+        error = rebuild(r, arg, &vectors, &count);
+        if (error != 0)
+                goto fail;
+        if (!r->walked) {
+                error = EINVAL;
+                goto fail;
+        }
+        error = prepare_checkpoint(r, vectors, count, &p);
+        if (error != 0)
+                goto fail;
+        const struct log_append append = { r->marker_first,
+            p.encoded.checkpoint_blocks / (r->dev->bd_secsize / XFS_LOG_BASIC), p.record };
+
+        error = check_unpublished_body(r, &append, 1);
+        if (error == 0) {
+                error = read_log_end(xm, &intact, &size, &clean, 0, &append);
+                if (error == 0 && (intact.lsn != last.lsn || clean))
+                        error = EIO;
+        }
+        if (error == 0) {
+                r->tentative = 0;
+                error = publish_checkpoint(r, &p);
+        }
+        kmem_free(p.record, CHECKPOINT_CAPACITY + CLEAN_CAPACITY);
+        if (error != 0)
+                goto fail;
+        *out = r;
+        return 0;
+
+fail:
+        xfs_recovery_end(r);
         return error;
 }
 
@@ -615,7 +755,8 @@ xfs_recovery_write(struct xfs_recovery *r, const struct xfs_recovery_write *map,
 
         if (r->attempted)
                 return EALREADY;
-        if (!r->walked || r->needs_staging || (count != 0 && map == NULL))
+        if (!r->walked || r->needs_staging || r->tentative ||
+            (count != 0 && map == NULL))
                 return EINVAL;
         for (size_t i = 0; i < count; i++) {
                 const struct xfs_recovery_write *w = &map[i];

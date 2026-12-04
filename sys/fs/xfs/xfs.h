@@ -66,7 +66,7 @@ struct xfs_recovery {
         unsigned log_sector_step, inode_size, inop_shift, ag_shift;
         uint32_t ag_blocks, ag_count, record_size, checkpoint_tid;
         size_t marker_sectors;
-        int walked, attempted, needs_staging;
+        int walked, attempted, needs_staging, tentative;
         unsigned char marker[XFS_LOG_MAXHDR + XFS_BLOCK_SIZE];
 };
 
@@ -103,6 +103,15 @@ int xfs_recovery_walk(struct xfs_recovery *, xfs_recovery_checkpoint_fn, void *)
  */
 int xfs_recovery_publish_checkpoint(struct xfs_recovery *,
     const struct xfs_log_vector *, size_t);
+/*
+ * Rebuild the same deferred vectors from the intact active window. The
+ * planner must walk that window, stage in memory, and keep its vectors
+ * valid until resume returns. A successful resume keeps the claim.
+ */
+typedef int (*xfs_recovery_rebuild_fn)(struct xfs_recovery *, void *,
+    const struct xfs_log_vector **, size_t *);
+int xfs_recovery_resume_checkpoint(struct xfs_mount *, xfs_recovery_rebuild_fn,
+    void *, struct xfs_recovery **);
 int xfs_recovery_write(struct xfs_recovery *, const struct xfs_recovery_write *,
     size_t);
 void xfs_recovery_end(struct xfs_recovery *);
