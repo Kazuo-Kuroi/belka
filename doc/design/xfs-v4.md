@@ -506,14 +506,20 @@ outstanding EFIs and extents across V4 allocation groups. It reads staged
 metadata and validates both free-space roots in each affected group. It
 rejects overlap between pending extents or with existing free space, AG
 headers, tree roots, blocks on the AGFL or the journal. It merges each
-group's pending extents before checking leaf capacity. The checkpoint
-contains both leaves and the AGF for each affected group, in group number
-order, followed by an EFD for each EFI with its original ID and extent
-list. For eager counters, one primary-superblock update accounts for all
+group's pending extents before checking leaf capacity. If two child
+leaves per tree suffice, it can convert the original root leaves into
+internal roots and take four blocks from the head of the AGFL. The
+checkpoint carries the split children, the updated roots and the AGF.
+The AGF moves those four blocks from its freelist count to its tree
+block count.
+
+The checkpoint emits the allocator buffers in group number order,
+followed by an EFD for each EFI with its original ID and extent list.
+For eager counters, one primary-superblock update accounts for all
 groups. Recovery validates the whole batch and reserves space for the
-checkpoint and clean record before writing to the device. It rebuilds the
-same vectors after an unpublished append and stages the journal again
-before writing home sectors.
+checkpoint and clean record before writing to the device. It rebuilds
+the same vectors after an unpublished append and stages the journal
+again before writing home sectors.
 [XFS allocation-group layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/728d229c0c67ee41f8ac9e67ec7356d0235d8d0a/design/XFS_Filesystem_Structure/allocation_groups.asciidoc)
 [XFS journal buffer type values](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/libxfs/xfs_log_format.h)
 
@@ -527,10 +533,11 @@ allocation groups, including a short final group, and exercise restart
 after the checkpoint body flush and after the home flush.
 [XFS summary counter recovery](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/xfs_mount.c)
 
-The write path has no mount caller. Batches that need multiple checkpoints,
-free-space tree growth and orphan reclaim remain Stage 2 work. A torn
-header or body that fails the stamp and byte checks is rejected. Recovery
-of those cases and live transaction reservations remain open.
+The write path has no mount caller. Existing multi-level tree updates,
+AGFL replenishment, batches needing multiple checkpoints and orphan
+reclaim remain Stage 2 work. A torn header or body that fails the stamp
+and byte checks is rejected. Recovery of those cases and live transaction
+reservations remain open.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)
 [XFS short-form attribute layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/extended_attributes.asciidoc)
 [XFS inode item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Inode_Log_Item)
