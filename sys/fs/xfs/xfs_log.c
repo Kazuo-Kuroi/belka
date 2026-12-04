@@ -22,8 +22,18 @@ struct log_end {
         unsigned char header[XFS_LOG_BASIC];
 };
 
+struct xfs_recovery {
+        struct blkdev *dev;
+        uint64_t blocks, log_first, log_sectors, marker_first;
+        unsigned log_sector_step;
+        size_t marker_sectors;
+        int attempted;
+        unsigned char marker[XFS_LOG_MAXHDR + XFS_BLOCK_SIZE];
+};
+
 static int
-scan_log(struct xfs_mount *xm, struct log_end *end, unsigned char *buf)
+scan_log(struct xfs_mount *xm, struct log_end *end, unsigned char *buf,
+    int find_header, const struct xfs_recovery *skip_body)
 {
         uint64_t base = xm->log_start * (XFS_BLOCK_SIZE / xm->dev->bd_secsize);
         uint64_t bytes = (uint64_t)xm->log_blocks * XFS_BLOCK_SIZE;
@@ -41,15 +51,28 @@ scan_log(struct xfs_mount *xm, struct log_end *end, unsigned char *buf)
                         const unsigned char *p = buf + i;
                         uint32_t stamp = xfs_log_stamp(p);
                         int header = xfs_be32(p) == XFS_LOG_MAGIC;
+                        if (skip_body != NULL) {
+                                uint64_t start = skip_body->marker_first * xm->dev->bd_secsize;
+                                uint64_t at = pos + i;
+                                uint64_t distance = (at + bytes - start) % bytes;
+
+                                if (distance >= xm->dev->bd_secsize &&
+                                    distance < skip_body->marker_sectors * xm->dev->bd_secsize) {
+                                        /* Recover the previous cycle at these free slots. */
+                                        stamp = xfs_be32(skip_body->marker + 4) - (at >= start);
+                                        header = 0;
+                                }
+                        }
                         if (stamp >= XFS_LOG_MAGIC)
                                 return EIO; /* cycle counter rollover */
                         if (pos + i == 0) {
                                 cycle = stamp;
                                 end->current = cycle;
                         }
-                        if (cycle == 0 || stamp > cycle || stamp < cycle - 1)
+                        if (!find_header &&
+                            (cycle == 0 || stamp > cycle || stamp < cycle - 1))
                                 return EIO;
-                        if (stamp == cycle) {
+                        if (!find_header && stamp == cycle) {
                                 if (pos + i != 0 && pos + i != end->last + XFS_LOG_BASIC)
                                         return EIO;
                                 end->last = pos + i;
@@ -69,7 +92,7 @@ scan_log(struct xfs_mount *xm, struct log_end *end, unsigned char *buf)
 
 static int
 read_log_end(struct xfs_mount *xm, struct xfs_log_record *rec, uint32_t *size,
-    int *clean)
+    int *clean, int find_header, const struct xfs_recovery *skip_body)
 {
         struct log_end end = { 0 };
         unsigned char *scratch;
@@ -83,7 +106,7 @@ read_log_end(struct xfs_mount *xm, struct xfs_log_record *rec, uint32_t *size,
         if (log_bytes / XFS_LOG_BASIC > UINT32_MAX)
                 return EIO;
         scratch = kmem_alloc(LOG_CHUNK, KM_SLEEP);
-        error = scan_log(xm, &end, scratch);
+        error = scan_log(xm, &end, scratch, find_header, skip_body);
 
         if (error != 0)
                 goto out;
@@ -97,7 +120,7 @@ read_log_end(struct xfs_mount *xm, struct xfs_log_record *rec, uint32_t *size,
         frontier = end.last + XFS_LOG_BASIC;
         if (end.cycle != end.current)
                 frontier += log_bytes;
-        if (end.at + record_bytes != frontier)
+        if (!find_header && end.at + record_bytes != frontier)
                 goto out;
         first = log_bytes - end.at < record_bytes ?
             (size_t)(log_bytes - end.at) : record_bytes;
@@ -134,44 +157,30 @@ xfs_clean_log(struct xfs_mount *xm)
         uint32_t size;
         int clean, error;
 
-        error = read_log_end(xm, &rec, &size, &clean);
+        error = read_log_end(xm, &rec, &size, &clean, 0, NULL);
         return error != 0 ? error : clean ? 0 : EIO;
 }
 
-struct xfs_recovery {
-        struct blkdev *dev;
-        uint64_t blocks, log_first, log_sectors, marker_first;
-        unsigned log_sector_step;
-        size_t marker_sectors;
-        int attempted;
-        unsigned char marker[XFS_LOG_MAXHDR + XFS_BLOCK_SIZE];
-};
-
 static int
-reserve_clean_record(struct xfs_mount *xm, struct xfs_recovery *r)
+prepare_clean_record(struct xfs_mount *xm, struct xfs_recovery *r,
+    const struct xfs_log_record *last, uint32_t size)
 {
-        struct xfs_log_record last;
-        uint32_t size, ring;
+        uint32_t ring;
         uint64_t head, tail, cycle, offset;
-        int clean, error, count;
+        int count;
         unsigned step = xm->dev->bd_secsize / XFS_LOG_BASIC;
 
-        error = read_log_end(xm, &last, &size, &clean);
-        if (error != 0)
-                return error;
-        if (clean)
-                return EALREADY;
-        if (last.format != XFS_LOG_LINUX_LE)
+        if (last->format != XFS_LOG_LINUX_LE)
                 return EOPNOTSUPP;
         ring = xm->log_blocks * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
-        head = (last.lsn >> 32) * ring + (uint32_t)last.lsn + last.disk_blocks;
-        tail = (last.tail >> 32) * ring + (uint32_t)last.tail;
+        head = (last->lsn >> 32) * ring + (uint32_t)last->lsn + last->disk_blocks;
+        tail = (last->tail >> 32) * ring + (uint32_t)last->tail;
         cycle = head / ring;
         offset = head % ring;
         if (cycle >= XFS_LOG_MAGIC || head - tail > ring)
                 return EIO;
         count = xfs_log_encode_clean(r->marker, sizeof(r->marker), xm->uuid,
-            xm->sector_size, ring, size, (cycle << 32) | offset, last.lsn);
+            xm->sector_size, ring, size, (cycle << 32) | offset, last->lsn);
         if (count < 0)
                 return EIO;
         /* Until the new marker is durable the original active log is needed. */
@@ -184,6 +193,59 @@ reserve_clean_record(struct xfs_mount *xm, struct xfs_recovery *r)
         r->marker_first = offset / step;
         r->marker_sectors = (unsigned)count / step;
         r->log_sector_step = xm->sector_size / r->dev->bd_secsize;
+        return 0;
+}
+
+static int
+check_unpublished_body(const struct xfs_recovery *r)
+{
+        unsigned ss = r->dev->bd_secsize;
+        unsigned char *sector;
+        int error = EIO;
+
+        if (r->marker_sectors < 2)
+                return EIO;
+        sector = kmem_alloc(ss, KM_SLEEP);
+        for (size_t i = 0; i < r->marker_sectors; i++) {
+                uint64_t at = (r->marker_first + i) % r->log_sectors;
+
+                error = blkdev_read(r->dev, r->log_first + at, sector, 1);
+                if (error != 0)
+                        break;
+                if (i == 0 ? xfs_log_stamp(sector) != xfs_be32(r->marker + 4) - 1 :
+                    memcmp(sector, r->marker + i * ss, ss) != 0) {
+                        error = EIO;
+                        break;
+                }
+        }
+        kmem_free(sector, ss);
+        return error;
+}
+
+static int
+reserve_clean_record(struct xfs_mount *xm, struct xfs_recovery *r)
+{
+        struct xfs_log_record last, intact;
+        uint32_t size;
+        int clean, error;
+
+        error = read_log_end(xm, &last, &size, &clean, 0, NULL);
+        if (error == 0)
+                return clean ? EALREADY : prepare_clean_record(xm, r, &last, size);
+        if (error != EIO)
+                return error;
+
+        /*
+         * The body can be durable before the header is published. Accept
+         * only the exact body that this head and volume would have produced.
+         * Then revalidate the original frontier with those free slots masked.
+         */
+        if (read_log_end(xm, &last, &size, &clean, 1, NULL) != 0 || clean ||
+            prepare_clean_record(xm, r, &last, size) != 0 ||
+            check_unpublished_body(r) != 0 ||
+            read_log_end(xm, &intact, &size, &clean, 0, r) != 0 ||
+            intact.lsn != last.lsn || clean)
+                return EIO;
         return 0;
 }
 

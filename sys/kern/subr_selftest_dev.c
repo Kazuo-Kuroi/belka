@@ -471,12 +471,12 @@ recovery_test_be32(unsigned char *p, uint32_t value)
 }
 
 static void
-recovery_test_image(unsigned ss, int full)
+recovery_test_image(unsigned ss, int full, int wrap)
 {
         unsigned char *sb = recovery_disk.volatile_data;
         unsigned char *log = sb + RECOVERY_LOG_FIRST * XFS_BLOCK_SIZE;
         unsigned ring = RECOVERY_LOG_BLOCKS * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
-        unsigned slot = ss == 512 ? ring - 3 : ring - 16;
+        unsigned slot = ss == 512 ? ring - (wrap ? 3 : 5) : ring - 16;
         uint64_t lsn = (UINT64_C(1) << 32) | slot;
         unsigned char *rec = log + slot * XFS_LOG_BASIC;
 
@@ -525,7 +525,9 @@ test_xfs_recovery_io(void)
         testdev.bd_nsectors = RECOVERY_BLOCKS * XFS_BLOCK_SIZE / 512;
         xm->dev = &testdev;
         CHECK(blkdev_register_name(&testdev) == 0);
-        for (unsigned ss = 512; ss <= 4096; ss *= 8) {
+        for (unsigned scenario = 0; scenario < 3; scenario++) {
+                unsigned ss = scenario == 2 ? 4096 : 512;
+                int wrap = scenario == 0;
                 uint64_t order[] = { UINT64_MAX, RECOVERY_HOME * XFS_BLOCK_SIZE,
                     UINT64_MAX, base, UINT64_MAX,
                     base + RECOVERY_LOG_BLOCKS * XFS_BLOCK_SIZE - 512, UINT64_MAX };
@@ -541,13 +543,16 @@ test_xfs_recovery_io(void)
                         order[3] = base + (RECOVERY_LOG_BLOCKS - 1) * XFS_BLOCK_SIZE;
                         order[4] = UINT64_MAX;
                         steps = 5;
-                } else {
-                        recovery_test_image(ss, 1);
+                } else if (wrap) {
+                        recovery_test_image(ss, 1, wrap);
                         CHECK(xfs_recovery_begin(xm, &r) == ENOSPC);
                         CHECK(r == NULL && recovery_disk.step == 0);
+                } else {
+                        order[3] = base + RECOVERY_LOG_BLOCKS * XFS_BLOCK_SIZE - 1024;
+                        order[5] = order[3] - 512;
                 }
                 for (unsigned fail = 0; fail <= steps; fail++) {
-                        recovery_test_image(ss, 0);
+                        recovery_test_image(ss, 0, wrap);
                         recovery_disk.fail = fail;
                         CHECK(xfs_recovery_begin(xm, &r) == 0);
                         if (r == NULL)
@@ -568,6 +573,28 @@ test_xfs_recovery_io(void)
                         CHECK(recovery_disk.durable[RECOVERY_HOME * XFS_BLOCK_SIZE] ==
                             (fail && fail <= 3 ? 0 : 0xa5));
                         CHECK((xfs_clean_log(xm) == 0) == (fail == 0));
+                        if (ss != 512 || fail < 6)
+                                continue;
+
+                        /* Reject unrelated data with the same cycle stamps. */
+                        unsigned char *body = recovery_disk.volatile_data + order[3];
+                        unsigned char *header = recovery_disk.volatile_data + order[5];
+
+                        body[20] ^= 1;
+                        CHECK(xfs_recovery_begin(xm, &r) == EIO && r == NULL);
+                        body[20] ^= 1;
+                        header[3] = 1;
+                        CHECK(xfs_recovery_begin(xm, &r) == EIO && r == NULL);
+                        header[3] = 0;
+
+                        recovery_disk.step = recovery_disk.fail = 0;
+                        CHECK(xfs_recovery_begin(xm, &r) == 0);
+                        if (r == NULL)
+                                continue;
+                        CHECK(xfs_recovery_write(r, &write, 1) == 0);
+                        CHECK(recovery_disk.step == steps);
+                        xfs_recovery_end(r);
+                        CHECK(xfs_clean_log(xm) == 0);
                 }
         }
         kmem_free(xm, sizeof(*xm));

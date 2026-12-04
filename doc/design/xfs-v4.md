@@ -417,12 +417,21 @@ multiple device sectors, flushes the body before writing the header.
 A preflight flush rejects devices that cannot supply the first
 durability boundary. A failed write or flush stops the sequence.
 
-This path is exercised by kernel self-tests with a disk model that
-separates volatile from durable writes. It has no mount caller yet.
-The caller must supply validated, idempotent redo and establish that
-no extent intents or orphan work remain. Restart after a torn marker,
-kernel parsing and application of active transactions, durable logging
-of deferred work, and live transaction reservations remain Stage 2 work.
+Recovery can restart if the clean marker's entire body reached disk
+and its header sector still carries the previous cycle stamp. Under the
+exclusive claim it reconstructs the expected body from the last dirty
+record, checks every body byte, and verifies the original head with just
+those reserved sectors masked. It reuses the same reservation for redo
+and clean publication. Ordinary mounts still require a complete clean
+record.
+
+Kernel self-tests model volatile and durable writes and exercise restart
+both with and without ring wrap. They also reject a changed body and a
+header sector that already carries the new stamp. The write path has no
+mount caller. The caller must supply validated, idempotent redo and
+establish that no extent intents or orphan work remain. Partial marker
+bodies, torn headers, kernel transaction replay, durable logging of
+deferred work, and live transaction reservations remain Stage 2 work.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)
 [XFS short-form attribute layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/extended_attributes.asciidoc)
 [XFS inode item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Inode_Log_Item)
