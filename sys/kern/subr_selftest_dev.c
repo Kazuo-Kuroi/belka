@@ -625,6 +625,127 @@ test_xfs_log_walk(struct xfs_mount *xm)
         }
 }
 
+static unsigned char *
+recovery_test_buffer(unsigned char *p, unsigned vectors, unsigned flags,
+    unsigned sectors, unsigned block, unsigned map)
+{
+        unsigned char format[24] = {
+                XFS_LI_BUF & 255, XFS_LI_BUF >> 8, (unsigned char)vectors
+        };
+
+        format[4] = (unsigned char)flags;
+        format[5] = (unsigned char)(flags >> 8);
+        format[6] = (unsigned char)sectors;
+        format[8] = (unsigned char)block;
+        format[16] = 1;
+        format[20] = (unsigned char)map;
+        return recovery_test_op(p, 1, 0, format, sizeof(format));
+}
+
+static void
+recovery_test_buffers_image(unsigned fault)
+{
+        unsigned char *media = recovery_disk.volatile_data;
+        unsigned char *log = media + RECOVERY_LOG_FIRST * XFS_BLOCK_SIZE;
+        unsigned char payload[512] = { 0 }, bytes[2 * XFS_BUF_CHUNK];
+        unsigned char header[sizeof(recovery_test_checkpoint)];
+        uint64_t tail = UINT64_C(1) << 32;
+        const unsigned home = RECOVERY_HOME * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
+
+        recovery_test_image(512, 0, 1);
+        memset(log, 0, RECOVERY_LOG_BLOCKS * XFS_BLOCK_SIZE);
+        memset(media + RECOVERY_HOME * XFS_BLOCK_SIZE, 'h', 2 * XFS_LOG_BASIC);
+        memcpy(header, recovery_test_checkpoint, sizeof(header));
+
+        for (unsigned phase = 0; phase < 3; phase++) {
+                unsigned char *p = payload;
+                unsigned ops;
+
+                memset(payload, 0, sizeof(payload));
+                p = recovery_test_op(p, 1, XFS_LOG_START, NULL, 0);
+                header[12] = phase == 0 ? 3 : phase == 1 ? 3 : 4;
+                p = recovery_test_op(p, 1, 0, header, sizeof(header));
+
+                if (phase == 0) {
+                        p = recovery_test_buffer(p, 3, 0, 2, home, 0x81);
+                        memset(bytes, 'A', sizeof(bytes));
+                        p = recovery_test_op(p, 1, 0, bytes, XFS_BUF_CHUNK);
+                        p = recovery_test_op(p, 1, 0, bytes, XFS_BUF_CHUNK);
+                        ops = 6;
+                } else if (phase == 1) {
+                        p = recovery_test_buffer(p, 1, XFS_BLF_CANCEL, 2, home, 0);
+                        p = recovery_test_buffer(p, 2, 0, 2, home, 1);
+                        memset(bytes, 'C', sizeof(bytes));
+                        p = recovery_test_op(p, 1, 0, bytes, XFS_BUF_CHUNK);
+                        ops = 6;
+                } else {
+                        unsigned flags = fault == 1 ? XFS_BLF_INODE_BUF : 0;
+                        unsigned block = fault == 2 ? RECOVERY_LOG_FIRST * 8 : home;
+
+                        p = recovery_test_buffer(p, 2, flags, 2, block, fault == 3 ? 5 : 4);
+                        memset(bytes, 'R', sizeof(bytes));
+                        p = recovery_test_op(p, 1, 0, bytes,
+                            fault == 3 ? sizeof(bytes) : XFS_BUF_CHUNK);
+                        p = recovery_test_buffer(p, 2, 0, 1, home + 1, 2);
+                        memset(bytes, 'S', sizeof(bytes));
+                        p = recovery_test_op(p, 1, 0, bytes, XFS_BUF_CHUNK);
+                        ops = 7;
+                }
+                p = recovery_test_op(p, 1, XFS_LOG_COMMIT, NULL, 0);
+                recovery_test_record(log, 512, tail | (phase * 2), tail,
+                    phase == 0 ? UINT32_MAX : (phase - 1) * 2,
+                    payload, (size_t)(p - payload), ops);
+        }
+        memcpy(recovery_disk.durable, media, sizeof(recovery_disk.durable));
+}
+
+static void
+test_xfs_buffer_replay(struct xfs_mount *xm)
+{
+        const unsigned home = RECOVERY_HOME * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
+
+        for (unsigned fault = 0; fault < 4; fault++) {
+                struct xfs_recovery *r;
+                struct xfs_replay_buffers *plan;
+
+                recovery_test_buffers_image(fault);
+                recovery_disk.fail = 0;
+                CHECK(xfs_recovery_begin(xm, &r) == 0);
+                if (r == NULL)
+                        continue;
+                CHECK(xfs_recovery_stage_buffers(r, &plan) ==
+                    (fault == 0 ? 0 : fault == 1 ? EOPNOTSUPP : EIO));
+                CHECK(recovery_disk.step == 0);
+                if (plan != NULL) {
+                        size_t count;
+                        const struct xfs_recovery_write *writes =
+                            xfs_recovery_buffer_writes(plan, &count);
+
+                        CHECK(count == 2);
+                        if (count == 2) {
+                                const unsigned char *a = writes[0].data;
+                                const unsigned char *b = writes[1].data;
+
+                                CHECK(writes[0].sector == home && writes[1].sector == home + 1);
+                                CHECK(writes[0].sectors == 1 && writes[1].sectors == 1);
+                                for (unsigned i = 0; i < XFS_LOG_BASIC; i++) {
+                                        CHECK(a[i] == (i / XFS_BUF_CHUNK == 2 ? 'R' : 'h'));
+                                        CHECK(b[i] == (i / XFS_BUF_CHUNK == 1 ? 'S' : 'h'));
+                                }
+                                CHECK(recovery_disk.durable[home * XFS_LOG_BASIC + 256] == 'h');
+                                CHECK(xfs_recovery_write(r, writes, count) == 0);
+                                CHECK(recovery_disk.durable[home * XFS_LOG_BASIC + 256] == 'R');
+                                CHECK(xfs_clean_log(xm) == 0);
+                        }
+                        xfs_recovery_free_buffers(plan);
+                } else {
+                        CHECK(xfs_recovery_write(r, NULL, 0) == EINVAL);
+                        CHECK(recovery_disk.step == 0);
+                }
+                xfs_recovery_end(r);
+        }
+}
+
 static void
 test_xfs_recovery_io(void)
 {
@@ -643,6 +764,7 @@ test_xfs_recovery_io(void)
         xm->dev = &testdev;
         CHECK(blkdev_register_name(&testdev) == 0);
         test_xfs_log_walk(xm);
+        test_xfs_buffer_replay(xm);
         for (unsigned scenario = 0; scenario < 3; scenario++) {
                 unsigned ss = scenario == 2 ? 4096 : 512;
                 int wrap = scenario == 0;

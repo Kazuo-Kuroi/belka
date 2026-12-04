@@ -58,7 +58,17 @@ struct xfs_extent {
 int xfs_super(struct xfs_mount *);
 int xfs_clean_log(struct xfs_mount *);
 
-struct xfs_recovery;
+struct xfs_recovery {
+        struct blkdev *dev;
+        uint64_t blocks, log_first, log_sectors, marker_first;
+        uint64_t head, tail;
+        unsigned char uuid[16];
+        unsigned log_sector_step;
+        size_t marker_sectors;
+        int walked, attempted;
+        unsigned char marker[XFS_LOG_MAXHDR + XFS_BLOCK_SIZE];
+};
+
 struct xfs_log_region {
         struct xfs_log_region *next;
         size_t length, capacity;
@@ -88,6 +98,13 @@ int xfs_recovery_walk(struct xfs_recovery *, xfs_recovery_checkpoint_fn, void *)
 int xfs_recovery_write(struct xfs_recovery *, const struct xfs_recovery_write *,
     size_t);
 void xfs_recovery_end(struct xfs_recovery *);
+/* Stage ordinary buffer items under the recovery claim. */
+struct xfs_replay_buffers;
+int xfs_recovery_stage_buffers(struct xfs_recovery *, struct xfs_replay_buffers **);
+const struct xfs_recovery_write *xfs_recovery_buffer_writes(
+    const struct xfs_replay_buffers *, size_t *);
+void xfs_recovery_free_buffers(struct xfs_replay_buffers *);
+
 int xfs_read_inode(struct xfs_mount *, uint64_t, struct xfs_inode **);
 void xfs_free_inode(struct xfs_inode *);
 int xfs_find_extent(struct xfs_inode *, uint64_t, struct xfs_extent *);

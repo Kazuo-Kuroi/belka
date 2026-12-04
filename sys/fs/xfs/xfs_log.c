@@ -22,17 +22,6 @@ struct log_end {
         unsigned char header[XFS_LOG_BASIC];
 };
 
-struct xfs_recovery {
-        struct blkdev *dev;
-        uint64_t blocks, log_first, log_sectors, marker_first;
-        uint64_t head, tail;
-        unsigned char uuid[16];
-        unsigned log_sector_step;
-        size_t marker_sectors;
-        int walked, attempted;
-        unsigned char marker[XFS_LOG_MAXHDR + XFS_BLOCK_SIZE];
-};
-
 static int
 scan_log(struct xfs_mount *xm, struct log_end *end, unsigned char *buf,
     int find_header, const struct xfs_recovery *skip_body)

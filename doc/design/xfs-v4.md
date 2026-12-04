@@ -440,11 +440,18 @@ discards the staged result and the writer remains disabled. Tests cover
 split regions across a ring wrap, an interleaved incomplete transaction,
 and invalid record linkage, checksums and continuations.
 
-The write path has no mount caller. Item-level kernel replay still has
-to produce validated, idempotent home writes and establish that no
-extent intents or orphan work remain. Partial marker bodies, torn
-headers, deferred recovery work and live transaction reservations
-remain Stage 2 work.
+Ordinary metadata buffer items can now be staged as private, sorted
+filesystem-sector after-images. A first walk validates destinations and
+dirty runs and records the latest cancellation for each exact buffer
+range. A second walk skips that checkpoint and older writes to the same
+range, and applies later writes to the shared sector images. Overlapping
+buffer shapes share the same staged sectors. Clean 128-byte chunks
+within a touched sector retain their home bytes. A malformed item or a
+failed staging read leaves recovery writes disabled.
+
+The write path has no mount caller. Kernel inode item and inode-buffer
+replay, extent intent and orphan recovery, partial marker bodies, torn
+headers and live transaction reservations remain Stage 2 work.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)
 [XFS short-form attribute layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/extended_attributes.asciidoc)
 [XFS inode item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Inode_Log_Item)

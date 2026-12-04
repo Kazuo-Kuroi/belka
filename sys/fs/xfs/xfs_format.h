@@ -56,6 +56,15 @@
 #define XFS_LI_INODE     0x123bu
 #define XFS_LI_BUF       0x123cu
 
+#define XFS_BLF_INODE_BUF       0x0001u
+#define XFS_BLF_CANCEL          0x0002u
+#define XFS_BLFT_SHIFT          11
+#define XFS_BLFT_BTREE          4
+#define XFS_BLFT_DINO           8
+#define XFS_BLFT_SB             18
+#define XFS_BUF_CHUNK           128
+#define XFS_BUF_MAX_BYTES       (64 * 1024)
+
 static inline uint16_t
 xfs_be16(const unsigned char *p)
 {

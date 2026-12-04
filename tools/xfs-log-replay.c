@@ -20,14 +20,6 @@
 #include "fs/xfs/xfs_format.h"
 #include "xfs-log-replay.h"
 
-#define XFS_BLF_INODE_BUF       0x0001u
-#define XFS_BLF_CANCEL          0x0002u
-#define XFS_BLFT_SHIFT          11
-#define XFS_BLFT_BTREE          4
-#define XFS_BLFT_DINO           8
-#define XFS_BLFT_SB             18
-#define XFS_BUF_CHUNK           128
-#define XFS_BUF_MAX_BYTES       (64 * 1024)
 #define XFS_BUF_MAP_WORDS       (XFS_BUF_MAX_BYTES / XFS_BUF_CHUNK / 32)
 #define CANCEL_BUCKETS          64
 
