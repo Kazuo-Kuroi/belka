@@ -57,6 +57,24 @@ struct xfs_extent {
 
 int xfs_super(struct xfs_mount *);
 int xfs_clean_log(struct xfs_mount *);
+
+struct xfs_recovery;
+struct xfs_recovery_write {
+        uint64_t sector;
+        size_t sectors;
+        const void *data;
+};
+
+/*
+ * Begin holds an exclusive device claim through validation and publication.
+ * Write takes ascending, disjoint after-images from idempotent journal redo.
+ * The caller must establish that no pending intents or orphan cleanup remain.
+ * End releases the claim on either success or failure.
+ */
+int xfs_recovery_begin(struct xfs_mount *, struct xfs_recovery **);
+int xfs_recovery_write(struct xfs_recovery *, const struct xfs_recovery_write *,
+    size_t);
+void xfs_recovery_end(struct xfs_recovery *);
 int xfs_read_inode(struct xfs_mount *, uint64_t, struct xfs_inode **);
 void xfs_free_inode(struct xfs_inode *);
 int xfs_find_extent(struct xfs_inode *, uint64_t, struct xfs_extent *);

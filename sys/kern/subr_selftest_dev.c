@@ -37,6 +37,7 @@
 #include "dev/ic/pckbdvar.h"
 #include "dev/usb/ukbdvar.h"
 #include "dev/pci/pcivar.h"
+#include "fs/xfs/xfs.h"
 
 #define DISK_SECTORS    16384
 #define SCRATCH_FIRST   16000           /* tests may write from here */
@@ -412,6 +413,166 @@ test_siphash(void)
         CHECK(siphash24(key, msg, 8) == 0x93f5f5799a932462ULL);
 }
 
+#define RECOVERY_BLOCKS 16
+#define RECOVERY_LOG_FIRST 4
+#define RECOVERY_LOG_BLOCKS 4
+#define RECOVERY_HOME 10
+
+static struct {
+        unsigned char volatile_data[RECOVERY_BLOCKS * XFS_BLOCK_SIZE];
+        unsigned char durable[RECOVERY_BLOCKS * XFS_BLOCK_SIZE];
+        uint64_t steps[8];      /* byte offsets, or UINT64_MAX for flush */
+        unsigned fail, step;
+} recovery_disk;
+
+static int
+recovery_test_read(struct blkdev *bd, uint64_t sector, void *buf, size_t n)
+{
+        memcpy(buf, recovery_disk.volatile_data + sector * bd->bd_secsize,
+            n * bd->bd_secsize);
+        return 0;
+}
+
+static int
+recovery_test_step(uint64_t step)
+{
+        if (recovery_disk.step < sizeof(recovery_disk.steps) / sizeof(recovery_disk.steps[0]))
+                recovery_disk.steps[recovery_disk.step] = step;
+        return ++recovery_disk.step == recovery_disk.fail ? EIO : 0;
+}
+
+static int
+recovery_test_write(struct blkdev *bd, uint64_t sector, const void *buf, size_t n)
+{
+        uint64_t offset = sector * bd->bd_secsize;
+        int error = recovery_test_step(offset);
+
+        if (error == 0)
+                memcpy(recovery_disk.volatile_data + offset, buf, n * bd->bd_secsize);
+        return error;
+}
+
+static int
+recovery_test_flush(struct blkdev *bd __unused)
+{
+        int error = recovery_test_step(UINT64_MAX);
+
+        if (error == 0)
+                memcpy(recovery_disk.durable, recovery_disk.volatile_data,
+                    sizeof(recovery_disk.durable));
+        return error;
+}
+
+static void
+recovery_test_be32(unsigned char *p, uint32_t value)
+{
+        for (unsigned i = 0; i < 4; i++)
+                p[i] = (unsigned char)(value >> (24 - 8 * i));
+}
+
+static void
+recovery_test_image(unsigned ss, int full)
+{
+        unsigned char *sb = recovery_disk.volatile_data;
+        unsigned char *log = sb + RECOVERY_LOG_FIRST * XFS_BLOCK_SIZE;
+        unsigned ring = RECOVERY_LOG_BLOCKS * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
+        unsigned slot = ss == 512 ? ring - 3 : ring - 16;
+        uint64_t lsn = (UINT64_C(1) << 32) | slot;
+        unsigned char *rec = log + slot * XFS_LOG_BASIC;
+
+        memset(sb, 0, sizeof(recovery_disk.volatile_data));
+        memcpy(sb, "XFSB", 4);
+        recovery_test_be32(sb + 4, XFS_BLOCK_SIZE);
+        recovery_test_be32(sb + 12, RECOVERY_BLOCKS);
+        recovery_test_be32(sb + 52, RECOVERY_LOG_FIRST);
+        recovery_test_be32(sb + 60, 128);
+        recovery_test_be32(sb + 84, RECOVERY_BLOCKS);
+        recovery_test_be32(sb + 88, 1);
+        recovery_test_be32(sb + 96, RECOVERY_LOG_BLOCKS);
+        recovery_test_be32(sb + 100, ((XFS_V4_DIRV2 | XFS_V4_LOGV2 |
+            XFS_V4_NLINK | 4) << 16) | ss);
+        recovery_test_be32(sb + 104, (256u << 16) | 16);
+        recovery_test_be32(sb + 132, 64);
+        sb[120] = 12;
+        sb[121] = ss == 512 ? 9 : 12;
+        sb[122] = 8;
+        sb[123] = sb[124] = 4;
+        for (unsigned i = 0; i < slot; i++)
+                recovery_test_be32(log + i * XFS_LOG_BASIC, 1);
+        CHECK(xfs_log_encode_clean(rec, 2 * XFS_BLOCK_SIZE, sb + 32, ss, ring,
+            32768, lsn, full ? UINT64_C(1) << 32 : lsn) == (ss == 512 ? 2 : 8));
+        /* Seed a dirty last record. The write path does not interpret its transaction. */
+        rec[XFS_LOG_BASIC + 9] = 0;
+        memset(rec + 32, 0, 4);
+        memcpy(recovery_disk.durable, sb, sizeof(recovery_disk.durable));
+        recovery_disk.step = 0;
+}
+
+static void
+test_xfs_recovery_io(void)
+{
+        static const struct blkdev_ops ops = {
+                recovery_test_read, recovery_test_write, recovery_test_flush
+        };
+        static struct blkdev testdev = {
+                .bd_name = "xfsreplaytest", .bd_maxio = XFS_BLOCK_SIZE, .bd_ops = &ops
+        };
+        static const unsigned char data[XFS_BLOCK_SIZE] = { 0xa5 };
+        const unsigned base = RECOVERY_LOG_FIRST * XFS_BLOCK_SIZE;
+        struct xfs_mount *xm = kmem_zalloc(sizeof(*xm), KM_SLEEP);
+
+        testdev.bd_secsize = 512;
+        testdev.bd_nsectors = RECOVERY_BLOCKS * XFS_BLOCK_SIZE / 512;
+        xm->dev = &testdev;
+        CHECK(blkdev_register_name(&testdev) == 0);
+        for (unsigned ss = 512; ss <= 4096; ss *= 8) {
+                uint64_t order[] = { UINT64_MAX, RECOVERY_HOME * XFS_BLOCK_SIZE,
+                    UINT64_MAX, base, UINT64_MAX,
+                    base + RECOVERY_LOG_BLOCKS * XFS_BLOCK_SIZE - 512, UINT64_MAX };
+                unsigned steps = 7;
+                struct xfs_recovery *r;
+                struct xfs_recovery_write write = {
+                        RECOVERY_HOME * XFS_BLOCK_SIZE / ss, 1, data
+                };
+
+                testdev.bd_secsize = ss;
+                testdev.bd_nsectors = RECOVERY_BLOCKS * XFS_BLOCK_SIZE / ss;
+                if (ss == 4096) {
+                        order[3] = base + (RECOVERY_LOG_BLOCKS - 1) * XFS_BLOCK_SIZE;
+                        order[4] = UINT64_MAX;
+                        steps = 5;
+                } else {
+                        recovery_test_image(ss, 1);
+                        CHECK(xfs_recovery_begin(xm, &r) == ENOSPC);
+                        CHECK(r == NULL && recovery_disk.step == 0);
+                }
+                for (unsigned fail = 0; fail <= steps; fail++) {
+                        recovery_test_image(ss, 0);
+                        recovery_disk.fail = fail;
+                        CHECK(xfs_recovery_begin(xm, &r) == 0);
+                        if (r == NULL)
+                                break;
+                        CHECK(blkdev_claim(&testdev, BLKDEV_RAW_READ) == EBUSY);
+                        struct xfs_recovery_write bad = { base / ss, 1, data };
+
+                        CHECK(xfs_recovery_write(r, &bad, 1) == EINVAL);
+                        CHECK(recovery_disk.step == 0);
+                        CHECK(xfs_recovery_write(r, &write, 1) == (fail ? EIO : 0));
+                        CHECK(recovery_disk.step == (fail ? fail : steps));
+                        CHECK(memcmp(order, recovery_disk.steps,
+                            (fail ? fail : steps) * sizeof(order[0])) == 0);
+                        CHECK(xfs_recovery_write(r, &write, 1) == EALREADY);
+                        xfs_recovery_end(r);
+                        memcpy(recovery_disk.volatile_data, recovery_disk.durable,
+                            sizeof(recovery_disk.durable));
+                        CHECK(recovery_disk.durable[RECOVERY_HOME * XFS_BLOCK_SIZE] ==
+                            (fail && fail <= 3 ? 0 : 0xa5));
+                        CHECK((xfs_clean_log(xm) == 0) == (fail == 0));
+                }
+        }
+        kmem_free(xm, sizeof(*xm));
+}
+
 int
 selftest_dev(void)
 {
@@ -432,6 +593,7 @@ selftest_dev(void)
                 test_concurrent_reads();
         }
         test_partitions();
+        test_xfs_recovery_io();
         test_recovery("nvd0");
         test_recovery("sd0");
         return failures;

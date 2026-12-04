@@ -164,11 +164,9 @@ Reservation waits and log forces must not deadlock against pageout,
 buffer reclamation, or a lock needed by the commit worker. Start with
 serialized metadata transactions. Writeback through `bdwrite` and
 `bflush` alone supplies neither log pinning nor media ordering.
-Belka's `blkdev_flush` currently succeeds when a flush callback is
-absent. Establish a checked durability contract for a writable XFS
-device, including partitions and devices without volatile caches.
-Treat flush failures as filesystem errors. A read-only mount in the
-first stage issues no disk writes, so require a clean journal.
+A writable XFS device must report a successful `blkdev_flush` at each
+durability boundary. The block layer propagates driver errors through
+partitions. A read-only mount requires a clean journal.
 
 ## Improvements using the V4 structures
 
@@ -409,8 +407,22 @@ command when the controller advertises no volatile write cache. Future
 on-device recovery must use the exclusive claim and treat any failed
 flush as a failed durability boundary.
 
-Kernel replay, transaction reservations and the on-device write and
-flush sequence remain Stage 2 work.
+The kernel recovery write path acquires the exclusive device claim
+before reading the superblock and journal. It reserves room for the
+clean marker outside the active log. It accepts only ascending,
+non-overlapping home after-images aligned to the filesystem sector,
+with all destinations outside the journal. Before publishing the
+clean marker, it flushes the home writes and, for a marker spanning
+multiple device sectors, flushes the body before writing the header.
+A preflight flush rejects devices that cannot supply the first
+durability boundary. A failed write or flush stops the sequence.
+
+This path is exercised by kernel self-tests with a disk model that
+separates volatile from durable writes. It has no mount caller yet.
+The caller must supply validated, idempotent redo and establish that
+no extent intents or orphan work remain. Restart after a torn marker,
+kernel parsing and application of active transactions, durable logging
+of deferred work, and live transaction reservations remain Stage 2 work.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)
 [XFS short-form attribute layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/extended_attributes.asciidoc)
 [XFS inode item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Inode_Log_Item)
