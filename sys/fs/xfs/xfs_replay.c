@@ -1698,6 +1698,108 @@ fixed_leaf_boundary(const uint64_t *ranges, size_t count, uint64_t key, int by_c
         return first;
 }
 
+static void
+store_fixed_key(unsigned char *p, uint64_t ordered, int by_count)
+{
+        uint64_t disk = fixed_order_key(ordered, by_count);
+
+        store_be32(p, (uint32_t)(disk >> 32));
+        store_be32(p + 4, (uint32_t)disk);
+}
+
+/* Split an overflowing leaf whose parent has a free pointer slot. */
+static int
+grow_deep_leaf(struct buffer_scan *s, const struct alloc_ag *ag,
+    struct xfs_replay_free *plan, size_t *payload, struct fixed_alloc_tree *tree,
+    const uint64_t *ranges, size_t count, uint32_t agb)
+{
+        size_t left = 0, right, split, following;
+        struct fixed_alloc_node *nodes;
+        uint64_t separator;
+        int error;
+
+        for (split = 0; split < tree->nodes_used; split++) {
+                const struct fixed_alloc_node *leaf = &tree->nodes[split];
+
+                if (leaf->level != 0)
+                        continue;
+                following = split + 1;
+                while (following < tree->nodes_used && tree->nodes[following].level != 0)
+                        following++;
+                right = following == tree->nodes_used ? count :
+                    fixed_leaf_boundary(ranges, count, tree->nodes[following].key, tree->by_count);
+                if (right - left > ALLOC_LEAF_MAX && leaf->parent != SIZE_MAX &&
+                    tree->nodes[leaf->parent].count < ALLOC_NODE_MAX)
+                        break;
+                left = right;
+        }
+        if (split == tree->nodes_used)
+                return EOPNOTSUPP;
+        separator = ranges[left + (right - left) / 2];
+        nodes = grow_alloc_array(tree->nodes, &tree->nodes_cap, tree->nodes_used + 1,
+            sizeof(*nodes));
+        if (nodes == NULL)
+                return ENOMEM;
+        tree->nodes = nodes;
+        struct fixed_alloc_node *leaf = &nodes[split], *parent = &nodes[leaf->parent];
+
+        error = stage_fixed_node(s, ag, plan, payload, parent);
+        if (error == 0)
+                error = stage_fixed_node(s, ag, plan, payload, leaf);
+        if (error != 0)
+                return error;
+        uint32_t sibling = xfs_be32(leaf->edit + 12);
+
+        if (following < tree->nodes_used) {
+                error = stage_fixed_node(s, ag, plan, payload, &nodes[following]);
+                if (error != 0)
+                        return error;
+                store_be32(nodes[following].edit + 8, agb);
+        }
+        struct free_leaf_images *image;
+
+        error = reserve_free_leaves(s->r, plan, 1, 0, payload, &image);
+        if (error != 0)
+                return error;
+        image->leaf[0].agb = agb;
+        unsigned char *block = image->leaf[0].data;
+
+        init_alloc_block(block, xfs_be32(leaf->edit));
+        store_be32(block + 8, leaf->agb);
+        store_be32(block + 12, sibling);
+        store_be32(leaf->edit + 12, agb);
+
+        unsigned slot = leaf->slot + 1;
+        size_t tail = parent->count - slot;
+        unsigned char *key = parent->edit + ALLOC_HEADER + slot * ALLOC_RECORD;
+        unsigned char *ptr = parent->edit + ALLOC_PTR_OFFSET + slot * 4;
+
+        memmove(key + ALLOC_RECORD, key, tail * ALLOC_RECORD);
+        memmove(ptr + 4, ptr, tail * 4);
+        store_fixed_key(key, separator, tree->by_count);
+        store_be32(ptr, agb);
+        parent->count++;
+        store_be32(parent->edit + 4, (parent->level << 16) | parent->count);
+
+        /* Insert a leaf in scan order without assigning it any old records. */
+        size_t at = split + 1, p = leaf->parent;
+
+        memmove(nodes + at + 1, nodes + at, (tree->nodes_used - at) * sizeof(*nodes));
+        tree->nodes_used++;
+        for (size_t i = at + 1; i < tree->nodes_used; i++) {
+                if (nodes[i].parent == p)
+                        nodes[i].slot++;
+                else if (nodes[i].parent != SIZE_MAX && nodes[i].parent >= at)
+                        nodes[i].parent++;
+        }
+        nodes[at] = (struct fixed_alloc_node){
+                .key = separator, .new_key = separator, .parent = p, .edit = block,
+                .agb = agb, .slot = slot
+        };
+        tree->leaves++;
+        return 0;
+}
+
 /* Preserve the old separators where both sides can satisfy occupancy. */
 static int
 rewrite_fixed_leaves(struct buffer_scan *s, const struct alloc_ag *ag,
@@ -1762,10 +1864,7 @@ rewrite_fixed_leaves(struct buffer_scan *s, const struct alloc_ag *ag,
                 if (error != 0)
                         return error;
                 unsigned char *key = parent->edit + ALLOC_HEADER + node->slot * ALLOC_RECORD;
-                uint64_t disk = fixed_order_key(node->new_key, tree->by_count);
-
-                store_be32(key, (uint32_t)(disk >> 32));
-                store_be32(key + 4, (uint32_t)disk);
+                store_fixed_key(key, node->new_key, tree->by_count);
                 if (node->slot == 0)
                         parent->new_key = node->new_key;
         }
@@ -1834,14 +1933,49 @@ rewrite_deep_alloc(struct buffer_scan *s, const struct alloc_ag *ag,
             ranges, &count);
         if (error == 0)
                 error = check_free_ranges(s->r, ag, ranges, count, NULL, trees);
-        if (error == 0)
-                error = rewrite_fixed_leaves(s, ag, plan, payload, &trees[0], ranges, count);
-        if (error == 0) {
-                sort_count_ranges(ranges, count);
-                error = rewrite_fixed_leaves(s, ag, plan, payload, &trees[1], ranges, count);
+        if (error != 0)
+                goto out;
+
+        unsigned add[2], added = 0;
+        unsigned fl_count = xfs_be32(agf + 48), first = xfs_be32(agf + 40);
+
+        for (unsigned i = 0; i < 2; i++) {
+                size_t capacity = trees[i].leaves * ALLOC_LEAF_MAX;
+
+                if (count > capacity + ALLOC_LEAF_MAX ||
+                    (count > capacity && trees[i].nodes[0].level == 0)) {
+                        error = EOPNOTSUPP;
+                        goto out;
+                }
+                add[i] = count > capacity;
+                added += add[i];
         }
-        if (error == 0)
-                *freed += xfs_be32(agf + 52) - old_free;
+        if (added > fl_count) {
+                error = ENOSPC;
+                goto out;
+        }
+        for (unsigned i = 0; i < 2; i++) {
+                if (i != 0)
+                        sort_count_ranges(ranges, count);
+                if (add[i] != 0) {
+                        uint32_t agb = xfs_be32(ag->agfl + first * 4);
+
+                        error = grow_deep_leaf(s, ag, plan, payload, &trees[i],
+                            ranges, count, agb);
+                        if (error != 0)
+                                goto out;
+                        first = (first + 1) % ag->slots;
+                }
+                error = rewrite_fixed_leaves(s, ag, plan, payload, &trees[i], ranges, count);
+                if (error != 0)
+                        goto out;
+        }
+        if (added != 0) {
+                store_be32(agf + 40, first);
+                store_be32(agf + 48, fl_count - added);
+                store_be32(agf + 60, (uint32_t)(trees[0].nodes_used + trees[1].nodes_used - 2));
+        }
+        *freed += xfs_be32(agf + 52) - old_free;
 out:
         kmem_free(ranges, bytes);
         kmem_free(scratch, scratch_bytes);
