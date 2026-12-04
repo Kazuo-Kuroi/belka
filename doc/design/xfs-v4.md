@@ -519,9 +519,12 @@ both ordered indexes and checks that the tree blocks do not overlap free
 space or AGFL entries. It redistributes the merged records and keeps the
 existing leaf counts where occupancy permits. A tree that needs more
 leaves takes blocks from the AGFL head. A tree that needs fewer returns
-trailing leaves at the AGFL tail. Both roots stay internal, and the two
-indexes can have different leaf counts. The checkpoint includes the
-updated links, keys and counters. When leaves retire, it also includes
+trailing leaves at the AGFL tail. Once the records fall below the minimum
+occupancy for two children, recovery turns both original roots into
+leaves and returns all their children to the AGFL. It keeps both levels
+at exactly the minimum occupancy. The two indexes can have different
+leaf counts above that threshold. The checkpoint includes the updated
+links, keys and counters. When leaves retire, it also includes
 the changed AGFL sector and a buffer cancellation for each retired block
 so earlier logged writes to those blocks are skipped during replay.
 [XFS buffer invalidation](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/xfs_trans_buf.c)
@@ -546,9 +549,9 @@ allocation groups, including a short final group, and exercise restart
 after the checkpoint body flush and after the home flush.
 [XFS summary counter recovery](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/xfs_mount.c)
 
-The write path has no mount caller. Mixed or deeper tree levels, internal
-root collapse, AGFL replenishment, batches needing multiple checkpoints
-and orphan reclaim remain Stage 2 work.
+The write path has no mount caller. Mixed or deeper tree levels, AGFL
+replenishment, batches needing multiple checkpoints and orphan reclaim
+remain Stage 2 work.
 A torn header or body that fails the stamp and byte checks is rejected.
 Recovery of those cases and live transaction reservations remain open.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)

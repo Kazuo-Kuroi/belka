@@ -1294,6 +1294,11 @@ alloc_leaf_count(size_t records, unsigned old, unsigned *out)
         size_t min = (records + ALLOC_LEAF_MAX - 1) / ALLOC_LEAF_MAX;
         size_t max = records / ALLOC_LEAF_MIN;
 
+        /* Below the minimum for two children, the root holds all records. */
+        if (max < 2 && records <= ALLOC_LEAF_MAX) {
+                *out = 0;
+                return 0;
+        }
         if (min < 2)
                 min = 2;
         if (max > ALLOC_NODE_MAX)
@@ -1312,6 +1317,14 @@ resize_alloc_leaves(unsigned char *root, const struct free_leaf_image *old,
 {
         uint32_t magic = xfs_be32(root);
 
+        if (nleaves == 0) {
+                memset(root, 0, XFS_BLOCK_SIZE);
+                store_be32(root, magic);
+                store_be32(root + 8, UINT32_MAX);
+                store_be32(root + 12, UINT32_MAX);
+                write_alloc_records(root, ranges, count, by_count);
+                return;
+        }
         for (unsigned i = 0; i < nleaves; i++) {
                 struct free_leaf_image *leaf = &leaves[i];
 
@@ -1442,6 +1455,8 @@ rewrite_two_level(struct buffer_scan *s, const struct alloc_ag *ag,
                     cnt_leaves, new_cnt, ncnt, &cancels);
         }
         if (taken != 0 || retired != 0) {
+                store_be32(agf + 28, new_bno == 0 ? 1 : 2);
+                store_be32(agf + 32, new_cnt == 0 ? 1 : 2);
                 store_be32(agf + 40, first);
                 store_be32(agf + 44, last);
                 store_be32(agf + 48, fl_count - taken + retired);
