@@ -640,13 +640,145 @@ recovery_sector(const struct buffer_scan *s, uint64_t block, unsigned char *scra
 }
 
 static int
-scan_ag_headers(const struct buffer_scan *s, unsigned char *scratch, uint64_t counts[3])
+read_afterimage(const struct buffer_scan *s, uint64_t block, unsigned bytes,
+    unsigned char *out)
+{
+        unsigned size = s->r->log_sector_step * s->r->dev->bd_secsize;
+
+        if (!valid_destination(s->r, block, bytes / XFS_LOG_BASIC))
+                return EIO;
+        for (unsigned offset = 0; offset < bytes; offset += size) {
+                const unsigned char *src;
+                int error = recovery_sector(s, block + offset / XFS_LOG_BASIC,
+                    out + offset, &src);
+
+                if (error != 0)
+                        return error;
+                if (src != out + offset)
+                        memcpy(out + offset, src, size);
+        }
+        return 0;
+}
+
+static int
+check_unlinked_allocation(const struct buffer_scan *s, uint64_t ag_start,
+    uint32_t ag_length, uint32_t block, unsigned depth, uint32_t agino,
+    unsigned char *scratch)
+{
+        const struct xfs_recovery *r = s->r;
+        const unsigned fs_step = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
+        const unsigned sectsize = r->log_sector_step * r->dev->bd_secsize;
+
+        if (depth == 0 || depth > 8)
+                return EIO;
+        while (depth-- != 0) {
+                if (block >= ag_length || (uint64_t)block * XFS_BLOCK_SIZE < 4 * sectsize)
+                        return EIO;
+                int error = read_afterimage(s, ag_start + (uint64_t)block * fs_step,
+                    XFS_BLOCK_SIZE, scratch);
+
+                if (error != 0)
+                        return error;
+                enum xfs_inobt_result result = xfs_inobt_lookup(scratch, depth,
+                    r->inop_shift, ag_length, agino, &block);
+
+                if (result == XFS_INOBT_INVALID)
+                        return EIO;
+                if (result == XFS_INOBT_ALLOCATED) {
+                        const unsigned char *record = scratch + block;
+                        uint32_t first = xfs_be32(record);
+                        uint64_t bitmap = xfs_be64(record + 8);
+                        unsigned free = 0;
+
+                        if ((first & ((1u << r->inop_shift) - 1)) != 0 ||
+                            (uint64_t)first + 64 > (uint64_t)ag_length << r->inop_shift)
+                                return EIO;
+                        for (; bitmap != 0; bitmap &= bitmap - 1)
+                                free++;
+                        return free == xfs_be32(record + 4) ? 0 : EIO;
+                }
+        }
+        return EIO;
+}
+
+static int
+scan_unlinked(const struct buffer_scan *s, const unsigned char *agi, uint64_t ag_start,
+    const uint64_t *internal, size_t internal_count, unsigned char *scratch, int *pending)
+{
+        const struct xfs_recovery *r = s->r;
+        const unsigned sectsize = r->log_sector_step * r->dev->bd_secsize;
+        const unsigned step = sectsize / XFS_LOG_BASIC;
+        const uint32_t ag_length = xfs_be32(agi + 12), ibt = xfs_be32(agi + 20);
+        const unsigned depth = xfs_be32(agi + 24);
+        const uint32_t allocated = xfs_be32(agi + 16) - xfs_be32(agi + 28);
+        const uint32_t agno = xfs_be32(agi + 8);
+        const unsigned agino_shift = r->ag_shift + r->inop_shift;
+        const uint64_t agino_mask = (UINT64_C(1) << agino_shift) - 1;
+        uint32_t heads[XFS_AGI_BUCKETS];
+        uint64_t visited = 0;
+
+        /* Reading a chain can reuse the scratch block containing the AGI. */
+        for (unsigned i = 0; i < XFS_AGI_BUCKETS; i++)
+                heads[i] = xfs_be32(agi + XFS_AGI_UNLINK + i * 4);
+        for (unsigned i = 0; i < XFS_AGI_BUCKETS; i++) {
+                uint32_t agino = heads[i], anchor = agino;
+                uint64_t span = 1, steps = 0;
+
+                while (agino != NULL_AGINO) {
+                        uint64_t offset = (uint64_t)agino * r->inode_size;
+                        const unsigned char *sector;
+
+                        if (agino % XFS_AGI_BUCKETS != i || offset < 4 * sectsize ||
+                            offset >= (uint64_t)ag_length * XFS_BLOCK_SIZE ||
+                            ++visited > allocated)
+                                return EIO;
+                        for (size_t j = 0; j < internal_count; j++)
+                                if ((internal[j] >> agino_shift) == agno &&
+                                    (internal[j] & agino_mask) == agino)
+                                        return EIO;
+                        int error = recovery_sector(s, ag_start + offset / sectsize * step,
+                            scratch, &sector);
+
+                        if (error != 0)
+                                return error;
+                        const unsigned char *inode = sector + offset % sectsize;
+
+                        if (xfs_be16(inode) != XFS_INODE_MAGIC || inode[4] != 2 ||
+                            xfs_be16(inode + 2) == 0 || xfs_be32(inode + 16) != 0)
+                                return EIO;
+                        uint32_t next = xfs_be32(inode + XFS_DINODE_CORE);
+
+                        error = check_unlinked_allocation(s, ag_start, ag_length, ibt, depth,
+                            agino, scratch);
+                        if (error != 0)
+                                return error;
+                        if (next == anchor)
+                                return EIO;
+                        /* Brent's cycle check requires no second inode read. */
+                        if (++steps == span) {
+                                anchor = next;
+                                span *= 2;
+                                steps = 0;
+                        }
+                        agino = next;
+                }
+        }
+        if (visited != 0)
+                *pending = 1;
+        return 0;
+}
+
+static int
+scan_ag_headers(const struct buffer_scan *s, unsigned char *scratch, uint64_t counts[3],
+    const uint64_t *internal, size_t internal_count)
 {
         const struct xfs_recovery *r = s->r;
         const unsigned size = r->log_sector_step * r->dev->bd_secsize;
         const unsigned step = size / XFS_LOG_BASIC;
         const unsigned fs_step = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
         const uint64_t fs_blocks = volume_basic_blocks(r) / fs_step;
+
+        int pending = 0;
 
         for (uint32_t ag = 0; ag < r->ag_count; ag++) {
                 uint64_t start = (uint64_t)ag * r->ag_blocks;
@@ -667,9 +799,9 @@ scan_ag_headers(const struct buffer_scan *s, unsigned char *scratch, uint64_t co
                     xfs_be32(agi + 8) != ag || xfs_be32(agi + 12) != length ||
                     inodes > ((uint64_t)length << r->inop_shift) || ifree > inodes)
                         return EIO;
-                for (unsigned i = 0; i < XFS_AGI_BUCKETS; i++)
-                        if (xfs_be32(agi + XFS_AGI_UNLINK + i * 4) != NULL_AGINO)
-                                return EOPNOTSUPP;
+                error = scan_unlinked(s, agi, block, internal, internal_count, scratch, &pending);
+                if (error != 0)
+                        return error;
 
                 if (!r->lazy_counts)
                         continue;
@@ -691,15 +823,14 @@ scan_ag_headers(const struct buffer_scan *s, unsigned char *scratch, uint64_t co
                 counts[1] += ifree;
                 counts[2] += ag_free;
         }
-        return 0;
+        return pending ? EOPNOTSUPP : 0;
 }
 
 static int
 finish_scan(struct buffer_scan *s, int deferred)
 {
         const struct xfs_recovery *r = s->r;
-        const unsigned size = r->log_sector_step * r->dev->bd_secsize;
-        unsigned char *scratch = kmem_alloc(size, KM_NOSLEEP);
+        unsigned char *scratch = kmem_alloc(XFS_BLOCK_SIZE, KM_NOSLEEP);
         unsigned char counters[24];
         const unsigned char *sb;
         uint64_t counts[3] = { 0 }, old[3];
@@ -721,7 +852,12 @@ finish_scan(struct buffer_scan *s, int deferred)
         }
         for (unsigned i = 0; i < 3; i++)
                 old[i] = xfs_be64(sb + 128 + i * 8);
-        error = scan_ag_headers(s, scratch, counts);
+        const uint64_t internal[] = {
+                xfs_be64(sb + 56), xfs_be64(sb + 64), xfs_be64(sb + 72),
+                xfs_be64(sb + 160), xfs_be64(sb + 168)
+        };
+
+        error = scan_ag_headers(s, scratch, counts, internal, sizeof(internal) / sizeof(internal[0]));
         if (error != 0 || !r->lazy_counts)
                 goto out;
         if (counts[0] == 0) {
@@ -737,7 +873,7 @@ finish_scan(struct buffer_scan *s, int deferred)
                 error = stage_bytes(s, 0, 128, counters, sizeof(counters));
         }
 out:
-        kmem_free(scratch, size);
+        kmem_free(scratch, XFS_BLOCK_SIZE);
         return error;
 }
 
@@ -954,27 +1090,6 @@ struct fixed_alloc_tree {
         uint32_t left[ALLOC_FIXED_DEPTH], right[ALLOC_FIXED_DEPTH];
         int by_count;
 };
-
-static int
-read_afterimage(const struct buffer_scan *s, uint64_t block, unsigned bytes,
-    unsigned char *out)
-{
-        unsigned size = s->r->log_sector_step * s->r->dev->bd_secsize;
-
-        if (!valid_destination(s->r, block, bytes / XFS_LOG_BASIC))
-                return EIO;
-        for (unsigned offset = 0; offset < bytes; offset += size) {
-                const unsigned char *src;
-                int error = recovery_sector(s, block + offset / XFS_LOG_BASIC,
-                    out + offset, &src);
-
-                if (error != 0)
-                        return error;
-                if (src != out + offset)
-                        memcpy(out + offset, src, size);
-        }
-        return 0;
-}
 
 static int
 alloc_leaf(const unsigned char *leaf, uint32_t magic)

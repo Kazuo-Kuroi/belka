@@ -464,10 +464,12 @@ checkpoint order. It validates both V4 item layouts and checks each
 intent's ranges against the allocation groups and internal journal. It
 accepts a completion for an intent preceding the active tail. An
 unmatched intent or a nonempty AGI unlinked bucket prevents publication.
-The bucket check reads the staged AGI when replay updates it, so the
-decision reflects recovered metadata. Kernel self-tests cover matched
-and pending intents, reused IDs, incomplete transactions and journal
-updates that add or clear an unlinked bucket.
+Recovery walks each chain using the replayed AGI, inode cores and inode
+allocation tree. It checks bucket membership, inode allocation, zero
+link counts, cycles, and bounds within the allocation group. A valid
+chain still requires reclaim. Corrupt chains fail the metadata checks.
+Kernel self-tests cover matched and pending intents, journal updates
+to the orphan metadata, and chain validation with both sector sizes.
 
 The shared V2 codec can encode a complete Linux little-endian
 checkpoint containing full metadata buffers and extent-free completions.
