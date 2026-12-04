@@ -9,7 +9,6 @@
 
 #define LOG_CYCLE_SLOTS 64
 #define LOG_CYCLE_BYTES (LOG_CYCLE_SLOTS * XFS_LOG_BASIC)
-#define LOG_OP_SIZE     12
 
 uint32_t
 xfs_log_stamp(const unsigned char *p)
@@ -40,9 +39,9 @@ xfs_log_decode(const unsigned char *h, const unsigned char *uuid,
             format != XFS_LOG_IRIX_BE) || size < 16384 ||
             size > XFS_LOG_MAXDATA || (size & (size - 1)) != 0 ||
             block % (alignment / XFS_LOG_BASIC) != 0 ||
-            length < LOG_OP_SIZE || length > size || (length & 3) != 0 ||
+            length < XFS_LOG_OP_SIZE || length > size || (length & 3) != 0 ||
             ops == 0 ||
-            ops > length / LOG_OP_SIZE)
+            ops > length / XFS_LOG_OP_SIZE)
                 return -1;
         for (unsigned i = 0; i < 16; i++)
                 if (h[304 + i] != uuid[i])
@@ -133,19 +132,19 @@ xfs_log_next(const unsigned char *data, size_t length, size_t *cursor,
         size_t available;
         uint32_t bytes;
 
-        if (*cursor > length || (available = length - *cursor) < LOG_OP_SIZE)
+        if (*cursor > length || (available = length - *cursor) < XFS_LOG_OP_SIZE)
                 return -1;
         p = data + *cursor;
         bytes = xfs_be32(p + 4);
-        if (bytes > available - LOG_OP_SIZE || (bytes & 3) != 0 ||
+        if (bytes > available - XFS_LOG_OP_SIZE || (bytes & 3) != 0 ||
             xfs_be16(p + 10) != 0)
                 return -1;
         op->tid = xfs_be32(p);
         op->length = bytes;
         op->client = p[8];
         op->flags = p[9];
-        op->data = p + LOG_OP_SIZE;
-        *cursor += LOG_OP_SIZE + bytes;
+        op->data = p + XFS_LOG_OP_SIZE;
+        *cursor += XFS_LOG_OP_SIZE + bytes;
         return 0;
 }
 
@@ -153,10 +152,10 @@ int
 xfs_log_unmount(const unsigned char *p, size_t length, uint32_t format)
 {
         /* Linux records a zero length for this item. mkfs includes it. */
-        return length >= LOG_OP_SIZE + 8 &&
+        return length >= XFS_LOG_OP_SIZE + 8 &&
             (xfs_be32(p + 4) == 0 || xfs_be32(p + 4) == 8) &&
             p[8] == XFS_LOG_CLIENT && p[9] == XFS_LOG_UNMOUNT &&
-            xfs_be16(p + LOG_OP_SIZE) ==
+            xfs_be16(p + XFS_LOG_OP_SIZE) ==
                 (format == XFS_LOG_LINUX_LE ? 0x6e55 : 0x556e);
 }
 
@@ -246,7 +245,7 @@ xfs_log_encode_clean(unsigned char *p, size_t capacity, const unsigned char *uui
                 .ring_blocks = ring_blocks, .size = size, .alignment = alignment
         };
         struct xfs_log_record rec;
-        unsigned char *data = init_record(p, capacity, &emit, LOG_OP_SIZE + 8, 1, &rec);
+        unsigned char *data = init_record(p, capacity, &emit, XFS_LOG_OP_SIZE + 8, 1, &rec);
 
         if (data == NULL)
                 return -1;
@@ -264,7 +263,7 @@ checkpoint_op(unsigned char *p, uint32_t tid, unsigned flags, unsigned length)
         log_store32(p + 4, length);
         p[8] = XFS_LOG_TRANS;
         p[9] = (unsigned char)flags;
-        return p + LOG_OP_SIZE;
+        return p + XFS_LOG_OP_SIZE;
 }
 
 int
@@ -272,10 +271,10 @@ xfs_log_encode_checkpoint(unsigned char *p, size_t capacity, const struct xfs_lo
     uint32_t tid, const struct xfs_log_vector *vectors, size_t count)
 {
         struct xfs_log_record rec;
-        unsigned payload = 3 * LOG_OP_SIZE + 16, remaining = 0;
+        unsigned payload = XFS_LOG_CHECKPOINT_OVERHEAD, remaining = 0;
         unsigned char *data, *op;
 
-        if (vectors == NULL || count == 0 || count > XFS_LOG_MAXDATA / LOG_OP_SIZE)
+        if (vectors == NULL || count == 0 || count > XFS_LOG_MAXDATA / XFS_LOG_OP_SIZE)
                 return -1;
         if (emit->previous != UINT64_MAX &&
             ((uint32_t)emit->previous >= emit->ring_blocks ||
@@ -286,8 +285,8 @@ xfs_log_encode_checkpoint(unsigned char *p, size_t capacity, const struct xfs_lo
                 size_t length = vectors[i].length;
 
                 if (vectors[i].bytes == NULL || length == 0 || length % 4 != 0 ||
-                    payload > XFS_LOG_MAXDATA - LOG_OP_SIZE ||
-                    length > XFS_LOG_MAXDATA - payload - LOG_OP_SIZE)
+                    payload > XFS_LOG_MAXDATA - XFS_LOG_OP_SIZE ||
+                    length > XFS_LOG_MAXDATA - payload - XFS_LOG_OP_SIZE)
                         return -1;
                 if (remaining == 0) {
                         if (length < 4)
@@ -297,7 +296,7 @@ xfs_log_encode_checkpoint(unsigned char *p, size_t capacity, const struct xfs_lo
                                 return -1;
                 }
                 remaining--;
-                payload += LOG_OP_SIZE + (unsigned)length;
+                payload += XFS_LOG_OP_SIZE + (unsigned)length;
         }
         data = init_record(p, capacity, emit, payload, (unsigned)count + 3, &rec);
         if (data == NULL)

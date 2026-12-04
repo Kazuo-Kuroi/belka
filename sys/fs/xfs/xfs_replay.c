@@ -895,13 +895,19 @@ xfs_recovery_free_buffers(struct xfs_replay_buffers *plan)
 #define ALLOC_HEADER 16
 #define ALLOC_RECORD 8
 #define ALLOC_LEAF_MAX ((XFS_BLOCK_SIZE - ALLOC_HEADER) / ALLOC_RECORD)
-#define FREE_BUFFERS 4
+#define FREE_FORMAT_SIZE 24
+#define FREE_AG_BUFFERS 3
 
 struct xfs_replay_free {
         size_t size, count;
-        unsigned char format[FREE_BUFFERS][24];
-        unsigned char data[FREE_BUFFERS][XFS_BLOCK_SIZE];
+        unsigned char sb_format[FREE_FORMAT_SIZE];
+        unsigned char sb[XFS_BLOCK_SIZE];
         struct xfs_log_vector vectors[];
+};
+
+struct free_ag_images {
+        unsigned char format[FREE_AG_BUFFERS][FREE_FORMAT_SIZE];
+        unsigned char data[FREE_AG_BUFFERS][XFS_BLOCK_SIZE];
 };
 
 static int
@@ -1108,8 +1114,23 @@ merge_free_ranges(unsigned char *bno, unsigned char *cnt, unsigned char *agf,
 }
 
 static int
+encode_free_buffer(struct xfs_log_vector *vectors, unsigned char *format,
+    const unsigned char *data, uint64_t block, unsigned size, unsigned type)
+{
+        int bytes = xfs_log_encode_full_buffer(format, FREE_FORMAT_SIZE, block,
+            size / XFS_LOG_BASIC, type);
+
+        if (bytes < 0)
+                return EIO;
+        vectors[0] = (struct xfs_log_vector){ format, bytes };
+        vectors[1] = (struct xfs_log_vector){ data, size };
+        return 0;
+}
+
+static int
 prepare_root_free(struct buffer_scan *s, uint64_t ag, uint64_t *ranges,
-    size_t pending, struct xfs_replay_free *plan)
+    size_t pending, struct free_ag_images *images, struct xfs_replay_free *plan,
+    uint64_t *freed)
 {
         const struct xfs_recovery *r = s->r;
         const unsigned ss = r->log_sector_step * r->dev->bd_secsize;
@@ -1119,24 +1140,15 @@ prepare_root_free(struct buffer_scan *s, uint64_t ag, uint64_t *ranges,
         uint64_t ag_fsb = ag << r->ag_shift;
         uint64_t base = ag * r->ag_blocks;
         uint64_t remaining = fs_blocks - base;
-        uint64_t blocks[] = { 0, base * fs_basic + ss_basic, 0, 0 };
-        const unsigned sizes[] = { ss, ss, XFS_BLOCK_SIZE, XFS_BLOCK_SIZE };
-        const unsigned types[] = { XFS_BLFT_SB, XFS_BLFT_AGF, XFS_BLFT_BTREE, XFS_BLFT_BTREE };
+        uint64_t blocks[] = { base * fs_basic + ss_basic, 0, 0 };
+        const unsigned sizes[] = { ss, XFS_BLOCK_SIZE, XFS_BLOCK_SIZE };
+        const unsigned types[] = { XFS_BLFT_AGF, XFS_BLFT_BTREE, XFS_BLFT_BTREE };
         const unsigned slots = ss / 4;
-        unsigned char *sb = plan->data[0], *agf = plan->data[1];
-        unsigned char *bno = plan->data[2], *cnt = plan->data[3];
+        unsigned char *agf = images->data[0], *bno = images->data[1], *cnt = images->data[2];
         unsigned char *agi, *agfl;
         int error;
 
-        uint64_t fdblocks = 0;
-
-        if (!r->lazy_counts) {
-                error = read_afterimage(s, 0, ss, sb);
-                if (error != 0)
-                        return error;
-                fdblocks = xfs_be64(sb + 144);
-        }
-        error = read_afterimage(s, blocks[1], ss, agf);
+        error = read_afterimage(s, blocks[0], ss, agf);
         if (error != 0)
                 return error;
         if (xfs_be32(agf) != AGF_MAGIC || xfs_be32(agf + 4) != 1 ||
@@ -1161,13 +1173,13 @@ prepare_root_free(struct buffer_scan *s, uint64_t ag, uint64_t *ranges,
                 error = get_sector(s, base * fs_basic + 3 * ss_basic, 0, &agfl);
         if (error != 0)
                 return error;
-        for (unsigned i = 2; i < FREE_BUFFERS; i++) {
-                uint32_t agb = xfs_be32(agf + 16 + (i - 2) * 4);
+        for (unsigned i = 1; i < FREE_AG_BUFFERS; i++) {
+                uint32_t agb = xfs_be32(agf + 16 + (i - 1) * 4);
 
                 if (agb >= r->ag_blocks || !valid_intent_extent(r, ag_fsb | agb, 1))
                         return EIO;
                 blocks[i] = (base + agb) * fs_basic;
-                error = read_afterimage(s, blocks[i], sizes[i], plan->data[i]);
+                error = read_afterimage(s, blocks[i], sizes[i], images->data[i]);
                 if (error != 0)
                         return error;
         }
@@ -1184,51 +1196,110 @@ prepare_root_free(struct buffer_scan *s, uint64_t ag, uint64_t *ranges,
                     xfs_be32(agi + 20));
         if (error != 0)
                 return error;
-        if (!r->lazy_counts) {
-                uint32_t freed = xfs_be32(agf + 52) - old_free;
-
-                if (fdblocks > fs_blocks - freed)
-                        return EIO;
-                fdblocks += freed;
-                store_be32(sb + 144, (uint32_t)(fdblocks >> 32));
-                store_be32(sb + 148, (uint32_t)fdblocks);
+        for (unsigned i = 0; i < FREE_AG_BUFFERS; i++) {
+                error = encode_free_buffer(plan->vectors + plan->count, images->format[i],
+                    images->data[i], blocks[i], sizes[i], types[i]);
+                if (error != 0)
+                        return error;
+                plan->count += 2;
         }
-        plan->count = 0;
-        for (unsigned i = r->lazy_counts ? 1 : 0; i < FREE_BUFFERS; i++) {
-                int bytes = xfs_log_encode_full_buffer(plan->format[i],
-                    sizeof(plan->format[i]), blocks[i], sizes[i] / XFS_LOG_BASIC, types[i]);
+        *freed += xfs_be32(agf + 52) - old_free;
+        return 0;
+}
 
-                if (bytes < 0)
-                        return EIO;
-                plan->vectors[plan->count++] = (struct xfs_log_vector){ plan->format[i], bytes };
-                plan->vectors[plan->count++] = (struct xfs_log_vector){ plan->data[i], sizes[i] };
+static size_t
+gather_group_ranges(const struct buffer_scan *s, uint32_t group, uint64_t *ranges)
+{
+        const unsigned shift = s->r->ag_shift;
+        const uint64_t base = (uint64_t)group << shift;
+        size_t count = 0;
+
+        for (unsigned slot = 0; slot < REPLAY_BUCKETS; slot++) {
+                for (const struct active_intent *i = s->intent[slot]; i != NULL; i = i->next) {
+                        const unsigned char *p = i->extents;
+
+                        for (uint32_t j = 0; j < i->count; j++, p += i->stride) {
+                                uint64_t fsb = xfs_le64(p);
+
+                                if ((fsb >> shift) == group)
+                                        ranges[count++] = ((fsb - base) << 32) | xfs_le32(p + 8);
+                        }
+                }
+        }
+        return count;
+}
+
+static int
+encode_free_completions(const struct buffer_scan *s, struct xfs_replay_free *plan,
+    unsigned char *efd, size_t space)
+{
+        for (unsigned slot = 0; slot < REPLAY_BUCKETS; slot++) {
+                for (const struct active_intent *i = s->intent[slot]; i != NULL; i = i->next) {
+                        const struct xfs_log_extent_item item = {
+                            i->id, i->count, i->stride, i->extents
+                        };
+                        int bytes = xfs_log_encode_efd(efd, space, &item);
+
+                        if (bytes < 0)
+                                return EIO;
+                        plan->vectors[plan->count++] = (struct xfs_log_vector){ efd, bytes };
+                        efd += bytes;
+                        space -= (size_t)bytes;
+                }
         }
         return 0;
 }
 
-/* Preserve each EFI's ID and extent list for its completion vector. */
 static int
 prepare_free_batch(struct buffer_scan *s, struct xfs_replay_free **out)
 {
         const struct xfs_recovery *r = s->r;
-        const size_t capacity = 2 * FREE_BUFFERS + s->pending;
-        size_t extents = 0, completion_bytes = 0;
-        uint64_t ag = UINT64_MAX;
+        const unsigned ss = r->log_sector_step * r->dev->bd_secsize;
+        const unsigned buffer_overhead = 2 * XFS_LOG_OP_SIZE + FREE_FORMAT_SIZE;
+        const unsigned group_bytes = 2 * XFS_BLOCK_SIZE + ss + FREE_AG_BUFFERS * buffer_overhead;
+        const size_t sb_vectors = r->lazy_counts ? 0 : 2;
+        size_t payload = XFS_LOG_CHECKPOINT_OVERHEAD + (sb_vectors ? ss + buffer_overhead : 0);
+        uint32_t groups[XFS_LOG_MAXDATA / (2 * XFS_BLOCK_SIZE)];
+        size_t n_groups = 0, extents = 0, completion_bytes = 0;
+        uint64_t freed = 0;
         int error = 0;
 
+        /* Count the full record and collect group numbers in publication order. */
         for (unsigned slot = 0; slot < REPLAY_BUCKETS; slot++) {
                 for (const struct active_intent *i = s->intent[slot]; i != NULL; i = i->next) {
                         size_t bytes = 16 + (size_t)i->count * 16;
+                        const unsigned char *p = i->extents;
 
-                        if (bytes > r->record_size - completion_bytes)
+                        payload += bytes + XFS_LOG_OP_SIZE;
+                        if (payload > r->record_size)
                                 return ENOSPC;
                         completion_bytes += bytes;
                         extents += i->count;
+                        for (uint32_t j = 0; j < i->count; j++, p += i->stride) {
+                                uint32_t group = (uint32_t)(xfs_le64(p) >> r->ag_shift);
+                                size_t pos = 0;
+
+                                while (pos < n_groups && groups[pos] < group)
+                                        pos++;
+                                if (pos < n_groups && groups[pos] == group)
+                                        continue;
+                                payload += group_bytes;
+                                if (payload > r->record_size ||
+                                    n_groups == sizeof(groups) / sizeof(groups[0]))
+                                        return ENOSPC;
+                                memmove(groups + pos + 1, groups + pos,
+                                    (n_groups - pos) * sizeof(groups[0]));
+                                groups[pos] = group;
+                                n_groups++;
+                        }
                 }
         }
+
+        size_t capacity = sb_vectors + 2 * FREE_AG_BUFFERS * n_groups + s->pending;
         size_t range_bytes = (extents + ALLOC_LEAF_MAX) * sizeof(uint64_t);
         size_t plan_bytes = sizeof(struct xfs_replay_free) +
-            capacity * sizeof(struct xfs_log_vector) + completion_bytes;
+            capacity * sizeof(struct xfs_log_vector) +
+            n_groups * sizeof(struct free_ag_images) + completion_bytes;
         struct xfs_replay_free *plan = kmem_alloc(plan_bytes, KM_NOSLEEP);
         uint64_t *ranges = kmem_alloc(range_bytes, KM_NOSLEEP);
 
@@ -1237,45 +1308,40 @@ prepare_free_batch(struct buffer_scan *s, struct xfs_replay_free **out)
                 goto out;
         }
         plan->size = plan_bytes;
-        unsigned char *efd = (unsigned char *)(plan->vectors + capacity);
-        size_t index = 0;
-        size_t completions = 2 * (FREE_BUFFERS - (r->lazy_counts ? 1u : 0u));
+        plan->count = sb_vectors;
+        struct free_ag_images *images = (struct free_ag_images *)(plan->vectors + capacity);
 
-        for (unsigned slot = 0; slot < REPLAY_BUCKETS; slot++) {
-                for (const struct active_intent *i = s->intent[slot]; i != NULL; i = i->next) {
-                        const unsigned char *p = i->extents;
+        for (size_t i = 0; i < n_groups; i++) {
+                size_t pending = gather_group_ranges(s, groups[i], ranges);
 
-                        for (uint32_t j = 0; j < i->count; j++, p += i->stride) {
-                                uint64_t fsb = xfs_le64(p), group = fsb >> r->ag_shift;
+                error = prepare_root_free(s, groups[i], ranges, pending, &images[i], plan, &freed);
+                if (error != 0)
+                        goto out;
+        }
+        if (sb_vectors != 0) {
+                uint64_t blocks = volume_basic_blocks(r) / (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
 
-                                if (ag == UINT64_MAX)
-                                        ag = group;
-                                if (group != ag) {
-                                        error = EOPNOTSUPP;
-                                        goto out;
-                                }
-                                ranges[index++] = (fsb - (ag << r->ag_shift)) << 32 |
-                                    xfs_le32(p + 8);
-                        }
-                        const struct xfs_log_extent_item item = {
-                            i->id, i->count, i->stride, i->extents
-                        };
-                        int bytes = xfs_log_encode_efd(efd, completion_bytes, &item);
+                error = read_afterimage(s, 0, ss, plan->sb);
+                if (error != 0)
+                        goto out;
+                uint64_t fdblocks = xfs_be64(plan->sb + 144);
 
-                        if (bytes < 0) {
-                                error = EIO;
-                                goto out;
-                        }
-                        plan->vectors[completions++] = (struct xfs_log_vector){ efd, bytes };
-                        efd += bytes;
-                        completion_bytes -= (size_t)bytes;
+                if (freed > blocks || fdblocks > blocks - freed) {
+                        error = EIO;
+                        goto out;
                 }
+                fdblocks += freed;
+                store_be32(plan->sb + 144, (uint32_t)(fdblocks >> 32));
+                store_be32(plan->sb + 148, (uint32_t)fdblocks);
+                error = encode_free_buffer(plan->vectors, plan->sb_format, plan->sb,
+                    0, ss, XFS_BLFT_SB);
+                if (error != 0)
+                        goto out;
         }
-        error = prepare_root_free(s, ag, ranges, extents, plan);
-        if (error == 0) {
-                plan->count = completions;
+        error = encode_free_completions(s, plan, (unsigned char *)(images + n_groups),
+            completion_bytes);
+        if (error == 0)
                 *out = plan;
-        }
 out:
         kmem_free(ranges, range_bytes);
         if (error != 0)
