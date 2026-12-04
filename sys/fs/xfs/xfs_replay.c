@@ -1916,7 +1916,7 @@ fixed_parent_merge(const struct fixed_alloc_tree *tree, size_t leaf, size_t *rig
         size_t parent = tree->nodes[leaf].parent;
         size_t previous = SIZE_MAX;
 
-        if (parent == SIZE_MAX || tree->nodes[parent].parent != 0 || tree->nodes[0].count <= 2)
+        if (parent == SIZE_MAX || tree->nodes[parent].parent != 0)
                 return SIZE_MAX;
         for (size_t i = 1; i < tree->nodes_used; i++) {
                 const struct fixed_alloc_node *node = &tree->nodes[i];
@@ -1969,7 +1969,10 @@ merge_fixed_parents(struct buffer_scan *s, const struct alloc_ag *ag,
     struct xfs_replay_free *plan, size_t *payload, struct fixed_alloc_tree *tree,
     size_t left, size_t right)
 {
-        struct fixed_alloc_node *parent = &tree->nodes[left];
+        struct fixed_alloc_node *root = &tree->nodes[0];
+        int collapse = root->count == 2;
+        size_t destination = collapse ? 0 : left;
+        struct fixed_alloc_node *parent = &tree->nodes[destination];
         int error = stage_fixed_node(s, ag, plan, payload, parent);
 
         if (error != 0)
@@ -1977,6 +1980,9 @@ merge_fixed_parents(struct buffer_scan *s, const struct alloc_ag *ag,
         uint32_t next_agb = UINT32_MAX;
         unsigned used = 0;
 
+        /* Keep the AGF root block and replace its pointers with the leaf pointers. */
+        if (collapse)
+                memset(parent->edit + ALLOC_HEADER, 0, XFS_BLOCK_SIZE - ALLOC_HEADER);
         for (size_t i = left + 1; i < tree->nodes_used; i++) {
                 struct fixed_alloc_node *node = &tree->nodes[i];
 
@@ -1995,13 +2001,19 @@ merge_fixed_parents(struct buffer_scan *s, const struct alloc_ag *ag,
                 store_fixed_key(parent->edit + ALLOC_HEADER + used * ALLOC_RECORD,
                     node->new_key, tree->by_count);
                 store_be32(parent->edit + ALLOC_PTR_OFFSET + used * 4, node->agb);
-                node->parent = left;
+                node->parent = destination;
                 node->slot = used++;
         }
+        parent->level = 1;
         parent->count = used;
         store_be32(parent->edit + 4, (parent->level << 16) | used);
         store_be32(parent->edit + 12, next_agb);
-        remove_fixed_child(tree, right);
+        if (collapse) {
+                tree->nodes[left].retired = 1;
+                tree->nodes[right].retired = 1;
+        } else {
+                remove_fixed_child(tree, right);
+        }
         return 0;
 }
 
@@ -2067,7 +2079,7 @@ retire_deep_leaf(struct buffer_scan *s, const struct alloc_ag *ag,
                 chosen = fallback;
                 previous = fallback_previous;
                 transfer = fallback_transfer;
-                blocks = 2;
+                blocks = tree->nodes[0].count == 2 ? 3 : 2;
         }
         if (available < blocks)
                 return ENOSPC;
@@ -2081,8 +2093,10 @@ retire_deep_leaf(struct buffer_scan *s, const struct alloc_ag *ag,
         (*retired)->leaf[0].agb = leaf->agb;
         if (transfer)
                 tree->nodes[following].boundary = leaf->boundary;
-        if (blocks == 2) {
-                (*retired)->leaf[1].agb = tree->nodes[merge_right].agb;
+        if (blocks > 1) {
+                (*retired)->leaf[blocks - 1].agb = tree->nodes[merge_right].agb;
+                if (blocks == 3)
+                        (*retired)->leaf[1].agb = tree->nodes[merge_left].agb;
                 leaf->retired = 1;
                 error = merge_fixed_parents(s, ag, plan, payload, tree, merge_left, merge_right);
         } else {
@@ -2306,6 +2320,7 @@ rewrite_deep_alloc(struct buffer_scan *s, const struct alloc_ag *ag,
                         for (unsigned j = 0; j < retired->count; j++)
                                 append_agfl_block(images->agfl, ag->slots, &last, retired->leaf[j].agb);
                         returned += retired->count;
+                        store_be32(agf + 28 + i * 4, trees[i].nodes[0].level + 1);
                 }
                 error = rewrite_fixed_leaves(s, ag, plan, payload, &trees[i], ranges, count);
                 if (error != 0)

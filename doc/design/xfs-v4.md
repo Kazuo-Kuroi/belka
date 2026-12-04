@@ -541,13 +541,15 @@ AGF counters for the new blocks. When an index needs one fewer leaf,
 recovery can merge adjacent leaves that fit in one block if the retiring
 leaf's parent can lose a pointer. If the parent is at minimum occupancy,
 recovery can instead merge it with an adjacent parent when their
-remaining child pointers fit together and the root can lose a pointer.
-It returns the retired blocks to the AGFL and cancels older logged
-writes to those blocks in the same checkpoint. The checkpoint
-includes the AGF, roots and changed descendants. A small free can fit
-within one journal record
-even when the trees contain hundreds of blocks. The same path supports
-an allocation group with a three-level index and a shallower index.
+remaining child pointers fit together. If these are the root's only two
+children, recovery moves the leaf pointers directly into the original
+root block, retires both intermediate blocks and lowers that index's
+depth in the AGF. It returns the retired blocks to the AGFL and cancels
+older logged writes to those blocks in the same checkpoint. The
+checkpoint includes the AGF, roots and changed descendants. A small
+free can fit within one journal record even when the trees contain
+hundreds of blocks. The same path supports an allocation group with
+a three-level index and a shallower index.
 
 The checkpoint emits the allocator buffers in group number order,
 followed by an EFD for each EFI with its original ID and extent list.
@@ -569,9 +571,9 @@ allocation groups, including a short final group, and exercise restart
 after the checkpoint body flush and after the home flush.
 [XFS summary counter recovery](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/xfs_mount.c)
 
-The write path has no mount caller. Splitting full roots, collapsing
-three-level roots, adding or retiring several leaves per index in one
-recovery batch, replenishing the AGFL reserve for three-level trees,
+The write path has no mount caller. Splitting full roots, adding or
+retiring several leaves per index in one recovery batch, replenishing
+the AGFL reserve for three-level trees,
 deeper trees, batches needing multiple checkpoints and orphan reclaim
 remain Stage 2 work.
 A torn header or body that fails the stamp and byte checks is rejected.
