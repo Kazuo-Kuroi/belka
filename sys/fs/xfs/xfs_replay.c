@@ -1909,14 +1909,113 @@ fixed_parent_can_lose(const struct fixed_alloc_tree *tree, size_t leaf)
         return p != SIZE_MAX && tree->nodes[p].count > (p == 0 ? 2 : ALLOC_NODE_MAX / 2);
 }
 
+/* Find a pair of adjacent parents that fit after the leaf is removed. */
+static size_t
+fixed_parent_merge(const struct fixed_alloc_tree *tree, size_t leaf, size_t *right)
+{
+        size_t parent = tree->nodes[leaf].parent;
+        size_t previous = SIZE_MAX;
+
+        if (parent == SIZE_MAX || tree->nodes[parent].parent != 0 || tree->nodes[0].count <= 2)
+                return SIZE_MAX;
+        for (size_t i = 1; i < tree->nodes_used; i++) {
+                const struct fixed_alloc_node *node = &tree->nodes[i];
+
+                if (node->parent != 0)
+                        continue;
+                if (i == parent && previous != SIZE_MAX &&
+                    tree->nodes[previous].count + node->count - 1 <= ALLOC_NODE_MAX) {
+                        *right = parent;
+                        return previous;
+                }
+                if (previous == parent) {
+                        if (tree->nodes[parent].count + node->count - 1 <= ALLOC_NODE_MAX) {
+                                *right = i;
+                                return parent;
+                        }
+                        break;
+                }
+                previous = i;
+        }
+        return SIZE_MAX;
+}
+
+static void
+remove_fixed_child(struct fixed_alloc_tree *tree, size_t child)
+{
+        struct fixed_alloc_node *node = &tree->nodes[child];
+        struct fixed_alloc_node *parent = &tree->nodes[node->parent];
+        unsigned slot = node->slot;
+        size_t tail = parent->count - slot - 1;
+        unsigned char *key = parent->edit + ALLOC_HEADER + slot * ALLOC_RECORD;
+        unsigned char *ptr = parent->edit + ALLOC_PTR_OFFSET + slot * 4;
+
+        memmove(key, key + ALLOC_RECORD, tail * ALLOC_RECORD);
+        memmove(ptr, ptr + 4, tail * 4);
+        memset(key + tail * ALLOC_RECORD, 0, ALLOC_RECORD);
+        store_be32(ptr + tail * 4, 0);
+        parent->count--;
+        store_be32(parent->edit + 4, (parent->level << 16) | parent->count);
+        if (slot == 0)
+                parent->new_key = fixed_order_key(xfs_be64(key), tree->by_count);
+        for (size_t i = child + 1; i < tree->nodes_used; i++)
+                if (tree->nodes[i].parent == node->parent)
+                        tree->nodes[i].slot--;
+        node->retired = 1;
+}
+
+static int
+merge_fixed_parents(struct buffer_scan *s, const struct alloc_ag *ag,
+    struct xfs_replay_free *plan, size_t *payload, struct fixed_alloc_tree *tree,
+    size_t left, size_t right)
+{
+        struct fixed_alloc_node *parent = &tree->nodes[left];
+        int error = stage_fixed_node(s, ag, plan, payload, parent);
+
+        if (error != 0)
+                return error;
+        uint32_t next_agb = UINT32_MAX;
+        unsigned used = 0;
+
+        for (size_t i = left + 1; i < tree->nodes_used; i++) {
+                struct fixed_alloc_node *node = &tree->nodes[i];
+
+                if (i > right && node->parent == 0) {
+                        error = stage_fixed_node(s, ag, plan, payload, node);
+                        if (error != 0)
+                                return error;
+                        store_be32(node->edit + 8, parent->agb);
+                        next_agb = node->agb;
+                        break;
+                }
+                if (node->retired || (node->parent != left && node->parent != right))
+                        continue;
+                if (used == 0)
+                        parent->new_key = node->new_key;
+                store_fixed_key(parent->edit + ALLOC_HEADER + used * ALLOC_RECORD,
+                    node->new_key, tree->by_count);
+                store_be32(parent->edit + ALLOC_PTR_OFFSET + used * 4, node->agb);
+                node->parent = left;
+                node->slot = used++;
+        }
+        parent->count = used;
+        store_be32(parent->edit + 4, (parent->level << 16) | used);
+        store_be32(parent->edit + 12, next_agb);
+        remove_fixed_child(tree, right);
+        return 0;
+}
+
 static int
 retire_deep_leaf(struct buffer_scan *s, const struct alloc_ag *ag,
     struct xfs_replay_free *plan, size_t *payload, struct fixed_alloc_tree *tree,
-    const uint64_t *ranges, size_t count, uint32_t *retired_agb)
+    const uint64_t *ranges, size_t count, unsigned available,
+    struct free_leaf_images **retired)
 {
-        size_t start = 0, previous = SIZE_MAX, chosen = SIZE_MAX, following;
-        size_t first = next_fixed_leaf(tree, 0);
-        size_t left = first;
+        size_t start = 0, previous = SIZE_MAX, chosen = SIZE_MAX;
+        size_t left = next_fixed_leaf(tree, 0);
+        size_t fallback = SIZE_MAX, fallback_previous = SIZE_MAX;
+        size_t merge_left = SIZE_MAX, merge_right = SIZE_MAX;
+        int transfer = 0, fallback_transfer = 0;
 
         /* A pair with too few records can share one leaf without spilling. */
         while (left < tree->nodes_used) {
@@ -1939,20 +2038,58 @@ retire_deep_leaf(struct buffer_scan *s, const struct alloc_ag *ag,
                         }
                         if (fixed_parent_can_lose(tree, left)) {
                                 chosen = left;
-                                tree->nodes[right].boundary = tree->nodes[left].boundary;
+                                transfer = 1;
                                 break;
+                        }
+                        if (fallback == SIZE_MAX) {
+                                merge_left = fixed_parent_merge(tree, right, &merge_right);
+                                if (merge_left != SIZE_MAX) {
+                                        fallback = right;
+                                        fallback_previous = left;
+                                } else {
+                                        merge_left = fixed_parent_merge(tree, left, &merge_right);
+                                        if (merge_left != SIZE_MAX) {
+                                                fallback = left;
+                                                fallback_previous = previous;
+                                                fallback_transfer = 1;
+                                        }
+                                }
                         }
                 }
                 previous = left;
                 left = right;
                 start = middle;
         }
-        if (chosen == SIZE_MAX)
-                return EOPNOTSUPP;
-        following = next_fixed_leaf(tree, chosen);
-        struct fixed_alloc_node *leaf = &tree->nodes[chosen], *parent = &tree->nodes[leaf->parent];
-        int error = stage_fixed_node(s, ag, plan, payload, parent);
+        unsigned blocks = 1;
+        if (chosen == SIZE_MAX) {
+                if (fallback == SIZE_MAX)
+                        return EOPNOTSUPP;
+                chosen = fallback;
+                previous = fallback_previous;
+                transfer = fallback_transfer;
+                blocks = 2;
+        }
+        if (available < blocks)
+                return ENOSPC;
+        int error = reserve_free_leaves(s->r, plan, 0, blocks, payload, retired);
 
+        if (error != 0)
+                return error;
+        size_t following = next_fixed_leaf(tree, chosen);
+        struct fixed_alloc_node *leaf = &tree->nodes[chosen];
+
+        (*retired)->leaf[0].agb = leaf->agb;
+        if (transfer)
+                tree->nodes[following].boundary = leaf->boundary;
+        if (blocks == 2) {
+                (*retired)->leaf[1].agb = tree->nodes[merge_right].agb;
+                leaf->retired = 1;
+                error = merge_fixed_parents(s, ag, plan, payload, tree, merge_left, merge_right);
+        } else {
+                error = stage_fixed_node(s, ag, plan, payload, &tree->nodes[leaf->parent]);
+                if (error == 0)
+                        remove_fixed_child(tree, chosen);
+        }
         if (error != 0)
                 return error;
         uint32_t left_agb = previous == SIZE_MAX ? UINT32_MAX : tree->nodes[previous].agb;
@@ -1970,31 +2107,6 @@ retire_deep_leaf(struct buffer_scan *s, const struct alloc_ag *ag,
                         return error;
                 store_be32(tree->nodes[following].edit + 8, left_agb);
         }
-        struct free_leaf_images *cancel;
-
-        error = reserve_free_leaves(s->r, plan, 0, 1, payload, &cancel);
-        if (error != 0)
-                return error;
-        cancel->leaf[0].agb = leaf->agb;
-        *retired_agb = leaf->agb;
-
-        unsigned slot = leaf->slot;
-        size_t tail = parent->count - slot - 1;
-        unsigned char *key = parent->edit + ALLOC_HEADER + slot * ALLOC_RECORD;
-        unsigned char *ptr = parent->edit + ALLOC_PTR_OFFSET + slot * 4;
-
-        memmove(key, key + ALLOC_RECORD, tail * ALLOC_RECORD);
-        memmove(ptr, ptr + 4, tail * 4);
-        memset(key + tail * ALLOC_RECORD, 0, ALLOC_RECORD);
-        store_be32(ptr + tail * 4, 0);
-        parent->count--;
-        store_be32(parent->edit + 4, (parent->level << 16) | parent->count);
-        if (slot == 0)
-                parent->new_key = fixed_order_key(xfs_be64(key), tree->by_count);
-        for (size_t i = chosen + 1; i < tree->nodes_used; i++)
-                if (tree->nodes[i].parent == leaf->parent)
-                        tree->nodes[i].slot--;
-        leaf->retired = 1;
         tree->leaves--;
         return 0;
 }
@@ -2173,6 +2285,8 @@ rewrite_deep_alloc(struct buffer_scan *s, const struct alloc_ag *ag,
                 memcpy(images->agfl, ag->agfl, size);
                 images->agfl_dirty = 1;
         }
+        unsigned returned = 0;
+
         for (unsigned i = 0; i < 2; i++) {
                 if (i != 0)
                         sort_count_ranges(ranges, count);
@@ -2182,23 +2296,26 @@ rewrite_deep_alloc(struct buffer_scan *s, const struct alloc_ag *ag,
                         if (error != 0)
                                 goto out;
                 } else if (drop[i] != 0) {
-                        uint32_t agb;
+                        struct free_leaf_images *retired;
+                        unsigned available = ag->slots - (fl_count - taken + returned);
 
                         error = retire_deep_leaf(s, ag, plan, payload, &trees[i],
-                            ranges, count, &agb);
+                            ranges, count, available, &retired);
                         if (error != 0)
                                 goto out;
-                        append_agfl_block(images->agfl, ag->slots, &last, agb);
+                        for (unsigned j = 0; j < retired->count; j++)
+                                append_agfl_block(images->agfl, ag->slots, &last, retired->leaf[j].agb);
+                        returned += retired->count;
                 }
                 error = rewrite_fixed_leaves(s, ag, plan, payload, &trees[i], ranges, count);
                 if (error != 0)
                         goto out;
         }
-        if (taken != 0 || dropped != 0) {
+        if (taken != 0 || returned != 0) {
                 store_be32(agf + 40, first);
                 store_be32(agf + 44, last);
-                store_be32(agf + 48, fl_count - taken + dropped);
-                store_be32(agf + 60, (uint32_t)(old_blocks + taken - dropped));
+                store_be32(agf + 48, fl_count - taken + returned);
+                store_be32(agf + 60, (uint32_t)(old_blocks + taken - returned));
         }
         *freed += xfs_be32(agf + 52) - old_free;
 out:
