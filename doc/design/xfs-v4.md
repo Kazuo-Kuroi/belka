@@ -514,14 +514,19 @@ occupancy. It compares both ordered indexes and checks that tree blocks do
 not overlap free space or AGFL entries. It redistributes the merged
 records and chooses each tree's shape independently. A root leaf grows
 children only when its records exceed leaf capacity. A tree that needs
-more leaves takes blocks from the AGFL head. A tree that needs fewer
-returns trailing leaves at the AGFL tail. An internal root collapses
+more leaves takes blocks from the AGFL head. When that reserve falls
+short, recovery moves blocks from the largest previously free range
+to the AGFL tail and recalculates both tree shapes. The pending EFI
+extents stay free, and removing a whole old record can avoid a split.
+A tree that needs fewer leaves returns trailing leaves at the AGFL
+tail. An internal root collapses
 when its records fall below the minimum occupancy for two children.
 At exactly that minimum, an allocation group can retain a root leaf in
 one index and an internal root in the other. The checkpoint includes
-the updated links, keys and AGF counters. When leaves retire, it includes
-the changed AGFL sector and a buffer cancellation for each retired block
-so earlier logged writes to those blocks are skipped during replay.
+the updated links, keys and AGF counters. It also includes the AGFL
+sector when recovery refills it or returns retired leaves. Each retired
+block gets a buffer cancellation so earlier logged writes to it are
+skipped during replay.
 [XFS buffer invalidation](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/xfs_trans_buf.c)
 
 The checkpoint emits the allocator buffers in group number order,
@@ -544,9 +549,8 @@ allocation groups, including a short final group, and exercise restart
 after the checkpoint body flush and after the home flush.
 [XFS summary counter recovery](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/xfs_mount.c)
 
-The write path has no mount caller. Deeper trees, AGFL replenishment,
-batches needing multiple checkpoints and orphan reclaim remain Stage 2
-work.
+The write path has no mount caller. Deeper trees, batches needing
+multiple checkpoints and orphan reclaim remain Stage 2 work.
 A torn header or body that fails the stamp and byte checks is rejected.
 Recovery of those cases and live transaction reservations remain open.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)

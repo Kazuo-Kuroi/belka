@@ -925,6 +925,7 @@ struct xfs_replay_free {
 struct free_ag_images {
         unsigned char format[FREE_AG_BUFFERS][FREE_FORMAT_SIZE];
         unsigned char data[FREE_AG_BUFFERS][XFS_BLOCK_SIZE];
+        int agfl_dirty;
         unsigned char agfl_format[FREE_FORMAT_SIZE];
         unsigned char agfl[XFS_BLOCK_SIZE];
 };
@@ -1056,18 +1057,14 @@ read_alloc_records(const unsigned char *leaf, uint64_t *ranges)
         return count;
 }
 
-/* The pending ranges precede the original records in block number order. */
 static int
-merge_free_ranges(unsigned char *agf, uint64_t *ranges, size_t pending,
-    size_t count, size_t *count_out)
+check_old_free_ranges(const unsigned char *agf, const uint64_t *ranges, size_t count)
 {
         uint32_t ag_length = xfs_be32(agf + 12), previous = 0, longest = 0;
         uint64_t total = 0;
-        size_t merged = 0;
 
         for (size_t i = 0; i < count; i++) {
-                uint64_t range = ranges[pending + i];
-                uint32_t start = (uint32_t)(range >> 32), length = (uint32_t)range;
+                uint32_t start = (uint32_t)(ranges[i] >> 32), length = (uint32_t)ranges[i];
 
                 if (start >= ag_length || length == 0 || length > ag_length - start ||
                     (i != 0 && start <= previous))
@@ -1077,30 +1074,41 @@ merge_free_ranges(unsigned char *agf, uint64_t *ranges, size_t pending,
                 if (length > longest)
                         longest = length;
         }
-        if (total != xfs_be32(agf + 52) || longest != xfs_be32(agf + 56))
-                return EIO;
-        sort_keys(ranges, pending + count);
-        total = 0;
-        for (size_t i = 0; i < pending + count; i++) {
-                uint32_t start = (uint32_t)(ranges[i] >> 32), length = (uint32_t)ranges[i];
+        return total == xfs_be32(agf + 52) && longest == xfs_be32(agf + 56) ? 0 : EIO;
+}
 
-                /* The EFI decoder and the original-leaf checks bounded these ranges. */
-                if (merged != 0 && start < previous)
+/* Both input lists are sorted by starting block. */
+static int
+merge_free_ranges(unsigned char *agf, const uint64_t *original, size_t old_count,
+    const uint64_t *pending, size_t pending_count, uint64_t *ranges, size_t *count)
+{
+        uint32_t end = 0, longest = 0;
+        uint64_t total = 0;
+        size_t merged = 0, i = 0, j = 0;
+
+        while (i < old_count || j < pending_count) {
+                uint64_t next;
+
+                if (j == pending_count || (i < old_count && original[i] < pending[j]))
+                        next = original[i++];
+                else
+                        next = pending[j++];
+                uint32_t start = (uint32_t)(next >> 32), length = (uint32_t)next;
+
+                if (merged != 0 && start < end)
                         return EIO;
-                if (merged != 0 && start == previous)
+                if (merged != 0 && start == end)
                         ranges[merged - 1] += length;
                 else
-                        ranges[merged++] = ranges[i];
+                        ranges[merged++] = next;
                 total += length;
-                previous = start + length;
+                end = start + length;
+                if ((uint32_t)ranges[merged - 1] > longest)
+                        longest = (uint32_t)ranges[merged - 1];
         }
-        longest = 0;
-        for (size_t i = 0; i < merged; i++)
-                if ((uint32_t)ranges[i] > longest)
-                        longest = (uint32_t)ranges[i];
         store_be32(agf + 52, (uint32_t)total);
         store_be32(agf + 56, longest);
-        *count_out = merged;
+        *count = merged;
         return 0;
 }
 
@@ -1326,13 +1334,52 @@ resize_alloc_leaves(unsigned char *root, const struct free_leaf_image *old,
 }
 
 static void
+append_agfl_block(unsigned char *agfl, unsigned slots, unsigned *last, uint32_t block)
+{
+        *last = (*last + 1) % slots;
+        store_be32(agfl + *last * 4, block);
+}
+
+/* Take from the largest preexisting range, breaking ties by block number. */
+static unsigned
+refill_agfl(unsigned char *agfl, unsigned slots, unsigned *last,
+    uint64_t *original, size_t *count, unsigned needed)
+{
+        uint32_t available = 0;
+        size_t chosen = 0;
+
+        for (size_t i = 0; i < *count; i++) {
+                uint32_t length = (uint32_t)original[i];
+
+                if (length > available) {
+                        available = length;
+                        chosen = i;
+                }
+        }
+        if (available == 0)
+                return 0;
+        uint32_t start = (uint32_t)(original[chosen] >> 32);
+        unsigned moved = needed < available ? needed : available;
+
+        if (moved == available) {
+                (*count)--;
+                memmove(original + chosen, original + chosen + 1,
+                    (*count - chosen) * sizeof(*original));
+        } else {
+                original[chosen] = (uint64_t)(start + moved) << 32 | (available - moved);
+        }
+        for (unsigned i = 0; i < moved; i++)
+                append_agfl_block(agfl, slots, last, start + i);
+        return moved;
+}
+
+static void
 retire_alloc_leaves(unsigned char *agfl, unsigned slots, unsigned *last,
     const struct free_leaf_image *old, unsigned first, unsigned count,
     struct free_leaf_image **retired)
 {
         for (unsigned i = first; i < count; i++) {
-                *last = (*last + 1) % slots;
-                store_be32(agfl + *last * 4, old[i].agb);
+                append_agfl_block(agfl, slots, last, old[i].agb);
                 (*retired)->agb = old[i].agb;
                 (*retired)++;
         }
@@ -1341,14 +1388,18 @@ retire_alloc_leaves(unsigned char *agfl, unsigned slots, unsigned *last,
 static int
 rewrite_alloc_trees(struct buffer_scan *s, const struct alloc_ag *ag,
     struct free_ag_images *images, const uint64_t *pending_ranges, size_t pending,
-    struct xfs_replay_free *plan, size_t *payload, struct free_leaf_images **out)
+    struct xfs_replay_free *plan, uint64_t *freed, size_t *payload,
+    struct free_leaf_images **out)
 {
         unsigned char *agf = images->data[0], *bno = images->data[1], *cnt = images->data[2];
         const unsigned sector_size = ag->slots * 4;
         unsigned first = xfs_be32(agf + 40), last = xfs_be32(agf + 44);
         unsigned fl_count = xfs_be32(agf + 48), nbno, ncnt, new_bno, new_cnt;
-        uint64_t *ranges = NULL, *keys;
+        const uint32_t old_free = xfs_be32(agf + 52);
+        struct alloc_ag staged_ag = *ag;
+        uint64_t *ranges = NULL, *original;
         size_t old_count = 0, count;
+        unsigned taken;
         int error;
 
         error = alloc_root_children(bno, xfs_be32(agf + 28), ABTB_MAGIC, &nbno);
@@ -1378,57 +1429,92 @@ rewrite_alloc_trees(struct buffer_scan *s, const struct alloc_ag *ag,
                 error = ENOMEM;
                 goto out;
         }
-        keys = ranges + pending + max;
-        memcpy(ranges, pending_ranges, pending * sizeof(*ranges));
+        original = ranges + pending + max;
         if (nbno == 0)
-                old_count = read_alloc_records(bno, ranges + pending);
+                old_count = read_alloc_records(bno, original);
         for (unsigned i = 0; i < nbno; i++)
-                old_count += read_alloc_records(bno_leaves[i].data, ranges + pending + old_count);
-        memcpy(keys, ranges + pending, old_count * sizeof(*keys));
-        sort_count_ranges(keys, old_count);
-        error = check_count_tree(cnt, cnt_leaves, ncnt, keys, old_count);
-        if (error == 0)
-                error = merge_free_ranges(agf, ranges, pending, old_count, &count);
-        if (error == 0)
-                error = check_free_ranges(s->r, ag, ranges, count, old);
-        if (error == 0)
-                error = alloc_leaf_count(count, nbno, &new_bno);
-        if (error == 0)
-                error = alloc_leaf_count(count, ncnt, &new_cnt);
+                old_count += read_alloc_records(bno_leaves[i].data, original + old_count);
+        error = check_old_free_ranges(agf, original, old_count);
         if (error != 0)
                 goto out;
+        memcpy(ranges, original, old_count * sizeof(*ranges));
+        sort_count_ranges(ranges, old_count);
+        error = check_count_tree(cnt, cnt_leaves, ncnt, ranges, old_count);
+        if (error == 0)
+                error = merge_free_ranges(agf, original, old_count, pending_ranges,
+                    pending, ranges, &count);
+        if (error == 0)
+                error = check_free_ranges(s->r, ag, ranges, count, old);
+        if (error != 0)
+                goto out;
+        uint32_t gain = xfs_be32(agf + 52) - old_free;
 
-        unsigned taken = (new_bno > nbno ? new_bno - nbno : 0) +
-            (new_cnt > ncnt ? new_cnt - ncnt : 0);
+        images->agfl_dirty = 0;
+        for (;;) {
+                error = alloc_leaf_count(count, nbno, &new_bno);
+                if (error == 0)
+                        error = alloc_leaf_count(count, ncnt, &new_cnt);
+                if (error != 0)
+                        goto out;
+                taken = (new_bno > nbno ? new_bno - nbno : 0) +
+                    (new_cnt > ncnt ? new_cnt - ncnt : 0);
+                if (taken <= fl_count)
+                        break;
+                if (taken > ag->slots) {
+                        error = ENOSPC;
+                        goto out;
+                }
+                if (!images->agfl_dirty) {
+                        memcpy(images->agfl, ag->agfl, sector_size);
+                        staged_ag.agfl = images->agfl;
+                        images->agfl_dirty = 1;
+                }
+                unsigned moved = refill_agfl(images->agfl, ag->slots, &last,
+                    original, &old_count, taken - fl_count);
+
+                if (moved == 0) {
+                        error = ENOSPC;
+                        goto out;
+                }
+                fl_count += moved;
+                error = merge_free_ranges(agf, original, old_count, pending_ranges,
+                    pending, ranges, &count);
+                if (error != 0)
+                        goto out;
+        }
         unsigned retired = (nbno > new_bno ? nbno - new_bno : 0) +
             (ncnt > new_cnt ? ncnt - new_cnt : 0);
 
-        if (taken > fl_count || fl_count - taken + retired > ag->slots) {
+        if (fl_count - taken + retired > ag->slots) {
                 error = ENOSPC;
                 goto out;
         }
-        if (retired != 0)
+        if (retired != 0 && !images->agfl_dirty) {
+                memcpy(images->agfl, ag->agfl, sector_size);
+                staged_ag.agfl = images->agfl;
+                images->agfl_dirty = 1;
+        }
+        if (images->agfl_dirty)
                 *payload += sector_size + FREE_BUFFER_OVERHEAD;
         error = reserve_free_leaves(s->r, plan, new_bno + new_cnt, retired, payload, out);
         if (error != 0)
                 goto out;
         struct free_leaf_image *leaves = (*out)->leaf;
 
-        resize_alloc_leaves(bno, bno_leaves, nbno, leaves, new_bno, ag, &first,
+        resize_alloc_leaves(bno, bno_leaves, nbno, leaves, new_bno, &staged_ag, &first,
             ranges, count, 0);
         sort_count_ranges(ranges, count);
-        resize_alloc_leaves(cnt, cnt_leaves, ncnt, leaves + new_bno, new_cnt, ag, &first,
+        resize_alloc_leaves(cnt, cnt_leaves, ncnt, leaves + new_bno, new_cnt, &staged_ag, &first,
             ranges, count, 1);
         if (retired != 0) {
                 struct free_leaf_image *cancels = leaves + new_bno + new_cnt;
 
-                memcpy(images->agfl, ag->agfl, sector_size);
                 retire_alloc_leaves(images->agfl, ag->slots, &last,
                     bno_leaves, new_bno, nbno, &cancels);
                 retire_alloc_leaves(images->agfl, ag->slots, &last,
                     cnt_leaves, new_cnt, ncnt, &cancels);
         }
-        if (taken != 0 || retired != 0) {
+        if (taken != 0 || images->agfl_dirty) {
                 store_be32(agf + 28, new_bno == 0 ? 1 : 2);
                 store_be32(agf + 32, new_cnt == 0 ? 1 : 2);
                 store_be32(agf + 40, first);
@@ -1436,6 +1522,7 @@ rewrite_alloc_trees(struct buffer_scan *s, const struct alloc_ag *ag,
                 store_be32(agf + 48, fl_count - taken + retired);
                 store_be32(agf + 60, new_bno + new_cnt);
         }
+        *freed += gain;
 out:
         kmem_free(ranges, bytes);
         kmem_free(old, old_bytes);
@@ -1513,10 +1600,9 @@ prepare_group_free(struct buffer_scan *s, uint64_t ag, const uint64_t *ranges,
                         return error;
         }
         const struct alloc_ag geometry = { ag_fsb, base, agf, agfl, slots, xfs_be32(agi + 20) };
-        uint32_t old_free = xfs_be32(agf + 52);
 
         error = rewrite_alloc_trees(s, &geometry, images, ranges, pending,
-            plan, payload, &leaves);
+            plan, freed, payload, &leaves);
         if (error != 0)
                 return error;
         for (unsigned i = 0; i < FREE_AG_BUFFERS; i++) {
@@ -1538,7 +1624,7 @@ prepare_group_free(struct buffer_scan *s, uint64_t ag, const uint64_t *ranges,
                                 return error;
                         plan->count += 2;
                 }
-                if (leaves->retired != 0) {
+                if (images->agfl_dirty) {
                         error = encode_free_buffer(plan->vectors + plan->count, images->agfl_format,
                             images->agfl, base * fs_basic + 3 * ss_basic, ss, XFS_BLFT_AGFL);
                         if (error != 0)
@@ -1555,7 +1641,6 @@ prepare_group_free(struct buffer_scan *s, uint64_t ag, const uint64_t *ranges,
                         plan->vectors[plan->count++] = (struct xfs_log_vector){ leaf->format, bytes };
                 }
         }
-        *freed += xfs_be32(agf + 52) - old_free;
         return 0;
 }
 
@@ -1671,6 +1756,7 @@ prepare_free_batch(struct buffer_scan *s, struct xfs_replay_free **out)
         for (size_t i = 0; i < n_groups; i++) {
                 size_t pending = gather_group_ranges(s, groups[i], ranges);
 
+                sort_keys(ranges, pending);
                 error = prepare_group_free(s, groups[i], ranges, pending, &images[i], plan,
                     &freed, &payload);
                 if (error != 0)
