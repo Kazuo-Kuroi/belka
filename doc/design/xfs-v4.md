@@ -543,8 +543,11 @@ blocks, then splits the overflowing leaf. The AGF records the new depth
 and keeps the original root block. Both indexes can grow to three
 levels in the same checkpoint. Growth uses the AGFL reserve. If it
 falls short, recovery takes blocks from the largest previously free
-extent and recalculates both indexes' occupancy. A refill can remove a
-whole extent and make a split unnecessary. The same checkpoint updates
+extent and recalculates both indexes' occupancy. It can refill again if
+a later split needs another internal block. Recovery stages the growth
+of both indexes before rewriting their leaves, so a late refill can
+change the records assigned to either index. A refill can remove a whole
+extent and make a split unnecessary. The same checkpoint updates
 both indexes, the AGFL and the AGF counters. The refill transfers
 already free blocks, so the global free count increases only by the
 space returned by the completed intents. When an index needs fewer leaves,
@@ -585,9 +588,7 @@ after the checkpoint body flush and after the home flush.
 [XFS summary counter recovery](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/xfs_mount.c)
 
 The write path has no mount caller. Growing beyond three levels, batches
-needing multiple checkpoints and orphan reclaim remain Stage 2 work. The AGFL
-refill budgets new leaves, root promotions and immediate parent splits.
-Further internal splits need additional blocks already on the AGFL.
+needing multiple checkpoints and orphan reclaim remain Stage 2 work.
 A torn header or body that fails the stamp and byte checks is rejected.
 Recovery of those cases and live transaction reservations remain open.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)

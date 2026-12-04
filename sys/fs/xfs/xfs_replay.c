@@ -1866,10 +1866,16 @@ split_deep_parent(struct buffer_scan *s, const struct alloc_ag *ag,
         return 0;
 }
 
+struct fixed_alloc_split {
+        size_t leaf;
+        uint64_t separator;
+        unsigned blocks;
+};
+
 /* Prefer a spare pointer, then a parent split or an increase in depth. */
 static int
 find_deep_split(const struct fixed_alloc_tree *tree, const uint64_t *ranges,
-    size_t count, size_t *leaf_index, uint64_t *key, unsigned *needed)
+    size_t count, struct fixed_alloc_split *out)
 {
         size_t left = 0, split = SIZE_MAX, fallback = SIZE_MAX;
         uint64_t separator = 0, fallback_key = 0;
@@ -1900,13 +1906,11 @@ find_deep_split(const struct fixed_alloc_tree *tree, const uint64_t *ranges,
                 left = right;
         }
         if (split != SIZE_MAX) {
-                *leaf_index = split;
-                *key = separator;
-                *needed = 1;
+                *out = (struct fixed_alloc_split){ split, separator, 1 };
         } else if (fallback != SIZE_MAX) {
-                *leaf_index = fallback;
-                *key = fallback_key;
-                *needed = tree->nodes[fallback].parent == 0 ? 3 : 2;
+                unsigned blocks = tree->nodes[fallback].parent == 0 ? 3 : 2;
+
+                *out = (struct fixed_alloc_split){ fallback, fallback_key, blocks };
         } else {
                 return EOPNOTSUPP;
         }
@@ -1916,18 +1920,12 @@ find_deep_split(const struct fixed_alloc_tree *tree, const uint64_t *ranges,
 static int
 grow_deep_leaf(struct buffer_scan *s, const struct alloc_ag *ag,
     struct xfs_replay_free *plan, size_t *payload, struct fixed_alloc_tree *tree,
-    const uint64_t *ranges, size_t count, unsigned *first, unsigned available,
-    unsigned *taken)
+    const struct fixed_alloc_split *growth, unsigned *first)
 {
-        size_t split;
-        uint64_t separator;
-        unsigned needed;
-        int error = find_deep_split(tree, ranges, count, &split, &separator, &needed);
-
-        if (error != 0)
-                return error;
-        if (available < needed)
-                return ENOSPC;
+        size_t split = growth->leaf;
+        uint64_t separator = growth->separator;
+        unsigned needed = growth->blocks;
+        int error;
         struct fixed_alloc_node *nodes = grow_alloc_array(tree->nodes, &tree->nodes_cap,
             tree->nodes_used + needed, sizeof(*nodes));
 
@@ -1987,7 +1985,6 @@ grow_deep_leaf(struct buffer_scan *s, const struct alloc_ag *ag,
         insert_fixed_child(tree, split + 1, &child);
         tree->leaves++;
         *first = (*first + 1) % ag->slots;
-        *taken += needed;
         return 0;
 }
 
@@ -2312,6 +2309,37 @@ stage_deep_agfl(const struct xfs_recovery *r, const struct alloc_ag *ag,
         return 0;
 }
 
+struct deep_alloc_reserve {
+        uint64_t *records;
+        size_t record_count, bytes;
+        unsigned first, last, blocks;
+};
+
+static int
+refill_deep_agfl(const struct xfs_recovery *r, const struct alloc_ag *ag,
+    struct free_ag_images *images, size_t *payload, struct deep_alloc_reserve *reserve,
+    const uint64_t *original, unsigned needed)
+{
+        int error = stage_deep_agfl(r, ag, images, payload);
+
+        if (error != 0)
+                return error;
+        if (reserve->records == NULL) {
+                reserve->bytes = reserve->record_count * sizeof(*reserve->records);
+                reserve->records = kmem_alloc(reserve->bytes, KM_NOSLEEP);
+                if (reserve->records == NULL)
+                        return ENOMEM;
+                memcpy(reserve->records, original, reserve->bytes);
+        }
+        unsigned moved = refill_agfl(images->agfl, ag->slots, &reserve->last,
+            reserve->records, &reserve->record_count, needed);
+
+        if (moved == 0)
+                return ENOSPC;
+        reserve->blocks += moved;
+        return 0;
+}
+
 static int
 rewrite_deep_alloc(struct buffer_scan *s, const struct alloc_ag *ag,
     struct free_ag_images *images, const uint64_t *pending, size_t pending_count,
@@ -2321,9 +2349,13 @@ rewrite_deep_alloc(struct buffer_scan *s, const struct alloc_ag *ag,
         unsigned char *agf = images->data[0];
         size_t scratch_bytes = (ALLOC_FIXED_DEPTH - 1) * XFS_BLOCK_SIZE, bytes = 0;
         unsigned char *scratch = kmem_alloc(scratch_bytes, KM_NOSLEEP);
-        uint64_t *ranges = NULL, *refill = NULL;
+        uint64_t *ranges = NULL;
         uint32_t old_free = xfs_be32(agf + 52);
-        size_t count, refill_bytes = 0;
+        size_t count;
+        struct deep_alloc_reserve reserve = {
+                .first = xfs_be32(agf + 40), .last = xfs_be32(agf + 44),
+                .blocks = xfs_be32(agf + 48)
+        };
         int error = ENOMEM;
 
         images->agfl_dirty = 0;
@@ -2348,6 +2380,8 @@ rewrite_deep_alloc(struct buffer_scan *s, const struct alloc_ag *ag,
                 trees[i].nodes[0].edit = root;
         }
         size_t old_count = trees[0].records_used;
+
+        reserve.record_count = old_count;
 
         if (old_count != trees[1].records_used || (s->r->lazy_counts &&
             xfs_be32(agf + 60) != trees[0].nodes_used + trees[1].nodes_used - 2)) {
@@ -2379,29 +2413,21 @@ rewrite_deep_alloc(struct buffer_scan *s, const struct alloc_ag *ag,
                 goto out;
 
         const uint32_t gain = xfs_be32(agf + 52) - old_free;
-        unsigned add[2], drop[2], dropped, taken = 0;
-        unsigned fl_count = xfs_be32(agf + 48), first = xfs_be32(agf + 40);
-        unsigned last = xfs_be32(agf + 44);
+        unsigned add[2], taken = 0;
         size_t old_blocks = trees[0].nodes_used + trees[1].nodes_used - 2;
 
         for (;;) {
                 unsigned max_needed = 0;
 
-                dropped = 0;
                 for (unsigned i = 0; i < 2; i++) {
                         size_t capacity = trees[i].leaves * ALLOC_LEAF_MAX;
-                        size_t minimum = trees[i].leaves == 1 ? 0 :
-                            trees[i].leaves * ALLOC_LEAF_MIN;
 
-                        if ((count > capacity && trees[i].nodes[0].level == 0) ||
-                            (count < minimum && count < 2 * ALLOC_LEAF_MIN)) {
+                        if (count > capacity && trees[i].nodes[0].level == 0) {
                                 error = EOPNOTSUPP;
                                 goto out;
                         }
                         add[i] = count > capacity ?
                             (count - capacity + ALLOC_LEAF_MAX - 1) / ALLOC_LEAF_MAX : 0;
-                        drop[i] = count < minimum ?
-                            (minimum - count + ALLOC_LEAF_MIN - 1) / ALLOC_LEAF_MIN : 0;
                         if (add[i] != 0) {
                                 const struct fixed_alloc_node *root = &trees[i].nodes[0];
 
@@ -2409,9 +2435,8 @@ rewrite_deep_alloc(struct buffer_scan *s, const struct alloc_ag *ag,
                                 if (root->level == 1 && root->count + add[i] > ALLOC_NODE_MAX)
                                         max_needed++;
                         }
-                        dropped += drop[i];
                 }
-                if (max_needed <= fl_count)
+                if (max_needed <= reserve.blocks)
                         break;
 
                 /* Count new leaves, root promotions and immediate parent splits. */
@@ -2422,12 +2447,9 @@ rewrite_deep_alloc(struct buffer_scan *s, const struct alloc_ag *ag,
                                 continue;
                         if (i != 0)
                                 sort_count_ranges(ranges, count);
-                        size_t split;
-                        uint64_t separator;
-                        unsigned blocks;
+                        struct fixed_alloc_split growth;
 
-                        error = find_deep_split(&trees[i], ranges, count, &split,
-                            &separator, &blocks);
+                        error = find_deep_split(&trees[i], ranges, count, &growth);
                         if (error != 0)
                                 goto out;
                         const struct fixed_alloc_node *root = &trees[i].nodes[0];
@@ -2436,103 +2458,122 @@ rewrite_deep_alloc(struct buffer_scan *s, const struct alloc_ag *ag,
                         if (root->level == 1 && root->count + add[i] > ALLOC_NODE_MAX)
                                 needed += 2;
                         else
-                                needed += blocks - 1;
+                                needed += growth.blocks - 1;
                 }
                 if (needed > ag->slots) {
                         error = ENOSPC;
                         goto out;
                 }
-                int replenish = needed > fl_count;
+                int replenish = needed > reserve.blocks;
 
                 if (replenish) {
-                        error = stage_deep_agfl(s->r, ag, images, payload);
+                        error = refill_deep_agfl(s->r, ag, images, payload, &reserve,
+                            trees[0].records, needed - reserve.blocks);
                         if (error != 0)
                                 goto out;
-                        if (refill == NULL) {
-                                refill_bytes = old_count * sizeof(*refill);
-                                refill = kmem_alloc(refill_bytes, KM_NOSLEEP);
-                                if (refill == NULL) {
-                                        error = ENOMEM;
-                                        goto out;
-                                }
-                                memcpy(refill, trees[0].records, refill_bytes);
-                        }
-                        unsigned moved = refill_agfl(images->agfl, ag->slots, &last,
-                            refill, &old_count, needed - fl_count);
-
-                        if (moved == 0) {
-                                error = ENOSPC;
-                                goto out;
-                        }
-                        fl_count += moved;
                 }
                 if (add[1] || replenish) {
                         /* Restore BNO order and recalculate occupancy after a refill. */
-                        const uint64_t *original = refill != NULL ? refill : trees[0].records;
+                        const uint64_t *original = reserve.records != NULL ?
+                            reserve.records : trees[0].records;
 
-                        error = merge_free_ranges(agf, original, old_count,
+                        error = merge_free_ranges(agf, original, reserve.record_count,
                             pending, pending_count, ranges, &count);
                         if (error != 0)
                                 goto out;
                 }
                 if (!replenish)
                         break;
-                /* The next pass must use the new record count and split points. */
         }
-        if (fl_count + dropped > ag->slots + add[0] + add[1]) {
-                error = ENOSPC;
-                goto out;
-        }
-        if (dropped != 0) {
-                error = stage_deep_agfl(s->r, ag, images, payload);
+        if (add[0] != 0 || add[1] != 0) {
+                struct alloc_ag staged_ag = *ag;
+
+                /* Finish growing both indexes before assigning records to either. */
+                for (unsigned i = 0; i < 2;) {
+                        if (count <= trees[i].leaves * ALLOC_LEAF_MAX) {
+                                if (++i == 1)
+                                        sort_count_ranges(ranges, count);
+                                continue;
+                        }
+                        struct fixed_alloc_split growth;
+
+                        error = find_deep_split(&trees[i], ranges, count, &growth);
+                        if (error != 0)
+                                goto out;
+                        if (growth.blocks > reserve.blocks) {
+                                error = refill_deep_agfl(s->r, ag, images, payload, &reserve,
+                                    trees[0].records, growth.blocks - reserve.blocks);
+                                if (error != 0)
+                                        goto out;
+                                error = merge_free_ranges(agf, reserve.records, reserve.record_count,
+                                    pending, pending_count, ranges, &count);
+                                if (error != 0)
+                                        goto out;
+                                /* A changed record count can affect either index. */
+                                i = 0;
+                                continue;
+                        }
+                        if (images->agfl_dirty)
+                                staged_ag.agfl = images->agfl;
+                        error = grow_deep_leaf(s, &staged_ag, plan, payload, &trees[i],
+                            &growth, &reserve.first);
+                        if (error != 0)
+                                goto out;
+                        reserve.blocks -= growth.blocks;
+                        taken += growth.blocks;
+                }
+                const uint64_t *original = reserve.records != NULL ? reserve.records : trees[0].records;
+
+                error = merge_free_ranges(agf, original, reserve.record_count,
+                    pending, pending_count, ranges, &count);
                 if (error != 0)
                         goto out;
         }
-        struct alloc_ag staged_ag = *ag;
-
-        if (images->agfl_dirty)
-                staged_ag.agfl = images->agfl;
         unsigned returned = 0;
 
         for (unsigned i = 0; i < 2; i++) {
                 if (i != 0)
                         sort_count_ranges(ranges, count);
-                if (add[i] != 0) {
-                        for (unsigned j = 0; j < add[i]; j++) {
-                                error = grow_deep_leaf(s, &staged_ag, plan, payload, &trees[i],
-                                    ranges, count, &first, fl_count - taken, &taken);
-                                if (error != 0)
-                                        goto out;
+                size_t minimum = trees[i].leaves == 1 ? 0 : trees[i].leaves * ALLOC_LEAF_MIN;
+
+                if (count < minimum) {
+                        if (count < 2 * ALLOC_LEAF_MIN) {
+                                error = EOPNOTSUPP;
+                                goto out;
                         }
-                        store_be32(agf + 28 + i * 4, trees[i].nodes[0].level + 1);
-                } else if (drop[i] != 0) {
-                        for (unsigned j = 0; j < drop[i]; j++) {
+                        error = stage_deep_agfl(s->r, ag, images, payload);
+                        if (error != 0)
+                                goto out;
+                        size_t drop = (minimum - count + ALLOC_LEAF_MIN - 1) / ALLOC_LEAF_MIN;
+
+                        for (size_t j = 0; j < drop; j++) {
                                 struct free_leaf_images *retired;
-                                unsigned available = ag->slots - (fl_count - taken + returned);
+                                unsigned available = ag->slots - (reserve.blocks + returned);
 
                                 error = retire_deep_leaf(s, ag, plan, payload, &trees[i],
                                     ranges, count, available, &retired);
                                 if (error != 0)
                                         goto out;
                                 for (unsigned k = 0; k < retired->count; k++)
-                                        append_agfl_block(images->agfl, ag->slots, &last, retired->leaf[k].agb);
+                                        append_agfl_block(images->agfl, ag->slots, &reserve.last,
+                                            retired->leaf[k].agb);
                                 returned += retired->count;
                         }
-                        store_be32(agf + 28 + i * 4, trees[i].nodes[0].level + 1);
                 }
+                store_be32(agf + 28 + i * 4, trees[i].nodes[0].level + 1);
                 error = rewrite_fixed_leaves(s, ag, plan, payload, &trees[i], ranges, count);
                 if (error != 0)
                         goto out;
         }
         if (taken != 0 || images->agfl_dirty) {
-                store_be32(agf + 40, first);
-                store_be32(agf + 44, last);
-                store_be32(agf + 48, fl_count - taken + returned);
+                store_be32(agf + 40, reserve.first);
+                store_be32(agf + 44, reserve.last);
+                store_be32(agf + 48, reserve.blocks + returned);
                 store_be32(agf + 60, (uint32_t)(old_blocks + taken - returned));
         }
         *freed += gain;
 out:
-        kmem_free(refill, refill_bytes);
+        kmem_free(reserve.records, reserve.bytes);
         kmem_free(ranges, bytes);
         kmem_free(scratch, scratch_bytes);
         for (unsigned i = 0; i < 2; i++) {
