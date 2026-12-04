@@ -459,9 +459,20 @@ roots to compact on-disk roots. Tests exercise an inode allocation
 followed by a core update and unlink pointer in the same checkpoint,
 as well as stale cores, invalid addresses and malformed unlink pointers.
 
-The write path has no mount caller. Kernel extent intent and orphan
-recovery, partial marker bodies, torn headers and live transaction
-reservations remain Stage 2 work.
+Kernel staging matches committed extent-free intents and completions in
+checkpoint order. It validates both V4 item layouts and checks each
+intent's ranges against the allocation groups and internal journal. It
+accepts a completion for an intent preceding the active tail. An
+unmatched intent or a nonempty AGI unlinked bucket prevents publication.
+The bucket check reads the staged AGI when replay updates it, so the
+decision reflects recovered metadata. Kernel self-tests cover matched
+and pending intents, reused IDs, incomplete transactions and journal
+updates that add or clear an unlinked bucket.
+
+The write path has no mount caller. Applying outstanding extent frees
+and reclaiming unlinked inodes in the kernel require durable deferred
+updates. Partial marker bodies, torn headers and live transaction
+reservations also remain Stage 2 work.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)
 [XFS short-form attribute layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/extended_attributes.asciidoc)
 [XFS inode item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Inode_Log_Item)

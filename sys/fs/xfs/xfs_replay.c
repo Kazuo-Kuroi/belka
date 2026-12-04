@@ -25,6 +25,11 @@ struct buffer_cancel {
         unsigned sectors;
 };
 
+struct active_intent {
+        struct active_intent *next;
+        uint64_t id;
+};
+
 struct replay_sector {
         struct replay_sector *next;
         uint64_t block;
@@ -41,6 +46,8 @@ struct xfs_replay_buffers {
 struct buffer_scan {
         const struct xfs_recovery *r;
         struct buffer_cancel *cancel[REPLAY_BUCKETS];
+        struct active_intent *intent[REPLAY_BUCKETS];
+        size_t pending;
         struct replay_sector *staged[REPLAY_BUCKETS];
         uint64_t checkpoint;
         size_t count;
@@ -86,6 +93,16 @@ is_cancelled(const struct buffer_scan *s, uint64_t block, unsigned sectors)
         return 0;
 }
 
+static struct replay_sector *
+find_sector(const struct buffer_scan *s, uint64_t block)
+{
+        struct replay_sector *p = s->staged[hash_block(block)];
+
+        while (p != NULL && p->block != block)
+                p = p->next;
+        return p;
+}
+
 static int
 get_sector(struct buffer_scan *s, uint64_t block, unsigned offset,
     unsigned char **out)
@@ -96,10 +113,8 @@ get_sector(struct buffer_scan *s, uint64_t block, unsigned offset,
         unsigned bytes = offset % size;
         uint64_t sector = block + (offset / size) * step;
         unsigned slot = hash_block(sector);
-        struct replay_sector *p;
+        struct replay_sector *p = find_sector(s, sector);
 
-        for (p = s->staged[slot]; p != NULL && p->block != sector; p = p->next)
-                continue;
         if (p == NULL) {
                 p = kmem_alloc(sizeof(*p) + size, KM_NOSLEEP);
                 if (p == NULL)
@@ -477,6 +492,66 @@ stage_inode(struct buffer_scan *s, const struct xfs_log_region **cursor)
 }
 
 static int
+valid_intent_extent(const struct xfs_recovery *r, uint64_t fsb, uint32_t blocks)
+{
+        const unsigned sectors = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
+        const unsigned device_step = r->dev->bd_secsize / XFS_LOG_BASIC;
+        const uint64_t limit = volume_basic_blocks(r);
+        const uint64_t log = r->log_first * device_step;
+        const uint64_t log_end = log + r->log_sectors * device_step;
+        uint64_t ag = fsb >> r->ag_shift;
+        uint64_t agb = fsb & ((UINT64_C(1) << r->ag_shift) - 1);
+        uint64_t start, length = (uint64_t)blocks * sectors;
+
+        if (ag >= r->ag_count || agb >= r->ag_blocks || blocks == 0 ||
+            blocks > r->ag_blocks - agb ||
+            agb * XFS_BLOCK_SIZE < 4u * r->log_sector_step * r->dev->bd_secsize)
+                return 0;
+        start = (ag * r->ag_blocks + agb) * sectors;
+        return start < limit && length <= limit - start &&
+            (start >= log_end || start + length <= log);
+}
+
+static int
+match_intent(struct buffer_scan *s, const struct xfs_log_region *region, unsigned kind)
+{
+        struct xfs_log_extent_item decoded;
+        struct active_intent **link, *intent;
+
+        if (xfs_log_extent_decode(region->bytes, region->length, &decoded) != 0)
+                return EIO;
+        link = &s->intent[hash_block(decoded.id)];
+        while (*link != NULL && (*link)->id != decoded.id)
+                link = &(*link)->next;
+        intent = *link;
+        if (kind == XFS_LI_EFD) {
+                /* An intent preceding the active tail may have a completion here. */
+                if (intent != NULL) {
+                        *link = intent->next;
+                        kmem_free(intent, sizeof(*intent));
+                        s->pending--;
+                }
+                return 0;
+        }
+
+        if (intent != NULL)
+                return EIO;
+        const unsigned char *extent = decoded.extents;
+
+        for (uint32_t i = 0; i < decoded.count; i++, extent += decoded.stride)
+                if (!valid_intent_extent(s->r, xfs_le64(extent), xfs_le32(extent + 8)))
+                        return EIO;
+        intent = kmem_alloc(sizeof(*intent), KM_NOSLEEP);
+        if (intent == NULL)
+                return ENOMEM;
+        intent->next = NULL;
+        intent->id = decoded.id;
+        *link = intent;
+        s->pending++;
+        return 0;
+}
+
+static int
 stage_checkpoint(void *arg, uint32_t tid __unused, const struct xfs_log_region *first)
 {
         struct buffer_scan *s = arg;
@@ -494,6 +569,16 @@ stage_checkpoint(void *arg, uint32_t tid __unused, const struct xfs_log_region *
                                 return EIO;
                         kind = xfs_le16(r->bytes);
                         vectors = xfs_le16(r->bytes + 2);
+                        if (kind == XFS_LI_EFI || kind == XFS_LI_EFD) {
+                                if (s->collect_cancels) {
+                                        error = match_intent(s, r, kind);
+                                        if (error != 0)
+                                                return error;
+                                }
+                                /* The first walk proved both are single-vector items. */
+                                r = r->next;
+                                continue;
+                        }
                         if (kind == XFS_LI_INODE) {
                                 order = 1;
                         } else if (kind == XFS_LI_BUF && r->length >= 20) {
@@ -513,6 +598,63 @@ stage_checkpoint(void *arg, uint32_t tid __unused, const struct xfs_log_region *
                 }
         }
         return 0;
+}
+
+static int
+check_orphans(const struct buffer_scan *s)
+{
+        const struct xfs_recovery *r = s->r;
+        const unsigned sector_size = r->log_sector_step * r->dev->bd_secsize;
+        const unsigned device_step = r->dev->bd_secsize / XFS_LOG_BASIC;
+        const unsigned step = sector_size / XFS_LOG_BASIC;
+        const unsigned fs_step = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
+        const uint64_t limit = volume_basic_blocks(r);
+        unsigned char *scratch = kmem_alloc(sector_size, KM_NOSLEEP);
+        int error = 0;
+
+        if (scratch == NULL)
+                return ENOMEM;
+        for (uint32_t ag = 0; ag < r->ag_count; ag++) {
+                uint64_t start = (uint64_t)ag * r->ag_blocks * fs_step;
+                uint32_t length = (uint32_t)((limit - start) / fs_step);
+                uint64_t block = start + 2 * step;
+                const struct replay_sector *staged = find_sector(s, block);
+                const unsigned char *agi = scratch;
+
+                if ((limit - start) / fs_step > r->ag_blocks)
+                        length = r->ag_blocks;
+                if ((uint64_t)length * fs_step < 4 * step ||
+                    !valid_destination(r, block, step)) {
+                        error = EIO;
+                        break;
+                }
+                if (staged != NULL) {
+                        agi = staged->data;
+                } else {
+                        error = blkdev_read(r->dev, block / device_step,
+                            scratch, r->log_sector_step);
+                        if (error != 0)
+                                break;
+                }
+                uint32_t count = xfs_be32(agi + 16);
+
+                if (xfs_be32(agi) != XFS_AGI_MAGIC || xfs_be32(agi + 4) != 1 ||
+                    xfs_be32(agi + 8) != ag || xfs_be32(agi + 12) != length ||
+                    count > ((uint64_t)length << r->inop_shift) ||
+                    xfs_be32(agi + 28) > count) {
+                        error = EIO;
+                        break;
+                }
+                for (unsigned i = 0; i < XFS_AGI_BUCKETS; i++)
+                        if (xfs_be32(agi + XFS_AGI_UNLINK + i * 4) != NULL_AGINO) {
+                                error = EOPNOTSUPP;
+                                break;
+                        }
+                if (error != 0)
+                        break;
+        }
+        kmem_free(scratch, sector_size);
+        return error;
 }
 
 static struct replay_sector *
@@ -564,10 +706,14 @@ xfs_recovery_stage_buffers(struct xfs_recovery *r, struct xfs_replay_buffers **o
         s->r = r;
         s->collect_cancels = 1;
         error = xfs_recovery_walk(r, stage_checkpoint, s);
+        if (error == 0 && s->pending != 0)
+                error = EOPNOTSUPP;
         if (error == 0) {
                 s->collect_cancels = 0;
                 s->checkpoint = 0;
                 error = xfs_recovery_walk(r, stage_checkpoint, s);
+                if (error == 0)
+                        error = check_orphans(s);
         }
         for (unsigned slot = 0; slot < REPLAY_BUCKETS; slot++) {
                 while (s->cancel[slot] != NULL) {
@@ -575,6 +721,12 @@ xfs_recovery_stage_buffers(struct xfs_recovery *r, struct xfs_replay_buffers **o
 
                         s->cancel[slot] = c->next;
                         kmem_free(c, sizeof(*c));
+                }
+                while (s->intent[slot] != NULL) {
+                        struct active_intent *intent = s->intent[slot];
+
+                        s->intent[slot] = intent->next;
+                        kmem_free(intent, sizeof(*intent));
                 }
                 while (s->staged[slot] != NULL) {
                         struct replay_sector *p = s->staged[slot];

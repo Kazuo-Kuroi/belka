@@ -245,3 +245,27 @@ xfs_log_inode_core(unsigned char *disk, const unsigned char *log)
         /* Recovery starts the home flush counter over. */
         disk[30] = disk[31] = 0;
 }
+
+int
+xfs_log_extent_decode(const unsigned char *p, size_t length,
+    struct xfs_log_extent_item *item)
+{
+        const unsigned header = 16;
+        size_t bytes, stride;
+        uint32_t count;
+
+        if (length < header || xfs_le16(p + 2) != 1)
+                return -1;
+        count = xfs_le32(p + 4);
+        bytes = length - header;
+        if (count == 0 || bytes % count != 0)
+                return -1;
+        stride = bytes / count;
+        if (stride != 12 && stride != 16)
+                return -1;
+        item->id = xfs_le64(p + 8);
+        item->count = count;
+        item->stride = (unsigned)stride;
+        item->extents = p + header;
+        return 0;
+}

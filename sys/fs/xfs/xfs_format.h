@@ -168,6 +168,15 @@ struct xfs_log_op {
         const unsigned char *data;
 };
 
+struct xfs_log_extent_item {
+        uint64_t id;
+        uint32_t count;
+        unsigned stride;
+        const unsigned char *extents;
+};
+
+int xfs_log_extent_decode(const unsigned char *, size_t,
+    struct xfs_log_extent_item *);
 void xfs_log_inode_core(unsigned char *, const unsigned char *);
 uint32_t xfs_log_stamp(const unsigned char *);
 int xfs_log_decode(const unsigned char *, const unsigned char *,

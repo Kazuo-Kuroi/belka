@@ -20,9 +20,6 @@
 #include "fs/xfs/xfs_format.h"
 #include "xfs-log-replay.h"
 
-#define XFS_EFI_HEADER  16
-#define XFS_EFI_32      12
-#define XFS_EFI_64      16
 #define INTENT_BUCKETS  128
 
 /* Journal position in basic blocks, counted through the cycle boundary. */
@@ -290,18 +287,14 @@ extent_intent_item(const struct scan *scan, uint32_t tid,
         struct extent_intent **link, *item;
         uint64_t id;
         uint32_t count;
-        size_t payload, stride;
+        struct xfs_log_extent_item decoded;
 
-        if (r->length < XFS_EFI_HEADER || xfs_le16(p + 2) != 1)
+        if (r->length < 16 || xfs_le16(p + 2) != 1)
                 errx(1, "invalid extent-free item header in checkpoint %" PRIx32, tid);
-        count = xfs_le32(p + 4);
-        payload = r->length - XFS_EFI_HEADER;
-        if (count == 0 || payload % count != 0)
+        if (xfs_log_extent_decode(p, r->length, &decoded) != 0)
                 errx(1, "invalid extent-free item length in checkpoint %" PRIx32, tid);
-        stride = payload / count;
-        if (stride != XFS_EFI_32 && stride != XFS_EFI_64)
-                errx(1, "invalid extent-free item length in checkpoint %" PRIx32, tid);
-        id = xfs_le64(p + 8);
+        count = decoded.count;
+        id = decoded.id;
         link = &table->buckets[(id ^ (id >> 7) ^ (id >> 32)) % INTENT_BUCKETS];
         while (*link != NULL && (*link)->id != id)
                 link = &(*link)->next;
@@ -339,8 +332,8 @@ extent_intent_item(const struct scan *scan, uint32_t tid,
         item->later = NULL;
         item->id = id;
         item->count = count;
-        p += XFS_EFI_HEADER;
-        for (uint32_t i = 0; i < count; i++, p += stride) {
+        p = decoded.extents;
+        for (uint32_t i = 0; i < count; i++, p += decoded.stride) {
                 uint64_t fsb = xfs_le64(p);
                 uint32_t blocks = xfs_le32(p + 8);
 
