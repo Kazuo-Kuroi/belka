@@ -530,13 +530,13 @@ skipped during replay.
 [XFS buffer invalidation](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/xfs_trans_buf.c)
 
 When either tree has three levels or the merged records exceed the
-capacity of both full two-level roots, recovery uses a traversal that
+capacity of the two-level roots, recovery uses a traversal that
 validates the full trees and stages only changed blocks. It preserves
-existing leaf boundaries where occupancy allows, writes changed
-leaves and propagates new separator keys through their ancestors. When
-an index needs one additional leaf, recovery can split an overflowing
-leaf. It prefers a parent with a spare pointer. If the parent is full
-and the root has room, recovery splits the parent first and moves half
+existing leaf boundaries where occupancy allows and propagates new
+separator keys through their ancestors. When an index needs more leaves,
+recovery splits overflowing leaves until the records fit. It prefers a
+parent with a spare pointer. If the parent is full and the root has room,
+recovery splits the parent first and moves half
 of its child pointers to a new internal block. If a two-level index has
 a full root, recovery moves its pointers into two new intermediate
 blocks, then splits the overflowing leaf. The AGF records the new depth
@@ -581,9 +581,11 @@ allocation groups, including a short final group, and exercise restart
 after the checkpoint body flush and after the home flush.
 [XFS summary counter recovery](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/xfs_mount.c)
 
-The write path has no mount caller. Growing beyond three levels, adding
-or retiring several leaves per index in one recovery batch, batches
-needing multiple checkpoints and orphan reclaim remain Stage 2 work.
+The write path has no mount caller. Growing beyond three levels, retiring
+several leaves per index in one recovery batch, and batches needing
+multiple checkpoints or orphan reclaim remain Stage 2 work. The AGFL
+refill budgets new leaves, root promotions and immediate parent splits.
+Further internal splits need additional blocks already on the AGFL.
 A torn header or body that fails the stamp and byte checks is rejected.
 Recovery of those cases and live transaction reservations remain open.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)

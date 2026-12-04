@@ -1482,7 +1482,7 @@ rewrite_alloc_trees(struct buffer_scan *s, const struct alloc_ag *ag,
 
         images->agfl_dirty = 0;
         for (;;) {
-                if (nbno == ALLOC_NODE_MAX && ncnt == ALLOC_NODE_MAX &&
+                if (nbno != 0 && ncnt != 0 &&
                     count > (size_t)ALLOC_NODE_MAX * ALLOC_LEAF_MAX) {
                         grow_roots = 1;
                         goto out;
@@ -2366,26 +2366,28 @@ rewrite_deep_alloc(struct buffer_scan *s, const struct alloc_ag *ag,
                         size_t minimum = trees[i].leaves == 1 ? 0 :
                             trees[i].leaves * ALLOC_LEAF_MIN;
 
-                        if (count > capacity + ALLOC_LEAF_MAX ||
-                            (count > capacity && trees[i].nodes[0].level == 0) ||
+                        if ((count > capacity && trees[i].nodes[0].level == 0) ||
                             (count < minimum && (trees[i].leaves <= 2 ||
                                 count < minimum - ALLOC_LEAF_MIN))) {
                                 error = EOPNOTSUPP;
                                 goto out;
                         }
-                        add[i] = count > capacity;
+                        add[i] = count > capacity ?
+                            (count - capacity + ALLOC_LEAF_MAX - 1) / ALLOC_LEAF_MAX : 0;
                         drop[i] = count < minimum;
                         if (add[i] != 0) {
                                 const struct fixed_alloc_node *root = &trees[i].nodes[0];
 
-                                max_needed += root->level == 1 && root->count == ALLOC_NODE_MAX ? 3 : 2;
+                                max_needed += 2 * add[i];
+                                if (root->level == 1 && root->count + add[i] > ALLOC_NODE_MAX)
+                                        max_needed++;
                         }
                         dropped += drop[i];
                 }
                 if (max_needed <= fl_count)
                         break;
 
-                /* Determine how many internal blocks the leaf splits need. */
+                /* Count new leaves, root promotions and immediate parent splits. */
                 unsigned needed = 0;
 
                 for (unsigned i = 0; i < 2; i++) {
@@ -2401,7 +2403,17 @@ rewrite_deep_alloc(struct buffer_scan *s, const struct alloc_ag *ag,
                             &separator, &blocks);
                         if (error != 0)
                                 goto out;
-                        needed += blocks;
+                        const struct fixed_alloc_node *root = &trees[i].nodes[0];
+
+                        needed += add[i];
+                        if (root->level == 1 && root->count + add[i] > ALLOC_NODE_MAX)
+                                needed += 2;
+                        else
+                                needed += blocks - 1;
+                }
+                if (needed > ag->slots) {
+                        error = ENOSPC;
+                        goto out;
                 }
                 int replenish = needed > fl_count;
 
@@ -2459,10 +2471,12 @@ rewrite_deep_alloc(struct buffer_scan *s, const struct alloc_ag *ag,
                 if (i != 0)
                         sort_count_ranges(ranges, count);
                 if (add[i] != 0) {
-                        error = grow_deep_leaf(s, &staged_ag, plan, payload, &trees[i],
-                            ranges, count, &first, fl_count - taken, &taken);
-                        if (error != 0)
-                                goto out;
+                        for (unsigned j = 0; j < add[i]; j++) {
+                                error = grow_deep_leaf(s, &staged_ag, plan, payload, &trees[i],
+                                    ranges, count, &first, fl_count - taken, &taken);
+                                if (error != 0)
+                                        goto out;
+                        }
                         store_be32(agf + 28 + i * 4, trees[i].nodes[0].level + 1);
                 } else if (drop[i] != 0) {
                         struct free_leaf_images *retired;
