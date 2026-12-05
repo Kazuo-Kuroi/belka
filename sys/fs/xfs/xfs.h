@@ -34,6 +34,7 @@ struct xfs_mount {
 };
 
 enum xfs_fork_format {
+        XFS_DEV = 0,
         XFS_LOCAL = 1,
         XFS_EXTENTS = 2,
         XFS_BTREE = 3

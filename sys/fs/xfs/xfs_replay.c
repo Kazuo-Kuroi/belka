@@ -421,6 +421,20 @@ stage_fork(struct buffer_scan *s, uint64_t block, unsigned offset,
         return error;
 }
 
+static void store_be32(unsigned char *, uint32_t);
+
+static int
+special_inode_mode(unsigned mode)
+{
+        return mode == S_IFCHR || mode == S_IFBLK || mode == S_IFIFO || mode == S_IFSOCK;
+}
+
+static int
+valid_special_fork(unsigned format, unsigned forkoff, uint64_t size, uint32_t extents)
+{
+        return format == XFS_DEV && forkoff <= 1 && size == 0 && extents == 0;
+}
+
 static int
 stage_inode(struct buffer_scan *s, const struct xfs_log_region **cursor)
 {
@@ -432,7 +446,7 @@ stage_inode(struct buffer_scan *s, const struct xfs_log_region **cursor)
         unsigned inblock;
         unsigned fields, df, af, sectors, offset, split, capacity, ibytes, abytes;
         unsigned mode, shift = r->ag_shift + r->inop_shift;
-        int error;
+        int error, special;
 
         if (format->length != 56 || core == NULL || core->length != XFS_DINODE_CORE)
                 return EIO;
@@ -441,7 +455,7 @@ stage_inode(struct buffer_scan *s, const struct xfs_log_region **cursor)
         af = fields & XFS_ILOG_ATTR;
         ibytes = xfs_le16(p + 10);
         abytes = xfs_le16(p + 8);
-        if ((fields & ~(XFS_ILOG_CORE | XFS_ILOG_DATA | XFS_ILOG_ATTR)) != 0 ||
+        if ((fields & ~(XFS_ILOG_CORE | XFS_ILOG_DATA | XFS_ILOG_DEV | XFS_ILOG_ATTR)) != 0 ||
             !(fields & XFS_ILOG_CORE) || (df & (df - 1)) || (af & (af - 1)) ||
             xfs_le16(p + 2) != 2u + (df != 0) + (af != 0) ||
             (df == 0 && ibytes != 0) || (af == 0 && abytes != 0))
@@ -466,6 +480,7 @@ stage_inode(struct buffer_scan *s, const struct xfs_log_region **cursor)
                 return EIO;
         d = core->bytes;
         mode = xfs_le16(d + 2) & S_IFMT;
+        special = special_inode_mode(mode);
         size = xfs_le64(d + 56);
         blocks = xfs_le64(d + 64);
         capacity = r->inode_size - XFS_INODE_CORE;
@@ -474,17 +489,23 @@ stage_inode(struct buffer_scan *s, const struct xfs_log_region **cursor)
             (xfs_le16(d + 90) & 1) || size > INT64_MAX ||
             blocks > volume_basic_blocks(r) / (XFS_BLOCK_SIZE / XFS_LOG_BASIC) ||
             (uint64_t)xfs_le32(d + 76) + xfs_le16(d + 80) > blocks ||
-            d[5] < XFS_LOCAL || d[5] > XFS_BTREE || split > capacity ||
+            split > capacity ||
             (d[82] && (split == capacity || d[83] < XFS_LOCAL || d[83] > XFS_BTREE)) ||
             (!d[82] && (af || xfs_le16(d + 80))) ||
             xfs_le32(d + 36) >= 1000000000 || xfs_le32(d + 44) >= 1000000000 ||
             xfs_le32(d + 52) >= 1000000000 ||
-            (mode != S_IFREG && mode != S_IFDIR && mode != S_IFLNK) ||
             (d[5] == XFS_LOCAL && (mode == S_IFREG || size > split || xfs_le32(d + 76))) ||
             (df == XFS_ILOG_DDATA && ibytes != size) ||
             (df == XFS_ILOG_DEXT && ibytes != (uint64_t)xfs_le32(d + 76) * 16) ||
             (af == XFS_ILOG_AEXT && abytes != xfs_le16(d + 80) * 16u))
                 return EIO;
+        if (special) {
+                if (df != 0 || !valid_special_fork(d[5], d[82], size, xfs_le32(d + 76)))
+                        return EIO;
+        } else if ((mode != S_IFREG && mode != S_IFDIR && mode != S_IFLNK) ||
+            d[5] < XFS_LOCAL || d[5] > XFS_BTREE || (fields & XFS_ILOG_DEV)) {
+                return EIO;
+        }
         *cursor = core->next;
         if (df != 0) {
                 unsigned kind = df == XFS_ILOG_DBROOT ? XFS_BTREE :
@@ -518,7 +539,14 @@ stage_inode(struct buffer_scan *s, const struct xfs_log_region **cursor)
         if (logged < flushed && !(flushed == UINT16_MAX && logged < UINT16_MAX / 2))
                 return 0;
         xfs_log_inode_core(home, d);
-        error = stage_fork(s, block, offset + XFS_INODE_CORE, &data);
+        if (fields & XFS_ILOG_DEV) {
+                unsigned char device[4];
+
+                store_be32(device, xfs_le32(p + 24));
+                error = stage_bytes(s, block, offset + XFS_INODE_CORE, device, sizeof(device));
+        } else {
+                error = stage_fork(s, block, offset + XFS_INODE_CORE, &data);
+        }
         if (error == 0)
                 error = stage_fork(s, block, offset + XFS_INODE_CORE + split, &attr);
         return error;
@@ -1026,6 +1054,9 @@ collect_orphan_forks(const struct buffer_scan *s, struct xfs_replay_orphans *pla
                 error = collect_orphan_symlink(&map, inode, data_bytes);
         else if (mode == S_IFDIR)
                 error = collect_orphan_directory(&map, inode, data_bytes, ino);
+        else if (special_inode_mode(mode))
+                error = valid_special_fork(inode[5], inode[82], xfs_be64(inode + 56),
+                    xfs_be32(inode + 76)) ? 0 : EIO;
         else
                 error = collect_orphan_map(&map, fork, data_bytes, inode[5], xfs_be32(inode + 76));
 
@@ -1059,7 +1090,8 @@ reclaim_orphan_inode(const struct buffer_scan *s, struct xfs_replay_orphans *pla
         unsigned char *inode = block + member->inode_offset;
         unsigned mode = xfs_be16(inode + 2) & S_IFMT;
 
-        if ((mode != S_IFREG && mode != S_IFLNK && mode != S_IFDIR) || xfs_be16(inode + 90) != 0)
+        if ((mode != S_IFREG && mode != S_IFLNK && mode != S_IFDIR && !special_inode_mode(mode)) ||
+            xfs_be16(inode + 90) != 0)
                 return EOPNOTSUPP;
         if (mode == S_IFREG && inode[5] != XFS_EXTENTS && inode[5] != XFS_BTREE)
                 return EOPNOTSUPP;

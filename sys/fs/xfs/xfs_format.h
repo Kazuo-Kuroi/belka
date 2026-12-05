@@ -63,6 +63,7 @@
 #define XFS_ILOG_DDATA          0x002u
 #define XFS_ILOG_DEXT           0x004u
 #define XFS_ILOG_DBROOT         0x008u
+#define XFS_ILOG_DEV            0x010u
 #define XFS_ILOG_ADATA          0x040u
 #define XFS_ILOG_AEXT           0x080u
 #define XFS_ILOG_ABROOT         0x100u

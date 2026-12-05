@@ -471,9 +471,9 @@ link counts, cycles, and bounds within the allocation group. Corrupt
 chains fail the metadata checks. When each chunk retains another allocated
 inode, the kernel can prepare an orphan checkpoint for regular V2 inodes with
 inline or B+tree extent maps, V2 symbolic links with inline or single-block
-targets, and empty V2 directories in short form or in one 4 KiB block. The
-checkpoint updates the inode cores, allocation bits, AGI buckets and
-free-inode counts.
+targets, empty V2 directories in short form or in one 4 KiB block, and
+V2 device nodes, FIFOs and socket inodes. The checkpoint updates the inode
+cores, allocation bits, AGI buckets and free-inode counts.
 Recovery must stage the published checkpoint again before writing home
 blocks. Eager counters update in the checkpoint and lazy counters are
 rebuilt from the replayed AG headers. When both types of work are pending,
@@ -502,6 +502,11 @@ for the reclaim checkpoint, the extent completion and the clean marker.
 Recovery can reopen after detaching the extents and finish their release
 from the durable intent.
 Home writes wait for the completion checkpoint.
+
+Special inodes have a device-format data fork with no data extents. The
+journal can supply a device number in the inode item header, alongside an
+independent attribute fork update. Recovery uses the inode's attribute
+fork to account for and release any blocks held by a special inode.
 
 The shared V2 codec can encode a complete Linux little-endian
 checkpoint containing full metadata buffers and extent-free completions.
@@ -623,8 +628,8 @@ after the checkpoint body flush and after the home flush.
 
 The write path has no mount caller. Growing beyond three levels,
 splitting extent-free batches across multiple checkpoints, reclaim of
-larger orphan directories and other inode types, and release of empty inode
-chunks remain Stage 2 work.
+larger orphan directories, and release of empty inode chunks remain Stage 2
+work.
 A torn header or body that fails the stamp and byte checks is rejected.
 Recovery of those cases and live transaction reservations remain open.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)
