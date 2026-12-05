@@ -752,6 +752,7 @@ struct orphan_bmap {
         uint64_t left[BMAP_MAX_LEVEL], right[BMAP_MAX_LEVEL];
         uint64_t end, blocks;
         uint32_t remaining;
+        int attribute;
 };
 
 static int
@@ -789,7 +790,8 @@ collect_orphan_extents(struct orphan_bmap *map, const unsigned char *p, unsigned
                 struct xfs_extent extent;
 
                 xfs_decode_extent(p, &extent);
-                if (extent.start < map->end || !valid_intent_extent(r, extent.disk, extent.count))
+                if (extent.start < map->end || (map->attribute && extent.unwritten) ||
+                    !valid_intent_extent(r, extent.disk, extent.count))
                         return EIO;
                 map->end = extent.start + extent.count;
                 map->blocks += extent.count;
@@ -852,19 +854,22 @@ collect_orphan_bmap(struct orphan_bmap *map, uint64_t fsb, unsigned level, uint6
 }
 
 static int
-collect_orphan_fork(const struct buffer_scan *s, struct xfs_replay_orphans *plan,
-    const unsigned char *inode)
+collect_orphan_map(struct orphan_bmap *map, const unsigned char *fork, unsigned bytes,
+    unsigned format, uint32_t extents)
 {
-        const unsigned char *fork = inode + XFS_INODE_CORE;
-        const unsigned bytes = s->r->inode_size - XFS_INODE_CORE;
-        struct orphan_bmap map = { .scan = s, .plan = plan, .remaining = xfs_be32(inode + 76) };
         int error;
 
-        if (inode[5] == XFS_EXTENTS) {
-                if (map.remaining > bytes / 16)
+        map->remaining = extents;
+        map->end = 0;
+        if (format == XFS_EXTENTS) {
+                if (extents > bytes / 16)
                         return EIO;
-                error = collect_orphan_extents(&map, fork, map.remaining);
+                error = collect_orphan_extents(map, fork, extents);
         } else {
+                if (format != XFS_BTREE)
+                        return EOPNOTSUPP;
+                if (bytes < BMAP_ROOT_HEADER)
+                        return EIO;
                 unsigned depth = xfs_be16(fork), count = xfs_be16(fork + 2);
                 unsigned max = (bytes - BMAP_ROOT_HEADER) / 16;
                 const unsigned char *keys = fork + BMAP_ROOT_HEADER;
@@ -872,21 +877,74 @@ collect_orphan_fork(const struct buffer_scan *s, struct xfs_replay_orphans *plan
 
                 if (depth == 0 || depth > BMAP_MAX_LEVEL || count == 0 || count > max)
                         return EIO;
-                map.scratch = kmem_alloc(depth * XFS_BLOCK_SIZE, KM_NOSLEEP);
-                if (map.scratch == NULL)
+                map->scratch = kmem_alloc(depth * XFS_BLOCK_SIZE, KM_NOSLEEP);
+                if (map->scratch == NULL)
                         return ENOMEM;
                 for (unsigned i = 0; i < depth; i++)
-                        map.left[i] = map.right[i] = UINT64_MAX;
+                        map->left[i] = map->right[i] = UINT64_MAX;
                 error = 0;
                 for (unsigned i = 0; i < count && error == 0; i++)
-                        error = collect_orphan_bmap(&map, xfs_be64(ptrs + i * 8),
+                        error = collect_orphan_bmap(map, xfs_be64(ptrs + i * 8),
                             depth - 1, xfs_be64(keys + i * 8));
                 for (unsigned i = 0; i < depth && error == 0; i++)
-                        if (map.right[i] != UINT64_MAX)
+                        if (map->right[i] != UINT64_MAX)
                                 error = EIO;
-                kmem_free(map.scratch, depth * XFS_BLOCK_SIZE);
+                kmem_free(map->scratch, depth * XFS_BLOCK_SIZE);
+                map->scratch = NULL;
         }
-        if (error == 0 && (map.remaining != 0 || map.blocks != xfs_be64(inode + 64)))
+        return error == 0 && map->remaining != 0 ? EIO : error;
+}
+
+static int
+check_orphan_short_attrs(const unsigned char *fork, unsigned bytes)
+{
+        unsigned offset = 4;
+
+        if (bytes < offset)
+                return EIO;
+        unsigned size = xfs_be16(fork);
+
+        if (size < offset || size > bytes)
+                return EIO;
+        for (unsigned i = 0; i < fork[2]; i++) {
+                const unsigned char *entry = fork + offset;
+
+                if (size - offset < 3 || entry[0] == 0 ||
+                    (unsigned)entry[0] + entry[1] > size - offset - 3)
+                        return EIO;
+                for (unsigned j = 0; j < entry[0]; j++)
+                        if (entry[3 + j] == 0)
+                                return EIO;
+                offset += 3u + entry[0] + entry[1];
+        }
+        return offset == size ? 0 : EIO;
+}
+
+static int
+collect_orphan_forks(const struct buffer_scan *s, struct xfs_replay_orphans *plan,
+    const unsigned char *inode)
+{
+        const unsigned char *fork = inode + XFS_INODE_CORE;
+        const unsigned bytes = s->r->inode_size - XFS_INODE_CORE;
+        const unsigned split = inode[82] * 8u;
+        const unsigned attr_extents = xfs_be16(inode + 80);
+        struct orphan_bmap map = { .scan = s, .plan = plan };
+
+        if (split >= bytes || ((split == 0 || inode[83] == XFS_LOCAL) && attr_extents != 0))
+                return EIO;
+        int error = collect_orphan_map(&map, fork, split == 0 ? bytes : split,
+            inode[5], xfs_be32(inode + 76));
+
+        if (error == 0 && split != 0) {
+                if (inode[83] == XFS_LOCAL) {
+                        error = check_orphan_short_attrs(fork + split, bytes - split);
+                } else {
+                        map.attribute = 1;
+                        error = collect_orphan_map(&map, fork + split, bytes - split,
+                            inode[83], attr_extents);
+                }
+        }
+        if (error == 0 && map.blocks != xfs_be64(inode + 64))
                 error = EIO;
         return error;
 }
@@ -907,8 +965,7 @@ reclaim_orphan_inode(const struct buffer_scan *s, struct xfs_replay_orphans *pla
         unsigned char *inode = block + member->inode_offset;
 
         if ((xfs_be16(inode + 2) & S_IFMT) != S_IFREG ||
-            (inode[5] != XFS_EXTENTS && inode[5] != XFS_BTREE) || xfs_be16(inode + 80) != 0 || inode[82] != 0 ||
-            xfs_be16(inode + 90) != 0)
+            (inode[5] != XFS_EXTENTS && inode[5] != XFS_BTREE) || xfs_be16(inode + 90) != 0)
                 return EOPNOTSUPP;
         for (unsigned i = 0; i < XFS_BLOCK_SIZE; i += r->inode_size)
                 if (xfs_be16(block + i) != XFS_INODE_MAGIC || block[i + 4] != 2)
@@ -943,7 +1000,7 @@ reclaim_orphan_inode(const struct buffer_scan *s, struct xfs_replay_orphans *pla
         /* Releasing an inode chunk also requires an extent-free transaction. */
         if (free == 63)
                 return EOPNOTSUPP;
-        error = collect_orphan_fork(s, plan, inode);
+        error = collect_orphan_forks(s, plan, inode);
         if (error != 0)
                 return error;
         store_be32(record + 4, free + 1);
@@ -952,6 +1009,10 @@ reclaim_orphan_inode(const struct buffer_scan *s, struct xfs_replay_orphans *pla
         store_be32(head, member->next);
         inode[2] = inode[3] = 0;
         inode[5] = XFS_EXTENTS;
+        if (inode[82] != 0) {
+                inode[82] = 0;
+                inode[83] = XFS_EXTENTS;
+        }
         if (++inode[31] == 0)
                 inode[30]++;
         memset(inode + 56, 0, 26);
