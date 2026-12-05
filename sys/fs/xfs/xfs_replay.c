@@ -25,6 +25,7 @@
 #define INOBT_RECORD 16
 #define INOBT_LEAF_MAX ((XFS_BLOCK_SIZE - INOBT_HEADER) / INOBT_RECORD)
 #define INOBT_NODE_MAX ((XFS_BLOCK_SIZE - INOBT_HEADER) / 8)
+#define INOBT_MAX_DEPTH 8
 #define FREE_FORMAT_SIZE 24
 #define FREE_BUFFER_OVERHEAD (2 * XFS_LOG_OP_SIZE + FREE_FORMAT_SIZE)
 
@@ -1258,80 +1259,117 @@ find_orphan_tree_image(const struct xfs_replay_orphans *plan, uint64_t block)
         return NULL;
 }
 
+struct orphan_inode_path {
+        uint64_t block[INOBT_MAX_DEPTH];
+        unsigned key_offset[INOBT_MAX_DEPTH];
+        int found;
+};
+
+struct orphan_inode_scan {
+        const struct buffer_scan *scan;
+        const struct xfs_replay_orphans *plan;
+        struct orphan_inode_path *path;
+        unsigned char *leaf_scratch, *node_scratch;
+        uint64_t ag_start, ag_fsb, tree_block;
+        uint64_t prev_end, inodes, free;
+        uint32_t ag_length, chunk, chunk_blocks;
+        uint32_t left[INOBT_MAX_DEPTH], right[INOBT_MAX_DEPTH];
+};
+
 static int
-check_orphan_inode_tree(const struct buffer_scan *s, struct xfs_replay_orphans *plan,
-    const unsigned char *agi, const unsigned char *tree, uint64_t tree_block,
-    uint64_t ag_start, uint32_t chunk, unsigned char *scratch, unsigned char **parent_key)
+scan_orphan_inode_node(struct orphan_inode_scan *walk, uint32_t agb, unsigned level,
+    int root, uint32_t key)
+{
+        const struct xfs_recovery *r = walk->scan->r;
+        const unsigned fs_step = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
+        uint64_t block = walk->ag_start + (uint64_t)agb * fs_step;
+
+        if (agb >= walk->ag_length || !valid_intent_extent(r, walk->ag_fsb | agb, 1) ||
+            (agb >= walk->chunk && agb - walk->chunk < walk->chunk_blocks))
+                return EIO;
+        const unsigned char *node = find_orphan_tree_image(walk->plan, block);
+
+        if (node == NULL) {
+                unsigned char *scratch = level == 0 ? walk->leaf_scratch :
+                    walk->node_scratch + (level - 1) * XFS_BLOCK_SIZE;
+                int error = read_afterimage(walk->scan, block, XFS_BLOCK_SIZE, scratch);
+
+                if (error != 0)
+                        return error;
+                node = scratch;
+        }
+        unsigned count = xfs_be16(node + 6);
+        unsigned max = level == 0 ? INOBT_LEAF_MAX : INOBT_NODE_MAX;
+        unsigned min = root ? (level == 0 ? 1 : 2) : max / 2;
+        const unsigned char *keys = node + INOBT_HEADER;
+
+        if (xfs_be32(node) != XFS_IBT_MAGIC || xfs_be16(node + 4) != level ||
+            count < min || count > max || xfs_be32(node + 8) != walk->left[level] ||
+            (walk->left[level] != NULL_AGINO && walk->right[level] != agb) ||
+            (!root && xfs_be32(keys) != key))
+                return EIO;
+        walk->left[level] = agb;
+        walk->right[level] = xfs_be32(node + 12);
+        if (level == 0) {
+                if (block == walk->tree_block)
+                        walk->path->found = 1;
+                return count_orphan_inode_leaf(r, walk->ag_fsb, node,
+                    &walk->prev_end, &walk->inodes, &walk->free);
+        }
+        const unsigned char *ptrs = keys + INOBT_NODE_MAX * 4;
+
+        for (unsigned i = 0; i < count; i++) {
+                int found = walk->path->found;
+                int error = scan_orphan_inode_node(walk, xfs_be32(ptrs + i * 4),
+                    level - 1, 0, xfs_be32(keys + i * 4));
+
+                if (error != 0)
+                        return error;
+                if (!found && walk->path->found) {
+                        walk->path->block[level] = block;
+                        walk->path->key_offset[level] = INOBT_HEADER + i * 4;
+                }
+        }
+        return 0;
+}
+
+static int
+check_orphan_inode_tree(const struct buffer_scan *s, const struct xfs_replay_orphans *plan,
+    const unsigned char *agi, uint64_t tree_block, uint64_t ag_start, uint32_t chunk,
+    unsigned char *scratch, struct orphan_inode_path *path)
 {
         const struct xfs_recovery *r = s->r;
         const unsigned fs_step = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
-        unsigned blocks = 64u >> r->inop_shift, depth = xfs_be32(agi + 24);
-        uint32_t root_agb = xfs_be32(agi + 20), ag_length = xfs_be32(agi + 12);
-        uint64_t ag_fsb = (ag_start / ((uint64_t)r->ag_blocks * fs_step)) << r->ag_shift;
-        uint64_t root_block = ag_start + (uint64_t)root_agb * fs_step;
-        uint64_t prev_end = 0, inodes = 0, free = 0;
-        int error;
+        unsigned depth = xfs_be32(agi + 24);
 
-        *parent_key = NULL;
-        if (depth > 2)
-                return EOPNOTSUPP;
-        if (root_agb >= ag_length || !valid_intent_extent(r, ag_fsb | root_agb, 1) ||
-            (root_agb >= chunk && root_agb - chunk < blocks))
+        if (depth == 0 || depth > INOBT_MAX_DEPTH)
                 return EIO;
-        if (depth == 1) {
-                if (tree_block != root_block || xfs_be32(tree + 8) != NULL_AGINO ||
-                    xfs_be32(tree + 12) != NULL_AGINO)
-                        return EIO;
-                error = count_orphan_inode_leaf(r, ag_fsb, tree, &prev_end, &inodes, &free);
-                if (error != 0)
-                        return error;
-        } else {
-                unsigned char *root;
+        size_t bytes = (depth - 1) * XFS_BLOCK_SIZE;
+        struct orphan_inode_scan walk = {
+                .scan = s, .plan = plan, .path = path, .leaf_scratch = scratch,
+                .ag_start = ag_start, .tree_block = tree_block, .chunk = chunk,
+                .ag_fsb = (ag_start / ((uint64_t)r->ag_blocks * fs_step)) << r->ag_shift,
+                .ag_length = xfs_be32(agi + 12), .chunk_blocks = 64u >> r->inop_shift
+        };
 
-                error = stage_orphan_image(s, plan, root_block, XFS_BLOCK_SIZE, XFS_BLFT_BTREE, &root);
-                if (error != 0)
-                        return error;
-                unsigned children = xfs_be16(root + 6);
-                unsigned char *keys = root + INOBT_HEADER;
-                const unsigned char *ptrs = keys + INOBT_NODE_MAX * 4;
-                uint32_t left = NULL_AGINO;
-
-                if (xfs_be32(root) != XFS_IBT_MAGIC || xfs_be16(root + 4) != 1 ||
-                    children < 2 || children > INOBT_NODE_MAX || xfs_be32(root + 8) != NULL_AGINO ||
-                    xfs_be32(root + 12) != NULL_AGINO)
-                        return EIO;
-                for (unsigned i = 0; i < children; i++) {
-                        uint32_t agb = xfs_be32(ptrs + i * 4);
-                        uint32_t right = i + 1 == children ? NULL_AGINO : xfs_be32(ptrs + (i + 1) * 4);
-                        uint64_t block = ag_start + (uint64_t)agb * fs_step;
-                        const unsigned char *leaf;
-
-                        if (agb >= ag_length || agb == root_agb ||
-                            (agb >= chunk && agb - chunk < blocks) ||
-                            !valid_intent_extent(r, ag_fsb | agb, 1))
-                                return EIO;
-                        leaf = find_orphan_tree_image(plan, block);
-                        if (leaf == NULL) {
-                                error = read_afterimage(s, block, XFS_BLOCK_SIZE, scratch);
-                                if (error != 0)
-                                        return error;
-                                leaf = scratch;
-                        }
-                        if (xfs_be16(leaf + 6) < INOBT_LEAF_MAX / 2 ||
-                            xfs_be32(leaf + 8) != left || xfs_be32(leaf + 12) != right ||
-                            xfs_be32(leaf + INOBT_HEADER) != xfs_be32(keys + i * 4))
-                                return EIO;
-                        error = count_orphan_inode_leaf(r, ag_fsb, leaf, &prev_end, &inodes, &free);
-                        if (error != 0)
-                                return error;
-                        if (block == tree_block)
-                                *parent_key = keys + i * 4;
-                        left = agb;
-                }
-                if (*parent_key == NULL)
-                        return EIO;
+        if (bytes != 0) {
+                walk.node_scratch = kmem_alloc(bytes, KM_NOSLEEP);
+                if (walk.node_scratch == NULL)
+                        return ENOMEM;
         }
-        return inodes == xfs_be32(agi + 16) && free == xfs_be32(agi + 28) ? 0 : EIO;
+        memset(walk.left, 0xff, sizeof(walk.left));
+        memset(walk.right, 0xff, sizeof(walk.right));
+        int error = scan_orphan_inode_node(&walk, xfs_be32(agi + 20), depth - 1, 1, 0);
+
+        if (walk.node_scratch != NULL)
+                kmem_free(walk.node_scratch, bytes);
+        if (error != 0)
+                return error;
+        for (unsigned i = 0; i < depth; i++)
+                if (walk.right[i] != NULL_AGINO)
+                        return EIO;
+        return path->found && walk.inodes == xfs_be32(agi + 16) &&
+            walk.free == xfs_be32(agi + 28) ? 0 : EIO;
 }
 
 static int
@@ -1506,13 +1544,13 @@ release_orphan_chunk(const struct buffer_scan *s, struct xfs_replay_orphans *pla
         uint64_t ag = ag_start / ((uint64_t)r->ag_blocks * fs_step);
         uint64_t first_ino = (ag << (r->ag_shift + r->inop_shift)) | first;
         uint64_t fsb = (ag << r->ag_shift) | agb;
-        unsigned char *parent_key;
-        int error = check_orphan_inode_tree(s, plan, agi, tree, tree_block, ag_start,
-            agb, scratch, &parent_key);
+        unsigned depth = xfs_be32(agi + 24);
+        struct orphan_inode_path path = { 0 };
+        int error = check_orphan_inode_tree(s, plan, agi, tree_block, ag_start, agb, scratch, &path);
 
         if (error != 0)
                 return error;
-        if (parent_key == NULL && count <= 1)
+        if ((depth == 1 && count <= 1) || (depth > 2 && count == INOBT_LEAF_MAX / 2))
                 return EOPNOTSUPP;
         for (size_t i = 0; i < internal_count; i++)
                 if (internal[i] >= first_ino && internal[i] - first_ino < 64)
@@ -1526,14 +1564,36 @@ release_orphan_chunk(const struct buffer_scan *s, struct xfs_replay_orphans *pla
         if (error != 0)
                 return error;
         plan->released_chunks++;
-        unsigned char *last = tree + count * 16;
+        unsigned char *last = tree + count * INOBT_RECORD;
+        unsigned char *parent_key = NULL;
 
-        memmove(record, record + 16, (size_t)(last - record));
-        memset(last, 0, 16);
-        if (parent_key != NULL && record == tree + INOBT_HEADER)
-                store_be32(parent_key, xfs_be32(record));
+        memmove(record, record + INOBT_RECORD, (size_t)(last - record));
+        memset(last, 0, INOBT_RECORD);
         store_be32(tree + 4, count - 1);
-        if (parent_key != NULL && count == INOBT_LEAF_MAX / 2) {
+        if (depth == 2 && count == INOBT_LEAF_MAX / 2) {
+                unsigned char *parent;
+
+                error = stage_orphan_image(s, plan, path.block[1], XFS_BLOCK_SIZE, XFS_BLFT_BTREE, &parent);
+                if (error != 0)
+                        return error;
+                parent_key = parent + path.key_offset[1];
+        }
+        if (record == tree + INOBT_HEADER) {
+                uint32_t key = xfs_be32(record);
+
+                for (unsigned level = 1; level < depth; level++) {
+                        unsigned char *parent;
+
+                        error = stage_orphan_image(s, plan, path.block[level], XFS_BLOCK_SIZE,
+                            XFS_BLFT_BTREE, &parent);
+                        if (error != 0)
+                                return error;
+                        store_be32(parent + path.key_offset[level], key);
+                        if (path.key_offset[level] != INOBT_HEADER)
+                                break;
+                }
+        }
+        if (parent_key != NULL) {
                 error = borrow_orphan_inode_record(s, plan, ag_start, tree, parent_key, scratch);
                 if (error == ENOENT)
                         error = merge_orphan_inode_leaves(s, plan, ag_start,

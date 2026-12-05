@@ -501,9 +501,11 @@ an adjacent leaf with a record to spare. If neither neighbor can donate,
 recovery merges two leaves, repairs the outer sibling link, and removes the
 old child from the root. If one child remains, the AGI names that leaf as
 the new root. Recovery includes the retired tree blocks in the same
-extent-free intent as the inode chunk. Recovery checks the leaf records,
-sibling links, parent keys, allocation-group counters, and the chunk's
-physical bounds. Removal and redistribution update any affected root keys.
+extent-free intent as the inode chunk. In deeper trees, recovery can remove
+a record when the leaf will still meet its minimum occupancy. Recovery
+checks the leaf records, sibling links at every level, parent keys,
+allocation-group counters, and the chunk's physical bounds. A change to a
+leaf's first key propagates through ancestors whose first key also changes.
 Later reclaims in the same checkpoint follow the updated keys to find moved
 records. The reclaim checkpoint removes the record, subtracts 64 inode
 slots from the counters, and records the chunk's blocks in an extent-free
@@ -675,8 +677,8 @@ after the checkpoint body flush and after the home flush.
 
 The write path has no mount caller. Growing beyond three levels,
 splitting extent-free batches across multiple checkpoints, and reclaim of
-orphan directories in leaf or node format remain Stage 2 work. Inode chunk
-retirement in deeper inode trees also remains open.
+orphan directories in leaf or node format remain Stage 2 work. Inode tree
+redistribution and merging beyond two levels also remain open.
 A torn header or body that fails the stamp and byte checks is rejected.
 Recovery of those cases and live transaction reservations remain open.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)
