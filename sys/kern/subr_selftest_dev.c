@@ -2918,6 +2918,51 @@ test_xfs_logged_inode_free(struct xfs_mount *xm)
 }
 
 static void
+recovery_test_log_retired_cluster(unsigned ss)
+{
+        unsigned char *media = recovery_disk.large;
+        unsigned char *log = media + RECOVERY_MIXED_LOG * XFS_BLOCK_SIZE;
+        unsigned char *cluster = media + 12 * XFS_BLOCK_SIZE;
+        const unsigned fs_step = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
+        const uint32_t blocks = xfs_be32(media + 96);
+        const uint64_t lsn = UINT64_C(1) << 32;
+        const struct xfs_log_emit emit = {
+                .uuid = media + 32, .lsn = lsn, .tail = lsn, .previous = UINT64_MAX,
+                .ring_blocks = blocks * fs_step, .size = 32768, .alignment = ss
+        };
+        unsigned char buf[XFS_BUF_FORMAT_BYTES(2 * XFS_BLOCK_SIZE)], links[24];
+        unsigned char format[56] = { 0 }, core[XFS_DINODE_CORE] = { 0 }, link[XFS_BUF_CHUNK] = { 0 };
+        const struct xfs_log_vector vectors[] = {
+                { buf, sizeof(buf) }, { cluster, 2 * XFS_BLOCK_SIZE },
+                { format, sizeof(format) }, { core, sizeof(core) },
+                { links, sizeof(links) }, { link, sizeof(link) }
+        };
+
+        CHECK(xfs_log_encode_full_buffer(buf, sizeof(buf), 12 * fs_step, 2 * fs_step,
+            XFS_BLFT_DINO) == (int)sizeof(buf));
+        CHECK(xfs_log_encode_full_buffer(links, sizeof(links), 12 * fs_step, fs_step,
+            0) == (int)sizeof(links));
+        recovery_test_le32(links + 4, (fs_step << 16) | XFS_BLF_INODE_BUF);
+        recovery_test_le32(links + 20, 1u << (256 / XFS_BUF_CHUNK));
+        recovery_test_be32(link + XFS_DINODE_CORE, UINT32_MAX);
+        recovery_test_le32(format, XFS_LI_INODE | (2u << 16));
+        recovery_test_le32(format + 4, XFS_ILOG_CORE);
+        recovery_test_le32(format + 16, 193);
+        recovery_test_le32(format + 40, 12 * fs_step);
+        recovery_test_le32(format + 48, fs_step);
+        recovery_test_le32(format + 52, 256);
+        recovery_test_le32(core, XFS_INODE_MAGIC | ((S_IFREG | 0600u) << 16));
+        core[4] = 2;
+        core[5] = XFS_EXTENTS;
+        recovery_test_le32(core + 28, 17u << 16);
+        recovery_test_le32(core + 92, 49);
+        memset(log, 0, blocks * XFS_BLOCK_SIZE);
+        CHECK(xfs_log_encode_checkpoint(log, blocks * XFS_BLOCK_SIZE, &emit, 1,
+            vectors, sizeof(vectors) / sizeof(vectors[0])) > 0);
+        memset(cluster, 0, 2 * XFS_BLOCK_SIZE);
+}
+
+static void
 recovery_test_retire_chunk_image(unsigned ss, unsigned scenario)
 {
         unsigned char *media = recovery_disk.large;
@@ -2953,6 +2998,13 @@ recovery_test_retire_chunk_image(unsigned ss, unsigned scenario)
                 recovery_test_be64(last + 64, 1);
                 recovery_test_be32(last + 76, 1);
         }
+        if (scenario == 7)
+                recovery_test_log_retired_cluster(ss);
+        if (scenario == 8) {
+                const struct recovery_test_buf_map map = { 11, 2 };
+
+                recovery_test_log_buffers(ss, &map, 1, 0);
+        }
         memcpy(recovery_disk.large_durable, media, recovery_disk.large_size);
 }
 
@@ -2974,14 +3026,14 @@ test_xfs_retire_orphan_chunk(struct xfs_mount *xm)
 
                 xm->dev->bd_secsize = ss;
                 xm->dev->bd_nsectors = bytes / ss;
-                for (unsigned n = 0; n < 7; n++) {
+                for (unsigned n = 0; n < 9; n++) {
                         struct xfs_recovery *r = NULL;
                         struct xfs_replay_orphans *orphan = NULL;
                         struct xfs_replay_free *extent = NULL;
                         struct xfs_replay_buffers *redo = NULL;
                         const struct xfs_log_vector *vectors;
                         size_t count;
-                        int valid = n < 2 || n == 6;
+                        int valid = n < 2 || n == 4 || n == 6 || n == 7;
 
                         recovery_test_retire_chunk_image(ss, n);
                         CHECK(xfs_recovery_begin(xm, &r) == 0);
@@ -2989,13 +3041,29 @@ test_xfs_retire_orphan_chunk(struct xfs_mount *xm)
                                 continue;
                         int error = xfs_recovery_prepare_orphans(r, &orphan, &vectors, &count);
 
-                        CHECK(error == (valid ? 0 : n == 4 ? EOPNOTSUPP : EIO));
+                        CHECK(error == (valid ? 0 : n == 8 ? EOPNOTSUPP : EIO));
                         CHECK(recovery_disk.step == 0);
                         if (error != 0 || !valid) {
                                 CHECK(orphan == NULL && vectors == NULL && count == 0);
                                 CHECK(xfs_recovery_write(r, NULL, 0) == EINVAL);
                                 CHECK(memcmp(media, durable, bytes) == 0);
                                 goto done;
+                        }
+                        if (n == 4 || n == 7) {
+                                const unsigned step = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
+                                unsigned single = 0, double_block = 0;
+
+                                for (size_t j = 0; j < count; j++) {
+                                        const unsigned char *p = vectors[j].bytes;
+
+                                        if (vectors[j].length < 20 || xfs_le16(p) != XFS_LI_BUF ||
+                                            xfs_le16(p + 4) != XFS_BLF_CANCEL)
+                                                continue;
+                                        CHECK(xfs_le64(p + 8) == 12 * step);
+                                        single += xfs_le16(p + 6) == step;
+                                        double_block += xfs_le16(p + 6) == 2 * step;
+                                }
+                                CHECK(single == 1 && double_block == (n == 7));
                         }
                         error = xfs_recovery_publish_checkpoint(r, vectors, count);
                         CHECK(error == 0);
@@ -3033,7 +3101,11 @@ test_xfs_retire_orphan_chunk(struct xfs_mount *xm)
                                 CHECK(xfs_be32(tree + 20) == 63 && xfs_be64(tree + 32) == 0);
                                 CHECK(xfs_be64(bno + 16) == ((n == 6 ? UINT64_C(8) : UINT64_C(12)) << 32 | 4));
                                 CHECK((xfs_be16(media + 129 * 256 + 2) == 0) == (n != 6));
-                                CHECK((xfs_be16(media + 193 * 256 + 2) == 0) == (n == 6));
+                                CHECK((xfs_be16(media + 193 * 256 + 2) == 0) == (n == 4 || n == 6 || n == 7));
+                                if (n == 4 || n == 7)
+                                        CHECK(xfs_be16(media + 12 * XFS_BLOCK_SIZE) == 0);
+                                if (n == 7)
+                                        CHECK(xfs_be16(media + 13 * XFS_BLOCK_SIZE) == 0);
                         }
 done:
                         if (r != NULL)

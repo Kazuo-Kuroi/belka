@@ -86,10 +86,13 @@ struct buffer_scan {
         size_t pending;
         struct replay_sector *staged[REPLAY_BUCKETS];
         const struct xfs_replay_orphans *orphan_preflight;
+        struct xfs_replay_orphans *chunk_cancel_plan;
         uint64_t checkpoint;
         size_t count;
         int collect_cancels, keep_extents;
 };
+
+static int cancel_retired_buffer(struct buffer_scan *, uint64_t, unsigned);
 
 static unsigned
 hash_block(uint64_t block)
@@ -309,7 +312,8 @@ stage_buffer(struct buffer_scan *s, const struct xfs_log_region **cursor)
         }
         if (vectors < 2 || marked == 0)
                 return EIO;
-        apply = !s->collect_cancels && !is_cancelled(s, block, sectors);
+        apply = !s->collect_cancels && s->chunk_cancel_plan == NULL &&
+            !is_cancelled(s, block, sectors);
         for (unsigned i = 1; i < vectors; i++) {
                 r = *cursor;
                 if (r == NULL || r->length == 0 || r->length % XFS_BUF_CHUNK ||
@@ -343,7 +347,11 @@ stage_buffer(struct buffer_scan *s, const struct xfs_log_region **cursor)
                 copied += count;
                 *cursor = r->next;
         }
-        return copied == marked ? 0 : EIO;
+        if (copied != marked)
+                return EIO;
+        if (s->chunk_cancel_plan != NULL && !is_cancelled(s, block, sectors))
+                return cancel_retired_buffer(s, block, sectors);
+        return 0;
 }
 
 struct logged_fork {
@@ -538,6 +546,8 @@ stage_inode(struct buffer_scan *s, const struct xfs_log_region **cursor)
         }
         if (s->collect_cancels || is_cancelled(s, block, sectors))
                 return 0;
+        if (s->chunk_cancel_plan != NULL)
+                return cancel_retired_buffer(s, block, sectors);
         unsigned char *home;
 
         error = get_sector(s, block, offset, &home);
@@ -641,10 +651,11 @@ static int
 stage_checkpoint(void *arg, uint32_t tid __unused, const struct xfs_log_region *first)
 {
         struct buffer_scan *s = arg;
+        int scan_items = s->collect_cancels || s->chunk_cancel_plan != NULL;
 
         s->checkpoint++;
         /* Allocation buffers precede inode cores, and unlinked pointers go last. */
-        for (unsigned pass = 0; pass < (s->collect_cancels ? 1u : 3u); pass++) {
+        for (unsigned pass = 0; pass < (scan_items ? 1u : 3u); pass++) {
                 const struct xfs_log_region *r = first;
 
                 while (r != NULL) {
@@ -672,7 +683,7 @@ stage_checkpoint(void *arg, uint32_t tid __unused, const struct xfs_log_region *
                         } else {
                                 return EOPNOTSUPP;
                         }
-                        if (!s->collect_cancels && pass != order) {
+                        if (!scan_items && pass != order) {
                                 while (vectors-- != 0)
                                         r = r->next;
                                 continue;
@@ -740,13 +751,11 @@ read_afterimage(const struct buffer_scan *s, uint64_t block, unsigned bytes,
         return 0;
 }
 
-/* A null output stages a cancellation for a buffer being freed. */
 static int
-stage_orphan_image(const struct buffer_scan *s, struct xfs_replay_orphans *plan,
-    uint64_t block, unsigned size, unsigned type, unsigned char **out)
+insert_orphan_image(const struct buffer_scan *s, struct xfs_replay_orphans *plan,
+    struct orphan_afterimage **link, uint64_t block, unsigned size, unsigned type,
+    unsigned char **out)
 {
-        struct orphan_afterimage **link = &plan->images;
-        uint64_t end = block + size / XFS_LOG_BASIC;
         int cancel = out == NULL;
         unsigned data_size = cancel ? 0 : size;
         size_t payload = XFS_BUF_FORMAT_BYTES(size) + XFS_LOG_OP_SIZE;
@@ -754,18 +763,6 @@ stage_orphan_image(const struct buffer_scan *s, struct xfs_replay_orphans *plan,
         if (!cancel)
                 payload += XFS_LOG_OP_SIZE + size;
 
-        while (*link != NULL && (*link)->block < block) {
-                if ((*link)->block + (*link)->size / XFS_LOG_BASIC > block)
-                        return EIO;
-                link = &(*link)->next;
-        }
-        if (*link != NULL && (*link)->block < end) {
-                if (cancel || (*link)->cancelled || (*link)->block != block ||
-                    (*link)->size != size || (*link)->type != type)
-                        return EIO;
-                *out = (*link)->data;
-                return 0;
-        }
         if (plan->payload + payload > s->r->record_size)
                 return ENOSPC;
         struct orphan_afterimage *image = kmem_alloc(sizeof(*image) + data_size, KM_NOSLEEP);
@@ -790,6 +787,29 @@ stage_orphan_image(const struct buffer_scan *s, struct xfs_replay_orphans *plan,
         plan->payload += payload;
         plan->buffer_vectors += cancel ? 1 : 2;
         return 0;
+}
+
+/* A null output stages a cancellation for a buffer being freed. */
+static int
+stage_orphan_image(const struct buffer_scan *s, struct xfs_replay_orphans *plan,
+    uint64_t block, unsigned size, unsigned type, unsigned char **out)
+{
+        struct orphan_afterimage **link = &plan->images;
+        uint64_t end = block + size / XFS_LOG_BASIC;
+
+        while (*link != NULL && (*link)->block < block) {
+                if ((*link)->block + (*link)->size / XFS_LOG_BASIC > block)
+                        return EIO;
+                link = &(*link)->next;
+        }
+        if (*link != NULL && (*link)->block < end) {
+                if (out == NULL || (*link)->cancelled || (*link)->block != block ||
+                    (*link)->size != size || (*link)->type != type)
+                        return EIO;
+                *out = (*link)->data;
+                return 0;
+        }
+        return insert_orphan_image(s, plan, link, block, size, type, out);
 }
 
 static void *grow_alloc_array(void *, size_t *, size_t, size_t);
@@ -859,6 +879,31 @@ orphan_basic_block(const struct xfs_recovery *r, uint64_t fsb)
         uint64_t agb = fsb & ((UINT64_C(1) << r->ag_shift) - 1);
 
         return (ag * r->ag_blocks + agb) * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
+}
+
+static int
+cancel_retired_buffer(struct buffer_scan *s, uint64_t block, unsigned sectors)
+{
+        struct xfs_replay_orphans *plan = s->chunk_cancel_plan;
+        uint64_t end = block + sectors;
+
+        for (size_t i = 0; i < plan->retired_count; i++) {
+                uint64_t start = orphan_basic_block(s->r, plan->retired[i].fsb);
+                uint64_t limit = start + plan->retired[i].blocks * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
+
+                if (block >= limit || end <= start)
+                        continue;
+                if (block < start || end > limit)
+                        return EOPNOTSUPP;
+                unsigned bytes = sectors * XFS_LOG_BASIC;
+
+                for (const struct orphan_afterimage *image = plan->images; image != NULL; image = image->next)
+                        if (image->cancelled && image->block == block && image->size == bytes)
+                                return 0;
+                /* All after-images are staged. Older ranges may overlap and need exact cancellations. */
+                return insert_orphan_image(s, plan, &plan->images, block, bytes, 0, NULL);
+        }
+        return 0;
 }
 
 static int
@@ -1137,7 +1182,6 @@ release_orphan_chunk(const struct buffer_scan *s, struct xfs_replay_orphans *pla
 {
         const struct xfs_recovery *r = s->r;
         const unsigned fs_step = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
-        const unsigned step = r->log_sector_step * r->dev->bd_secsize / XFS_LOG_BASIC;
         unsigned count = xfs_be16(tree + 6), blocks = 64u >> r->inop_shift;
         uint32_t first = xfs_be32(record), agb = first >> r->inop_shift;
         uint64_t chunk = ag_start + (uint64_t)agb * fs_step;
@@ -1174,10 +1218,6 @@ release_orphan_chunk(const struct buffer_scan *s, struct xfs_replay_orphans *pla
         for (size_t i = 0; i < internal_count; i++)
                 if (internal[i] >= first_ino && internal[i] - first_ino < 64)
                         return EIO;
-        /* A chunk with redo needs buffer cancellations before its blocks can be freed. */
-        for (unsigned i = 0; i < blocks * fs_step; i += step)
-                if (find_sector(s, chunk + i) != NULL)
-                        return EOPNOTSUPP;
         for (const struct orphan_afterimage *image = plan->images; image != NULL; image = image->next)
                 if (image->block < chunk + blocks * fs_step &&
                     chunk < image->block + image->size / XFS_LOG_BASIC)
@@ -3553,6 +3593,12 @@ xfs_recovery_prepare_orphans(struct xfs_recovery *r, struct xfs_replay_orphans *
                 goto fail;
         plan->payload = XFS_LOG_CHECKPOINT_OVERHEAD;
         error = scan_replay(r, s, 0, plan);
+        if (error == 0 && plan->retired_count != 0) {
+                s->checkpoint = 0;
+                s->chunk_cancel_plan = plan;
+                error = xfs_recovery_walk(r, stage_checkpoint, s);
+                s->chunk_cancel_plan = NULL;
+        }
         if (error == 0) {
                 size_t nvec = plan->buffer_vectors + (plan->extent_count != 0);
 

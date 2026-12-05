@@ -500,9 +500,13 @@ remaining. It verifies the leaf records, allocation-group counters, and
 the chunk's physical bounds. The reclaim checkpoint removes the record
 and subtracts 64 inode slots from the counters. It records the chunk's
 blocks in an extent-free intent, which the next checkpoint completes.
-Recovery rejects retirement while redo or another staged update still
-targets the chunk.
+The reclaim checkpoint cancels earlier inode and buffer redo using each
+item's original disk range. Overlapping ranges get their own cancellations,
+and matching ranges share one. Recovery rejects an active range that
+crosses the chunk boundary, or an update to the chunk staged by the same
+reclaim plan.
 [XFS inode allocation trees](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/f512c164a1d0e83a54eabf757be689c3f8bc54a7/design/XFS_Filesystem_Structure/allocation_groups.asciidoc#Inode_Btrees)
+[XFS inode cluster invalidation](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/141b164bbe186423e295b139e40e8e2d11cf1341/fs/xfs/xfs_inode.c)
 
 For an orphan with data blocks, the reclaim checkpoint also contains an
 extent-free intent for its written and unwritten extents and any external
@@ -661,8 +665,7 @@ after the checkpoint body flush and after the home flush.
 The write path has no mount caller. Growing beyond three levels,
 splitting extent-free batches across multiple checkpoints, and reclaim of
 orphan directories in leaf or node format remain Stage 2 work. Inode chunk
-retirement still needs support for active redo on the chunk and for changes
-that require inode tree rebalancing.
+retirement still needs support for changes that require inode tree rebalancing.
 A torn header or body that fails the stamp and byte checks is rejected.
 Recovery of those cases and live transaction reservations remain open.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)
