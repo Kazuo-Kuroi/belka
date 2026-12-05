@@ -502,9 +502,11 @@ and subtracts 64 inode slots from the counters. It records the chunk's
 blocks in an extent-free intent, which the next checkpoint completes.
 The reclaim checkpoint cancels earlier inode and buffer redo using each
 item's original disk range. Overlapping ranges get their own cancellations,
-and matching ranges share one. Recovery rejects an active range that
-crosses the chunk boundary, or an update to the chunk staged by the same
-reclaim plan.
+and matching ranges share one. If the same checkpoint reclaims several
+inodes in the chunk, recovery drops their staged inode-core writes when
+it retires the chunk. It keeps the unlink, allocation, and extent-free
+updates for all reclaimed inodes. Recovery rejects redo that crosses the
+chunk boundary and other staged metadata updates that overlap the chunk.
 [XFS inode allocation trees](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/f512c164a1d0e83a54eabf757be689c3f8bc54a7/design/XFS_Filesystem_Structure/allocation_groups.asciidoc#Inode_Btrees)
 [XFS inode cluster invalidation](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/141b164bbe186423e295b139e40e8e2d11cf1341/fs/xfs/xfs_inode.c)
 

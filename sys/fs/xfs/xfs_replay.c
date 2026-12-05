@@ -751,6 +751,13 @@ read_afterimage(const struct buffer_scan *s, uint64_t block, unsigned bytes,
         return 0;
 }
 
+static size_t
+orphan_image_payload(unsigned size, int cancelled)
+{
+        return XFS_BUF_FORMAT_BYTES(size) + XFS_LOG_OP_SIZE +
+            (cancelled ? 0 : XFS_LOG_OP_SIZE + size);
+}
+
 static int
 insert_orphan_image(const struct buffer_scan *s, struct xfs_replay_orphans *plan,
     struct orphan_afterimage **link, uint64_t block, unsigned size, unsigned type,
@@ -758,10 +765,7 @@ insert_orphan_image(const struct buffer_scan *s, struct xfs_replay_orphans *plan
 {
         int cancel = out == NULL;
         unsigned data_size = cancel ? 0 : size;
-        size_t payload = XFS_BUF_FORMAT_BYTES(size) + XFS_LOG_OP_SIZE;
-
-        if (!cancel)
-                payload += XFS_LOG_OP_SIZE + size;
+        size_t payload = orphan_image_payload(size, cancel);
 
         if (plan->payload + payload > s->r->record_size)
                 return ENOSPC;
@@ -1176,6 +1180,32 @@ collect_orphan_forks(const struct buffer_scan *s, struct xfs_replay_orphans *pla
 }
 
 static int
+discard_retired_inode_images(struct xfs_replay_orphans *plan, uint64_t start, unsigned sectors)
+{
+        struct orphan_afterimage **link = &plan->images;
+        uint64_t end = start + sectors;
+
+        /* Only inode cores from earlier reclaims in this checkpoint become obsolete. */
+        while (*link != NULL && (*link)->block < end) {
+                struct orphan_afterimage *image = *link;
+                uint64_t limit = image->block + image->size / XFS_LOG_BASIC;
+
+                if (limit <= start) {
+                        link = &image->next;
+                        continue;
+                }
+                if (image->cancelled || image->type != XFS_BLFT_DINO ||
+                    image->size != XFS_BLOCK_SIZE || image->block < start || limit > end)
+                        return EOPNOTSUPP;
+                *link = image->next;
+                plan->payload -= orphan_image_payload(image->size, 0);
+                plan->buffer_vectors -= 2;
+                kmem_free(image, sizeof(*image) + image->size);
+        }
+        return 0;
+}
+
+static int
 release_orphan_chunk(const struct buffer_scan *s, struct xfs_replay_orphans *plan,
     unsigned char *agi, unsigned char *tree, unsigned char *record, uint64_t tree_block,
     uint64_t ag_start, const uint64_t *internal, size_t internal_count)
@@ -1218,10 +1248,10 @@ release_orphan_chunk(const struct buffer_scan *s, struct xfs_replay_orphans *pla
         for (size_t i = 0; i < internal_count; i++)
                 if (internal[i] >= first_ino && internal[i] - first_ino < 64)
                         return EIO;
-        for (const struct orphan_afterimage *image = plan->images; image != NULL; image = image->next)
-                if (image->block < chunk + blocks * fs_step &&
-                    chunk < image->block + image->size / XFS_LOG_BASIC)
-                        return EOPNOTSUPP;
+        int error = discard_retired_inode_images(plan, chunk, blocks * fs_step);
+
+        if (error != 0)
+                return error;
 
         struct xfs_log_free_extent *retired = grow_alloc_array(plan->retired,
             &plan->retired_capacity, plan->retired_count + 1, sizeof(*retired));
@@ -1230,7 +1260,7 @@ release_orphan_chunk(const struct buffer_scan *s, struct xfs_replay_orphans *pla
                 return ENOMEM;
         plan->retired = retired;
         struct orphan_bmap map = { .scan = s, .plan = plan };
-        int error = reserve_orphan_extents(&map, 1);
+        error = reserve_orphan_extents(&map, 1);
 
         if (error != 0)
                 return error;
