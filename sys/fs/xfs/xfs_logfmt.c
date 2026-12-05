@@ -438,6 +438,32 @@ xfs_log_encode_cancel_buffer(unsigned char *p, size_t capacity, uint64_t block,
         return encode_buffer_format(p, capacity, block, sectors, XFS_BLF_CANCEL, 1);
 }
 
+/* Emit a Linux 64-bit intent for blocks detached by this checkpoint. */
+int
+xfs_log_encode_efi(unsigned char *p, size_t capacity, uint64_t id,
+    const struct xfs_log_free_extent *extents, uint32_t count)
+{
+        if (extents == NULL || count == 0 || count > (XFS_LOG_MAXDATA - 16) / 16)
+                return -1;
+        unsigned bytes = 16 + count * 16;
+
+        if (bytes > capacity)
+                return -1;
+        log_store_le32(p, XFS_LI_EFI | (1u << 16));
+        log_store_le32(p + 4, count);
+        log_store_le32(p + 8, (uint32_t)id);
+        log_store_le32(p + 12, (uint32_t)(id >> 32));
+        for (uint32_t i = 0; i < count; i++) {
+                unsigned char *dst = p + 16 + i * 16;
+
+                log_store_le32(dst, (uint32_t)extents[i].fsb);
+                log_store_le32(dst + 4, (uint32_t)(extents[i].fsb >> 32));
+                log_store_le32(dst + 8, extents[i].blocks);
+                log_store_le32(dst + 12, 0);
+        }
+        return (int)bytes;
+}
+
 /* Emit the Linux 64-bit completion for a decoded 32-bit or 64-bit intent. */
 int
 xfs_log_encode_efd(unsigned char *p, size_t capacity, const struct xfs_log_extent_item *item)

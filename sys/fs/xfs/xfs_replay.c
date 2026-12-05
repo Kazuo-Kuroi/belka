@@ -62,7 +62,9 @@ struct orphan_afterimage {
 struct xfs_replay_orphans {
         struct orphan_afterimage *images;
         struct xfs_log_vector *vectors;
-        size_t count, payload;
+        struct xfs_log_free_extent *extents;
+        struct xfs_log_region *intent;
+        size_t count, payload, extent_count, extent_capacity;
         uint64_t reclaimed;
 };
 
@@ -731,8 +733,50 @@ stage_orphan_image(const struct buffer_scan *s, struct xfs_replay_orphans *plan,
         return 0;
 }
 
+static void *grow_alloc_array(void *, size_t *, size_t, size_t);
+
 static int
-reclaim_empty_inode(const struct buffer_scan *s, struct xfs_replay_orphans *plan,
+collect_orphan_extents(const struct xfs_recovery *r, struct xfs_replay_orphans *plan,
+    const unsigned char *inode)
+{
+        uint32_t count = xfs_be32(inode + 76);
+        const unsigned char *p = inode + XFS_INODE_CORE;
+        uint64_t end = 0, blocks = 0;
+
+        if (count > (r->inode_size - XFS_INODE_CORE) / 16)
+                return EIO;
+        if (count == 0)
+                return xfs_be64(inode + 64) == 0 ? 0 : EIO;
+        size_t total = plan->extent_count + count;
+
+        if (16 + total * 16 + XFS_LOG_OP_SIZE > r->record_size)
+                return ENOSPC;
+        struct xfs_log_free_extent *extents = grow_alloc_array(plan->extents,
+            &plan->extent_capacity, total, sizeof(*extents));
+
+        if (extents == NULL)
+                return ENOMEM;
+        plan->extents = extents;
+        for (uint32_t i = 0; i < count; i++, p += 16) {
+                struct xfs_extent extent;
+
+                xfs_decode_extent(p, &extent);
+                if (extent.start < end || !valid_intent_extent(r, extent.disk, extent.count))
+                        return EIO;
+                end = extent.start + extent.count;
+                blocks += extent.count;
+                extents[plan->extent_count + i] = (struct xfs_log_free_extent){
+                        extent.disk, extent.count
+                };
+        }
+        if (blocks != xfs_be64(inode + 64))
+                return EIO;
+        plan->extent_count = total;
+        return 0;
+}
+
+static int
+reclaim_orphan_inode(const struct buffer_scan *s, struct xfs_replay_orphans *plan,
     uint64_t ag_start, const struct unlinked_inode *member)
 {
         const struct xfs_recovery *r = s->r;
@@ -747,8 +791,7 @@ reclaim_empty_inode(const struct buffer_scan *s, struct xfs_replay_orphans *plan
         unsigned char *inode = block + member->inode_offset;
 
         if ((xfs_be16(inode + 2) & S_IFMT) != S_IFREG || inode[5] != XFS_EXTENTS ||
-            xfs_be64(inode + 56) != 0 || xfs_be64(inode + 64) != 0 ||
-            xfs_be32(inode + 76) != 0 || xfs_be16(inode + 80) != 0 || inode[82] != 0 ||
+            xfs_be16(inode + 80) != 0 || inode[82] != 0 ||
             xfs_be16(inode + 90) != 0)
                 return EOPNOTSUPP;
         for (unsigned i = 0; i < XFS_BLOCK_SIZE; i += r->inode_size)
@@ -784,6 +827,9 @@ reclaim_empty_inode(const struct buffer_scan *s, struct xfs_replay_orphans *plan
         /* Releasing an inode chunk also requires an extent-free transaction. */
         if (free == 63)
                 return EOPNOTSUPP;
+        error = collect_orphan_extents(r, plan, inode);
+        if (error != 0)
+                return error;
         store_be32(record + 4, free + 1);
         store_be64(record + 8, bitmap | mask);
         store_be32(agi + 28, ifree + 1);
@@ -791,7 +837,7 @@ reclaim_empty_inode(const struct buffer_scan *s, struct xfs_replay_orphans *plan
         inode[2] = inode[3] = 0;
         if (++inode[31] == 0)
                 inode[30]++;
-        memset(inode + 64, 0, 18);
+        memset(inode + 56, 0, 26);
         store_be32(inode + 92, xfs_be32(inode + 92) + 1);
         store_be32(inode + XFS_DINODE_CORE, NULL_AGINO);
         plan->reclaimed++;
@@ -928,7 +974,7 @@ scan_unlinked(const struct buffer_scan *s, const unsigned char *agi, uint64_t ag
                         if (member.next == anchor)
                                 return EIO;
                         if (plan != NULL) {
-                                error = reclaim_empty_inode(s, plan, ag_start, &member);
+                                error = reclaim_orphan_inode(s, plan, ag_start, &member);
                                 if (error != 0)
                                         return error;
                         }
@@ -2920,6 +2966,49 @@ encode_free_buffer(struct xfs_log_vector *vectors, unsigned char *format,
         return 0;
 }
 
+static int prepare_free_batch(struct buffer_scan *, struct xfs_replay_free **);
+
+static int
+prepare_orphan_intent(struct xfs_recovery *r, struct buffer_scan *s,
+    struct xfs_replay_orphans *plan, size_t index)
+{
+        size_t bytes = 16 + plan->extent_count * 16;
+
+        if (plan->payload + bytes + XFS_LOG_OP_SIZE > r->record_size)
+                return ENOSPC;
+        struct xfs_log_region *intent = kmem_alloc(sizeof(*intent) + bytes, KM_NOSLEEP);
+
+        if (intent == NULL)
+                return ENOMEM;
+        plan->intent = intent;
+        intent->next = NULL;
+        intent->capacity = intent->length = bytes;
+        /* An interrupted append has the same last committed LSN on restart. */
+        int encoded = xfs_log_encode_efi(intent->bytes, bytes, r->last_lsn,
+            plan->extents, (uint32_t)plan->extent_count);
+
+        if (encoded < 0)
+                return EIO;
+        plan->vectors[index] = (struct xfs_log_vector){ intent->bytes, bytes };
+
+        /* Check the eventual free against the replayed allocator before committing it. */
+        struct xfs_replay_free *completion = NULL;
+        int pending_orphans = 0;
+
+        s->keep_extents = 1;
+        int error = match_intent(s, intent, XFS_LI_EFI);
+
+        if (error == 0)
+                error = finish_scan(s, 1, NULL, &pending_orphans);
+        if (error == 0)
+                error = prepare_free_batch(s, &completion);
+        if (error == 0)
+                error = xfs_recovery_check_followup(r, plan->vectors, index + 1,
+                    completion->vectors, completion->count);
+        xfs_recovery_free_extent_plan(completion);
+        return error;
+}
+
 int
 xfs_recovery_prepare_orphans(struct xfs_recovery *r, struct xfs_replay_orphans **out,
     const struct xfs_log_vector **vectors, size_t *count)
@@ -2940,22 +3029,26 @@ xfs_recovery_prepare_orphans(struct xfs_recovery *r, struct xfs_replay_orphans *
                 goto fail;
         plan->payload = XFS_LOG_CHECKPOINT_OVERHEAD;
         error = scan_replay(r, s, 0, plan);
+        if (error == 0) {
+                size_t nvec = 2 * plan->count + (plan->extent_count != 0);
+
+                plan->vectors = kmem_alloc(nvec * sizeof(*plan->vectors), KM_NOSLEEP);
+                if (plan->vectors == NULL)
+                        error = ENOMEM;
+        }
+        size_t i = 0;
+
+        for (struct orphan_afterimage *image = plan->images; error == 0 && image != NULL;
+            image = image->next, i += 2)
+                error = encode_free_buffer(plan->vectors + i, image->format, image->data,
+                    image->block, image->size, image->type);
+        if (error == 0 && plan->extent_count != 0) {
+                error = prepare_orphan_intent(r, s, plan, i);
+                i++;
+        }
         free_scan(s, NULL);
         if (error != 0)
                 goto fail;
-        plan->vectors = kmem_alloc(2 * plan->count * sizeof(*plan->vectors), KM_NOSLEEP);
-        if (plan->vectors == NULL) {
-                error = ENOMEM;
-                goto fail;
-        }
-        size_t i = 0;
-        for (struct orphan_afterimage *image = plan->images; image != NULL; image = image->next) {
-                error = encode_free_buffer(plan->vectors + i, image->format, image->data,
-                    image->block, image->size, image->type);
-                if (error != 0)
-                        goto fail;
-                i += 2;
-        }
         /* This plan was rebuilt from the active log, including any extent checkpoint. */
         r->needs_staging = 0;
         *out = plan;
@@ -2980,7 +3073,12 @@ xfs_recovery_free_orphan_plan(struct xfs_replay_orphans *plan)
                 plan->images = image->next;
                 kmem_free(image, sizeof(*image) + image->size);
         }
-        kmem_free(plan->vectors, 2 * plan->count * sizeof(*plan->vectors));
+        size_t nvec = 2 * plan->count + (plan->extent_count != 0);
+
+        if (plan->intent != NULL)
+                kmem_free(plan->intent, sizeof(*plan->intent) + plan->intent->capacity);
+        kmem_free(plan->extents, plan->extent_capacity * sizeof(*plan->extents));
+        kmem_free(plan->vectors, nvec * sizeof(*plan->vectors));
         kmem_free(plan, sizeof(*plan));
 }
 
@@ -3265,6 +3363,7 @@ xfs_recovery_prepare_free(struct xfs_recovery *r, struct xfs_replay_free **out,
                 r->walked = 0;
                 return error;
         }
+        r->needs_staging = 0;
         *out = plan;
         *vectors = plan->vectors;
         *count = plan->count;

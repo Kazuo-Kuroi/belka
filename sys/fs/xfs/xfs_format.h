@@ -213,6 +213,12 @@ struct xfs_log_recovery_records {
 int xfs_log_encode_full_buffer(unsigned char *, size_t, uint64_t, unsigned,
     unsigned);
 int xfs_log_encode_cancel_buffer(unsigned char *, size_t, uint64_t, unsigned);
+struct xfs_log_free_extent {
+        uint64_t fsb;
+        uint32_t blocks;
+};
+int xfs_log_encode_efi(unsigned char *, size_t, uint64_t,
+    const struct xfs_log_free_extent *, uint32_t);
 int xfs_log_encode_efd(unsigned char *, size_t, const struct xfs_log_extent_item *);
 int xfs_log_encode_checkpoint(unsigned char *, size_t, const struct xfs_log_emit *,
     uint32_t, const struct xfs_log_vector *, size_t);

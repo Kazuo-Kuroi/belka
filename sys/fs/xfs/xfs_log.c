@@ -604,16 +604,16 @@ struct prepared_checkpoint {
 };
 
 static int
-prepare_checkpoint(const struct xfs_recovery *r, const struct xfs_log_vector *vectors,
-    size_t count, struct prepared_checkpoint *p)
+prepare_checkpoint(const struct xfs_recovery *r, uint64_t head, uint64_t previous,
+    const struct xfs_log_vector *vectors, size_t count, struct prepared_checkpoint *p)
 {
         const unsigned ss = r->dev->bd_secsize, step = ss / XFS_LOG_BASIC;
         const uint32_t ring = (uint32_t)(r->log_sectors * step);
         const struct xfs_log_emit emit = {
                 .uuid = r->uuid,
-                .lsn = (r->head / ring << 32) | (r->head % ring),
+                .lsn = (head / ring << 32) | (head % ring),
                 .tail = (r->tail / ring << 32) | (r->tail % ring),
-                .previous = r->last_lsn,
+                .previous = previous,
                 .ring_blocks = ring,
                 .size = r->record_size,
                 .alignment = r->log_sector_step * ss
@@ -632,6 +632,25 @@ prepare_checkpoint(const struct xfs_recovery *r, const struct xfs_log_vector *ve
                 return error == XFS_LOG_RESERVE_NOSPC ? ENOSPC : EINVAL;
         }
         return 0;
+}
+
+int
+xfs_recovery_check_followup(struct xfs_recovery *r, const struct xfs_log_vector *first,
+    size_t nfirst, const struct xfs_log_vector *next, size_t nnext)
+{
+        struct prepared_checkpoint p;
+        int error = prepare_checkpoint(r, r->head, r->last_lsn, first, nfirst, &p);
+
+        if (error != 0)
+                return error;
+        uint64_t head = r->head + p.encoded.checkpoint_blocks;
+        uint64_t previous = p.lsn;
+
+        kmem_free(p.record, CHECKPOINT_CAPACITY + CLEAN_CAPACITY);
+        error = prepare_checkpoint(r, head, previous, next, nnext, &p);
+        if (error == 0)
+                kmem_free(p.record, CHECKPOINT_CAPACITY + CLEAN_CAPACITY);
+        return error;
 }
 
 static int
@@ -671,7 +690,7 @@ xfs_recovery_publish_checkpoint(struct xfs_recovery *r,
                 return EALREADY;
         if (!r->walked || r->needs_staging || r->tentative)
                 return EINVAL;
-        error = prepare_checkpoint(r, vectors, count, &p);
+        error = prepare_checkpoint(r, r->head, r->last_lsn, vectors, count, &p);
         if (error != 0)
                 return error;
         error = publish_checkpoint(r, &p);
@@ -721,7 +740,7 @@ xfs_recovery_resume_checkpoint(struct xfs_mount *xm, xfs_recovery_rebuild_fn reb
                 error = EINVAL;
                 goto fail;
         }
-        error = prepare_checkpoint(r, vectors, count, &p);
+        error = prepare_checkpoint(r, r->head, r->last_lsn, vectors, count, &p);
         if (error != 0)
                 goto fail;
         const struct log_append append = { r->marker_first,

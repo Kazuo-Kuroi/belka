@@ -469,8 +469,8 @@ Recovery walks each chain using the replayed AGI, inode cores and inode
 allocation tree. It checks bucket membership, inode allocation, zero
 link counts, cycles, and bounds within the allocation group. Corrupt
 chains fail the metadata checks. The kernel can prepare an orphan
-checkpoint for empty regular V2 inodes with extent-format data forks
-when each chunk retains another allocated inode. The checkpoint updates
+checkpoint for regular V2 inodes with inline extent lists and no attribute
+fork when each chunk retains another allocated inode. The checkpoint updates
 the inode cores, allocation bits, AGI buckets and free-inode counts.
 Recovery must stage the published checkpoint again before writing home
 blocks. Eager counters update in the checkpoint and lazy counters are
@@ -482,6 +482,14 @@ and can publish its checkpoint under the same device claim. Home writes wait
 until both operations have been replayed. Kernel self-tests cover
 reopening between the checkpoints, interruption during the second
 append, and insufficient room for the orphan checkpoint.
+
+For an orphan with data blocks, the reclaim checkpoint also contains an
+extent-free intent for its written and unwritten extents. Before appending
+it, recovery validates the pending frees against the inode metadata and
+the free-space trees, and checks space for the reclaim checkpoint, the
+extent completion and the clean marker. Recovery can reopen after
+detaching the extents and finish their release from the durable intent.
+Home writes wait for the completion checkpoint.
 
 The shared V2 codec can encode a complete Linux little-endian
 checkpoint containing full metadata buffers and extent-free completions.
@@ -603,7 +611,8 @@ after the checkpoint body flush and after the home flush.
 
 The write path has no mount caller. Growing beyond three levels,
 splitting extent-free batches across multiple checkpoints, reclaim of
-nonempty orphans, and release of empty inode chunks remain Stage 2 work.
+orphans with B+tree or attribute forks, and release of empty inode chunks
+remain Stage 2 work.
 A torn header or body that fails the stamp and byte checks is rejected.
 Recovery of those cases and live transaction reservations remain open.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)

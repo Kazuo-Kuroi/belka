@@ -305,13 +305,10 @@ lookup_records(struct xfs_mount *xm, const unsigned char *p, unsigned count,
         struct xfs_extent first = { 0 };
 
         for (unsigned i = 0; i < count; i++, p += 16) {
-                uint64_t hi = xfs_be64(p), lo = xfs_be64(p + 8), bno;
+                uint64_t bno;
                 struct xfs_extent entry;
 
-                entry.unwritten = (int)(hi >> 63);
-                entry.start = (hi >> 9) & ((UINT64_C(1) << 54) - 1);
-                entry.disk = ((hi & 511) << 43) | (lo >> 21);
-                entry.count = (uint32_t)(lo & ((1u << 21) - 1));
+                xfs_decode_extent(p, &entry);
                 if (entry.count == 0 || entry.start < end ||
                     fsblock(xm, entry.disk, entry.count, &bno) != 0 ||
                     (bno < xm->log_start + xm->log_blocks &&

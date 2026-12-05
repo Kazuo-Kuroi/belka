@@ -55,6 +55,17 @@ struct xfs_extent {
         int unwritten;
 };
 
+static inline void
+xfs_decode_extent(const unsigned char *p, struct xfs_extent *extent)
+{
+        uint64_t hi = xfs_be64(p), lo = xfs_be64(p + 8);
+
+        extent->unwritten = (int)(hi >> 63);
+        extent->start = (hi >> 9) & ((UINT64_C(1) << 54) - 1);
+        extent->disk = ((hi & 511) << 43) | (lo >> 21);
+        extent->count = (uint32_t)(lo & ((1u << 21) - 1));
+}
+
 int xfs_super(struct xfs_mount *);
 int xfs_clean_log(struct xfs_mount *);
 
@@ -97,9 +108,12 @@ int xfs_recovery_begin(struct xfs_mount *, struct xfs_recovery **);
  * in memory, and its region pointers are valid only during the call.
  */
 int xfs_recovery_walk(struct xfs_recovery *, xfs_recovery_checkpoint_fn, void *);
+/* Test space for two records followed by a clean marker without writing. */
+int xfs_recovery_check_followup(struct xfs_recovery *,
+    const struct xfs_log_vector *, size_t, const struct xfs_log_vector *, size_t);
 /*
  * Publish a validated deferred checkpoint under the current claim. The
- * vectors describe redo after-images and any intent completions.
+ * vectors describe redo after-images and any intent work.
  * Restage the active log before home writes or the next checkpoint.
  */
 int xfs_recovery_publish_checkpoint(struct xfs_recovery *,
@@ -127,7 +141,7 @@ struct xfs_replay_free;
 int xfs_recovery_prepare_free(struct xfs_recovery *, struct xfs_replay_free **,
     const struct xfs_log_vector **, size_t *);
 void xfs_recovery_free_extent_plan(struct xfs_replay_free *);
-/* Reclaim empty regular inodes in retained chunks. Vectors live in the plan. */
+/* Reclaim regular inodes with inline extent lists in retained chunks. */
 struct xfs_replay_orphans;
 int xfs_recovery_prepare_orphans(struct xfs_recovery *, struct xfs_replay_orphans **,
     const struct xfs_log_vector **, size_t *);
