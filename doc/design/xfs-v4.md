@@ -469,8 +469,8 @@ Recovery walks each chain using the replayed AGI, inode cores and inode
 allocation tree. It checks bucket membership, inode allocation, zero
 link counts, cycles, and bounds within the allocation group. Corrupt
 chains fail the metadata checks. The kernel can prepare an orphan
-checkpoint for regular V2 inodes with inline extent lists and no attribute
-fork when each chunk retains another allocated inode. The checkpoint updates
+checkpoint for regular V2 inodes with inline or B+tree extent maps and no
+attribute fork when each chunk retains another allocated inode. The checkpoint updates
 the inode cores, allocation bits, AGI buckets and free-inode counts.
 Recovery must stage the published checkpoint again before writing home
 blocks. Eager counters update in the checkpoint and lazy counters are
@@ -484,8 +484,11 @@ reopening between the checkpoints, interruption during the second
 append, and insufficient room for the orphan checkpoint.
 
 For an orphan with data blocks, the reclaim checkpoint also contains an
-extent-free intent for its written and unwritten extents. Before appending
-it, recovery validates the pending frees against the inode metadata and
+extent-free intent for its written and unwritten extents and any external
+mapping blocks. It checks B+tree levels, separator keys, sibling links,
+and extent and block counts in the replayed view. Buffer cancellations
+suppress earlier logged writes to the freed mapping blocks. Before appending
+the intent, recovery validates the pending frees against the inode metadata and
 the free-space trees, and checks space for the reclaim checkpoint, the
 extent completion and the clean marker. Recovery can reopen after
 detaching the extents and finish their release from the durable intent.
@@ -611,7 +614,7 @@ after the checkpoint body flush and after the home flush.
 
 The write path has no mount caller. Growing beyond three levels,
 splitting extent-free batches across multiple checkpoints, reclaim of
-orphans with B+tree or attribute forks, and release of empty inode chunks
+orphans with attribute forks, and release of empty inode chunks
 remain Stage 2 work.
 A torn header or body that fails the stamp and byte checks is rejected.
 Recovery of those cases and live transaction reservations remain open.

@@ -141,7 +141,7 @@ struct xfs_replay_free;
 int xfs_recovery_prepare_free(struct xfs_recovery *, struct xfs_replay_free **,
     const struct xfs_log_vector **, size_t *);
 void xfs_recovery_free_extent_plan(struct xfs_replay_free *);
-/* Reclaim regular inodes with inline extent lists in retained chunks. */
+/* Reclaim regular inodes with extent maps in retained chunks. */
 struct xfs_replay_orphans;
 int xfs_recovery_prepare_orphans(struct xfs_recovery *, struct xfs_replay_orphans **,
     const struct xfs_log_vector **, size_t *);
