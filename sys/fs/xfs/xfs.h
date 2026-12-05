@@ -67,7 +67,7 @@ struct xfs_recovery {
         uint32_t ag_blocks, ag_count, record_size, checkpoint_tid;
         size_t marker_sectors;
         int walked, attempted, needs_staging, tentative, pending_deferred;
-        int lazy_counts, counts_staged;
+        int lazy_counts, counts_staged, pending_orphans;
         unsigned char marker[XFS_LOG_MAXHDR + XFS_BLOCK_SIZE];
 };
 
@@ -127,6 +127,11 @@ struct xfs_replay_free;
 int xfs_recovery_prepare_free(struct xfs_recovery *, struct xfs_replay_free **,
     const struct xfs_log_vector **, size_t *);
 void xfs_recovery_free_extent_plan(struct xfs_replay_free *);
+/* Reclaim empty regular inodes in retained chunks. Vectors live in the plan. */
+struct xfs_replay_orphans;
+int xfs_recovery_prepare_orphans(struct xfs_recovery *, struct xfs_replay_orphans **,
+    const struct xfs_log_vector **, size_t *);
+void xfs_recovery_free_orphan_plan(struct xfs_replay_orphans *);
 
 int xfs_read_inode(struct xfs_mount *, uint64_t, struct xfs_inode **);
 void xfs_free_inode(struct xfs_inode *);

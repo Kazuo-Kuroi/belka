@@ -466,10 +466,17 @@ accepts a completion for an intent preceding the active tail. An
 unmatched intent or a nonempty AGI unlinked bucket prevents publication.
 Recovery walks each chain using the replayed AGI, inode cores and inode
 allocation tree. It checks bucket membership, inode allocation, zero
-link counts, cycles, and bounds within the allocation group. A valid
-chain still requires reclaim. Corrupt chains fail the metadata checks.
-Kernel self-tests cover matched and pending intents, journal updates
-to the orphan metadata, and chain validation with both sector sizes.
+link counts, cycles, and bounds within the allocation group. Corrupt
+chains fail the metadata checks. The kernel can prepare an orphan
+checkpoint for empty regular V2 inodes with extent-format data forks
+when each chunk retains another allocated inode. The checkpoint updates
+the inode cores, allocation bits, AGI buckets and free-inode counts.
+Recovery must stage the published checkpoint again before writing home
+blocks. Eager counters update in the checkpoint and lazy counters are
+rebuilt from the replayed AG headers. The orphan planner requires
+an active journal without unmatched extent-free intents. Kernel
+self-tests cover journal updates to orphan metadata, unsupported
+members, and interrupted checkpoint publication with both sector sizes.
 
 The shared V2 codec can encode a complete Linux little-endian
 checkpoint containing full metadata buffers and extent-free completions.
@@ -590,7 +597,8 @@ after the checkpoint body flush and after the home flush.
 [XFS summary counter recovery](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/xfs_mount.c)
 
 The write path has no mount caller. Growing beyond three levels, batches
-needing multiple checkpoints and orphan reclaim remain Stage 2 work.
+needing multiple checkpoints, reclaim of nonempty orphans, and release
+of empty inode chunks remain Stage 2 work.
 A torn header or body that fails the stamp and byte checks is rejected.
 Recovery of those cases and live transaction reservations remain open.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)
