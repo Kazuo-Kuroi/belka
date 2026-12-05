@@ -468,10 +468,11 @@ and publication of the clean marker.
 Recovery walks each chain using the replayed AGI, inode cores and inode
 allocation tree. It checks bucket membership, inode allocation, zero
 link counts, cycles, and bounds within the allocation group. Corrupt
-chains fail the metadata checks. The kernel can prepare an orphan
-checkpoint for regular V2 inodes with inline or B+tree extent maps when each
-chunk retains another allocated inode. The checkpoint updates
-the inode cores, allocation bits, AGI buckets and free-inode counts.
+chains fail the metadata checks. When each chunk retains another allocated
+inode, the kernel can prepare an orphan checkpoint for regular V2 inodes with
+inline or B+tree extent maps and for V2 symbolic links with inline or
+single-block targets. The checkpoint updates the inode cores, allocation
+bits, AGI buckets and free-inode counts.
 Recovery must stage the published checkpoint again before writing home
 blocks. Eager counters update in the checkpoint and lazy counters are
 rebuilt from the replayed AG headers. When both types of work are pending,
@@ -487,14 +488,16 @@ For an orphan with data blocks, the reclaim checkpoint also contains an
 extent-free intent for its written and unwritten extents and any external
 mapping blocks. It checks B+tree levels, separator keys, sibling links,
 and extent and block counts in the replayed view. Buffer cancellations
-suppress earlier logged writes to the freed mapping blocks. Reclaim checks
-the inode's fork split and validates short-form attribute entries. External
-attribute forks share the extent and B+tree walkers and contribute their
-blocks to the same free intent as the data fork. Before appending the intent,
-recovery validates the pending frees against the inode metadata and
-the free-space trees, and checks space for the reclaim checkpoint, the
-extent completion and the clean marker. Recovery can reopen after
-detaching the extents and finish their release from the durable intent.
+suppress earlier logged writes to the freed mapping blocks and remote
+symlink targets. Recovery checks the declared target length and target bytes
+in the replayed view. Reclaim checks the inode's fork split and validates
+short-form attribute entries. External attribute forks share the extent and
+B+tree walkers and contribute their blocks to the same free intent as the
+data fork. Before appending the intent, recovery validates the pending frees
+against the inode metadata and the free-space trees, and checks space for
+the reclaim checkpoint, the extent completion and the clean marker.
+Recovery can reopen after detaching the extents and finish their release
+from the durable intent.
 Home writes wait for the completion checkpoint.
 
 The shared V2 codec can encode a complete Linux little-endian

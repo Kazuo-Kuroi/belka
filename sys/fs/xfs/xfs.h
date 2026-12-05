@@ -13,6 +13,7 @@
 
 #define XFS_DIR_SPACE   (UINT64_C(1) << 35)
 #define XFS_HASH_SIZE   64
+#define XFS_SYMLINK_MAX  1024
 
 struct blkdev;
 
@@ -68,6 +69,15 @@ xfs_decode_extent(const unsigned char *p, struct xfs_extent *extent)
 
 int xfs_super(struct xfs_mount *);
 int xfs_clean_log(struct xfs_mount *);
+
+static inline int
+xfs_valid_symlink_target(const unsigned char *p, size_t n)
+{
+        for (size_t i = 0; i < n; i++)
+                if (p[i] == 0)
+                        return 0;
+        return 1;
+}
 
 struct xfs_recovery {
         struct blkdev *dev;

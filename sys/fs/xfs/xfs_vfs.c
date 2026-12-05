@@ -306,15 +306,6 @@ xfs_read(struct vnode *vp, struct uio *uio, int flags __unused, struct cred *cr)
 }
 
 static int
-link_valid(const unsigned char *p, size_t n)
-{
-        for (size_t i = 0; i < n; i++)
-                if (p[i] == 0)
-                        return 0;
-        return 1;
-}
-
-static int
 xfs_readlink(struct vnode *vp, struct uio *uio, struct cred *cr __unused)
 {
         struct xfs_inode *ip = vp->v_data;
@@ -325,7 +316,7 @@ xfs_readlink(struct vnode *vp, struct uio *uio, struct cred *cr __unused)
 
         if (vp->v_type != VLNK)
                 return EINVAL;
-        if (ip->attr.va_size <= 0 || ip->attr.va_size > 1024 ||
+        if (ip->attr.va_size <= 0 || ip->attr.va_size > XFS_SYMLINK_MAX ||
             uio->uio_offset < 0 || uio->uio_resid < 0)
                 return EIO;
         if (uio->uio_offset >= ip->attr.va_size)
@@ -334,7 +325,7 @@ xfs_readlink(struct vnode *vp, struct uio *uio, struct cred *cr __unused)
         if (n > (size_t)uio->uio_resid)
                 n = (size_t)uio->uio_resid;
         if (ip->format == XFS_LOCAL) {
-                if (!link_valid(ip->fork, (size_t)ip->attr.va_size))
+                if (!xfs_valid_symlink_target(ip->fork, (size_t)ip->attr.va_size))
                         return EIO;
                 return uiomove(ip->fork + uio->uio_offset, n, UIO_READ, uio);
         }
@@ -345,7 +336,7 @@ xfs_readlink(struct vnode *vp, struct uio *uio, struct cred *cr __unused)
                 return EIO;
         buf = kmem_alloc(XFS_BLOCK_SIZE, KM_SLEEP);
         error = xfs_read_block(ip->mount, ex.disk, buf);
-        if (error == 0 && !link_valid(buf, (size_t)ip->attr.va_size))
+        if (error == 0 && !xfs_valid_symlink_target(buf, (size_t)ip->attr.va_size))
                 error = EIO;
         if (error == 0)
                 error = uiomove(buf + uio->uio_offset, n, UIO_READ, uio);
