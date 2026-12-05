@@ -495,11 +495,14 @@ reopening between the checkpoints, interruption during the second
 append, and insufficient room for the orphan checkpoint.
 
 Recovery can also release an inode chunk when its last allocated inode
-is unlinked and the allocation tree is a single leaf with another chunk
-remaining. It verifies the leaf records, allocation-group counters, and
-the chunk's physical bounds. The reclaim checkpoint removes the record
-and subtracts 64 inode slots from the counters. It records the chunk's
-blocks in an extent-free intent, which the next checkpoint completes.
+is unlinked. A single-leaf inode allocation tree must retain another chunk.
+In a two-level tree, the affected leaf must stay at or above its minimum
+record count. Recovery checks the leaf records, sibling links, parent keys,
+allocation-group counters, and the chunk's physical bounds. Removing a
+leaf's first record also updates its key in the root. The reclaim checkpoint
+removes the record, subtracts 64 inode slots from the counters, and records
+the chunk's blocks in an extent-free intent. The next checkpoint completes
+that intent.
 The reclaim checkpoint cancels earlier inode and buffer redo using each
 item's original disk range. Overlapping ranges get their own cancellations,
 and matching ranges share one. If the same checkpoint reclaims several
@@ -667,7 +670,8 @@ after the checkpoint body flush and after the home flush.
 The write path has no mount caller. Growing beyond three levels,
 splitting extent-free batches across multiple checkpoints, and reclaim of
 orphan directories in leaf or node format remain Stage 2 work. Inode chunk
-retirement still needs support for changes that require inode tree rebalancing.
+retirement still needs support for deeper inode trees and for changes that
+require rebalancing.
 A torn header or body that fails the stamp and byte checks is rejected.
 Recovery of those cases and live transaction reservations remain open.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)
