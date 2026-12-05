@@ -105,10 +105,11 @@ xfs_be64(const unsigned char *p)
 enum xfs_inobt_result {
         XFS_INOBT_INVALID,
         XFS_INOBT_ALLOCATED,
+        XFS_INOBT_FREE,
         XFS_INOBT_CHILD
 };
 
-/* Return the next child block or the allocated record offset in a leaf. */
+/* Return the next child block or the matching record offset in a leaf. */
 static inline enum xfs_inobt_result
 xfs_inobt_lookup(const unsigned char *p, unsigned level, unsigned inop_shift,
     uint32_t agblocks, uint32_t agino, uint32_t *position)
@@ -136,11 +137,11 @@ xfs_inobt_lookup(const unsigned char *p, unsigned level, unsigned inop_shift,
                 const unsigned char *record = p + 16 + (choice - 1) * stride;
                 uint32_t slot = agino - xfs_be32(record);
 
-                if (slot < 64 && (xfs_be64(record + 8) & (UINT64_C(1) << slot)) == 0) {
-                        *position = (uint32_t)(record - p);
-                        return XFS_INOBT_ALLOCATED;
-                }
-                return XFS_INOBT_INVALID;
+                if (slot >= 64)
+                        return XFS_INOBT_INVALID;
+                *position = (uint32_t)(record - p);
+                return xfs_be64(record + 8) & (UINT64_C(1) << slot) ?
+                    XFS_INOBT_FREE : XFS_INOBT_ALLOCATED;
         }
         *position = xfs_be32(p + 16 + (max + choice - 1) * 4);
         return XFS_INOBT_CHILD;

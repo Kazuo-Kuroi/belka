@@ -459,6 +459,15 @@ roots to compact on-disk roots. Tests exercise an inode allocation
 followed by a core update and unlink pointer in the same checkpoint,
 as well as stale cores, invalid addresses and malformed unlink pointers.
 
+Journal replay also accepts V2 core-only inode frees. A free core has an
+empty extent fork, no links and no allocated blocks. It can retain the size
+of a former inline object. After staging the journal, recovery checks that
+any inode still free has its free bit set in the inode allocation tree and
+has been removed from the AGI unlinked chain. A later checkpoint can reuse
+the inode. Tests cover that replay order and reject a free core whose
+allocation bit or unlink pointers still show the old state.
+[XFS inode-free transaction](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/333a396d71ce4083da31ccbf30772bf2da1509b4/fs/xfs/xfs_inode.c)
+
 Kernel staging matches committed extent-free intents and completions in
 checkpoint order. It validates both V4 item layouts and checks each
 intent's ranges against the allocation groups and internal journal. It

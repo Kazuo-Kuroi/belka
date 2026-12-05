@@ -42,6 +42,7 @@ struct active_intent {
 struct replay_sector {
         struct replay_sector *next;
         uint64_t block;
+        unsigned freed_inodes;
         unsigned char data[];
 };
 
@@ -160,6 +161,7 @@ get_sector(struct buffer_scan *s, uint64_t block, unsigned offset,
                         return error;
                 }
                 p->block = sector;
+                p->freed_inodes = 0;
                 p->next = s->staged[slot];
                 s->staged[slot] = p;
                 s->count++;
@@ -500,7 +502,12 @@ stage_inode(struct buffer_scan *s, const struct xfs_log_region **cursor)
             (df == XFS_ILOG_DEXT && ibytes != (uint64_t)xfs_le32(d + 76) * 16) ||
             (af == XFS_ILOG_AEXT && abytes != xfs_le16(d + 80) * 16u))
                 return EIO;
-        if (special) {
+        if (mode == 0) {
+                if (xfs_le16(d + 2) != 0 || fields != XFS_ILOG_CORE || d[5] != XFS_EXTENTS ||
+                    xfs_le16(d + 6) != 0 || xfs_le32(d + 16) != 0 || blocks != 0 || d[82] != 0 ||
+                    (d[83] != 0 && d[83] != XFS_EXTENTS) || xfs_le16(d + 90) != 0)
+                        return EIO;
+        } else if (special) {
                 if (df != 0 || !valid_special_fork(d[5], d[82], size, xfs_le32(d + 76)))
                         return EIO;
         } else if ((mode != S_IFREG && mode != S_IFDIR && mode != S_IFLNK) ||
@@ -540,6 +547,13 @@ stage_inode(struct buffer_scan *s, const struct xfs_log_region **cursor)
         if (logged < flushed && !(flushed == UINT16_MAX && logged < UINT16_MAX / 2))
                 return 0;
         xfs_log_inode_core(home, d);
+        if (mode == 0) {
+                unsigned step = r->log_sector_step * (r->dev->bd_secsize / XFS_LOG_BASIC);
+                struct replay_sector *sector = find_sector(s, home_sector - home_sector % step);
+
+                sector->freed_inodes |= 1u << ((size_t)(home - sector->data) / r->inode_size);
+                return 0;
+        }
         if (fields & XFS_ILOG_DEV) {
                 unsigned char device[4];
 
@@ -1215,7 +1229,7 @@ intent_overlaps_inode_space(const struct buffer_scan *s, uint64_t fsb, unsigned 
 }
 
 static int
-check_unlinked_allocation(const struct buffer_scan *s, uint64_t ag_start,
+check_inode_allocation(const struct buffer_scan *s, uint64_t ag_start,
     uint32_t ag_length, uint32_t block, unsigned depth, uint32_t agino,
     unsigned char *scratch, struct unlinked_inode *member)
 {
@@ -1238,9 +1252,9 @@ check_unlinked_allocation(const struct buffer_scan *s, uint64_t ag_start,
                 enum xfs_inobt_result result = xfs_inobt_lookup(scratch, depth,
                     r->inop_shift, ag_length, agino, &block);
 
-                if (result == XFS_INOBT_INVALID)
-                        return EIO;
-                if (result == XFS_INOBT_ALLOCATED) {
+                if (result != XFS_INOBT_CHILD) {
+                        if (result != (member == NULL ? XFS_INOBT_FREE : XFS_INOBT_ALLOCATED))
+                                return EIO;
                         const unsigned char *record = scratch + block;
                         uint32_t first = xfs_be32(record);
                         uint64_t bitmap = xfs_be64(record + 8);
@@ -1255,8 +1269,10 @@ check_unlinked_allocation(const struct buffer_scan *s, uint64_t ag_start,
                                 free++;
                         if (free != xfs_be32(record + 4))
                                 return EIO;
-                        member->record_block = tree_block;
-                        member->record_offset = block;
+                        if (member != NULL) {
+                                member->record_block = tree_block;
+                                member->record_offset = block;
+                        }
                         return 0;
                 }
         }
@@ -1316,7 +1332,7 @@ scan_unlinked(const struct buffer_scan *s, const unsigned char *agi, uint64_t ag
                                     (XFS_BLOCK_SIZE / XFS_LOG_BASIC)
                         };
 
-                        error = check_unlinked_allocation(s, ag_start, ag_length, ibt, depth,
+                        error = check_inode_allocation(s, ag_start, ag_length, ibt, depth,
                             agino, scratch, &member);
                         if (error != 0)
                                 return error;
@@ -1400,6 +1416,53 @@ scan_ag_headers(const struct buffer_scan *s, unsigned char *scratch, uint64_t co
 }
 
 static int
+check_logged_inode_frees(const struct buffer_scan *s, unsigned char *scratch,
+    const uint64_t *internal, size_t internal_count)
+{
+        const struct xfs_recovery *r = s->r;
+        const unsigned size = r->log_sector_step * r->dev->bd_secsize;
+        const uint64_t ag_sectors = (uint64_t)r->ag_blocks * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
+
+        for (unsigned slot = 0; slot < REPLAY_BUCKETS; slot++) {
+                for (const struct replay_sector *p = s->staged[slot]; p != NULL; p = p->next) {
+                        if (p->freed_inodes == 0)
+                                continue;
+                        uint64_t ag = p->block / ag_sectors, ag_start = ag * ag_sectors;
+                        const unsigned char *agi;
+                        int error = recovery_sector(s, ag_start + 2 * (size / XFS_LOG_BASIC),
+                            scratch, &agi);
+
+                        if (error != 0)
+                                return error;
+                        uint32_t length = xfs_be32(agi + 12), free = xfs_be32(agi + 28);
+                        uint32_t root = xfs_be32(agi + 20), depth = xfs_be32(agi + 24);
+
+                        for (unsigned i = 0; i * r->inode_size < size; i++) {
+                                const unsigned char *inode = p->data + i * r->inode_size;
+
+                                /* A later replayed allocation can have reused this inode. */
+                                if (!(p->freed_inodes & (1u << i)) || xfs_be16(inode + 2) != 0)
+                                        continue;
+                                uint64_t agino = (p->block - ag_start) * XFS_LOG_BASIC / r->inode_size + i;
+                                uint64_t ino = (ag << (r->ag_shift + r->inop_shift)) | agino;
+
+                                if (agino > UINT32_MAX || free == 0 || xfs_be16(inode) != XFS_INODE_MAGIC ||
+                                    inode[4] != 2 || xfs_be32(inode + XFS_DINODE_CORE) != NULL_AGINO)
+                                        return EIO;
+                                for (size_t j = 0; j < internal_count; j++)
+                                        if (ino == internal[j])
+                                                return EIO;
+                                error = check_inode_allocation(s, ag_start, length, root, depth,
+                                    (uint32_t)agino, scratch, NULL);
+                                if (error != 0)
+                                        return error;
+                        }
+                }
+        }
+        return 0;
+}
+
+static int
 finish_scan(struct buffer_scan *s, int deferred, struct xfs_replay_orphans *plan,
     int *pending_orphans)
 {
@@ -1438,6 +1501,8 @@ finish_scan(struct buffer_scan *s, int deferred, struct xfs_replay_orphans *plan
 
         error = scan_ag_headers(s, scratch, counts, internal,
             sizeof(internal) / sizeof(internal[0]), plan, pending_orphans);
+        if (error == 0)
+                error = check_logged_inode_frees(s, scratch, internal, sizeof(internal) / sizeof(internal[0]));
         if (error != 0)
                 goto out;
         /* An extent checkpoint leaves the validated orphan chains for a later pass. */

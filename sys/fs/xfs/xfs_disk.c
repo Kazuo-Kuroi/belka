@@ -181,7 +181,7 @@ inode_allocated(struct xfs_mount *xm, uint64_t ag, uint32_t agino)
                 brelse(bp);
                 if (result == XFS_INOBT_ALLOCATED)
                         return 0;
-                if (result == XFS_INOBT_INVALID)
+                if (result != XFS_INOBT_CHILD)
                         return EIO;
         }
         return EIO;
