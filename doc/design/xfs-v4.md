@@ -507,6 +507,15 @@ Recovery can reopen after detaching the extents and finish their release
 from the durable intent.
 Home writes wait for the completion checkpoint.
 
+Directory inactivation can log a zero inode size before its extent frees
+finish. Journal replay accepts that size only for an unlinked directory.
+Orphan recovery accepts an extent-format directory at zero size after all
+data extents have been detached, and still checks and frees its attribute
+fork. If the data fork still holds one complete directory block, recovery
+checks its dot entries and leaf index before releasing it. Any separate
+extent-free intent completes before orphan reclaim proceeds.
+[XFS directory inactivation and truncate](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/141b164bbe186423e295b139e40e8e2d11cf1341/fs/xfs/xfs_inode.c)
+
 Special inodes have a device-format data fork with no data extents. The
 journal can supply a device number in the inode item header, alongside an
 independent attribute fork update. Recovery uses the inode's attribute

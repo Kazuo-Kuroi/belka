@@ -494,6 +494,7 @@ stage_inode(struct buffer_scan *s, const struct xfs_log_region **cursor)
             (!d[82] && (af || xfs_le16(d + 80))) ||
             xfs_le32(d + 36) >= 1000000000 || xfs_le32(d + 44) >= 1000000000 ||
             xfs_le32(d + 52) >= 1000000000 ||
+            (size == 0 && (mode == S_IFDIR || mode == S_IFLNK) && xfs_le32(d + 16) != 0) ||
             (d[5] == XFS_LOCAL && (mode == S_IFREG || size > split || xfs_le32(d + 76))) ||
             (df == XFS_ILOG_DDATA && ibytes != size) ||
             (df == XFS_ILOG_DEXT && ibytes != (uint64_t)xfs_le32(d + 76) * 16) ||
@@ -1037,7 +1038,10 @@ collect_orphan_directory(struct orphan_bmap *map, const unsigned char *inode, un
 
                 if (inode[5] != XFS_EXTENTS || size > dir_size)
                         return EOPNOTSUPP;
-                if (size != dir_size)
+                /* Inactivation can commit the zero size before its block frees. */
+                if (size == 0 && extents == 0)
+                        return 0;
+                if (size != 0 && size != dir_size)
                         return EIO;
                 error = collect_orphan_block_dir(map, fork, bytes, extents, ino, &parent);
         }
