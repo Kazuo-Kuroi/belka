@@ -799,6 +799,27 @@ reclaim_empty_inode(const struct buffer_scan *s, struct xfs_replay_orphans *plan
 }
 
 static int
+intent_overlaps_inode_space(const struct buffer_scan *s, uint64_t fsb, unsigned blocks)
+{
+        if (!s->keep_extents)
+                return 0;
+        for (unsigned i = 0; i < REPLAY_BUCKETS; i++) {
+                for (const struct active_intent *intent = s->intent[i];
+                    intent != NULL; intent = intent->next) {
+                        const unsigned char *p = intent->extents;
+
+                        for (uint32_t n = 0; n < intent->count; n++, p += intent->stride) {
+                                uint64_t start = xfs_le64(p);
+
+                                if (start < fsb + blocks && fsb < start + xfs_le32(p + 8))
+                                        return 1;
+                        }
+                }
+        }
+        return 0;
+}
+
+static int
 check_unlinked_allocation(const struct buffer_scan *s, uint64_t ag_start,
     uint32_t ag_length, uint32_t block, unsigned depth, uint32_t agino,
     unsigned char *scratch, struct unlinked_inode *member)
@@ -806,11 +827,13 @@ check_unlinked_allocation(const struct buffer_scan *s, uint64_t ag_start,
         const struct xfs_recovery *r = s->r;
         const unsigned fs_step = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
         const unsigned sectsize = r->log_sector_step * r->dev->bd_secsize;
+        const uint64_t ag_fsb = (ag_start / ((uint64_t)r->ag_blocks * fs_step)) << r->ag_shift;
 
         if (depth == 0 || depth > 8)
                 return EIO;
         while (depth-- != 0) {
-                if (block >= ag_length || (uint64_t)block * XFS_BLOCK_SIZE < 4 * sectsize)
+                if (block >= ag_length || (uint64_t)block * XFS_BLOCK_SIZE < 4 * sectsize ||
+                    intent_overlaps_inode_space(s, ag_fsb | block, 1))
                         return EIO;
                 uint64_t tree_block = ag_start + (uint64_t)block * fs_step;
                 int error = read_afterimage(s, tree_block, XFS_BLOCK_SIZE, scratch);
@@ -829,7 +852,9 @@ check_unlinked_allocation(const struct buffer_scan *s, uint64_t ag_start,
                         unsigned free = 0;
 
                         if ((first & ((1u << r->inop_shift) - 1)) != 0 ||
-                            (uint64_t)first + 64 > (uint64_t)ag_length << r->inop_shift)
+                            (uint64_t)first + 64 > (uint64_t)ag_length << r->inop_shift ||
+                            intent_overlaps_inode_space(s, ag_fsb | (first >> r->inop_shift),
+                                64u >> r->inop_shift))
                                 return EIO;
                         for (; bitmap != 0; bitmap &= bitmap - 1)
                                 free++;
@@ -923,15 +948,14 @@ scan_unlinked(const struct buffer_scan *s, const unsigned char *agi, uint64_t ag
 
 static int
 scan_ag_headers(const struct buffer_scan *s, unsigned char *scratch, uint64_t counts[3],
-    const uint64_t *internal, size_t internal_count, struct xfs_replay_orphans *plan)
+    const uint64_t *internal, size_t internal_count, struct xfs_replay_orphans *plan,
+    int *pending_orphans)
 {
         const struct xfs_recovery *r = s->r;
         const unsigned size = r->log_sector_step * r->dev->bd_secsize;
         const unsigned step = size / XFS_LOG_BASIC;
         const unsigned fs_step = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
         const uint64_t fs_blocks = volume_basic_blocks(r) / fs_step;
-
-        int pending = 0;
 
         for (uint32_t ag = 0; ag < r->ag_count; ag++) {
                 uint64_t start = (uint64_t)ag * r->ag_blocks;
@@ -953,7 +977,7 @@ scan_ag_headers(const struct buffer_scan *s, unsigned char *scratch, uint64_t co
                     inodes > ((uint64_t)length << r->inop_shift) || ifree > inodes)
                         return EIO;
                 error = scan_unlinked(s, agi, block, internal, internal_count, scratch,
-                    &pending, plan);
+                    pending_orphans, plan);
                 if (error != 0)
                         return error;
 
@@ -977,11 +1001,12 @@ scan_ag_headers(const struct buffer_scan *s, unsigned char *scratch, uint64_t co
                 counts[1] += ifree;
                 counts[2] += ag_free;
         }
-        return pending && plan == NULL ? EOPNOTSUPP : 0;
+        return 0;
 }
 
 static int
-finish_scan(struct buffer_scan *s, int deferred, struct xfs_replay_orphans *plan)
+finish_scan(struct buffer_scan *s, int deferred, struct xfs_replay_orphans *plan,
+    int *pending_orphans)
 {
         const struct xfs_recovery *r = s->r;
         unsigned char *scratch = kmem_alloc(XFS_BLOCK_SIZE, KM_NOSLEEP);
@@ -1016,9 +1041,14 @@ finish_scan(struct buffer_scan *s, int deferred, struct xfs_replay_orphans *plan
         };
 
         error = scan_ag_headers(s, scratch, counts, internal,
-            sizeof(internal) / sizeof(internal[0]), plan);
+            sizeof(internal) / sizeof(internal[0]), plan, pending_orphans);
         if (error != 0)
                 goto out;
+        /* An extent checkpoint leaves the validated orphan chains for a later pass. */
+        if (*pending_orphans && !deferred && plan == NULL) {
+                error = EOPNOTSUPP;
+                goto out;
+        }
         if (plan != NULL) {
                 if (plan->reclaimed == 0) {
                         error = ENOENT;
@@ -1102,7 +1132,7 @@ scan_replay(struct xfs_recovery *r, struct buffer_scan *s, int deferred,
         s->collect_cancels = 0;
         s->checkpoint = 0;
         error = xfs_recovery_walk(r, stage_checkpoint, s);
-        return error != 0 ? error : finish_scan(s, deferred, orphans);
+        return error != 0 ? error : finish_scan(s, deferred, orphans, &r->pending_orphans);
 }
 
 static void
@@ -2926,7 +2956,8 @@ xfs_recovery_prepare_orphans(struct xfs_recovery *r, struct xfs_replay_orphans *
                         goto fail;
                 i += 2;
         }
-        r->pending_orphans = 1;
+        /* This plan was rebuilt from the active log, including any extent checkpoint. */
+        r->needs_staging = 0;
         *out = plan;
         *vectors = plan->vectors;
         *count = i;

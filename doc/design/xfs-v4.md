@@ -463,7 +463,8 @@ Kernel staging matches committed extent-free intents and completions in
 checkpoint order. It validates both V4 item layouts and checks each
 intent's ranges against the allocation groups and internal journal. It
 accepts a completion for an intent preceding the active tail. An
-unmatched intent or a nonempty AGI unlinked bucket prevents publication.
+unmatched intent or a nonempty AGI unlinked bucket prevents home writes
+and publication of the clean marker.
 Recovery walks each chain using the replayed AGI, inode cores and inode
 allocation tree. It checks bucket membership, inode allocation, zero
 link counts, cycles, and bounds within the allocation group. Corrupt
@@ -473,10 +474,14 @@ when each chunk retains another allocated inode. The checkpoint updates
 the inode cores, allocation bits, AGI buckets and free-inode counts.
 Recovery must stage the published checkpoint again before writing home
 blocks. Eager counters update in the checkpoint and lazy counters are
-rebuilt from the replayed AG headers. The orphan planner requires
-an active journal without unmatched extent-free intents. Kernel
-self-tests cover journal updates to orphan metadata, unsupported
-members, and interrupted checkpoint publication with both sector sizes.
+rebuilt from the replayed AG headers. When both types of work are pending,
+recovery validates the orphan chains before publishing the extent-free
+checkpoint. Pending frees must avoid the inode chunks and inode-tree
+blocks that the chain walk uses. The orphan planner restages the journal
+and can publish its checkpoint under the same device claim. Home writes wait
+until both operations have been replayed. Kernel self-tests cover
+reopening between the checkpoints, interruption during the second
+append, and insufficient room for the orphan checkpoint.
 
 The shared V2 codec can encode a complete Linux little-endian
 checkpoint containing full metadata buffers and extent-free completions.
@@ -596,9 +601,9 @@ allocation groups, including a short final group, and exercise restart
 after the checkpoint body flush and after the home flush.
 [XFS summary counter recovery](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/xfs_mount.c)
 
-The write path has no mount caller. Growing beyond three levels, batches
-needing multiple checkpoints, reclaim of nonempty orphans, and release
-of empty inode chunks remain Stage 2 work.
+The write path has no mount caller. Growing beyond three levels,
+splitting extent-free batches across multiple checkpoints, reclaim of
+nonempty orphans, and release of empty inode chunks remain Stage 2 work.
 A torn header or body that fails the stamp and byte checks is rejected.
 Recovery of those cases and live transaction reservations remain open.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)

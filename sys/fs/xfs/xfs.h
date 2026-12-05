@@ -99,8 +99,8 @@ int xfs_recovery_begin(struct xfs_mount *, struct xfs_recovery **);
 int xfs_recovery_walk(struct xfs_recovery *, xfs_recovery_checkpoint_fn, void *);
 /*
  * Publish a validated deferred checkpoint under the current claim. The
- * vectors describe redo after-images and their intent completions.
- * Successful publication requires restaging before home writes.
+ * vectors describe redo after-images and any intent completions.
+ * Restage the active log before home writes or the next checkpoint.
  */
 int xfs_recovery_publish_checkpoint(struct xfs_recovery *,
     const struct xfs_log_vector *, size_t);
@@ -122,7 +122,7 @@ int xfs_recovery_stage_buffers(struct xfs_recovery *, struct xfs_replay_buffers 
 const struct xfs_recovery_write *xfs_recovery_buffer_writes(
     const struct xfs_replay_buffers *, size_t *);
 void xfs_recovery_free_buffers(struct xfs_replay_buffers *);
-/* Build a root-leaf extent-free checkpoint. Vectors live in the returned plan. */
+/* Build an extent-free checkpoint. Vectors live in the returned plan. */
 struct xfs_replay_free;
 int xfs_recovery_prepare_free(struct xfs_recovery *, struct xfs_replay_free **,
     const struct xfs_log_vector **, size_t *);
