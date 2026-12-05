@@ -402,7 +402,8 @@ encode_buffer_format(unsigned char *p, size_t capacity, uint64_t block,
         if (sectors == 0 || sectors > XFS_BUF_MAX_BYTES / XFS_LOG_BASIC)
                 return -1;
         unsigned chunks = sectors * (XFS_LOG_BASIC / XFS_BUF_CHUNK);
-        unsigned words = (chunks + 31) / 32, bytes = 20 + words * 4;
+        unsigned words = (chunks + 31) / 32;
+        unsigned bytes = XFS_BUF_FORMAT_BYTES(sectors * XFS_LOG_BASIC);
 
         if (bytes > capacity)
                 return -1;

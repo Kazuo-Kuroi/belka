@@ -171,12 +171,13 @@ dir_record(const unsigned char *p, unsigned at, unsigned end, unsigned ftype,
 }
 
 int
-xfs_empty_block_dir(const unsigned char *p, unsigned ftype, uint64_t self, uint64_t *parent)
+xfs_empty_block_dir(const unsigned char *p, unsigned size, unsigned ftype,
+    uint64_t self, uint64_t *parent)
 {
         unsigned end, live, dot = 0, dotdot = 0;
-        const unsigned tail = XFS_BLOCK_SIZE - 8;
+        const unsigned tail = size - 8;
 
-        if (xfs_be32(p) != DIR2_BLOCK || block_dir_index(p, XFS_BLOCK_SIZE, &end, &live) != 0 ||
+        if (xfs_be32(p) != DIR2_BLOCK || block_dir_index(p, size, &end, &live) != 0 ||
             live != 2)
                 return EIO;
         for (unsigned at = DIR2_HEADER; at < end;) {

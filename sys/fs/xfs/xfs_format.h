@@ -82,6 +82,7 @@
 #define XFS_BLFT_SB             18
 #define XFS_BUF_CHUNK           128
 #define XFS_BUF_MAX_BYTES       (64 * 1024)
+#define XFS_BUF_FORMAT_BYTES(bytes) (20 + 4 * (((bytes) / XFS_BUF_CHUNK + 31) / 32))
 
 static inline uint16_t
 xfs_be16(const unsigned char *p)

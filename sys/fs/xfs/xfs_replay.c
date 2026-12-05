@@ -57,7 +57,7 @@ struct orphan_afterimage {
         uint64_t block;
         unsigned size, type;
         int cancelled;
-        unsigned char format[FREE_FORMAT_SIZE];
+        unsigned char format[XFS_BUF_FORMAT_BYTES(XFS_BUF_MAX_BYTES)];
         unsigned char data[];
 };
 
@@ -722,7 +722,7 @@ read_afterimage(const struct buffer_scan *s, uint64_t block, unsigned bytes,
         return 0;
 }
 
-/* A null output stages a cancellation for a block being freed. */
+/* A null output stages a cancellation for a buffer being freed. */
 static int
 stage_orphan_image(const struct buffer_scan *s, struct xfs_replay_orphans *plan,
     uint64_t block, unsigned size, unsigned type, unsigned char **out)
@@ -731,7 +731,10 @@ stage_orphan_image(const struct buffer_scan *s, struct xfs_replay_orphans *plan,
         uint64_t end = block + size / XFS_LOG_BASIC;
         int cancel = out == NULL;
         unsigned data_size = cancel ? 0 : size;
-        size_t payload = cancel ? XFS_LOG_OP_SIZE + FREE_FORMAT_SIZE : size + FREE_BUFFER_OVERHEAD;
+        size_t payload = XFS_BUF_FORMAT_BYTES(size) + XFS_LOG_OP_SIZE;
+
+        if (!cancel)
+                payload += XFS_LOG_OP_SIZE + size;
 
         while (*link != NULL && (*link)->block < block) {
                 if ((*link)->block + (*link)->size / XFS_LOG_BASIC > block)
@@ -967,6 +970,55 @@ collect_orphan_symlink(struct orphan_bmap *map, const unsigned char *inode, unsi
 }
 
 static int
+collect_orphan_block_dir(struct orphan_bmap *map, const unsigned char *fork,
+    unsigned capacity, unsigned extents, uint64_t ino, uint64_t *parent)
+{
+        const struct xfs_recovery *r = map->scan->r;
+        unsigned blocks = 1u << r->dir_shift;
+        unsigned size = blocks * XFS_BLOCK_SIZE;
+        unsigned logical = 0;
+        size_t first = map->plan->extent_count;
+
+        if (extents == 0 || extents > blocks || extents > capacity / 16)
+                return EIO;
+        for (unsigned i = 0; i < extents; i++) {
+                struct xfs_extent extent;
+
+                xfs_decode_extent(fork + i * 16, &extent);
+                if (extent.start != logical || extent.count > blocks - logical || extent.unwritten)
+                        return EIO;
+                logical += extent.count;
+        }
+        if (logical != blocks)
+                return EIO;
+        int error = collect_orphan_map(map, fork, capacity, XFS_EXTENTS, extents);
+
+        if (error != 0)
+                return error;
+        unsigned char *data = kmem_alloc(size, KM_NOSLEEP);
+
+        if (data == NULL)
+                return ENOMEM;
+        unsigned offset = 0;
+
+        /* Compound directory buffers have one journal format per mapped segment. */
+        for (unsigned i = 0; i < extents && error == 0; i++) {
+                const struct xfs_log_free_extent *extent = &map->plan->extents[first + i];
+                uint64_t block = orphan_basic_block(r, extent->fsb);
+                unsigned length = extent->blocks * XFS_BLOCK_SIZE;
+
+                error = read_afterimage(map->scan, block, length, data + offset);
+                if (error == 0)
+                        error = stage_orphan_image(map->scan, map->plan, block, length, 0, NULL);
+                offset += length;
+        }
+        if (error == 0)
+                error = xfs_empty_block_dir(data, size, r->ftype, ino, parent);
+        kmem_free(data, size);
+        return error;
+}
+
+static int
 collect_orphan_directory(struct orphan_bmap *map, const unsigned char *inode, unsigned bytes,
     uint64_t ino)
 {
@@ -981,30 +1033,13 @@ collect_orphan_directory(struct orphan_bmap *map, const unsigned char *inode, un
                         return EIO;
                 error = xfs_empty_short_dir(fork, size, &parent);
         } else {
-                struct xfs_extent extent;
+                unsigned dir_size = XFS_BLOCK_SIZE << r->dir_shift;
 
-                if (inode[5] != XFS_EXTENTS || r->dir_shift != 0 || size > XFS_BLOCK_SIZE)
+                if (inode[5] != XFS_EXTENTS || size > dir_size)
                         return EOPNOTSUPP;
-                if (size != XFS_BLOCK_SIZE || extents != 1 || bytes < 16)
+                if (size != dir_size)
                         return EIO;
-                xfs_decode_extent(fork, &extent);
-                if (extent.start != 0 || extent.count != 1 || extent.unwritten)
-                        return EIO;
-                error = collect_orphan_map(map, fork, bytes, XFS_EXTENTS, extents);
-                if (error != 0)
-                        return error;
-                unsigned char *data = kmem_alloc(XFS_BLOCK_SIZE, KM_NOSLEEP);
-
-                if (data == NULL)
-                        return ENOMEM;
-                uint64_t block = orphan_basic_block(r, extent.disk);
-
-                error = read_afterimage(map->scan, block, XFS_BLOCK_SIZE, data);
-                if (error == 0)
-                        error = xfs_empty_block_dir(data, r->ftype, ino, &parent);
-                kmem_free(data, XFS_BLOCK_SIZE);
-                if (error == 0)
-                        error = stage_orphan_image(map->scan, map->plan, block, XFS_BLOCK_SIZE, 0, NULL);
+                error = collect_orphan_block_dir(map, fork, bytes, extents, ino, &parent);
         }
         if (error == 0 && (parent == ino || !valid_intent_extent(r, parent >> r->inop_shift, 1)))
                 return EIO;

@@ -471,7 +471,7 @@ link counts, cycles, and bounds within the allocation group. Corrupt
 chains fail the metadata checks. When each chunk retains another allocated
 inode, the kernel can prepare an orphan checkpoint for regular V2 inodes with
 inline or B+tree extent maps, V2 symbolic links with inline or single-block
-targets, empty V2 directories in short form or in one 4 KiB block, and
+targets, empty V2 directories in short form or in one directory block, and
 V2 device nodes, FIFOs and socket inodes. The checkpoint updates the inode
 cores, allocation bits, AGI buckets and free-inode counts.
 Recovery must stage the published checkpoint again before writing home
@@ -493,12 +493,16 @@ suppress earlier logged writes to freed mapping blocks, remote symlink
 targets and directory blocks. Recovery checks the target length and bytes
 for symbolic links. For directories it checks the parent inode address and
 verifies emptiness from the short-form header or from the dot entries and
-their leaf index in the replayed block. Reclaim checks the fork split and
-validates short-form attribute entries. External attribute forks share the
-extent and B+tree walkers and contribute their blocks to the same free intent
-as the data fork. Before appending the intent, recovery validates the pending
-frees against the inode metadata and the free-space trees, and checks space
-for the reclaim checkpoint, the extent completion and the clean marker.
+their leaf index in the replayed block. The extent list must cover that
+directory block without holes. A directory block can span 4 to 64 KiB and
+use multiple physical extents. Recovery reads it in logical order and
+cancels the journal buffer for each mapped segment. Reclaim checks the fork
+split and validates short-form attribute entries. External attribute forks
+share the extent and B+tree walkers and contribute their blocks to the same
+free intent as the data fork. Before appending the intent, recovery validates
+the pending frees against the inode metadata and the free-space trees, and
+checks space for the reclaim checkpoint, the extent completion and the clean
+marker.
 Recovery can reopen after detaching the extents and finish their release
 from the durable intent.
 Home writes wait for the completion checkpoint.
@@ -627,9 +631,9 @@ after the checkpoint body flush and after the home flush.
 [XFS summary counter recovery](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/xfs_mount.c)
 
 The write path has no mount caller. Growing beyond three levels,
-splitting extent-free batches across multiple checkpoints, reclaim of
-larger orphan directories, and release of empty inode chunks remain Stage 2
-work.
+splitting extent-free batches across multiple checkpoints, reclaim of orphan
+directories in leaf or node format, and release of empty inode chunks remain
+Stage 2 work.
 A torn header or body that fails the stamp and byte checks is rejected.
 Recovery of those cases and live transaction reservations remain open.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)

@@ -166,6 +166,6 @@ int xfs_vget(struct xfs_mount *, uint64_t, struct vnode **);
 int xfs_lookup(struct vnode *, const char *, struct vnode **, struct cred *);
 int xfs_readdir(struct vnode *, struct uio *, int *, struct cred *);
 int xfs_empty_short_dir(const unsigned char *, size_t, uint64_t *);
-int xfs_empty_block_dir(const unsigned char *, unsigned, uint64_t, uint64_t *);
+int xfs_empty_block_dir(const unsigned char *, unsigned, unsigned, uint64_t, uint64_t *);
 
 #endif
