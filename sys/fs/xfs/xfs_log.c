@@ -210,6 +210,8 @@ prepare_clean_record(struct xfs_mount *xm, struct xfs_recovery *r,
         r->inode_size = xm->inode_size;
         r->inop_shift = xm->inop_shift;
         r->ag_shift = xm->ag_shift;
+        r->dir_shift = xm->dir_shift;
+        r->ftype = xm->ftype;
         r->ag_blocks = xm->agblocks;
         r->ag_count = xm->agcount;
         r->lazy_counts = xm->lazy_counts;

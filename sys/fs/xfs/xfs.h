@@ -84,7 +84,7 @@ struct xfs_recovery {
         uint64_t blocks, log_first, log_sectors, marker_first;
         uint64_t head, tail, last_lsn;
         unsigned char uuid[16];
-        unsigned log_sector_step, inode_size, inop_shift, ag_shift;
+        unsigned log_sector_step, inode_size, inop_shift, ag_shift, dir_shift, ftype;
         uint32_t ag_blocks, ag_count, record_size, checkpoint_tid;
         size_t marker_sectors;
         int walked, attempted, needs_staging, tentative, pending_deferred;
@@ -164,5 +164,7 @@ int xfs_read_block(struct xfs_mount *, uint64_t, void *);
 int xfs_vget(struct xfs_mount *, uint64_t, struct vnode **);
 int xfs_lookup(struct vnode *, const char *, struct vnode **, struct cred *);
 int xfs_readdir(struct vnode *, struct uio *, int *, struct cred *);
+int xfs_empty_short_dir(const unsigned char *, size_t, uint64_t *);
+int xfs_empty_block_dir(const unsigned char *, unsigned, uint64_t, uint64_t *);
 
 #endif

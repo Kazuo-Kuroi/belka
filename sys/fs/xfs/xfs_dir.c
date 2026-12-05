@@ -65,23 +65,42 @@ emit(struct dir_walk *walk, uint64_t at, uint64_t next, uint64_t ino,
 }
 
 static int
+short_dir_header(const unsigned char *p, size_t size, unsigned *width, uint64_t *parent)
+{
+        if (size < 6)
+                return EIO;
+        *width = p[1] ? 8 : 4;
+        if (size < 2 + *width || p[1] > p[0] + 1u)
+                return EIO;
+        *parent = *width == 8 ? xfs_be64(p + 2) : xfs_be32(p + 2);
+        return 0;
+}
+
+int
+xfs_empty_short_dir(const unsigned char *p, size_t size, uint64_t *parent)
+{
+        unsigned width;
+        int error = short_dir_header(p, size, &width, parent);
+
+        if (error != 0)
+                return error;
+        return p[0] == 0 && size == 2 + width && p[1] == (*parent > UINT32_MAX) ? 0 : EIO;
+}
+
+static int
 short_dir(struct xfs_inode *ip, struct dir_walk *walk)
 {
         const unsigned char *p = ip->fork;
         size_t size = (size_t)ip->attr.va_size;
         unsigned wide, count, cursor, width, last = 0, high;
         uint64_t self = ip->attr.va_nodeid, parent;
-        int error;
+        int error = short_dir_header(p, size, &width, &parent);
 
-        if (size < 6)
-                return EIO;
+        if (error != 0)
+                return error;
         count = p[0];
         wide = p[1];
-        width = wide ? 8 : 4;
         cursor = 2 + width;
-        if (size < cursor || wide > count + 1)
-                return EIO;
-        parent = wide ? xfs_be64(p + 2) : xfs_be32(p + 2);
         high = parent > UINT32_MAX;
         error = emit(walk, 0, 1, self, (const unsigned char *)".", 1);
         if (error != 0 || walk->stopped)
@@ -118,6 +137,87 @@ short_dir(struct xfs_inode *ip, struct dir_walk *walk)
 }
 
 static int
+block_dir_index(const unsigned char *p, unsigned size, unsigned *end, unsigned *live)
+{
+        unsigned count = xfs_be32(p + size - 8);
+        unsigned stale = xfs_be32(p + size - 4);
+
+        if (count > (size - 8 - DIR2_HEADER) / 8 || stale > count)
+                return EIO;
+        *end = size - 8 - count * 8;
+        *live = count - stale;
+        return 0;
+}
+
+/* A zero name length denotes a free record. */
+static int
+dir_record(const unsigned char *p, unsigned at, unsigned end, unsigned ftype,
+    unsigned *bytes, unsigned *len)
+{
+        if (end - at < 8)
+                return EIO;
+        if (xfs_be16(p + at) == DIR2_FREE) {
+                *bytes = xfs_be16(p + at + 2);
+                *len = 0;
+                if (*bytes < 8 || (*bytes & 7) != 0)
+                        return EIO;
+        } else {
+                if (end - at < 16 || p[at + 8] == 0)
+                        return EIO;
+                *len = p[at + 8];
+                *bytes = (11 + *len + ftype + 7) & ~7u;
+        }
+        return *bytes <= end - at && xfs_be16(p + at + *bytes - 2) == at ? 0 : EIO;
+}
+
+int
+xfs_empty_block_dir(const unsigned char *p, unsigned ftype, uint64_t self, uint64_t *parent)
+{
+        unsigned end, live, dot = 0, dotdot = 0;
+        const unsigned tail = XFS_BLOCK_SIZE - 8;
+
+        if (xfs_be32(p) != DIR2_BLOCK || block_dir_index(p, XFS_BLOCK_SIZE, &end, &live) != 0 ||
+            live != 2)
+                return EIO;
+        for (unsigned at = DIR2_HEADER; at < end;) {
+                unsigned bytes, len;
+                int error = dir_record(p, at, end, ftype, &bytes, &len);
+
+                if (error != 0)
+                        return error;
+                if (len != 0) {
+                        if (p[at + 9] != '.')
+                                return EIO;
+                        if (len == 1 && dot == 0 && xfs_be64(p + at) == self) {
+                                dot = at / 8;
+                        } else if (len == 2 && dotdot == 0 && p[at + 10] == '.') {
+                                dotdot = at / 8;
+                                *parent = xfs_be64(p + at);
+                        } else {
+                                return EIO;
+                        }
+                }
+                at += bytes;
+        }
+        if (dot == 0 || dotdot == 0)
+                return EIO;
+        for (unsigned at = end; at < tail; at += 8) {
+                uint32_t address = xfs_be32(p + at + 4);
+                uint32_t hash = xfs_be32(p + at);
+
+                if (address == 0)
+                        continue;
+                if (address == dot && hash == '.')
+                        dot = 0;
+                else if (address == dotdot && hash == (('.' << 7) ^ '.'))
+                        dotdot = 0;
+                else
+                        return EIO;
+        }
+        return dot == 0 && dotdot == 0 ? 0 : EIO;
+}
+
+static int
 dir_block(struct xfs_inode *ip, struct dir_walk *walk, unsigned char *p,
     uint64_t offset, unsigned size)
 {
@@ -125,34 +225,21 @@ dir_block(struct xfs_inode *ip, struct dir_walk *walk, unsigned char *p,
         uint32_t magic = xfs_be32(p);
 
         if (magic == DIR2_BLOCK && offset == 0) {
-                unsigned count = xfs_be32(p + size - 8);
-                unsigned stale = xfs_be32(p + size - 4);
+                unsigned live;
+                int error = block_dir_index(p, size, &end, &live);
 
-                if (count > (size - 8 - DIR2_HEADER) / 8 || stale > count)
-                        return EIO;
-                end = size - 8 - count * 8;
+                if (error != 0)
+                        return error;
         } else if (magic != DIR2_DATA) {
                 return EIO;
         }
         for (unsigned at = DIR2_HEADER; at < end;) {
                 unsigned bytes, len;
-                int error;
+                int error = dir_record(p, at, end, ip->mount->ftype, &bytes, &len);
 
-                if (end - at < 8)
-                        return EIO;
-                if (xfs_be16(p + at) == DIR2_FREE) {
-                        bytes = xfs_be16(p + at + 2);
-                        if (bytes < 8 || (bytes & 7) != 0 || bytes > end - at ||
-                            xfs_be16(p + at + bytes - 2) != at)
-                                return EIO;
-                } else {
-                        if (end - at < 16)
-                                return EIO;
-                        len = p[at + 8];
-                        bytes = (11 + len + ip->mount->ftype + 7) & ~7u;
-                        if (bytes > end - at ||
-                            xfs_be16(p + at + bytes - 2) != at)
-                                return EIO;
+                if (error != 0)
+                        return error;
+                if (len != 0) {
                         error = emit(walk, offset + at, offset + at + bytes,
                             xfs_be64(p + at), p + at + 9, len);
                         if (error != 0 || walk->stopped)
