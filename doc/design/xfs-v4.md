@@ -494,6 +494,16 @@ until both operations have been replayed. Kernel self-tests cover
 reopening between the checkpoints, interruption during the second
 append, and insufficient room for the orphan checkpoint.
 
+Recovery can also release an inode chunk when its last allocated inode
+is unlinked and the allocation tree is a single leaf with another chunk
+remaining. It verifies the leaf records, allocation-group counters, and
+the chunk's physical bounds. The reclaim checkpoint removes the record
+and subtracts 64 inode slots from the counters. It records the chunk's
+blocks in an extent-free intent, which the next checkpoint completes.
+Recovery rejects retirement while redo or another staged update still
+targets the chunk.
+[XFS inode allocation trees](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/f512c164a1d0e83a54eabf757be689c3f8bc54a7/design/XFS_Filesystem_Structure/allocation_groups.asciidoc#Inode_Btrees)
+
 For an orphan with data blocks, the reclaim checkpoint also contains an
 extent-free intent for its written and unwritten extents and any external
 mapping blocks. It checks B+tree levels, separator keys, sibling links,
@@ -649,9 +659,10 @@ after the checkpoint body flush and after the home flush.
 [XFS summary counter recovery](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/xfs_mount.c)
 
 The write path has no mount caller. Growing beyond three levels,
-splitting extent-free batches across multiple checkpoints, reclaim of orphan
-directories in leaf or node format, and release of empty inode chunks remain
-Stage 2 work.
+splitting extent-free batches across multiple checkpoints, and reclaim of
+orphan directories in leaf or node format remain Stage 2 work. Inode chunk
+retirement still needs support for active redo on the chunk and for changes
+that require inode tree rebalancing.
 A torn header or body that fails the stamp and byte checks is rejected.
 Recovery of those cases and live transaction reservations remain open.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)

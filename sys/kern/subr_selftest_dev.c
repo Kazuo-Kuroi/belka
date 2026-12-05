@@ -1414,7 +1414,7 @@ test_xfs_orphan_reclaim(struct xfs_mount *xm)
                 xm->dev->bd_nsectors = RECOVERY_MULTI_BLOCKS * XFS_BLOCK_SIZE / ss;
                 for (unsigned n = 0; n < 6; n++) {
                         int lazy = n == 1, retry = n == 2;
-                        int expected = n == 5 ? ENOENT : n == 4 ? EOPNOTSUPP : 0;
+                        int expected = n == 5 ? ENOENT : n == 4 ? EIO : 0;
                         struct xfs_recovery *r = NULL;
                         struct xfs_replay_orphans *plan = NULL;
                         struct xfs_replay_buffers *redo = NULL;
@@ -2907,6 +2907,141 @@ test_xfs_logged_inode_free(struct xfs_mount *xm)
                         if (redo != NULL)
                                 xfs_recovery_free_buffers(redo);
                         xfs_recovery_end(r);
+                }
+        }
+        recovery_disk.large = recovery_disk.large_durable = NULL;
+        recovery_disk.large_size = 0;
+        xm->dev->bd_secsize = secsize;
+        xm->dev->bd_nsectors = sectors;
+        kmem_free(durable, bytes);
+        kmem_free(media, bytes);
+}
+
+static void
+recovery_test_retire_chunk_image(unsigned ss, unsigned scenario)
+{
+        unsigned char *media = recovery_disk.large;
+        unsigned char *agi = media + 2 * ss, *tree = media + 16 * XFS_BLOCK_SIZE;
+        unsigned char *first = media + 129 * 256, *last = media + 193 * 256;
+
+        recovery_test_orphan_extent_image(ss, scenario == 1, 0);
+        if (scenario == 6) {
+                recovery_test_inode_record(tree + 16, 128, 63, UINT64_MAX - 2);
+                recovery_test_be32(media + 60, 194);
+        } else {
+                recovery_test_inode_record(tree + 32, 192, 63, UINT64_MAX - 2);
+                last[256 + 2] = last[256 + 3] = 0;
+                recovery_test_be32(last + 256 + 16, 0);
+        }
+        recovery_test_be32(agi + 28, scenario == 2 ? 124 : 125);
+        if (scenario != 1)
+                recovery_test_be32(media + 140, 125);
+        recovery_test_be64(first + 56, 0);
+        recovery_test_be64(first + 64, 0);
+        recovery_test_be32(first + 76, 0);
+        if (scenario != 1) {
+                recovery_test_be64(last + 56, 0);
+                recovery_test_be64(last + 64, 0);
+                recovery_test_be32(last + 76, 0);
+        }
+        if (scenario == 3)
+                recovery_test_be32(media + 68, 194);
+        if (scenario == 4)
+                recovery_test_log_block(ss, 12, XFS_BLFT_DINO);
+        if (scenario == 5) {
+                recovery_test_extent_record(last + XFS_INODE_CORE, 0, 12, 1, 0);
+                recovery_test_be64(last + 64, 1);
+                recovery_test_be32(last + 76, 1);
+        }
+        memcpy(recovery_disk.large_durable, media, recovery_disk.large_size);
+}
+
+static void
+test_xfs_retire_orphan_chunk(struct xfs_mount *xm)
+{
+        const uint64_t sectors = xm->dev->bd_nsectors;
+        const unsigned secsize = xm->dev->bd_secsize;
+        const unsigned sizes[] = { 512, 4096 };
+        const size_t bytes = RECOVERY_MIXED_BLOCKS * XFS_BLOCK_SIZE;
+        unsigned char *media = kmem_alloc(bytes, KM_SLEEP);
+        unsigned char *durable = kmem_alloc(bytes, KM_SLEEP);
+
+        recovery_disk.large = media;
+        recovery_disk.large_durable = durable;
+        recovery_disk.large_size = bytes;
+        for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+                unsigned ss = sizes[i];
+
+                xm->dev->bd_secsize = ss;
+                xm->dev->bd_nsectors = bytes / ss;
+                for (unsigned n = 0; n < 7; n++) {
+                        struct xfs_recovery *r = NULL;
+                        struct xfs_replay_orphans *orphan = NULL;
+                        struct xfs_replay_free *extent = NULL;
+                        struct xfs_replay_buffers *redo = NULL;
+                        const struct xfs_log_vector *vectors;
+                        size_t count;
+                        int valid = n < 2 || n == 6;
+
+                        recovery_test_retire_chunk_image(ss, n);
+                        CHECK(xfs_recovery_begin(xm, &r) == 0);
+                        if (r == NULL)
+                                continue;
+                        int error = xfs_recovery_prepare_orphans(r, &orphan, &vectors, &count);
+
+                        CHECK(error == (valid ? 0 : n == 4 ? EOPNOTSUPP : EIO));
+                        CHECK(recovery_disk.step == 0);
+                        if (error != 0 || !valid) {
+                                CHECK(orphan == NULL && vectors == NULL && count == 0);
+                                CHECK(xfs_recovery_write(r, NULL, 0) == EINVAL);
+                                CHECK(memcmp(media, durable, bytes) == 0);
+                                goto done;
+                        }
+                        error = xfs_recovery_publish_checkpoint(r, vectors, count);
+                        CHECK(error == 0);
+                        if (error != 0)
+                                goto done;
+                        xfs_recovery_end(r);
+                        r = NULL;
+                        memcpy(media, durable, bytes);
+                        CHECK(xfs_recovery_begin(xm, &r) == 0);
+                        if (r == NULL)
+                                goto done;
+                        CHECK(xfs_recovery_stage_buffers(r, &redo) == EOPNOTSUPP && redo == NULL);
+                        error = xfs_recovery_prepare_free(r, &extent, &vectors, &count);
+                        CHECK(error == 0);
+                        if (error != 0)
+                                goto done;
+                        error = xfs_recovery_publish_checkpoint(r, vectors, count);
+                        CHECK(error == 0);
+                        if (error != 0)
+                                goto done;
+                        CHECK(xfs_recovery_stage_buffers(r, &redo) == 0);
+                        if (redo != NULL) {
+                                const struct xfs_recovery_write *writes = xfs_recovery_buffer_writes(redo, &count);
+                                const unsigned char *agi = media + 2 * ss;
+                                const unsigned char *tree = media + 16 * XFS_BLOCK_SIZE;
+                                const unsigned char *bno = media + RECOVERY_MIXED_BNO * XFS_BLOCK_SIZE;
+
+                                CHECK(xfs_recovery_write(r, writes, count) == 0);
+                                CHECK(xfs_clean_log(xm) == 0);
+                                CHECK(xfs_be64(media + 128) == 64 && xfs_be64(media + 136) == 63);
+                                CHECK(xfs_be64(media + 144) == 8 + (n == 1));
+                                CHECK(xfs_be32(agi + 16) == 64 && xfs_be32(agi + 28) == 63);
+                                CHECK(xfs_be32(agi + XFS_AGI_UNLINK + 4) == UINT32_MAX);
+                                CHECK(xfs_be16(tree + 6) == 1 && xfs_be32(tree + 16) == (n == 6 ? 192u : 128u));
+                                CHECK(xfs_be32(tree + 20) == 63 && xfs_be64(tree + 32) == 0);
+                                CHECK(xfs_be64(bno + 16) == ((n == 6 ? UINT64_C(8) : UINT64_C(12)) << 32 | 4));
+                                CHECK((xfs_be16(media + 129 * 256 + 2) == 0) == (n != 6));
+                                CHECK((xfs_be16(media + 193 * 256 + 2) == 0) == (n == 6));
+                        }
+done:
+                        if (r != NULL)
+                                xfs_recovery_end(r);
+                        if (redo != NULL)
+                                xfs_recovery_free_buffers(redo);
+                        xfs_recovery_free_extent_plan(extent);
+                        xfs_recovery_free_orphan_plan(orphan);
                 }
         }
         recovery_disk.large = recovery_disk.large_durable = NULL;
@@ -6281,6 +6416,7 @@ test_xfs_recovery_io(void)
         test_xfs_special_inode_replay(xm);
         test_xfs_special_orphan_reclaim(xm);
         test_xfs_logged_inode_free(xm);
+        test_xfs_retire_orphan_chunk(xm);
         test_xfs_generated_checkpoint(xm);
         test_xfs_root_free(xm);
         test_xfs_free_batch(xm);
