@@ -74,7 +74,7 @@ struct xfs_replay_orphans {
         struct xfs_log_region *intent;
         size_t buffer_vectors, payload, extent_count, extent_capacity;
         size_t retired_count, retired_capacity;
-        uint64_t reclaimed;
+        uint64_t reclaimed, released_chunks;
 };
 
 struct unlinked_inode {
@@ -90,7 +90,7 @@ struct buffer_scan {
         size_t pending;
         struct replay_sector *staged[REPLAY_BUCKETS];
         const struct xfs_replay_orphans *orphan_preflight;
-        struct xfs_replay_orphans *chunk_cancel_plan;
+        struct xfs_replay_orphans *retire_cancel_plan;
         uint64_t checkpoint;
         size_t count;
         int collect_cancels, keep_extents;
@@ -316,7 +316,7 @@ stage_buffer(struct buffer_scan *s, const struct xfs_log_region **cursor)
         }
         if (vectors < 2 || marked == 0)
                 return EIO;
-        apply = !s->collect_cancels && s->chunk_cancel_plan == NULL &&
+        apply = !s->collect_cancels && s->retire_cancel_plan == NULL &&
             !is_cancelled(s, block, sectors);
         for (unsigned i = 1; i < vectors; i++) {
                 r = *cursor;
@@ -353,7 +353,7 @@ stage_buffer(struct buffer_scan *s, const struct xfs_log_region **cursor)
         }
         if (copied != marked)
                 return EIO;
-        if (s->chunk_cancel_plan != NULL && !is_cancelled(s, block, sectors))
+        if (s->retire_cancel_plan != NULL && !is_cancelled(s, block, sectors))
                 return cancel_retired_buffer(s, block, sectors);
         return 0;
 }
@@ -550,7 +550,7 @@ stage_inode(struct buffer_scan *s, const struct xfs_log_region **cursor)
         }
         if (s->collect_cancels || is_cancelled(s, block, sectors))
                 return 0;
-        if (s->chunk_cancel_plan != NULL)
+        if (s->retire_cancel_plan != NULL)
                 return cancel_retired_buffer(s, block, sectors);
         unsigned char *home;
 
@@ -655,7 +655,7 @@ static int
 stage_checkpoint(void *arg, uint32_t tid __unused, const struct xfs_log_region *first)
 {
         struct buffer_scan *s = arg;
-        int scan_items = s->collect_cancels || s->chunk_cancel_plan != NULL;
+        int scan_items = s->collect_cancels || s->retire_cancel_plan != NULL;
 
         s->checkpoint++;
         /* Allocation buffers precede inode cores, and unlinked pointers go last. */
@@ -892,7 +892,7 @@ orphan_basic_block(const struct xfs_recovery *r, uint64_t fsb)
 static int
 cancel_retired_buffer(struct buffer_scan *s, uint64_t block, unsigned sectors)
 {
-        struct xfs_replay_orphans *plan = s->chunk_cancel_plan;
+        struct xfs_replay_orphans *plan = s->retire_cancel_plan;
         uint64_t end = block + sectors;
 
         for (size_t i = 0; i < plan->retired_count; i++) {
@@ -1183,6 +1183,17 @@ collect_orphan_forks(const struct buffer_scan *s, struct xfs_replay_orphans *pla
         return error;
 }
 
+static void
+discard_orphan_image(struct xfs_replay_orphans *plan, struct orphan_afterimage **link)
+{
+        struct orphan_afterimage *image = *link;
+
+        *link = image->next;
+        plan->payload -= orphan_image_payload(image->size, 0);
+        plan->buffer_vectors -= 2;
+        kmem_free(image, sizeof(*image) + image->size);
+}
+
 static int
 discard_retired_inode_images(struct xfs_replay_orphans *plan, uint64_t start, unsigned sectors)
 {
@@ -1201,10 +1212,7 @@ discard_retired_inode_images(struct xfs_replay_orphans *plan, uint64_t start, un
                 if (image->cancelled || image->type != XFS_BLFT_DINO ||
                     image->size != XFS_BLOCK_SIZE || image->block < start || limit > end)
                         return EOPNOTSUPP;
-                *link = image->next;
-                plan->payload -= orphan_image_payload(image->size, 0);
-                plan->buffer_vectors -= 2;
-                kmem_free(image, sizeof(*image) + image->size);
+                discard_orphan_image(plan, link);
         }
         return 0;
 }
@@ -1376,7 +1384,113 @@ borrow_orphan_inode_record(const struct buffer_scan *s, struct xfs_replay_orphan
                 store_be32(parent_key, xfs_be32(records));
                 return 0;
         }
-        return EOPNOTSUPP;
+        return ENOENT;
+}
+
+static int
+queue_orphan_retirement(const struct buffer_scan *s, struct xfs_replay_orphans *plan,
+    uint64_t fsb, unsigned blocks)
+{
+        struct xfs_log_free_extent *retired = grow_alloc_array(plan->retired,
+            &plan->retired_capacity, plan->retired_count + 1, sizeof(*retired));
+
+        if (retired == NULL)
+                return ENOMEM;
+        plan->retired = retired;
+        struct orphan_bmap map = { .scan = s, .plan = plan };
+        int error = reserve_orphan_extents(&map, 1);
+
+        if (error != 0)
+                return error;
+        struct xfs_log_free_extent extent = { fsb, blocks };
+
+        plan->retired[plan->retired_count++] = extent;
+        plan->extents[plan->extent_count++] = extent;
+        return 0;
+}
+
+static int
+retire_orphan_inode_tree_block(const struct buffer_scan *s, struct xfs_replay_orphans *plan,
+    uint64_t ag_start, uint32_t agb)
+{
+        const unsigned fs_step = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
+        const struct xfs_recovery *r = s->r;
+        uint64_t block = ag_start + (uint64_t)agb * fs_step;
+        struct orphan_afterimage **link = &plan->images;
+
+        while (*link != NULL && (*link)->block < block)
+                link = &(*link)->next;
+        if (*link == NULL || (*link)->block != block || (*link)->size != XFS_BLOCK_SIZE ||
+            (*link)->type != XFS_BLFT_BTREE || (*link)->cancelled)
+                return EIO;
+        discard_orphan_image(plan, link);
+        return queue_orphan_retirement(s, plan,
+            (ag_start / ((uint64_t)r->ag_blocks * fs_step) << r->ag_shift) | agb, 1);
+}
+
+static int
+merge_orphan_inode_leaves(const struct buffer_scan *s, struct xfs_replay_orphans *plan,
+    uint64_t ag_start, uint32_t agb, unsigned char *agi, unsigned char *leaf,
+    unsigned char *parent_key)
+{
+        const unsigned fs_step = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
+        uint32_t root_agb = xfs_be32(agi + 20), left_agb = xfs_be32(leaf + 8);
+        int has_left = left_agb != NULL_AGINO;
+        uint32_t right_agb = has_left ? agb : xfs_be32(leaf + 12);
+        unsigned char *root, *neighbor;
+
+        if (!has_left)
+                left_agb = agb;
+        int error = stage_orphan_image(s, plan, ag_start + (uint64_t)root_agb * fs_step,
+            XFS_BLOCK_SIZE, XFS_BLFT_BTREE, &root);
+
+        if (error == 0)
+                error = stage_orphan_image(s, plan,
+                    ag_start + (uint64_t)(has_left ? left_agb : right_agb) * fs_step,
+                    XFS_BLOCK_SIZE, XFS_BLFT_BTREE, &neighbor);
+        if (error != 0)
+                return error;
+        unsigned char *left = has_left ? neighbor : leaf;
+        unsigned char *right = has_left ? leaf : neighbor;
+        unsigned left_count = xfs_be16(left + 6), right_count = xfs_be16(right + 6);
+        unsigned children = xfs_be16(root + 6);
+        uint32_t next_agb = xfs_be32(right + 12);
+        unsigned char *keys = root + INOBT_HEADER;
+        unsigned char *ptrs = keys + INOBT_NODE_MAX * 4;
+        unsigned char *right_key = parent_key + (has_left ? 0 : 4);
+        unsigned slot = (unsigned)(right_key - keys) / 4;
+
+        if (left_count + right_count > INOBT_LEAF_MAX || slot == 0 || slot >= children)
+                return EIO;
+        if (next_agb != NULL_AGINO) {
+                unsigned char *next;
+
+                error = stage_orphan_image(s, plan, ag_start + (uint64_t)next_agb * fs_step,
+                    XFS_BLOCK_SIZE, XFS_BLFT_BTREE, &next);
+                if (error != 0)
+                        return error;
+                store_be32(next + 8, left_agb);
+        }
+        memcpy(left + INOBT_HEADER + left_count * INOBT_RECORD, right + INOBT_HEADER,
+            right_count * INOBT_RECORD);
+        store_be32(left + 4, left_count + right_count);
+        store_be32(left + 12, next_agb);
+        if (children == 2) {
+                store_be32(agi + 20, left_agb);
+                store_be32(agi + 24, 1);
+                error = retire_orphan_inode_tree_block(s, plan, ag_start, root_agb);
+                if (error != 0)
+                        return error;
+        } else {
+                size_t bytes = (children - slot - 1) * 4;
+
+                memmove(right_key, right_key + 4, bytes);
+                memmove(ptrs + slot * 4, ptrs + (slot + 1) * 4, bytes);
+                store_be32(keys + (children - 1) * 4, 0);
+                store_be32(ptrs + (children - 1) * 4, 0);
+                store_be32(root + 4, (1u << 16) | (children - 1));
+        }
+        return retire_orphan_inode_tree_block(s, plan, ag_start, right_agb);
 }
 
 static int
@@ -1408,21 +1522,10 @@ release_orphan_chunk(const struct buffer_scan *s, struct xfs_replay_orphans *pla
         if (error != 0)
                 return error;
 
-        struct xfs_log_free_extent *retired = grow_alloc_array(plan->retired,
-            &plan->retired_capacity, plan->retired_count + 1, sizeof(*retired));
-
-        if (retired == NULL)
-                return ENOMEM;
-        plan->retired = retired;
-        struct orphan_bmap map = { .scan = s, .plan = plan };
-        error = reserve_orphan_extents(&map, 1);
-
+        error = queue_orphan_retirement(s, plan, fsb, blocks);
         if (error != 0)
                 return error;
-        struct xfs_log_free_extent extent = { fsb, blocks };
-
-        plan->retired[plan->retired_count++] = extent;
-        plan->extents[plan->extent_count++] = extent;
+        plan->released_chunks++;
         unsigned char *last = tree + count * 16;
 
         memmove(record, record + 16, (size_t)(last - record));
@@ -1432,6 +1535,9 @@ release_orphan_chunk(const struct buffer_scan *s, struct xfs_replay_orphans *pla
         store_be32(tree + 4, count - 1);
         if (parent_key != NULL && count == INOBT_LEAF_MAX / 2) {
                 error = borrow_orphan_inode_record(s, plan, ag_start, tree, parent_key, scratch);
+                if (error == ENOENT)
+                        error = merge_orphan_inode_leaves(s, plan, ag_start,
+                            (uint32_t)((tree_block - ag_start) / fs_step), agi, tree, parent_key);
                 if (error != 0)
                         return error;
         }
@@ -1455,7 +1561,9 @@ reclaim_orphan_inode(const struct buffer_scan *s, struct xfs_replay_orphans *pla
 
         if (error != 0)
                 return error;
-        if (xfs_be32(agi + 24) == 2) {
+        if (xfs_be32(agi + 24) == 1) {
+                record_block = ag_start + (uint64_t)xfs_be32(agi + 20) * fs_step;
+        } else if (xfs_be32(agi + 24) == 2) {
                 uint64_t root = ag_start + (uint64_t)xfs_be32(agi + 20) * fs_step;
                 const unsigned char *staged = find_orphan_tree_image(plan, root);
 
@@ -1865,7 +1973,7 @@ finish_scan(struct buffer_scan *s, int deferred, struct xfs_replay_orphans *plan
                 } else if (!r->lazy_counts) {
                         unsigned char *primary;
                         unsigned ss = r->log_sector_step * r->dev->bd_secsize;
-                        uint64_t removed = (uint64_t)plan->retired_count * 64;
+                        uint64_t removed = plan->released_chunks * 64;
 
                         if (old[1] > old[0] || plan->reclaimed > old[0] - old[1] ||
                             removed > old[1] + plan->reclaimed) {
@@ -3744,6 +3852,15 @@ prepare_orphan_intent(struct xfs_recovery *r, struct buffer_scan *s,
 
         if (plan->payload + bytes + XFS_LOG_OP_SIZE > r->record_size)
                 return ENOSPC;
+        for (size_t i = 0; i < plan->extent_count; i++) {
+                uint64_t start = orphan_basic_block(r, plan->extents[i].fsb);
+                uint64_t end = start + (uint64_t)plan->extents[i].blocks * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
+
+                for (const struct orphan_afterimage *image = plan->images; image != NULL; image = image->next)
+                        if (!image->cancelled && image->block < end &&
+                            start < image->block + image->size / XFS_LOG_BASIC)
+                                return EIO;
+        }
         struct xfs_log_region *intent = kmem_alloc(sizeof(*intent) + bytes, KM_NOSLEEP);
 
         if (intent == NULL)
@@ -3767,10 +3884,18 @@ prepare_orphan_intent(struct xfs_recovery *r, struct buffer_scan *s,
         int error = match_intent(s, intent, XFS_LI_EFI);
 
         if (error == 0) {
-                /* The old tree still owns the chunks being retired by this checkpoint. */
+                /* The old tree still owns the extents being retired by this checkpoint. */
                 s->orphan_preflight = plan;
                 error = finish_scan(s, 1, NULL, &pending_orphans);
                 s->orphan_preflight = NULL;
+        }
+        if (error == 0 && plan->retired_count != plan->released_chunks) {
+                /* The allocator must protect the root that survives the orphan checkpoint. */
+                for (const struct orphan_afterimage *image = plan->images;
+                    image != NULL && error == 0; image = image->next) {
+                        if (image->type == XFS_BLFT_AGI && !image->cancelled)
+                                error = stage_bytes(s, image->block, 0, image->data, image->size);
+                }
         }
         if (error == 0)
                 error = prepare_free_batch(s, &completion);
@@ -3803,9 +3928,9 @@ xfs_recovery_prepare_orphans(struct xfs_recovery *r, struct xfs_replay_orphans *
         error = scan_replay(r, s, 0, plan);
         if (error == 0 && plan->retired_count != 0) {
                 s->checkpoint = 0;
-                s->chunk_cancel_plan = plan;
+                s->retire_cancel_plan = plan;
                 error = xfs_recovery_walk(r, stage_checkpoint, s);
-                s->chunk_cancel_plan = NULL;
+                s->retire_cancel_plan = NULL;
         }
         if (error == 0) {
                 size_t nvec = plan->buffer_vectors + (plan->extent_count != 0);

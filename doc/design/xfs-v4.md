@@ -497,7 +497,11 @@ append, and insufficient room for the orphan checkpoint.
 Recovery can also release an inode chunk when its last allocated inode
 is unlinked. A single-leaf inode allocation tree must retain another chunk.
 In a two-level tree, a leaf at minimum occupancy can take one record from
-an adjacent leaf with a record to spare. Recovery checks the leaf records,
+an adjacent leaf with a record to spare. If neither neighbor can donate,
+recovery merges two leaves, repairs the outer sibling link, and removes the
+old child from the root. If one child remains, the AGI names that leaf as
+the new root. Recovery includes the retired tree blocks in the same
+extent-free intent as the inode chunk. Recovery checks the leaf records,
 sibling links, parent keys, allocation-group counters, and the chunk's
 physical bounds. Removal and redistribution update any affected root keys.
 Later reclaims in the same checkpoint follow the updated keys to find moved
@@ -509,10 +513,11 @@ item's original disk range. Overlapping ranges get their own cancellations,
 and matching ranges share one. If the same checkpoint reclaims several
 inodes in the chunk, recovery drops their staged inode-core writes when
 it retires the chunk. It keeps the unlink, allocation, and extent-free
-updates for all reclaimed inodes. Recovery rejects redo that crosses the
-chunk boundary and other staged metadata updates that overlap the chunk.
+updates for all reclaimed inodes. Recovery drops staged writes to retired
+tree blocks and rejects redo ranges that cross retirement boundaries.
 [XFS inode allocation trees](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/f512c164a1d0e83a54eabf757be689c3f8bc54a7/design/XFS_Filesystem_Structure/allocation_groups.asciidoc#Inode_Btrees)
 [XFS inode cluster invalidation](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/141b164bbe186423e295b139e40e8e2d11cf1341/fs/xfs/xfs_inode.c)
+[XFS inode tree block release](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/libxfs/xfs_ialloc_btree.c)
 
 For an orphan with data blocks, the reclaim checkpoint also contains an
 extent-free intent for its written and unwritten extents and any external
@@ -671,8 +676,7 @@ after the checkpoint body flush and after the home flush.
 The write path has no mount caller. Growing beyond three levels,
 splitting extent-free batches across multiple checkpoints, and reclaim of
 orphan directories in leaf or node format remain Stage 2 work. Inode chunk
-retirement still needs support for deeper inode trees and for leaf merges
-when neither neighbor can spare a record.
+retirement in deeper inode trees also remains open.
 A torn header or body that fails the stamp and byte checks is rejected.
 Recovery of those cases and live transaction reservations remain open.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)
