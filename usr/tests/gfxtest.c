@@ -14,9 +14,18 @@
  * registers, DMA memory (contiguous and scattered, their pages, a
  * descriptor, the usage), its MSI and its line waited for, the line
  * unmasked, and the watchdog. Prints "gfxtest: N failures".
+ *
+ * gfxtest path claims the function at path instead, whatever it is (a
+ * GPU on real hardware, where no QEMU device stands in), and checks
+ * only what any claim should give: its DMA and interrupts remapped,
+ * enabled, BAR 0 mapped, scattered DMA memory in one device range below
+ * 4 GB, its MSI, and no IOMMU faults.
  */
 
 #define _XOPEN_SOURCE 700
+#define _DEFAULT_SOURCE
+
+#include <sys/ioctl.h>
 
 #include <errno.h>
 #include <stdio.h>
@@ -382,9 +391,64 @@ dev_test(void)
         gfx_close(gd);
 }
 
-int
-main(void)
+
+/*
+ * --- A claim of the function at path, whatever it is (gfxtest path):
+ * for a device that has no test of its own here, a GPU on real
+ * hardware above all. Its DMA and interrupts remapped, enabled, BAR 0
+ * mapped, scattered DMA memory with a contiguous device range below
+ * 4 GB, its MSI, and no IOMMU faults a second later. ---
+ */
+static void
+claim_test(const char *path)
 {
+        struct gfx_dev *gd;
+        struct gfx_dma *s;
+        struct pci_ioinfo pi;
+        uint64_t pinned, limit;
+        int remapped;
+
+        CHECK((gd = gfx_open(path)) != NULL);
+        if (gd == NULL)
+                return;
+        printf("gfxtest: %s: %04x:%04x, flags %#x\n", path,
+            gd->gd_info.pi_vendor, gd->gd_info.pi_device,
+            gd->gd_info.pi_flags);
+        remapped = (gd->gd_info.pi_flags & PCI_INFO_REMAPPED) != 0 &&
+            (gd->gd_info.pi_flags & PCI_INFO_INTREMAP) != 0;
+        CHECK(remapped);
+        if (!remapped) {
+                gfx_close(gd);
+                return;
+        }
+        CHECK(gfx_enable(gd) == 0);
+        CHECK(gfx_map(gd, 0, GFX_MAP_UC) != NULL);
+        CHECK((s = gfx_dma_alloc(gd, 1 << 20, UINT32_MAX,
+            GFX_DMA_SG | GFX_DMA_IOVA)) != NULL &&
+            s->gdm_npages == 256 && s->gdm_dva + (1 << 20) - 1 <= UINT32_MAX);
+        if (s != NULL) {
+                for (size_t i = 1; i < s->gdm_npages; i++)
+                        if (s->gdm_pages[i] != s->gdm_dva + i * 4096) {
+                                CHECK(!"the device range is contiguous");
+                                break;
+                        }
+                gfx_dma_free(gd, s);
+        }
+        CHECK(gfx_dma_usage(gd, &pinned, &limit) == 0 && pinned == 0);
+        CHECK(gfx_irq_open(gd, 1, 0) == 1);
+        sleep(1);
+        CHECK(ioctl(gd->gd_fd, PCIIOC_INFO, &pi) == 0 && pi.pi_faults == 0);
+        gfx_close(gd);
+}
+
+int
+main(int argc, char **argv)
+{
+        if (argc == 2) {
+                claim_test(argv[1]);
+                printf("gfxtest: %d failures\n", failures);
+                return failures;
+        }
         edid_test();
         dmt_test();
         i2c_test();

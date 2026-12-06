@@ -6351,3 +6351,27 @@ and [Issue 6 c99](https://www.gaertner.de/~neitzel/susv3/utilities/c99.html).
 - Decode to the pathname carried in the header or selected by `-o`.
   Apply the encoded access mode to a regular output file after a
   successful decode. Support the Issue 6 `/dev/stdout` convention.
+
+## Display-only VT-d units started at claim (2026-12-05)
+
+- Leave a DMAR unit whose scope is only display functions off at boot.
+  Firmware hands the display to the OS with an RMRR over its stolen
+  memory and page table (a gigabyte or more on Skylake). Turning the unit
+  on at boot buys nothing while the GOP framebuffer is all that runs.
+- Start it at the first claim of one of its functions
+  (`pci_md_iommu_claim`, from `pciu_open`), under the mutex
+  `vtd_late_lock`: root and context tables, a domain per function, the
+  RMRRs identity-mapped, translation on, then interrupt remapping when
+  the boot units have it. It stays on after the claim ends, so the
+  function is never again unremapped.
+- Refuse to start it, leaving the claim unremapped and so unable to
+  `PCIIOC_ENABLE`, when any RMRR page lies in managed memory. The
+  firmware reserves stolen memory, so this is a backstop.
+- Load RMRRs in 2 MB pieces, each one under the domain's spin lock, and
+  undo a partial load on failure. A gigabyte RMRR loaded under one hold
+  would keep interrupts off for far too long.
+- `gfxtest PATH` claims one function and checks it: remapped DMA and
+  interrupts, enable, a register map, a scattered IOVA allocation below
+  4 GB, an MSI, and no faults after a second. utiltest runs it against
+  the RV100 under QEMU (one INCLUDE_ALL unit). The deferred path itself
+  is checked on the Skylake NUC, where the graphics unit is display only.

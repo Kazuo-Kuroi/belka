@@ -89,6 +89,11 @@ int pci_md_init(void);
  * does nothing. Any context; never sleeps.
  */
 void pci_md_iommu_init(void);
+/*
+ * A function is being claimed by a user: its unit started, if it was
+ * left off at boot (one that remaps only displays). 0, or -1.
+ */
+int pci_md_iommu_claim(struct pci_dev *);
 int pci_dma_load(struct pci_dev *, paddr_t, size_t);
 /* Aliases for pinned pages. Unload the returned device range when done. */
 int pci_dma_iova(struct pci_dev *, const paddr_t *, size_t, uint64_t, paddr_t *);

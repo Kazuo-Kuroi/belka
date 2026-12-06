@@ -651,6 +651,12 @@ check "fbtest" "fbtest: 0 failures" /usr/tests/fbtest
 # device calls on edu.
 check "gfxtest" "gfxtest: 0 failures" /usr/tests/gfxtest
 
+# gfxtest's claim of any function (as on a real GPU), here the RV100:
+# remapped, enabled, scattered DMA in one device range, its interrupt,
+# no faults. Without interrupt remapping it must find the claim not
+# remapped, and fail.
+status "gfxtest: a claim of the RV100" 0 sh -c 'p=$(dmesg | sed -n "s/^pci \([0-9]*:[0-9]*\.[0-9]*\): 1002:5159 .*/\1/p" | head -n 1); [ -n "$p" ] || exit 1; o=$(/usr/tests/gfxtest "/dev/pci/$p" 2>&1); echo "$o"; if dmesg | grep -q "interrupt remapping on"; then echo "$o" | grep -q "gfxtest: 0 failures"; else echo "$o" | grep -q "gfxtest: 1 failures"; fi'
+
 # rv100d, the RV100 driver on libgfx, tests itself against QEMU's
 # RV100: EDID over DDC, the mode, 2D fills and copies checked in VRAM,
 # the cursor, vertical blank interrupts and flips, the CRTC put back.

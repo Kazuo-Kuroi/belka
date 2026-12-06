@@ -889,6 +889,12 @@ pciu_open(struct pci_dev *pd, int fflag, struct cred *cr)
                             fbcons_within(pd->pd_bar[i].pb_addr,
                             pd->pd_bar[i].pb_size))
                                 fbcons_release();
+                /*
+                 * Its IOMMU unit, if left off at boot for a display: on,
+                 * with the display's memory still reachable. Else the
+                 * claim goes on unremapped, and PCIIOC_ENABLE refuses.
+                 */
+                (void)pci_md_iommu_claim(pd);
                 s = spin_lock(&po->po_irqlock);
                 po->po_claimed = 1;
                 po->po_revoked = 0;

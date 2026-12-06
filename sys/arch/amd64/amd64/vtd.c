@@ -15,8 +15,11 @@
  * before any driver attaches, every function under an enabled unit gets
  * a domain: a context entry naming a second-level page table that maps
  * nothing but its RMRRs. A unit whose scope is only display devices is
- * left off, since the GPU scans the boot framebuffer out by DMA and
- * Belka has no driver for it.
+ * left off at boot, since the GPU scans the boot framebuffer out by DMA
+ * and no kernel driver has it; it is started when a user claims one of
+ * its functions (pci_md_iommu_claim), with the same domains and RMRRs
+ * (the boot framebuffer's memory among them, so the scanout goes on),
+ * then joins interrupt remapping, and stays on.
  *
  * Drivers then load what they give a device (pci_dma_load) and unload
  * it after (pci_dma_unload). A page is mapped at its own physical
@@ -57,6 +60,7 @@
 #include <sys/kthread.h>
 #include <sys/param.h>
 #include <sys/spinlock.h>
+#include <sys/synch.h>
 #include <sys/systm.h>
 #include <sys/time.h>
 
@@ -192,6 +196,7 @@ struct vtd_unit {
         int             vu_coherent;
         int             vu_levels;      /* 3 (39 bits) or 4 (48 bits) */
         int             vu_on;
+        int             vu_deferred;    /* display only: on at a claim */
         int             vu_qi;          /* queued invalidation on */
         int             vu_ir;          /* interrupt remapping on */
         const uint8_t   *vu_scope;      /* its DMAR device scope */
@@ -239,6 +244,8 @@ static int vtd_ir_on;
 static int vtd_eime;                    /* 32-bit (x2APIC) destinations */
 static int vtd_cfi_shown;                /* every unit latched CFI: old-format
                                            interrupts are blocked */
+static int vtd_ticking;                 /* faults being polled */
+static struct mutex vtd_late_lock;      /* starting a deferred unit */
 
 /* --- Registers. --- */
 
@@ -1138,6 +1145,45 @@ pci_md_selftest_msi_forge(struct pci_dev *pd, int how)
         return 0;
 }
 
+/* Whether unit u can remap interrupts, as the others do. */
+static int
+vtd_unit_can_ir(const struct vtd_unit *u, int x2)
+{
+        return u->vu_qi && (u->vu_ecap & ECAP_IR) != 0 &&
+            (!x2 || (u->vu_ecap & ECAP_EIM) != 0);
+}
+
+/*
+ * Unit u remapping interrupts through the shared table: 0, or -1.
+ * Old-format interrupts pass while cfi (they are blocked later).
+ */
+static int
+vtd_unit_ir(struct vtd_unit *u, int cfi, int *cfi_missing)
+{
+        int s, error;
+
+        s = spin_lock(&u->vu_lock);
+        vw64(u, VTD_IRTA, vtd_irtpa | (vtd_eime ? IRTA_EIME : 0) |
+            VTD_IRT_S);
+        error = vtd_gcmd(u, GCMD_SIRTP, GSTS_IRTPS, 1);
+        if (error == 0) {
+                vtd_iec(u, -1);
+                /* Best effort: not every unit (QEMU's) has it. */
+                if (cfi && vtd_gcmd(u, GCMD_CFI, GSTS_CFIS, 1) != 0)
+                        *cfi_missing = 1;
+        }
+        if (error == 0)
+                error = vtd_gcmd(u, GCMD_IRE, GSTS_IRES, 1);
+        spin_unlock(&u->vu_lock, s);
+        if (error != 0) {
+                printf("iommu%u: interrupt remapping does not turn on\n",
+                    u->vu_unit);
+                return -1;
+        }
+        u->vu_ir = 1;
+        return 0;
+}
+
 /*
  * Interrupt remapping on, on every unit that is on and can: one table
  * for all. Compatibility-format interrupts are let through only while
@@ -1155,8 +1201,7 @@ vtd_ir_start(void)
 
                 if (!u->vu_on)
                         continue;
-                if (!u->vu_qi || (u->vu_ecap & ECAP_IR) == 0 ||
-                    (x2 && (u->vu_ecap & ECAP_EIM) == 0)) {
+                if (!vtd_unit_can_ir(u, x2)) {
                         printf("iommu%u: interrupts not remapped (%s)\n", i,
                             !u->vu_qi ? "no queued invalidation" :
                             (u->vu_ecap & ECAP_IR) == 0 ? "not supported" :
@@ -1173,31 +1218,11 @@ vtd_ir_start(void)
         vtd_irt_flush(vtd_irt, 2 * PAGESIZE);
         for (unsigned int i = 0; i < vtd_nunits; i++) {
                 struct vtd_unit *u = &vtd_units[i];
-                int s, error;
 
-                if (!u->vu_on || !u->vu_qi || (u->vu_ecap & ECAP_IR) == 0 ||
-                    (x2 && (u->vu_ecap & ECAP_EIM) == 0))
+                if (!u->vu_on || !vtd_unit_can_ir(u, x2))
                         continue;
-                s = spin_lock(&u->vu_lock);
-                vw64(u, VTD_IRTA, vtd_irtpa | (x2 ? IRTA_EIME : 0) |
-                    VTD_IRT_S);
-                error = vtd_gcmd(u, GCMD_SIRTP, GSTS_IRTPS, 1);
-                if (error == 0) {
-                        vtd_iec(u, -1);
-                        /* Best effort: not every unit (QEMU's) has it. */
-                        if (vtd_gcmd(u, GCMD_CFI, GSTS_CFIS, 1) != 0)
-                                cfi_missing = 1;
-                }
-                if (error == 0)
-                        error = vtd_gcmd(u, GCMD_IRE, GSTS_IRES, 1);
-                spin_unlock(&u->vu_lock, s);
-                if (error != 0) {
-                        printf("iommu%u: interrupt remapping does not turn "
-                            "on\n", i);
-                        continue;
-                }
-                u->vu_ir = 1;
-                vtd_ir_on = 1;
+                if (vtd_unit_ir(u, 1, &cfi_missing) == 0)
+                        vtd_ir_on = 1;
         }
         if (!vtd_ir_on)
                 return;
@@ -1348,6 +1373,170 @@ pci_dma_faults(void)
 /* --- Start-up. --- */
 
 /*
+ * An RMRR loaded for pd: 2 MB at a time, so that the domain's spin lock
+ * (and interrupts) are not held across a large one (a GPU's stolen
+ * memory can be a gigabyte). 0, or an error with none of it loaded.
+ */
+#define VTD_RMRR_CHUNK  (2u << 20)
+
+static struct vtd_unit *vtd_unit_for(const struct pci_dev *);
+
+static int
+vtd_load_rmrr(struct pci_dev *pd, const struct vtd_rmrr *r)
+{
+        for (paddr_t p = r->rm_base; p < r->rm_end; p += VTD_RMRR_CHUNK) {
+                size_t n = r->rm_end - p < VTD_RMRR_CHUNK ?
+                    (size_t)(r->rm_end - p) : VTD_RMRR_CHUNK;
+                int error = pci_dma_load(pd, p, n);
+
+                if (error != 0) {
+                        if (p > r->rm_base)
+                                pci_dma_unload(pd, r->rm_base,
+                                    (size_t)(p - r->rm_base));
+                        return error;
+                }
+        }
+        return 0;
+}
+
+/*
+ * Whether an RMRR of a function under u lies, in part, in memory the
+ * page allocator manages: then the firmware's device would keep reaching
+ * pages the kernel gives to others, and the unit is better left off.
+ */
+static int
+vtd_rmrr_managed(struct vtd_unit *u, paddr_t *where)
+{
+        for (unsigned int k = 0; k < vtd_nrmrr; k++) {
+                const struct vtd_rmrr *r = &vtd_rmrrs[k];
+                int under = 0;
+
+                for (unsigned int i = 0; i < pci_ndevices() && !under; i++) {
+                        const struct pci_dev *p = pci_device(i);
+
+                        under = vtd_unit_for(p) == u &&
+                            vtd_scope_has(r->rm_scope, r->rm_scopelen,
+                            p->pd_bus, p->pd_dev, p->pd_fn);
+                }
+                if (!under)
+                        continue;
+                for (paddr_t p = r->rm_base; p < r->rm_end; p += PAGESIZE) {
+                        if (pa_to_page(p) != NULL) {
+                                *where = p;
+                                return 1;
+                        }
+                }
+        }
+        return 0;
+}
+
+/* pd under unit u: its domain, and its RMRRs mapped. 0, or -1. */
+static int
+vtd_device_start(struct vtd_unit *u, struct pci_dev *pd)
+{
+        struct vtd_domain *d;
+
+        if ((d = vtd_domain_new(u, pd)) == NULL) {
+                printf("iommu%u: no domain for %u:%02u.%u\n", u->vu_unit,
+                    pd->pd_bus, pd->pd_dev, pd->pd_fn);
+                return -1;
+        }
+        pd->pd_iommu = d;
+        for (unsigned int k = 0; k < vtd_nrmrr; k++) {
+                const struct vtd_rmrr *r = &vtd_rmrrs[k];
+
+                if (vtd_scope_has(r->rm_scope, r->rm_scopelen, pd->pd_bus,
+                    pd->pd_dev, pd->pd_fn) &&
+                    vtd_load_rmrr(pd, r) == 0)
+                        printf("iommu%u: %u:%02u.%u keeps %#jx-%#jx (RMRR)\n",
+                            u->vu_unit, pd->pd_bus, pd->pd_dev, pd->pd_fn,
+                            (uintmax_t)r->rm_base, (uintmax_t)r->rm_end - 1);
+        }
+        return 0;
+}
+
+/* The unit that remaps pd, from the units' own scopes; or NULL. */
+static struct vtd_unit *
+vtd_unit_for(const struct pci_dev *pd)
+{
+        const uint8_t *scopes[VTD_MAXUNITS];
+        size_t scopelens[VTD_MAXUNITS];
+
+        for (unsigned int i = 0; i < vtd_nunits; i++) {
+                scopes[i] = vtd_units[i].vu_scope;
+                scopelens[i] = vtd_units[i].vu_scopelen;
+        }
+        return vtd_unit_of(pd, scopes, scopelens);
+}
+
+/*
+ * pd is being claimed: if its unit was left off at boot (it remaps only
+ * displays), start it now. Each function under it gets its domain, with
+ * its RMRRs mapped before translation is on, so a scanout from them goes
+ * on undisturbed; then the unit remaps interrupts with the others. Its
+ * functions have no kernel driver, so none was doing DMA it does not
+ * know of. 0 if pd's DMA is remapped now (or never could be), or -1.
+ */
+int
+pci_md_iommu_claim(struct pci_dev *pd)
+{
+        struct vtd_unit *u;
+        paddr_t where;
+        unsigned int n = 0;
+        int cfi_missing = 0, error = 0;
+
+        if (pd->pd_iommu != NULL || (u = vtd_unit_for(pd)) == NULL ||
+            !u->vu_deferred)
+                return 0;
+        mutex_lock(&vtd_late_lock);
+        if (!u->vu_deferred || u->vu_on)
+                goto out;               /* another claim started it */
+        if (vtd_rmrr_managed(u, &where)) {
+                printf("iommu%u: an RMRR is in managed memory (%#jx): "
+                    "left off\n", u->vu_unit, (uintmax_t)where);
+                error = -1;
+                goto out;
+        }
+        u->vu_deferred = 0;
+        if (vtd_unit_start(u) != 0) {
+                error = -1;
+                goto out;
+        }
+        for (unsigned int i = 0; i < pci_ndevices(); i++) {
+                struct pci_dev *p = pci_device(i);
+
+                if (vtd_unit_for(p) == u && vtd_device_start(u, p) == 0)
+                        n++;
+        }
+        if (vtd_unit_enable(u) != 0) {
+                for (unsigned int i = 0; i < pci_ndevices(); i++) {
+                        struct pci_dev *p = pci_device(i);
+
+                        if (p->pd_iommu != NULL &&
+                            ((struct vtd_domain *)p->pd_iommu)->vd_unit == u)
+                                p->pd_iommu = NULL;
+                }
+                error = -1;
+                goto out;
+        }
+        u->vu_on = 1;
+        vtd_enabled = 1;
+        /* Its functions are displays: no I/O APIC sends through it. */
+        if (vtd_ir_on && vtd_unit_can_ir(u, vtd_eime))
+                (void)vtd_unit_ir(u, 0, &cfi_missing);
+        printf("iommu%u: on, for the claim of %u:%02u.%u: %u devices in "
+            "domains of their own, interrupts %sremapped\n", u->vu_unit,
+            pd->pd_bus, pd->pd_dev, pd->pd_fn, n, u->vu_ir ? "" : "not ");
+        if (!vtd_ticking) {
+                vtd_ticking = 1;
+                (void)timeout(vtd_tick, NULL, HZ / 10);
+        }
+out:
+        mutex_unlock(&vtd_late_lock);
+        return error;
+}
+
+/*
  * After the bus scan, before the drivers: the units on, each function
  * under one with its domain, and its RMRRs mapped.
  */
@@ -1361,6 +1550,7 @@ pci_md_iommu_init(void)
         size_t len;
         unsigned int domains = 0;
 
+        mutex_init(&vtd_late_lock, "vtdlate");
         if ((t = acpi_find_table("DMAR", 0, &len)) == NULL || len < 48)
                 return;
         if (boot_option_value("iommu", opt, sizeof(opt)) &&
@@ -1416,7 +1606,9 @@ pci_md_iommu_init(void)
                     u->vu_include_all ? ", every other device" : "");
                 if (!u->vu_include_all &&
                     vtd_display_only(scopes[i], scopelens[i])) {
-                        printf("iommu%u: only the display: left off\n", i);
+                        printf("iommu%u: only the display: off until it is "
+                            "claimed\n", i);
+                        u->vu_deferred = 1;
                         continue;
                 }
                 if (vtd_unit_start(u) == 0)
@@ -1426,30 +1618,9 @@ pci_md_iommu_init(void)
         for (unsigned int i = 0; i < pci_ndevices(); i++) {
                 struct pci_dev *pd = pci_device(i);
                 struct vtd_unit *u = vtd_unit_of(pd, scopes, scopelens);
-                struct vtd_domain *d;
 
-                if (u == NULL || !u->vu_on)
-                        continue;
-                if ((d = vtd_domain_new(u, pd)) == NULL) {
-                        printf("iommu%u: no domain for %u:%02u.%u\n",
-                            u->vu_unit, pd->pd_bus, pd->pd_dev, pd->pd_fn);
-                        continue;
-                }
-                pd->pd_iommu = d;
-                domains++;
-                for (unsigned int k = 0; k < vtd_nrmrr; k++) {
-                        const struct vtd_rmrr *r = &vtd_rmrrs[k];
-
-                        if (vtd_scope_has(r->rm_scope, r->rm_scopelen,
-                            pd->pd_bus, pd->pd_dev, pd->pd_fn) &&
-                            pci_dma_load(pd, r->rm_base,
-                            (size_t)(r->rm_end - r->rm_base)) == 0)
-                                printf("iommu%u: %u:%02u.%u keeps %#jx-%#jx "
-                                    "(RMRR)\n", u->vu_unit, pd->pd_bus,
-                                    pd->pd_dev, pd->pd_fn,
-                                    (uintmax_t)r->rm_base,
-                                    (uintmax_t)r->rm_end - 1);
-                }
+                if (u != NULL && u->vu_on && vtd_device_start(u, pd) == 0)
+                        domains++;
         }
 
         for (unsigned int i = 0; i < vtd_nunits; i++) {
@@ -1475,6 +1646,7 @@ pci_md_iommu_init(void)
                 printf("iommu: DMA remapping on, %u devices in domains of "
                     "their own\n", domains);
                 vtd_ir_start();
+                vtd_ticking = 1;
                 (void)timeout(vtd_tick, NULL, HZ / 10);
         }
 }
