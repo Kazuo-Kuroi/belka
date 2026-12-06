@@ -514,8 +514,18 @@ old child from the root. If one child remains, the AGI names that leaf as
 the new root. Recovery includes the retired tree blocks in the same
 extent-free intent as the inode chunk. In deeper trees, recovery can remove
 a record if the leaf retains enough records, borrow from a neighboring
-leaf, or merge two leaves if the parent that loses a child retains its
-minimum occupancy. Borrowing and merging can cross parent boundaries.
+leaf, or merge two leaves. Borrowing and merging can cross parent
+boundaries. Recovery prefers a merge whose parent keeps its minimum
+occupancy. Otherwise the parent that loses a child falls below its
+minimum and is rebalanced at its own level. It takes one child pointer
+from a sibling with one to spare, right sibling first, or merges with a
+sibling at the minimum. The merge removes a pointer from the next level
+up, which is rebalanced the same way. A root left with one child gives
+way to it: the AGI names the child as the new root, the tree loses a
+level, and the old root is retired with the other emptied blocks.
+Self-tests start from a three-level tree with both parents at the
+minimum, where the parents merge and the tree drops to two levels, and
+from one where the right parent has a pointer to spare and lends it.
 Recovery checks the leaf records, sibling links at every level, parent keys,
 allocation-group counters, and the chunk's physical bounds. A change to a
 leaf's first key propagates through ancestors whose first key also changes.
@@ -688,9 +698,7 @@ after the checkpoint body flush and after the home flush.
 
 The write path has no mount caller. Growing beyond three levels,
 splitting extent-free batches across multiple checkpoints, and reclaim of
-orphan directories in leaf or node format remain Stage 2 work. Recovery
-still needs inode tree rebalancing when a merge would leave an internal
-node below minimum occupancy.
+orphan directories in leaf or node format remain Stage 2 work.
 A torn header or body that fails the stamp and byte checks is rejected.
 Recovery of those cases and live transaction reservations remain open.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)

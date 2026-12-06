@@ -3293,7 +3293,7 @@ recovery_test_deep_chunk_image(unsigned ss, unsigned scenario, unsigned blocks)
         unsigned char *root = media + 16 * XFS_BLOCK_SIZE;
         const unsigned node_max = (XFS_BLOCK_SIZE - 16) / 8;
         const unsigned children = node_max / 2;
-        const unsigned counts[] = { children + (scenario == 15), children + (scenario == 16) };
+        const unsigned counts[] = { children + (scenario == 15), children + (scenario == 16 || scenario == 17) };
         const unsigned leaves = counts[0] + counts[1];
         const int borrow = scenario == 13 || scenario == 14;
         const int cross = borrow || scenario == 16;
@@ -3407,14 +3407,14 @@ test_xfs_retire_nonroot_chunk(struct xfs_mount *xm)
                 unsigned ss = sizes[i];
 
                 xm->dev->bd_secsize = ss;
-                for (unsigned n = 0; n < 17; n++) {
+                for (unsigned n = 0; n < 18; n++) {
                         struct xfs_recovery *r = NULL;
                         struct xfs_replay_orphans *orphan = NULL;
                         struct xfs_replay_free *extent = NULL;
                         struct xfs_replay_buffers *redo = NULL;
                         const struct xfs_log_vector *vectors;
                         size_t count;
-                        int valid = n < 3 || (n >= 6 && n <= 10) || n >= 13;
+                        int valid = n < 3 || (n >= 6 && n <= 11) || n >= 13;
 
                         recovery_disk.window_fsb = 0;
                         if (n >= 9) {
@@ -3430,7 +3430,7 @@ test_xfs_retire_nonroot_chunk(struct xfs_mount *xm)
                                 continue;
                         int error = xfs_recovery_prepare_orphans(r, &orphan, &vectors, &count);
 
-                        CHECK(error == (valid ? 0 : n == 11 ? EOPNOTSUPP : EIO));
+                        CHECK(error == (valid ? 0 : EIO));
                         CHECK(recovery_disk.step == 0);
                         if (!valid) {
                                 CHECK(orphan == NULL && vectors == NULL && count == 0);
@@ -3473,6 +3473,52 @@ test_xfs_retire_nonroot_chunk(struct xfs_mount *xm)
 
                                 CHECK(xfs_recovery_write(r, writes, count) == 0);
                                 CHECK(xfs_clean_log(xm) == 0);
+                                if (n == 11 || n == 17) {
+                                        /*
+                                         * Leaves 100 and 101 merge, so parent 17 falls below
+                                         * its minimum: it merges with parent 18 and the root
+                                         * gives way (11), or borrows 18's first child (17).
+                                         */
+                                        const unsigned node_max = (XFS_BLOCK_SIZE - 16) / 8;
+                                        const unsigned char *leaf = media + 100 * XFS_BLOCK_SIZE;
+                                        const unsigned char *next = media + 102 * XFS_BLOCK_SIZE;
+                                        const unsigned char *lower = media + 17 * XFS_BLOCK_SIZE;
+                                        const unsigned char *upper = media + 18 * XFS_BLOCK_SIZE;
+                                        const unsigned char *keys = lower + 16, *ptrs = keys + node_max * 4;
+                                        const uint64_t inodes = ((n == 11 ? UINT64_C(510) : 511) * 127 - 1) * 64;
+
+                                        CHECK(xfs_be16(leaf + 6) == 253 && xfs_be32(leaf + 12) == 102);
+                                        CHECK(xfs_be32(next + 8) == 100);
+                                        CHECK(xfs_be32(keys) == 1028 * 16 && xfs_be32(ptrs) == 100);
+                                        CHECK(xfs_be32(keys + 4) == 2048 * 16 && xfs_be32(ptrs + 4) == 102);
+                                        CHECK(xfs_be32(keys + 254 * 4) == 131584 * 16 && xfs_be32(ptrs + 254 * 4) == 355);
+                                        CHECK(xfs_be16(lower + 4) == 1 && xfs_be32(lower + 8) == UINT32_MAX);
+                                        if (n == 11) {
+                                                CHECK(xfs_be32(agi + 24) == 2 && xfs_be32(agi + 20) == 17);
+                                                CHECK(xfs_be16(lower + 6) == 509 && xfs_be32(lower + 12) == UINT32_MAX);
+                                                CHECK(xfs_be32(keys + 508 * 4) == 261632 * 16);
+                                                CHECK(xfs_be32(ptrs + 508 * 4) == 609);
+                                                CHECK(xfs_be64(media + 144) == 11);
+                                                CHECK(xfs_be64(bno + 16) == (UINT64_C(16) << 32 | 1));
+                                                CHECK(xfs_be64(bno + 24) == (UINT64_C(18) << 32 | 1));
+                                                CHECK(xfs_be64(bno + 56) == (UINT64_C(101) << 32 | 1));
+                                                CHECK(xfs_be64(bno + 64) == (UINT64_C(1024) << 32 | 4));
+                                        } else {
+                                                CHECK(xfs_be32(agi + 24) == 3 && xfs_be32(agi + 20) == 16);
+                                                CHECK(xfs_be16(lower + 6) == 255 && xfs_be32(lower + 12) == 18);
+                                                CHECK(xfs_be16(upper + 6) == 255 && xfs_be32(upper + 8) == 17);
+                                                CHECK(xfs_be32(upper + 16) == 132096 * 16);
+                                                CHECK(xfs_be32(upper + 16 + node_max * 4) == 356);
+                                                CHECK(xfs_be32(root + 20) == 132096 * 16);
+                                                CHECK(xfs_be64(media + 144) == 9);
+                                                CHECK(xfs_be64(bno + 40) == (UINT64_C(101) << 32 | 1));
+                                                CHECK(xfs_be64(bno + 48) == (UINT64_C(1024) << 32 | 4));
+                                        }
+                                        CHECK(xfs_be64(media + 128) == inodes && xfs_be64(media + 136) == inodes - 1);
+                                        CHECK(xfs_be32(agi + 16) == inodes && xfs_be32(agi + 28) == inodes - 1);
+                                        CHECK(xfs_be32(agi + XFS_AGI_UNLINK + 4) == UINT32_MAX);
+                                        goto done;
+                                }
                                 if (n >= 15) {
                                         unsigned retired = n == 15 ? 101 : 355;
                                         unsigned agb = n == 15 ? 1024 : 131576;
