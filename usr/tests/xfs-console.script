@@ -20,9 +20,56 @@ expect \r\nraw-write-1\r\n
 send readlink /mnt/xfs/small/remote | wc -c\r
 expect \r\n201\r\n
 send ls /mnt/xfs/block | wc -l; ls /mnt/xfs/leaf | wc -l; ls /mnt/xfs/node | wc -l\r
-expect \r\n25\r\n160\r\n1200\r\n 30000
+expect \r\n27\r\n162\r\n1202\r\n 30000
 send cat /mnt/xfs/node/entry-1199-with-a-long-name\r
 expect \r\nBelka XFS V4\r\n
+send cat /mnt/xfs/block/collide-000008 /mnt/xfs/leaf/collide-100000 /mnt/xfs/node/collide-000008 | wc -l\r
+expect \r\n3\r\n 30000
+send cat /mnt/xfs/node/entry-0600-with-a-long-name /mnt/xfs/leaf/entry-0159-with-a-long-name\r
+expect \r\nBelka XFS V4\r\nBelka XFS V4\r\n
+send ls /mnt/xfs/node/entry-1200-with-a-long-name /mnt/xfs/leaf/collide-000009; echo missing-$?\r
+expect \r\nmissing-1\r\n
+send ls /mnt/xfs/badindex | wc -l; cat /mnt/xfs/badindex/entry-0004-with-a-long-name\r
+expect \r\n27\r\nBelka XFS V4\r\n
+send cat /mnt/xfs/badindex/entry-0003-with-a-long-name; echo badindex-$?\r
+expect I/O error
+expect \r\nbadindex-1\r\n
+
+send stat -f '%z %b' /mnt/xfs/data/extents; tr -d '\\000' < /mnt/xfs/data/extents | tr '\\n' ' '; echo\r
+expect \r\n49152 48\r\nextents-000001 extents-000002 extents-000004 extents-000005 extents-000006 extents-000009 \r\n
+send for b in 0 3 4 8 9 11; do dd if=/mnt/xfs/data/extents bs=4096 skip=$b count=1 2>/dev/null | tr -d '\\000' | wc -c; done | tr '\\n' ' '; echo\r
+expect \r\n0 0 15 0 15 0 \r\n
+send tr -d '\\000' < /mnt/xfs/data/btree | wc -l; tr -d '\\000' < /mnt/xfs/data/btree | sed -n '1p;254p;255p;600p'\r
+expect \r\n600\r\nbtree-000000\r\nbtree-000506\r\nbtree-000508\r\nbtree-001198\r\n 30000
+send for b in 506 507 508 1199 1200; do dd if=/mnt/xfs/data/btree bs=4096 skip=$b count=1 2>/dev/null | tr -d '\\000' | wc -c; done | tr '\\n' ' '; echo\r
+expect \r\n13 0 13 0 0 \r\n
+send stat -f %z /mnt/xfs/data/prealloc; tr -d '\\000' < /mnt/xfs/data/prealloc | tr '\\n' ' '; echo\r
+expect \r\n16400\r\nprealloc-000000 prealloc-000001 \r\n
+
+send cd /mnt/xfs/special; for f in *; do stat -f '%N %HT %r %Sp %u %g' $f; done; cd /\r
+expect \r\nbdev Block Device 30064771081 brw-r----- 0 6\r\ncdev Character Device 17179869189 crw--w---- 0 5\r\nfifo Fifo File 0 prw-rw-rw- 0 0\r\nsock Socket 0 srw-rw-rw- 0 0\r\n
+send ls -F /mnt/xfs/special | tr '\\n' ' '; echo\r
+expect \r\nbdev cdev fifo| sock= \r\n
+send cat /mnt/xfs/special/cdev; echo cdev-$?\r
+expect No such device or address
+expect \r\ncdev-1\r\n
+send (echo through-the-fifo > /mnt/xfs/special/fifo &); cat /mnt/xfs/special/fifo\r
+expect \r\nthrough-the-fifo\r\n 15000
+
+send cd /mnt/xfs/attr; cat none short leaf node remote acldefault | wc -l; cd /\r
+expect \r\n6\r\n 30000
+send cat /mnt/xfs/attr/acl; echo acl-$?\r
+expect Operation not supported
+expect \r\nacl-1\r\n
+send cat /mnt/xfs/attr/aclremote; echo aclremote-$?\r
+expect Operation not supported
+expect \r\naclremote-1\r\n
+send cat /mnt/xfs/attr/aclhole; echo aclhole-$?\r
+expect I/O error
+expect \r\naclhole-1\r\n
+send ls /mnt/xfs/attr | wc -l\r
+expect \r\n9\r\n
+
 send touch /mnt/xfs/fail; echo write-$?\r
 expect Read-only file system
 expect \r\nwrite-1\r\n
@@ -42,7 +89,20 @@ expect v5-rw-1\r\n
 send mount -F xfs -o ro /dev/nvd0 /mnt/xfs; echo mounted-4k-$?\r
 expect \r\nmounted-4k-0\r\n 30000
 send cat /mnt/xfs/small/local; ls /mnt/xfs/node | wc -l\r
-expect \r\nBelka XFS V4\r\n1200\r\n 30000
+expect \r\nBelka XFS V4\r\n1202\r\n 30000
+send cat /mnt/xfs/node/collide-100000 /mnt/xfs/block/collide-000008; ls /mnt/xfs/node/entry-1200-with-a-long-name; echo missing-4k-$?\r
+expect \r\nBelka XFS V4\r\nBelka XFS V4\r\n
+expect \r\nmissing-4k-1\r\n
+send cat /mnt/xfs/badindex/entry-0003-with-a-long-name; echo badindex-4k-$?\r
+expect I/O error
+expect \r\nbadindex-4k-1\r\n
+send tr -d '\\000' < /mnt/xfs/data/btree | sed -n '255p;600p'; tr -d '\\000' < /mnt/xfs/data/prealloc | wc -l\r
+expect \r\nbtree-000508\r\nbtree-001198\r\n2\r\n 30000
+send ls -F /mnt/xfs/special | tr '\\n' ' '; echo; stat -f '%HT %r' /mnt/xfs/special/cdev\r
+expect \r\nbdev cdev fifo| sock= \r\nCharacter Device 17179869189\r\n
+send cd /mnt/xfs/attr; cat none short leaf node remote acldefault | wc -l; cat acl; cd /\r
+expect \r\n6\r\n 30000
+expect Operation not supported
 send umount /mnt/xfs; echo unmounted-4k-$?\r
 expect \r\nunmounted-4k-0\r\n
 send halt\r

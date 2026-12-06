@@ -4,7 +4,10 @@
  * SPDX-License-Identifier: MIT
  */
 
-/* Walk V2 data entries. Leaf and node indexes do not contain names. */
+/*
+ * Version 2 directories. Lookups follow the hash index of block, leaf and
+ * node directories; readdir walks the data entries in offset order.
+ */
 #include <sys/dirent.h>
 #include <sys/errno.h>
 #include <sys/kmem.h>
@@ -17,6 +20,11 @@
 #define DIR2_DATA       0x58443244
 #define DIR2_HEADER     16
 #define DIR2_FREE       0xffff
+#define DIR2_LEAF1      0xd2f1
+#define DIR2_LEAFN      0xd2ff
+#define DA_NODE         0xfebe
+#define DA_HEADER       16
+#define DA_MAXDEPTH     5
 
 struct dir_walk {
         const char *name;
@@ -250,6 +258,271 @@ dir_block(struct xfs_inode *ip, struct dir_walk *walk, unsigned char *p,
         }
         return 0;
 }
+/*
+ * The name hash shared by directories and attributes: rotate the running
+ * value left by seven bits and fold in each byte.
+ */
+uint32_t
+xfs_da_hash(const unsigned char *name, size_t len)
+{
+        uint32_t hash = 0;
+
+        for (size_t i = 0; i < len; i++)
+                hash = name[i] ^ (hash << 7 | hash >> 25);
+        return hash;
+}
+
+/*
+ * Check an intermediate dabtree block of the given size and level and
+ * choose the child whose upper hash bound is the first at or above hash.
+ * *child is zero when hash is above every bound.
+ */
+int
+xfs_da_node(const unsigned char *p, unsigned size, unsigned level, uint32_t hash,
+    uint32_t *child)
+{
+        unsigned count = xfs_be16(p + 12);
+        uint32_t previous = 0;
+
+        *child = 0;
+        if (xfs_be16(p + 8) != DA_NODE || xfs_be16(p + 14) != level ||
+            count == 0 || count > (size - DA_HEADER) / 8)
+                return EIO;
+        for (unsigned i = 0; i < count; i++) {
+                const unsigned char *e = p + DA_HEADER + i * 8;
+                uint32_t bound = xfs_be32(e);
+
+                if (bound < previous || xfs_be32(e + 4) == 0)
+                        return EIO;
+                previous = bound;
+                if (*child == 0 && bound >= hash)
+                        *child = xfs_be32(e + 4);
+        }
+        return 0;
+}
+
+/* Read the directory block that starts at file block lbn. */
+static int
+dir_read(struct xfs_inode *ip, uint64_t lbn, unsigned char *p, unsigned size)
+{
+        struct xfs_extent ex = { 0 };
+
+        for (unsigned i = 0; i < size; i += XFS_BLOCK_SIZE, lbn++) {
+                int error;
+
+                if ((ex.count == 0 || lbn - ex.start >= ex.count) &&
+                    (error = xfs_find_extent(ip, lbn, &ex)) != 0)
+                        return error;
+                if (ex.count == 0 || ex.unwritten || ex.start > lbn ||
+                    lbn - ex.start >= ex.count)
+                        return EIO;
+                error = xfs_read_block(ip->mount, ex.disk + lbn - ex.start, p + i);
+                if (error != 0)
+                        return error;
+        }
+        return 0;
+}
+
+struct dir_probe {
+        const unsigned char *name;
+        size_t namelen;
+        uint32_t hash;
+        uint64_t ino;
+        unsigned char *data;    /* the last data block read */
+        uint64_t data_lbn;      /* its file block, or UINT64_MAX */
+};
+
+/*
+ * Follow one index entry to its data entry. The address is the byte
+ * offset in the data space in eight-byte units, and must land on the
+ * start of a live entry.
+ */
+static int
+probe_entry(struct xfs_inode *ip, struct dir_probe *probe, const unsigned char *block,
+    unsigned end, uint32_t address)
+{
+        struct xfs_mount *xm = ip->mount;
+        unsigned dbsize = XFS_BLOCK_SIZE << xm->dir_shift;
+        uint64_t offset = (uint64_t)address * 8;
+        unsigned at = (unsigned)(offset & (dbsize - 1)), bytes, len;
+        const unsigned char *p = block;
+        int error;
+
+        if (p == NULL) {
+                uint64_t lbn = (offset & ~(uint64_t)(dbsize - 1)) / XFS_BLOCK_SIZE;
+
+                if (offset >= (uint64_t)ip->attr.va_size)
+                        return EIO;
+                if (probe->data_lbn != lbn) {
+                        probe->data_lbn = UINT64_MAX;
+                        error = dir_read(ip, lbn, probe->data, dbsize);
+                        if (error != 0)
+                                return error;
+                        if (xfs_be32(probe->data) != DIR2_DATA)
+                                return EIO;
+                        probe->data_lbn = lbn;
+                }
+                p = probe->data;
+                end = dbsize;
+        } else if (offset >= dbsize) {
+                return EIO;
+        }
+        if (at < DIR2_HEADER || at >= end ||
+            (error = dir_record(p, at, end, xm->ftype, &bytes, &len)) != 0 ||
+            len == 0)
+                return EIO;
+        if (len == probe->namelen && memcmp(p + at + 9, probe->name, len) == 0) {
+                probe->ino = xfs_be64(p + at);
+                if (probe->ino == 0 ||
+                    xfs_da_hash(p + at + 9, len) != probe->hash)
+                        return EIO;
+        }
+        return 0;
+}
+
+/*
+ * Check a hash-ordered index of count entries and probe every live entry
+ * with the wanted hash. *tail reports whether the last entry has that
+ * hash, so the run may continue in the right sibling.
+ */
+static int
+probe_index(struct xfs_inode *ip, struct dir_probe *probe, const unsigned char *ents,
+    unsigned count, unsigned stale, const unsigned char *block, unsigned end,
+    int *tail)
+{
+        uint32_t previous = 0;
+        unsigned unused = 0;
+
+        *tail = 0;
+        for (unsigned i = 0; i < count; i++) {
+                uint32_t hash = xfs_be32(ents + i * 8);
+                uint32_t address = xfs_be32(ents + i * 8 + 4);
+                int error;
+
+                if (hash < previous)
+                        return EIO;
+                previous = hash;
+                if (address == 0) {
+                        unused++;
+                        continue;
+                }
+                if (hash != probe->hash || probe->ino != 0)
+                        continue;
+                error = probe_entry(ip, probe, block, end, address);
+                if (error != 0)
+                        return error;
+        }
+        if (unused != stale)
+                return EIO;
+        *tail = count != 0 && previous == probe->hash;
+        return 0;
+}
+
+/* Find a name in a block, leaf or node directory through its hash index. */
+static int
+indexed_lookup(struct xfs_inode *ip, struct dir_probe *probe)
+{
+        struct xfs_mount *xm = ip->mount;
+        unsigned dbsize = XFS_BLOCK_SIZE << xm->dir_shift;
+        uint64_t size = (uint64_t)ip->attr.va_size;
+        uint64_t leaf_lbn = XFS_DIR_SPACE / XFS_BLOCK_SIZE;
+        uint64_t lbn = leaf_lbn;
+        unsigned char *p;
+        unsigned level = 0, depth = 0, hops = 0;
+        int error, tail;
+
+        if ((size % dbsize) != 0 || size == 0 || size > XFS_DIR_SPACE)
+                return EIO;
+        p = kmem_alloc(dbsize, KM_SLEEP);
+        probe->data = kmem_alloc(dbsize, KM_SLEEP);
+        probe->data_lbn = UINT64_MAX;
+        if (size == dbsize) {
+                unsigned end, live;
+
+                /* A block directory keeps its index at the end of the block. */
+                error = dir_read(ip, 0, p, dbsize);
+                if (error == 0 && xfs_be32(p) != DIR2_BLOCK)
+                        error = EIO;
+                if (error == 0)
+                        error = block_dir_index(p, dbsize, &end, &live);
+                if (error == 0)
+                        error = probe_index(ip, probe, p + end,
+                            (dbsize - 8 - end) / 8, xfs_be32(p + dbsize - 4),
+                            p, end, &tail);
+                goto out;
+        }
+        for (;;) {
+                uint32_t child;
+
+                if ((error = dir_read(ip, lbn, p, dbsize)) != 0)
+                        goto out;
+                if (xfs_be16(p + 8) != DA_NODE)
+                        break;
+                if (depth == 0)
+                        level = xfs_be16(p + 14);
+                if (level == 0 || level >= DA_MAXDEPTH || depth++ >= DA_MAXDEPTH) {
+                        error = EIO;
+                        goto out;
+                }
+                if ((error = xfs_da_node(p, dbsize, level, probe->hash,
+                    &child)) != 0 || child == 0)
+                        goto out;
+                if (child < leaf_lbn || child >= 2 * leaf_lbn ||
+                    (child & ((1u << xm->dir_shift) - 1)) != 0) {
+                        error = EIO;
+                        goto out;
+                }
+                lbn = child;
+                level--;
+        }
+        if (level != 0) {
+                error = EIO;
+                goto out;
+        }
+        for (;;) {
+                unsigned magic = xfs_be16(p + 8);
+                unsigned count = xfs_be16(p + 12), stale = xfs_be16(p + 14);
+                unsigned limit = dbsize - DA_HEADER;
+                uint32_t next = xfs_be32(p);
+
+                if (magic == DIR2_LEAF1 && depth == 0) {
+                        /* The single leaf ends with the best-free table. */
+                        uint32_t bests = xfs_be32(p + dbsize - 4);
+
+                        if (bests > (dbsize - DA_HEADER - 4) / 2) {
+                                error = EIO;
+                                goto out;
+                        }
+                        limit -= 4 + bests * 2;
+                        next = 0;
+                } else if (magic != DIR2_LEAFN) {
+                        error = EIO;
+                        goto out;
+                }
+                if (count > limit / 8 || stale > count) {
+                        error = EIO;
+                        goto out;
+                }
+                error = probe_index(ip, probe, p + DA_HEADER, count, stale,
+                    NULL, 0, &tail);
+                if (error != 0 || probe->ino != 0 || !tail || next == 0)
+                        goto out;
+                /* Equal hashes continue in the right sibling leaf. */
+                if (++hops > 1024 || next < leaf_lbn || next >= 2 * leaf_lbn ||
+                    next == lbn) {
+                        error = EIO;
+                        goto out;
+                }
+                lbn = next;
+                if ((error = dir_read(ip, lbn, p, dbsize)) != 0)
+                        goto out;
+        }
+out:
+        kmem_free(probe->data, dbsize);
+        kmem_free(p, dbsize);
+        return error;
+}
+
 
 static int
 mapped_dir(struct xfs_inode *ip, struct dir_walk *walk)
@@ -285,19 +558,7 @@ mapped_dir(struct xfs_inode *ip, struct dir_walk *walk)
                         offset = ex.start * XFS_BLOCK_SIZE;
                         continue;
                 }
-                for (unsigned i = 0; i < dbsize; i += XFS_BLOCK_SIZE, logical++) {
-                        if (logical - ex.start >= ex.count &&
-                            (error = xfs_find_extent(ip, logical, &ex)) != 0)
-                                break;
-                        if (ex.count == 0 || ex.unwritten || ex.start > logical) {
-                                error = EIO;
-                                break;
-                        }
-                        error = xfs_read_block(ip->mount,
-                            ex.disk + logical - ex.start, p + i);
-                        if (error != 0)
-                                break;
-                }
+                error = dir_read(ip, logical, p, dbsize);
                 if (error != 0 ||
                     (error = dir_block(ip, walk, p, offset, dbsize)) != 0 ||
                     walk->stopped)
@@ -323,14 +584,34 @@ xfs_lookup(struct vnode *vp, const char *name, struct vnode **vpp,
     struct cred *cr)
 {
         struct xfs_inode *ip = vp->v_data;
-        struct dir_walk walk = { .name = name, .namelen = strlen(name) };
+        size_t len = strlen(name);
+        uint64_t ino;
         int error = VOP_ACCESS(vp, VEXEC, cr);
 
-        if (error == 0)
-                error = walk_dir(vp, &walk);
         if (error != 0)
                 return error;
-        return walk.ino != 0 ? xfs_vget(ip->mount, walk.ino, vpp) : ENOENT;
+        if (vp->v_type != VDIR)
+                return ENOTDIR;
+        if (len == 0 || len > 255)
+                return ENOENT;
+        if (ip->format == XFS_LOCAL) {
+                struct dir_walk walk = { .name = name, .namelen = len };
+
+                error = short_dir(ip, &walk);
+                ino = walk.ino;
+        } else {
+                struct dir_probe probe = {
+                        .name = (const unsigned char *)name,
+                        .namelen = len,
+                        .hash = xfs_da_hash((const unsigned char *)name, len)
+                };
+
+                error = indexed_lookup(ip, &probe);
+                ino = probe.ino;
+        }
+        if (error != 0)
+                return error;
+        return ino != 0 ? xfs_vget(ip->mount, ino, vpp) : ENOENT;
 }
 
 int

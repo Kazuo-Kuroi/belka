@@ -730,7 +730,8 @@ $(XFS_LOG_FIXTURE): tools/xfs-log-fixture.c sys/fs/xfs/xfs_logfmt.c $(XFS_FORMAT
 test-xfs-log: $(XFS_LOGCHECK) $(XFS_LOG_FIXTURE) tools/test-xfs-log.sh
 	sh tools/test-xfs-log.sh $(XFS_LOGCHECK) $(XFS_LOG_FIXTURE)
 
-# XFS fixtures need a host mkfs.xfs with V4 support.
+# XFS fixtures need a host mkfs.xfs with V4 support. xfs_db and xfs_repair
+# default to the same directory; set XFS_DB and XFS_REPAIR to override.
 MKFS_XFS        ?= mkfs.xfs
 XFS_TEST_DIR    := $(BUILD)/xfs-test
 
@@ -738,7 +739,9 @@ XFS_TEST_DIR    := $(BUILD)/xfs-test
 test-xfs: test-xfs-log $(BOOT_ISO) $(ROOT_DEPS) $(CONDRIVE) \
           usr/tests/xfs-console.script \
           tools/mkxfs-test.sh tools/console-test.sh
-	MKFS_XFS=$(MKFS_XFS) sh tools/mkxfs-test.sh $(XFS_TEST_DIR)
+	MKFS_XFS=$(MKFS_XFS) $(if $(XFS_DB),XFS_DB=$(XFS_DB)) \
+	    $(if $(XFS_REPAIR),XFS_REPAIR=$(XFS_REPAIR)) \
+	    sh tools/mkxfs-test.sh $(XFS_TEST_DIR)
 	sh tools/mkroot.sh $(XFS_TEST_DIR)/root.img $(SYS_DIR) $(LIBC_SODIR)
 	cd $(XFS_TEST_DIR) && sha256sum v4.img v5.img v4-4k.img > preboot.sha
 	sh tools/console-test.sh $(CONDRIVE) usr/tests/xfs-console.script \

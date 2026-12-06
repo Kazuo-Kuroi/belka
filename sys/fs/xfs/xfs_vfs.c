@@ -198,8 +198,14 @@ const struct vfsops xfs_vfsops = {
 };
 
 static int
-xfs_open(struct vnode **vpp __unused, int flags, struct cred *cr __unused)
+xfs_open(struct vnode **vpp, int flags, struct cred *cr __unused)
 {
+        /*
+         * Device nodes name a device without reaching it: Belka opens
+         * devices through devfs, and fifofs stands in for FIFOs.
+         */
+        if ((*vpp)->v_type == VCHR || (*vpp)->v_type == VBLK)
+                return ENXIO;
         return flags & FWRITE ? EROFS : 0;
 }
 
@@ -215,7 +221,9 @@ xfs_access(struct vnode *vp, int mode, struct cred *cr)
 {
         const struct xfs_inode *ip = vp->v_data;
 
-        if ((mode & VWRITE) != 0)
+        /* Writing a FIFO or device changes no file system state. */
+        if ((mode & VWRITE) != 0 && (vp->v_type == VREG ||
+            vp->v_type == VDIR || vp->v_type == VLNK))
                 return EROFS;
         return vaccess(vp->v_type, ip->attr.va_mode, ip->attr.va_uid,
             ip->attr.va_gid, mode, cr);

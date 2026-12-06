@@ -6377,3 +6377,43 @@ and [Issue 6 c99](https://www.gaertner.de/~neitzel/susv3/utilities/c99.html).
   4 GB, an MSI, and no faults after a second. utiltest runs it against
   the RV100 under QEMU (one INCLUDE_ALL unit). The deferred path itself
   is checked on the Skylake NUC, where the graphics unit is display only.
+
+## XFS V4 read-only reader: the Stage 1 gaps (2026-12-06)
+
+Closes the reader gaps against the Stage 1 exit gate in
+[xfs-v4.md](xfs-v4.md#integration-stages), which records the details.
+
+- **Fixtures.** `tools/mkxfs-test.sh` gets holes, several extents and a
+  600-extent B+tree data fork from the prototype file, because stock
+  `mkfs.xfs` copies holes. A short last AG comes from `-d agsize=120m`
+  on the 400 MiB image. Shapes a prototype cannot express are made with
+  `xfs_db -x` from the same xfsprogs: an unwritten extent, a socket,
+  and attributes in each layout. `xfs_repair -n` must accept the image
+  before deliberate damage is added. Both are stock binaries the user
+  has installed, run on disposable images as oracles; nothing is
+  downloaded or built from GPL sources.
+- **Special inodes.** Device, FIFO and socket inodes use the device fork
+  format, with no data blocks and zero size. A device number is split
+  14/18 bits into major and minor, as observed from stock prototype
+  entries, and reaches `getattr` as `va_rdev`. Device nodes on XFS do
+  not open a device (`ENXIO`), because Belka has no specfs for disk file
+  systems and reaches devices through devfs. FIFOs open through fifofs,
+  and `VOP_ACCESS` refuses write access with `EROFS` only for regular
+  files, directories and symlinks.
+- **Lookup.** `xfs_lookup` follows the hash index of block, leaf and
+  node directories and checks what it touches: hash order, stale
+  counts, node levels and child ranges, and that each probed address
+  lands on a live entry whose name has the indexed hash. A bad index is
+  `EIO`, not a fallback to scanning. `readdir` keeps the linear walk,
+  which yields offset-ordered cookies.
+- **Attributes.** Attribute forks are parsed read-only (short form,
+  leaf, node, remote values), and inodes with attributes are no longer
+  refused. Access control lists are permission inputs Belka does not
+  evaluate yet, so an inode with an access list (`SGI_ACL_FILE` in the
+  trusted namespace) returns `EOPNOTSUPP`. The value encoding is left
+  until a documented source for it is found. Default lists are
+  accepted because a read-only mount creates nothing.
+- **Known gap.** mlibc's `major()` and `minor()` decode Linux's `dev_t`
+  layout, not the kernel's `makedev` (major in the high 32 bits). So
+  `ls -l` prints the wrong numbers for every device node, devfs included.
+  The test checks the raw `st_rdev`.

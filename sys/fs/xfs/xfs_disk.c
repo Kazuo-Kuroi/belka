@@ -9,6 +9,7 @@
 #include <sys/buf.h>
 #include <sys/errno.h>
 #include <sys/kmem.h>
+#include <sys/mkdev.h>
 #include <sys/stat.h>
 #include <sys/systm.h>
 
@@ -201,7 +202,7 @@ inode_time(const unsigned char *p, struct timespec *ts)
 void
 xfs_free_inode(struct xfs_inode *ip)
 {
-        kmem_free(ip, sizeof(*ip) + ip->fork_size);
+        kmem_free(ip, sizeof(*ip) + ip->literal_size);
 }
 
 int
@@ -211,10 +212,13 @@ xfs_read_inode(struct xfs_mount *xm, uint64_t ino, struct xfs_inode **ipp)
         uint64_t ag = ino >> ashift;
         uint64_t agino = ino & ((UINT64_C(1) << ashift) - 1);
         unsigned offset = (ino & ((1u << xm->inop_shift) - 1)) * xm->inode_size;
+        unsigned literal = xm->inode_size - XFS_INODE_CORE;
         struct xfs_inode *ip;
         struct buf *bp;
         const unsigned char *p;
-        unsigned fork_size, format;
+        unsigned fork_size, format, aformat = 0, anextents = 0;
+        uint64_t size;
+        uint32_t nextents;
         mode_t mode;
         enum vtype type;
         int error;
@@ -237,19 +241,25 @@ xfs_read_inode(struct xfs_mount *xm, uint64_t ino, struct xfs_inode **ipp)
         }
         mode = xfs_be16(p + 2);
         format = p[5];
-        fork_size = xm->inode_size - XFS_INODE_CORE;
+        size = xfs_be64(p + 56);
+        nextents = xfs_be32(p + 76);
+        fork_size = literal;
         if (p[82] != 0) {
-                unsigned split = (unsigned)p[82] * 8;
-
-                if (split >= fork_size)
+                fork_size = (unsigned)p[82] * 8;
+                anextents = xfs_be16(p + 80);
+                aformat = p[83];
+                if (fork_size >= literal)
                         goto out;
-                /* An empty extent-form attribute fork reserves space
-                 * without carrying attributes or access control data. */
-                if (p[83] != XFS_EXTENTS || xfs_be16(p + 80) != 0) {
-                        error = EOPNOTSUPP;
+                /* Shape checks only; xfs_attr.c reads the records. */
+                if (aformat == XFS_LOCAL) {
+                        if (anextents != 0)
+                                goto out;
+                } else if (aformat == XFS_EXTENTS) {
+                        if (anextents > (literal - fork_size) / 16)
+                                goto out;
+                } else if (aformat != XFS_BTREE || anextents == 0) {
                         goto out;
                 }
-                fork_size = split;
         } else if (xfs_be16(p + 80) != 0) {
                 goto out;
         }
@@ -257,41 +267,67 @@ xfs_read_inode(struct xfs_mount *xm, uint64_t ino, struct xfs_inode **ipp)
         case S_IFDIR: type = VDIR; break;
         case S_IFLNK: type = VLNK; break;
         case S_IFREG: type = VREG; break;
-        default: error = EOPNOTSUPP; goto out;
+        case S_IFCHR: type = VCHR; break;
+        case S_IFBLK: type = VBLK; break;
+        case S_IFIFO: type = VFIFO; break;
+        case S_IFSOCK: type = VSOCK; break;
+        default: goto out;
         }
-        if (format == XFS_LOCAL) {
-                if (type == VREG || xfs_be64(p + 56) > fork_size ||
-                    xfs_be32(p + 76) != 0)
+        if (type != VDIR && type != VLNK && type != VREG) {
+                /* Special files hold a 32-bit device number and no data. */
+                if (format != XFS_DEV || fork_size < 4 || size != 0 ||
+                    nextents != 0 || xfs_be64(p + 64) != 0)
+                        goto out;
+        } else if (format == XFS_LOCAL) {
+                if (type == VREG || size > fork_size || nextents != 0)
                         goto out;
         } else if (format == XFS_EXTENTS) {
-                if (xfs_be32(p + 76) > fork_size / 16)
+                if (nextents > fork_size / 16)
                         goto out;
-        } else if (format != XFS_BTREE || xfs_be32(p + 76) == 0) {
+        } else if (format != XFS_BTREE || nextents == 0) {
                 goto out;
         }
-        ip = kmem_zalloc(sizeof(*ip) + fork_size, KM_SLEEP);
+        ip = kmem_zalloc(sizeof(*ip) + literal, KM_SLEEP);
         ip->mount = xm;
+        ip->literal_size = (uint16_t)literal;
         ip->fork_size = (uint16_t)fork_size;
         ip->format = (uint8_t)format;
-        ip->nextents = xfs_be32(p + 76);
+        ip->nextents = nextents;
+        if (p[82] != 0 && (aformat != XFS_EXTENTS || anextents != 0)) {
+                /* An empty extent-form attribute fork only reserves space. */
+                ip->afork_size = (uint16_t)(literal - fork_size);
+                ip->aformat = (uint8_t)aformat;
+                ip->anextents = anextents;
+        }
         ip->attr.va_type = type;
         ip->attr.va_mode = mode & 07777;
         ip->attr.va_uid = xfs_be32(p + 8);
         ip->attr.va_gid = xfs_be32(p + 12);
         ip->attr.va_nlink = xfs_be32(p + 16);
         ip->attr.va_nodeid = ino;
-        ip->attr.va_size = (off_t)xfs_be64(p + 56);
+        ip->attr.va_size = (off_t)size;
         ip->attr.va_nblocks = xfs_be64(p + 64) * (XFS_BLOCK_SIZE / 512);
         ip->attr.va_blksize = XFS_BLOCK_SIZE;
+        if (type == VCHR || type == VBLK) {
+                /* Stock writers pack a 14-bit major above an 18-bit minor. */
+                uint32_t dev = xfs_be32(p + XFS_INODE_CORE);
+
+                ip->attr.va_rdev = makedev(dev >> 18, dev & 0x3ffff);
+        }
         if (inode_time(p + 32, &ip->attr.va_atime) != 0 ||
             inode_time(p + 40, &ip->attr.va_mtime) != 0 ||
             inode_time(p + 48, &ip->attr.va_ctime) != 0) {
                 xfs_free_inode(ip);
                 goto out;
         }
-        memcpy(ip->fork, p + XFS_INODE_CORE, fork_size);
+        memcpy(ip->fork, p + XFS_INODE_CORE, literal);
+        brelse(bp);
+        if (ip->afork_size != 0 && (error = xfs_attr_check(ip)) != 0) {
+                xfs_free_inode(ip);
+                return error;
+        }
         *ipp = ip;
-        error = 0;
+        return 0;
 out:
         brelse(bp);
         return error;
@@ -324,21 +360,22 @@ lookup_records(struct xfs_mount *xm, const unsigned char *p, unsigned count,
 
 /* Return the extent containing lbn, or the first extent after it. */
 int
-xfs_find_extent(struct xfs_inode *ip, uint64_t lbn, struct xfs_extent *ex)
+xfs_fork_extent(struct xfs_mount *xm, const struct xfs_fork *fork, uint64_t lbn,
+    struct xfs_extent *ex)
 {
-        const unsigned char *p = ip->fork;
+        const unsigned char *p = fork->p;
         unsigned level, count, capacity;
         struct buf *bp = NULL;
         uint64_t fsb, right;
         int error = 0;
 
-        if (ip->format == XFS_EXTENTS)
-                return lookup_records(ip->mount, p, ip->nextents, lbn, ex);
-        if (ip->format != XFS_BTREE)
+        if (fork->format == XFS_EXTENTS)
+                return lookup_records(xm, p, fork->nextents, lbn, ex);
+        if (fork->format != XFS_BTREE)
                 return EIO;
         level = xfs_be16(p);
         count = xfs_be16(p + 2);
-        capacity = (ip->fork_size - 4) / 16;
+        capacity = (fork->size - 4) / 16;
         p += 4;
         if (level == 0 || level > 8)
                 return EIO;
@@ -366,7 +403,7 @@ xfs_find_extent(struct xfs_inode *ip, uint64_t lbn, struct xfs_extent *ex)
                 if (bp != NULL)
                         brelse(bp);
                 bp = NULL;
-                if ((error = read_ag_block(ip->mount, fsb, &bp)) != 0)
+                if ((error = read_ag_block(xm, fsb, &bp)) != 0)
                         return error;
                 p = bp->b_data;
                 if (xfs_be32(p) != XFS_BMAP_MAGIC ||
@@ -383,13 +420,13 @@ xfs_find_extent(struct xfs_inode *ip, uint64_t lbn, struct xfs_extent *ex)
                 error = EIO;
                 goto out;
         }
-        error = lookup_records(ip->mount, p, count, lbn, ex);
+        error = lookup_records(xm, p, count, lbn, ex);
         if (error != 0 || ex->count != 0 || right == UINT64_MAX)
                 goto out;
 
         /* The requested offset is in the gap between two leaves. */
         brelse(bp);
-        if ((error = read_ag_block(ip->mount, right, &bp)) != 0)
+        if ((error = read_ag_block(xm, right, &bp)) != 0)
                 return error;
         p = bp->b_data;
         count = xfs_be16(p + 6);
@@ -398,9 +435,19 @@ xfs_find_extent(struct xfs_inode *ip, uint64_t lbn, struct xfs_extent *ex)
             ((xfs_be64(p + 24) >> 9) & ((UINT64_C(1) << 54) - 1)) <= lbn)
                 error = EIO;
         else
-                error = lookup_records(ip->mount, p + 24, count, lbn, ex);
+                error = lookup_records(xm, p + 24, count, lbn, ex);
 out:
         if (bp != NULL)
                 brelse(bp);
         return error;
+}
+
+int
+xfs_find_extent(struct xfs_inode *ip, uint64_t lbn, struct xfs_extent *ex)
+{
+        struct xfs_fork fork = {
+                ip->fork, ip->nextents, ip->fork_size, ip->format
+        };
+
+        return xfs_fork_extent(ip->mount, &fork, lbn, ex);
 }

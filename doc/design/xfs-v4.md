@@ -709,15 +709,53 @@ Recovery of those cases and live transaction reservations remain open.
 The initial read-only implementation lives in
 [`sys/fs/xfs`](../../sys/fs/xfs). Mount it with
 `mount -F xfs -o ro /dev/<device> /mountpoint`. It accepts regular files,
-directories, and symlinks with V2 inodes. Inodes with populated attribute
-forks and special-file inodes return `EOPNOTSUPP`. It checks the journal's
-current cycle for a valid final unmount record, including records that
-span the journal ring boundary.
+directories, symlinks, device nodes, FIFOs and sockets with V2 inodes. It
+checks the journal's current cycle for a valid final unmount record,
+including records that span the journal ring boundary.
+
+Stage 1 reader details (2026-12-06):
+
+- Data forks may be extent lists or B+trees with holes and unwritten
+  extents. Holes and unwritten ranges read as zeros. Every device read is
+  checked against the AG geometry, including a short last AG.
+- Device inodes use the device fork format. The 32-bit device number
+  holds a 14-bit major above an 18-bit minor, as observed from stock
+  `mkfs.xfs` prototype entries, and `getattr` reports it as `va_rdev`.
+  Opening a device node returns `ENXIO`, because Belka reaches devices
+  through devfs. FIFOs open through fifofs, and only regular files,
+  directories and symlinks refuse write access with `EROFS`.
+- Lookups in block, leaf and node directories use the hash index. The
+  name hash rotates the running value left by seven bits and folds in
+  each byte, checked against `xfs_db hash`. Node blocks lead to the first
+  child whose hash bound is at or above the name's hash, and runs of equal
+  hashes continue through right siblings. The index must be in hash
+  order, its stale count must match its zero addresses, and each address
+  probed must land on a live data entry whose name has the indexed hash.
+  Otherwise the lookup fails with `EIO`. `readdir` still walks the data
+  blocks in offset order.
+- Attribute forks are read in short form, leaf, node and remote-value
+  layouts, with namespace flags `0x02` (trusted) and `0x04` (secure)
+  observed in fixtures. Inodes with attributes are accepted. Belka does
+  not evaluate access control lists yet, so an inode whose trusted
+  namespace holds `SGI_ACL_FILE`, the access-list name that
+  `xfs_repair` reports, returns `EOPNOTSUPP`. A default list
+  (`SGI_ACL_DEFAULT`) only affects new files and is accepted. No system
+  call exposes attributes yet.
 
 `make test-xfs MKFS_XFS=/path/to/mkfs.xfs` generates disposable stock
 images with a V4-capable version of xfsprogs, tests both sector sizes
 and both V5 rejection paths, and compares pre- and post-boot hashes.
 It is an opt-in target because it depends on a V4-capable host formatter.
+The prototype file supplies files with holes and several extents, a
+600-extent B+tree data fork, block, leaf and node directories with a
+hash collision, device nodes and a FIFO. The 512-byte-sector image uses
+120 MiB AGs, which leaves a 40 MiB last AG holding several of the test
+directories. `xfs_db -x` from the same xfsprogs then marks an extent
+unwritten, turns a FIFO into a socket and sets attributes in each
+layout, and `xfs_repair -n` must accept the result. Deliberate damage
+follows: placeholder access lists, an unmapped remote value and a
+block-directory index entry that points into the middle of an entry.
+`XFS_DB` and `XFS_REPAIR` override the tool paths.
 
 | Stage | Belka work | Exit gate |
 | --- | --- | --- |

@@ -40,14 +40,26 @@ enum xfs_fork_format {
         XFS_BTREE = 3
 };
 
+struct xfs_fork {
+        const unsigned char *p;
+        uint32_t nextents;
+        uint16_t size;
+        uint8_t format;
+};
+
+/*
+ * fork holds the whole literal area. The data fork fills its first
+ * fork_size bytes. A nonzero afork_size places the attribute fork at
+ * fork + fork_size; its records are decoded on demand by xfs_attr.c.
+ */
 struct xfs_inode {
         struct xfs_mount *mount;
         struct xfs_inode *next;
         struct vnode *vp;
         struct vattr attr;
-        uint32_t nextents;
-        uint16_t fork_size;
-        uint8_t format;
+        uint32_t nextents, anextents;
+        uint16_t fork_size, afork_size, literal_size;
+        uint8_t format, aformat;
         unsigned char fork[];
 };
 
@@ -161,6 +173,15 @@ void xfs_recovery_free_orphan_plan(struct xfs_replay_orphans *);
 int xfs_read_inode(struct xfs_mount *, uint64_t, struct xfs_inode **);
 void xfs_free_inode(struct xfs_inode *);
 int xfs_find_extent(struct xfs_inode *, uint64_t, struct xfs_extent *);
+int xfs_fork_extent(struct xfs_mount *, const struct xfs_fork *, uint64_t,
+    struct xfs_extent *);
+#define XFS_ATTR_ROOT   0x02
+#define XFS_ATTR_SECURE 0x04
+int xfs_attr_get(struct xfs_inode *, unsigned, const char *, void *, size_t,
+    size_t *);
+int xfs_attr_check(struct xfs_inode *);
+uint32_t xfs_da_hash(const unsigned char *, size_t);
+int xfs_da_node(const unsigned char *, unsigned, unsigned, uint32_t, uint32_t *);
 int xfs_read_block(struct xfs_mount *, uint64_t, void *);
 int xfs_vget(struct xfs_mount *, uint64_t, struct vnode **);
 int xfs_lookup(struct vnode *, const char *, struct vnode **, struct cred *);
