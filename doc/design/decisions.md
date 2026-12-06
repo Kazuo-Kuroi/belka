@@ -2091,7 +2091,9 @@ The real-time option is superseded by [Real-time signals](#real-time-signals-202
    modelled on NetBSD's `ext2fs` (see above).
 3. **XFS**, specified from the published XFS design documents: on-disk
    format version 4 with version 2 directories. The Linux implementation
-   is not followed.
+   is not followed. GPL sources (Linux `fs/xfs`, xfsprogs) are not to be
+   used at all: not read, copied, paraphrased, or cited. Stock binaries
+   may be run on disposable images as oracles (2026-12-05).
    The [V4 compatibility and extended timestamps proposal](xfs-v4.md)
    develops this direction and describes the integration stages.
 

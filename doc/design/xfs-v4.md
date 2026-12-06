@@ -15,6 +15,17 @@ written from the public disk-format documentation and observations of
 fixtures. Use stock XFS implementations and tools as interoperability
 oracles. [XFS disk-format documentation](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/)
 
+**GPL sources must not be used.** Do not read, copy, paraphrase, or cite
+GPL-licensed XFS code when designing or writing Belka's XFS, its tools,
+or this document. That includes the Linux kernel's `fs/xfs` (`libxfs`
+included) and xfsprogs (`mkfs.xfs`, `xfs_db`, `xfs_logprint`,
+`xfs_repair`). The permitted sources are the XFS disk-format
+documentation (CC BY-SA, not GPL), and behaviour observed by running stock
+binaries on disposable images: formatters, inspectors, repair, and
+a Linux kernel in a virtual machine. Record such findings as
+observations of named fixtures, not as references to source files. Where
+the documentation is silent, establish the behaviour from fixtures.
+
 | Volume on disk | Belka's target behavior | Stock V4 software |
 | --- | --- | --- |
 | Stock XFS V4, `XFSB` and version 4 | Read and write the supported feature profile with stock encodings and journal items. | Can mount, replay, and check that profile. |
@@ -31,8 +42,8 @@ timestamp format. Check primary and secondary format identity together
 and reject an inconsistent volume. Test that stock repair cannot recover
 an extended volume by finding a secondary superblock after damage to
 the primary. Audit the format signature before assigning its value.
-[xfsprogs superblock validation](https://kernel.googlesource.com/pub/scm/fs/xfs/xfsprogs-dev/+/refs/heads/master/libxfs/xfs_sb.c)
-[xfs_repair superblock validation](https://kernel.googlesource.com/pub/scm/linux/kernel/git/dgc/xfsprogs-dev/+/refs/tags/v5.14.0-rc1/repair/sb.c)
+Run stock `xfs_repair` against damaged disposable images as the oracle.
+[XFS superblock layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/allocation_groups.asciidoc)
 
 When the kernel reads a primary superblock with stock `XFSB` magic and
 version 5, return `EOPNOTSUPP` and log
@@ -194,9 +205,9 @@ window. The host inspector opens an
 offline image read-only, locates the active tail-to-head span, and
 follows the record chain across the end of the ring. For little-endian
 Linux checkpoints it assembles split regions by transaction ID and
-counts buffer and inode items only after a complete commit. A modern
-Linux checkpoint header counts log vectors, including a buffer item's
-data regions. [XFS checkpoint header writer](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux.git/+/85cdaca6970028bf6f544c355c90035586836ddf/fs/xfs/xfs_log_cil.c)
+counts buffer and inode items only after a complete commit. In stock
+Linux fixtures decoded by `xfs_logprint`, a checkpoint header counts log
+vectors, including a buffer item's data regions. [XFS delayed logging](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/delayed_logging.asciidoc)
 
 Run `make test-xfs-log` for the host-only format tests. Use
 `build/tools/xfs-logcheck path/to/image` to compare head, tail, and
@@ -466,7 +477,7 @@ any inode still free has its free bit set in the inode allocation tree and
 has been removed from the AGI unlinked chain. A later checkpoint can reuse
 the inode. Tests cover that replay order and reject a free core whose
 allocation bit or unlink pointers still show the old state.
-[XFS inode-free transaction](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/333a396d71ce4083da31ccbf30772bf2da1509b4/fs/xfs/xfs_inode.c)
+[XFS inode log item](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Inode_Log_Item)
 
 Kernel staging matches committed extent-free intents and completions in
 checkpoint order. It validates both V4 item layouts and checks each
@@ -520,8 +531,6 @@ it retires the chunk. It keeps the unlink, allocation, and extent-free
 updates for all reclaimed inodes. Recovery drops staged writes to retired
 tree blocks and rejects redo ranges that cross retirement boundaries.
 [XFS inode allocation trees](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/f512c164a1d0e83a54eabf757be689c3f8bc54a7/design/XFS_Filesystem_Structure/allocation_groups.asciidoc#Inode_Btrees)
-[XFS inode cluster invalidation](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/141b164bbe186423e295b139e40e8e2d11cf1341/fs/xfs/xfs_inode.c)
-[XFS inode tree block release](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/libxfs/xfs_ialloc_btree.c)
 
 For an orphan with data blocks, the reclaim checkpoint also contains an
 extent-free intent for its written and unwritten extents and any external
@@ -552,7 +561,7 @@ data extents have been detached, and still checks and frees its attribute
 fork. If the data fork still holds one complete directory block, recovery
 checks its dot entries and leaf index before releasing it. Any separate
 extent-free intent completes before orphan reclaim proceeds.
-[XFS directory inactivation and truncate](https://kernel.googlesource.com/pub/scm/linux/kernel/git/torvalds/linux/+/141b164bbe186423e295b139e40e8e2d11cf1341/fs/xfs/xfs_inode.c)
+[XFS directory layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/directories.asciidoc)
 
 Special inodes have a device-format data fork with no data extents. The
 journal can supply a device number in the inode item header, alongside an
@@ -617,7 +626,7 @@ the updated links, keys and AGF counters. It also includes the AGFL
 sector when recovery refills it or returns retired leaves. Each retired
 block gets a buffer cancellation so earlier logged writes to it are
 skipped during replay.
-[XFS buffer invalidation](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/xfs_trans_buf.c)
+[XFS buffer log item](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Buffer_Log_Item)
 
 When either tree has three levels or the merged records exceed the
 capacity of the two-level roots, recovery uses a traversal that
@@ -665,7 +674,7 @@ checkpoint and clean record before writing to the device. It rebuilds
 the same vectors after an unpublished append and stages the journal
 again before writing home sectors.
 [XFS allocation-group layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/728d229c0c67ee41f8ac9e67ec7356d0235d8d0a/design/XFS_Filesystem_Structure/allocation_groups.asciidoc)
-[XFS journal buffer type values](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/libxfs/xfs_log_format.h)
+[XFS journal format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc)
 
 Before cleaning a lazy-counter filesystem, recovery recalculates the
 primary inode totals from the staged AGI headers and the free-block total
@@ -675,7 +684,7 @@ which are flushed before the clean marker. This also applies to recovery
 without a deferred free. The self-tests use stale home counters in two
 allocation groups, including a short final group, and exercise restart
 after the checkpoint body flush and after the home flush.
-[XFS summary counter recovery](https://raw.githubusercontent.com/torvalds/linux/v6.12/fs/xfs/xfs_mount.c)
+[XFS superblock counters](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/allocation_groups.asciidoc)
 
 The write path has no mount caller. Growing beyond three levels,
 splitting extent-free batches across multiple checkpoints, and reclaim of
@@ -689,14 +698,11 @@ Recovery of those cases and live transaction reservations remain open.
 [XFS short-form attribute layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/extended_attributes.asciidoc)
 [XFS inode item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Inode_Log_Item)
 [XFS extent B+tree layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/data_extents.asciidoc)
-[XFS V2 flush-counter semantics](https://kernel.googlesource.com/pub/scm/linux/kernel/git/stable/linux-stable/+/141b97433d77e39ac3ac111a7b3852192035259c/fs/xfs/xfs_log_recover.c)
-[XFS inode buffer ordering and replay](https://kernel.googlesource.com/pub/scm/linux/kernel/git/stable/linux-stable/+/141b97433d77e39ac3ac111a7b3852192035259c/fs/xfs/xfs_log_recover.c#1639)
-[XFS extent-free item format](https://github.com/torvalds/linux/blob/v6.12/fs/xfs/libxfs/xfs_log_format.h#L552-L671)
-[XFS extent-free completion matching](https://github.com/torvalds/linux/blob/v6.12/fs/xfs/xfs_extfree_item.c#L702-L735)
+[XFS inode core](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/ondisk_inode.asciidoc)
+[XFS journal items](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc)
 [XFS allocation-group free-space trees](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/728d229c0c67ee41f8ac9e67ec7356d0235d8d0a/design/XFS_Filesystem_Structure/allocation_groups.asciidoc#AG_Free_Space_Btrees)
 [XFS allocation-group inode information](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/728d229c0c67ee41f8ac9e67ec7356d0235d8d0a/design/XFS_Filesystem_Structure/allocation_groups.asciidoc#Inode_Information)
 [XFS buffer item format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc#Buffer_Log_Item)
-[XFS cancellation ordering](https://kernel.googlesource.com/pub/scm/linux/kernel/git/iommu/linux/+/702a47ce6dde72f6e247b3c3c00a0fc521f9b1c6/fs/xfs/xfs_buf_item_recover.c)
 
 ## Integration stages
 
