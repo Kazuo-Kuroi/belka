@@ -3292,16 +3292,21 @@ recovery_test_deep_chunk_image(unsigned ss, unsigned scenario, unsigned blocks)
         unsigned char *media = recovery_disk.large, *agi = media + 2 * ss;
         unsigned char *root = media + 16 * XFS_BLOCK_SIZE;
         const unsigned node_max = (XFS_BLOCK_SIZE - 16) / 8;
-        const unsigned children = node_max / 2, leaves = 2 * children;
-        const int borrow = scenario >= 13;
-        const unsigned target_leaf = scenario == 13 ? children - 1 : scenario == 14 ? children : scenario == 10;
-        const unsigned donor_leaf = scenario == 13 ? children : children - 1;
-        const unsigned target_fsb = 1024 + target_leaf * 512 + (scenario == 13 ? 126 * 4 : 0);
+        const unsigned children = node_max / 2;
+        const unsigned counts[] = { children + (scenario == 15), children + (scenario == 16) };
+        const unsigned leaves = counts[0] + counts[1];
+        const int borrow = scenario == 13 || scenario == 14;
+        const int cross = borrow || scenario == 16;
+        const int from_right = scenario == 13 || scenario == 16;
+        const unsigned target_leaf = from_right ? children - 1 : scenario == 14 ? children : scenario == 10;
+        const unsigned donor_leaf = from_right ? children : children - 1;
+        const unsigned target_fsb = 1024 + target_leaf * 512 + (from_right ? 126 * 4 : 0);
         const unsigned moved_fsb = 1024 + donor_leaf * 512 + (scenario == 14 ? 127 * 4 : 0);
         const unsigned target = target_fsb * 16, moved = moved_fsb * 16;
-        const unsigned total = (leaves * 127 + (scenario != 11)) * 64;
-        const unsigned used = borrow ? 4 : 2;
-        int lazy = scenario == 10 || scenario == 14;
+        const int expanded = scenario != 11 && scenario < 15;
+        const unsigned total = (leaves * 127 + expanded) * 64;
+        const unsigned used = cross ? 4 : 2;
+        int lazy = scenario == 10 || scenario == 14 || scenario == 16;
 
         recovery_test_orphan_extent_image(ss, lazy, 0);
         recovery_test_be32(media + 12, blocks);
@@ -3321,19 +3326,18 @@ recovery_test_deep_chunk_image(unsigned ss, unsigned scenario, unsigned blocks)
         root[5] = 2;
         for (unsigned i = 0; i < 2; i++) {
                 unsigned char *node = root + (i + 1) * XFS_BLOCK_SIZE;
-                unsigned base = i * children;
+                unsigned base = i * counts[0];
 
                 recovery_test_be32(root + 16 + i * 4, (1024 + base * 512) * 16);
                 recovery_test_be32(root + 16 + (node_max + i) * 4, 17 + i);
-                recovery_test_inode_tree(node, children);
+                recovery_test_inode_tree(node, counts[i]);
                 node[5] = 1;
                 recovery_test_be32(node + 8, i == 0 ? UINT32_MAX : 17);
                 recovery_test_be32(node + 12, i == 0 ? 18 : UINT32_MAX);
-                for (unsigned j = 0; j < children; j++) {
+                for (unsigned j = 0; j < counts[i]; j++) {
                         unsigned index = base + j, agb = 100 + index;
                         unsigned first = (1024 + index * 512) * 16;
-                        unsigned expanded = borrow ? donor_leaf : target_leaf;
-                        unsigned count = index == expanded && scenario != 11 ? 128 : 127;
+                        unsigned count = expanded && index == (borrow ? donor_leaf : target_leaf) ? 128 : 127;
                         unsigned char *leaf = media + agb * XFS_BLOCK_SIZE;
 
                         recovery_test_be32(node + 16 + j * 4, first);
@@ -3346,7 +3350,7 @@ recovery_test_deep_chunk_image(unsigned ss, unsigned scenario, unsigned blocks)
                         for (unsigned k = 0; k < count; k++) {
                                 unsigned start = first + k * 64;
                                 uint64_t allocated = start == target ? 2 : start == 1028 * 16 ? 1 :
-                                    borrow && start == moved ? 12 : 0;
+                                    cross && start == moved ? 12 : 0;
 
                                 recovery_test_inode_record(leaf + 16 + k * 16, start,
                                     allocated == 12 ? 62 : allocated != 0 ? 63 : 64, UINT64_MAX ^ allocated);
@@ -3355,7 +3359,7 @@ recovery_test_deep_chunk_image(unsigned ss, unsigned scenario, unsigned blocks)
         }
         unsigned char *target_home;
 
-        if (borrow) {
+        if (cross) {
                 unsigned char *window = media + recovery_disk.large_size - RECOVERY_WINDOW_BLOCKS * XFS_BLOCK_SIZE;
 
                 recovery_disk.window_fsb = target_fsb < moved_fsb ? target_fsb : moved_fsb;
@@ -3380,6 +3384,8 @@ recovery_test_deep_chunk_image(unsigned ss, unsigned scenario, unsigned blocks)
                 if (i != 1)
                         inode[2] = inode[3] = 0;
         }
+        if (scenario == 16)
+                recovery_test_log_block(ss, 355, XFS_BLFT_BTREE);
         memcpy(recovery_disk.large_durable, media, recovery_disk.large_size);
 }
 
@@ -3401,7 +3407,7 @@ test_xfs_retire_nonroot_chunk(struct xfs_mount *xm)
                 unsigned ss = sizes[i];
 
                 xm->dev->bd_secsize = ss;
-                for (unsigned n = 0; n < 15; n++) {
+                for (unsigned n = 0; n < 17; n++) {
                         struct xfs_recovery *r = NULL;
                         struct xfs_replay_orphans *orphan = NULL;
                         struct xfs_replay_free *extent = NULL;
@@ -3467,6 +3473,40 @@ test_xfs_retire_nonroot_chunk(struct xfs_mount *xm)
 
                                 CHECK(xfs_recovery_write(r, writes, count) == 0);
                                 CHECK(xfs_clean_log(xm) == 0);
+                                if (n >= 15) {
+                                        unsigned retired = n == 15 ? 101 : 355;
+                                        unsigned agb = n == 15 ? 1024 : 131576;
+                                        unsigned parent_agb = n == 15 ? 17 : 18;
+                                        unsigned merged_agb = retired - 1;
+                                        const unsigned char *leaf = media + merged_agb * XFS_BLOCK_SIZE;
+                                        const unsigned char *next = media + (retired + 1) * XFS_BLOCK_SIZE;
+                                        const unsigned char *parent = media + parent_agb * XFS_BLOCK_SIZE;
+                                        const uint64_t inodes = (UINT64_C(511) * 127 - 1) * 64;
+                                        unsigned key = (n == 15 ? 1028 : 132096) * 16;
+                                        unsigned offset = n == 15 ? 16 : 20;
+
+                                        CHECK(xfs_be16(leaf + 6) == 253 && xfs_be16(parent + 6) == 255);
+                                        CHECK(xfs_be32(leaf + 12) == retired + 1 && xfs_be32(next + 8) == merged_agb);
+                                        CHECK(xfs_be32(root + offset) == key && xfs_be32(parent + 16) == key);
+                                        CHECK(xfs_be32(parent + 16 + ((XFS_BLOCK_SIZE - 16) / 8 + (n == 15)) * 4) == retired + 1);
+                                        CHECK(xfs_be32(agi + 24) == 3 && xfs_be32(agi + 20) == 16);
+                                        CHECK(xfs_be64(media + 128) == inodes);
+                                        CHECK(xfs_be64(media + 136) == inodes - (n == 15 ? 1 : 2));
+                                        CHECK(xfs_be64(media + 144) == 9);
+                                        CHECK(xfs_be32(agi + XFS_AGI_UNLINK + 4) == UINT32_MAX);
+                                        CHECK(xfs_be64(bno + 40) == ((uint64_t)retired << 32 | 1));
+                                        CHECK(xfs_be64(bno + 48) == ((uint64_t)agb << 32 | 4));
+                                        if (n == 16) {
+                                                const unsigned char *moved = leaf + 16 + 126 * 16;
+                                                const unsigned char *window = media + bytes - RECOVERY_WINDOW_BLOCKS * XFS_BLOCK_SIZE;
+
+                                                CHECK(xfs_be32(media + retired * XFS_BLOCK_SIZE) == 0);
+                                                CHECK(xfs_be32(moved) == 131584 * 16 && xfs_be64(moved + 8) == UINT64_MAX - 8);
+                                                CHECK(xfs_be16(window + 8 * XFS_BLOCK_SIZE + 2 * 256 + 2) == 0);
+                                                CHECK(xfs_be32(agi + XFS_AGI_UNLINK + 8) == UINT32_MAX);
+                                        }
+                                        goto done;
+                                }
                                 if (n >= 13) {
                                         const unsigned char *lower = media + 354 * XFS_BLOCK_SIZE;
                                         const unsigned char *upper = media + 355 * XFS_BLOCK_SIZE;
