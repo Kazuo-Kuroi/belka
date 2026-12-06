@@ -743,7 +743,7 @@ sys_utimensat(const uint64_t *args, uint64_t *rv __unused)
 /*
  * mount(spec, dir, mflag, fstype, dataptr, datalen): see <sys/mount.h>.
  * ext2fs, dosfs, xfs and tmpfs may be mounted; devfs and /proc are the
- * kernel's.
+ * kernel's. xfs alone reads dataptr: a struct xfs_mount_data.
  */
 int
 sys_mount(const uint64_t *args, uint64_t *rv __unused)
@@ -782,6 +782,20 @@ sys_mount(const uint64_t *args, uint64_t *rv __unused)
                 da.da_rdonly = ea.ea_rdonly;
                 xa.dev = bd;
                 xa.rdonly = ea.ea_rdonly;
+                xa.recover = 0;
+                if (fstype[0] == 'x' && (args[4] != 0 || (int)args[5] != 0)) {
+                        struct xfs_mount_data xd;
+
+                        if (args[4] == 0 || (int)args[5] != (int)sizeof(xd))
+                                return EINVAL;
+                        if ((error = copyin((const void *)(uintptr_t)args[4], &xd,
+                            sizeof(xd))) != 0)
+                                return error;
+                        if (xd.xmd_version != XFS_MOUNT_VERSION ||
+                            (xd.xmd_flags & ~XFS_MOUNT_RECOVER) != 0)
+                                return EINVAL;
+                        xa.recover = (xd.xmd_flags & XFS_MOUNT_RECOVER) != 0;
+                }
                 if (fstype[0] == 'x')
                         data = &xa;
                 else

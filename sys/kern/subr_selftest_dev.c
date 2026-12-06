@@ -1733,6 +1733,93 @@ done:
 }
 
 static void
+recovery_test_mixed_done(unsigned ss, const unsigned char *media)
+{
+        const unsigned char *agi = media + 2 * ss;
+        const unsigned char *bno = media + RECOVERY_MIXED_BNO * XFS_BLOCK_SIZE;
+        const unsigned char *cnt = media + RECOVERY_MIXED_CNT * XFS_BLOCK_SIZE;
+
+        CHECK(xfs_be32(agi + XFS_AGI_UNLINK + 4) == UINT32_MAX);
+        CHECK(xfs_be32(agi + 28) == 126);
+        CHECK(xfs_be32(media + ss + 52) == 5 && xfs_be32(media + ss + 56) == 3);
+        CHECK(xfs_be32(bno + 4) == 2 && xfs_be32(cnt + 4) == 2);
+        CHECK(xfs_be64(bno + 16) == (UINT64_C(50) << 32 | 3));
+        CHECK(xfs_be64(cnt + 24) == (UINT64_C(50) << 32 | 3));
+        CHECK(xfs_be16(media + 129 * 256 + 2) == 0);
+        CHECK(xfs_be16(media + 193 * 256 + 2) == 0);
+}
+
+/*
+ * The mount-time driver over the same image: it completes the free, then
+ * the reclaim, then writes home. A crash at any write leaves a journal that
+ * a second run finishes; a corrupt image is refused untouched.
+ */
+static void
+test_xfs_recover_driver(struct xfs_mount *xm)
+{
+        const uint64_t sectors = xm->dev->bd_nsectors;
+        const unsigned secsize = xm->dev->bd_secsize;
+        const unsigned sizes[] = { 512, 4096 };
+        const size_t bytes = RECOVERY_MIXED_BLOCKS * XFS_BLOCK_SIZE;
+        unsigned char *media = kmem_alloc(bytes, KM_SLEEP);
+        unsigned char *durable = kmem_alloc(bytes, KM_SLEEP);
+
+        recovery_disk.large = media;
+        recovery_disk.large_durable = durable;
+        recovery_disk.large_size = bytes;
+        for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+                unsigned ss = sizes[i], total = 0;
+
+                xm->dev->bd_secsize = ss;
+                xm->dev->bd_nsectors = bytes / ss;
+                for (int lazy = 0; lazy < 2; lazy++) {
+                        recovery_test_mixed_reclaim_image(ss, lazy, 20, lazy ? 7 : 0);
+                        recovery_disk.fail = recovery_disk.step = 0;
+                        CHECK(xfs_clean_log(xm) == EIO);
+                        CHECK(xfs_recover(xm) == 0);
+                        CHECK(xfs_clean_log(xm) == 0);
+                        CHECK(memcmp(media, durable, bytes) == 0);
+                        recovery_test_mixed_done(ss, media);
+                        if (lazy)
+                                CHECK(xfs_be64(media + 136) == 126 && xfs_be64(media + 144) == 5);
+                        else
+                                total = recovery_disk.step;
+                        /* A clean journal needs nothing. */
+                        recovery_disk.step = 0;
+                        CHECK(xfs_recover(xm) == 0);
+                        CHECK(recovery_disk.step == 0);
+                }
+                CHECK(total > 4);
+                for (unsigned fail = 1; fail <= total; fail++) {
+                        recovery_test_mixed_reclaim_image(ss, 0, 20, 0);
+                        recovery_disk.step = 0;
+                        recovery_disk.fail = fail;
+                        CHECK(xfs_recover(xm) == EIO);
+                        memcpy(media, durable, bytes);
+                        recovery_disk.fail = recovery_disk.step = 0;
+                        if (xfs_recover(xm) != 0) {
+                                printf("selftest: recover after a crash at write %u failed\n", fail);
+                                CHECK(0);
+                                continue;
+                        }
+                        CHECK(xfs_clean_log(xm) == 0);
+                        recovery_test_mixed_done(ss, media);
+                }
+                recovery_test_mixed_reclaim_image(ss, 0, 20, 4);
+                recovery_disk.fail = recovery_disk.step = 0;
+                CHECK(xfs_recover(xm) == EIO);
+                CHECK(recovery_disk.step == 0);
+                CHECK(memcmp(media, durable, bytes) == 0);
+        }
+        recovery_disk.large = recovery_disk.large_durable = NULL;
+        recovery_disk.large_size = 0;
+        xm->dev->bd_secsize = secsize;
+        xm->dev->bd_nsectors = sectors;
+        kmem_free(durable, bytes);
+        kmem_free(media, bytes);
+}
+
+static void
 recovery_test_extent_record(unsigned char *p, uint64_t logical, uint64_t fsb,
     uint32_t count, unsigned unwritten)
 {
@@ -7130,6 +7217,7 @@ test_xfs_recovery_io(void)
         test_xfs_unlinked_validation(xm);
         test_xfs_orphan_reclaim(xm);
         test_xfs_mixed_reclaim(xm);
+        test_xfs_recover_driver(xm);
         test_xfs_orphan_extent_reclaim(xm, 0);
         test_xfs_orphan_extent_reclaim(xm, 1);
         test_xfs_orphan_attr_reclaim(xm);

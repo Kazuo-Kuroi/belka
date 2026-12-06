@@ -20,6 +20,7 @@ struct blkdev;
 struct xfs_args {
         struct blkdev *dev;
         int rdonly;
+        int recover;                    /* replay a dirty journal first */
 };
 
 struct xfs_mount {
@@ -175,6 +176,8 @@ struct xfs_replay_orphans;
 int xfs_recovery_prepare_orphans(struct xfs_recovery *, struct xfs_replay_orphans **,
     const struct xfs_log_vector **, size_t *);
 void xfs_recovery_free_orphan_plan(struct xfs_replay_orphans *);
+/* Replay a dirty journal at mount time, under an exclusive claim. */
+int xfs_recover(struct xfs_mount *);
 
 int xfs_read_inode(struct xfs_mount *, uint64_t, struct xfs_inode **);
 void xfs_free_inode(struct xfs_inode *);

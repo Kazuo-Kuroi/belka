@@ -13,8 +13,9 @@
  * mflag must have MS_DATA, so that fstype names the type ("ext2fs",
  * "dosfs", "xfs", "tmpfs"). System V's older form uses a type number.
  * spec names a block device for ext2fs, dosfs or xfs, or a label for
- * tmpfs. dir must be absolute. dataptr and datalen are ignored:
- * no file system takes options yet. umount takes the mount point or,
+ * tmpfs. dir must be absolute. dataptr and datalen are ignored but for
+ * xfs, which takes either none (datalen 0) or a struct xfs_mount_data
+ * (datalen its size). umount takes the mount point or,
  * for a disk, its block device. Only the superuser may do either.
  */
 
@@ -26,5 +27,18 @@
 #define MS_DATA         0x04    /* fstype is a name; data follows */
 #define MS_NOSUID       0x10    /* (refused: not yet) */
 #define MS_REMOUNT      0x20    /* (refused: not yet) */
+
+/*
+ * xfs's options. A read-only mount refuses a dirty journal unless
+ * XFS_MOUNT_RECOVER asks for it to be replayed first, which writes to
+ * the device.
+ */
+#define XFS_MOUNT_VERSION       1
+#define XFS_MOUNT_RECOVER       0x01    /* replay a dirty journal */
+
+struct xfs_mount_data {
+        unsigned int    xmd_version;    /* XFS_MOUNT_VERSION */
+        unsigned int    xmd_flags;
+};
 
 #endif /* _SYS_MOUNT_H_ */

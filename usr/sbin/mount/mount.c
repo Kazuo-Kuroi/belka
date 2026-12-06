@@ -19,7 +19,8 @@
  *   umount -a                          all but /, /dev and /proc, last
  *                                      mounted first
  *
- * The options are ro and rw (-r is ro). /etc/vfstab has a line for each
+ * The options are ro and rw (-r is ro), and for xfs, recover: replay a
+ * dirty journal before a read-only mount, which writes to the disk. /etc/vfstab has a line for each
  * file system, its fields separated by blanks, "-" for none:
  *
  *   special  fsckdev  mount_point  type  fsckpass  at_boot  options
@@ -153,7 +154,7 @@ mounted_on(const char *mountp)
 
 /* mount -o: ro or rw, separated by commas; sets *rdonly. */
 static int
-parse_opts(char *opts, int *rdonly)
+parse_opts(char *opts, int *rdonly, int *recover)
 {
         if (opts == NULL)
                 return 0;
@@ -162,6 +163,8 @@ parse_opts(char *opts, int *rdonly)
                         *rdonly = 1;
                 } else if (strcmp(o, "rw") == 0) {
                         *rdonly = 0;
+                } else if (strcmp(o, "recover") == 0) {
+                        *recover = 1;
                 } else {
                         fprintf(stderr, "%s: %s: unknown option\n", prog, o);
                         return -1;
@@ -203,8 +206,9 @@ probe(const char *special, unsigned int *xfs_version)
 
 static int
 do_mount(const char *special, const char *mountp, const char *fstype,
-    int rdonly)
+    int rdonly, int recover)
 {
+        struct xfs_mount_data xd = { XFS_MOUNT_VERSION, XFS_MOUNT_RECOVER };
         struct stat st;
 
         if (fstype == NULL) {
@@ -218,8 +222,14 @@ do_mount(const char *special, const char *mountp, const char *fstype,
                         return 1;
                 }
         }
+        if (recover && strcmp(fstype, "xfs") != 0) {
+                fprintf(stderr, "%s: %s: recover is an xfs option\n", prog,
+                    special);
+                return 1;
+        }
         if (mount(special, mountp, MS_DATA | (rdonly ? MS_RDONLY : 0),
-            fstype, NULL, 0) != 0) {
+            fstype, recover ? (const char *)&xd : NULL,
+            recover ? (int)sizeof(xd) : 0) != 0) {
                 int error = errno;
                 unsigned int version = 0;
                 const char *reason = strerror(error);
@@ -271,7 +281,7 @@ mount_all(const char *type)
                 return 1;
         }
         while (vfstab_next(f, line, sizeof(line), &v)) {
-                int rdonly = 0;
+                int rdonly = 0, recover = 0;
 
                 if (v.atboot == NULL || strcmp(v.atboot, "yes") != 0 ||
                     v.mountp == NULL || v.special == NULL ||
@@ -280,11 +290,12 @@ mount_all(const char *type)
                         continue;
                 if (mounted_on(v.mountp))
                         continue;
-                if (parse_opts(v.opts, &rdonly) != 0) {
+                if (parse_opts(v.opts, &rdonly, &recover) != 0) {
                         status = 1;
                         continue;
                 }
-                status |= do_mount(v.special, v.mountp, v.fstype, rdonly);
+                status |= do_mount(v.special, v.mountp, v.fstype, rdonly,
+                    recover);
         }
         fclose(f);
         return status;
@@ -311,7 +322,7 @@ static int
 mount_main(int argc, char **argv)
 {
         char *type = NULL, *opts = NULL, line[1400];
-        int c, aflag = 0, rdonly = 0;
+        int c, aflag = 0, rdonly = 0, recover = 0;
         struct vfsent v;
 
         while ((c = getopt(argc, argv, "aF:o:r")) != -1) {
@@ -348,10 +359,10 @@ mount_main(int argc, char **argv)
                         usage(0);
                 return list();
         }
-        if (parse_opts(opts, &rdonly) != 0)
+        if (parse_opts(opts, &rdonly, &recover) != 0)
                 return 2;
         if (argc == 2)
-                return do_mount(argv[0], argv[1], type, rdonly);
+                return do_mount(argv[0], argv[1], type, rdonly, recover);
         if (argc != 1)
                 usage(0);
         if (!vfstab_find(argv[0], line, sizeof(line), &v) ||
@@ -360,10 +371,10 @@ mount_main(int argc, char **argv)
                     VFSTAB);
                 return 1;
         }
-        if (opts == NULL && parse_opts(v.opts, &rdonly) != 0)
+        if (opts == NULL && parse_opts(v.opts, &rdonly, &recover) != 0)
                 return 2;
         return do_mount(v.special, v.mountp, type != NULL ? type :
-            v.fstype, rdonly);
+            v.fstype, rdonly, recover);
 }
 
 static int

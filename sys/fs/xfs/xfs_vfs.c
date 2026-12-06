@@ -115,9 +115,36 @@ xfs_mountfs(struct vfs *vfsp, const void *data, struct cred *cr __unused)
                 goto fail;
         }
         error = xfs_clean_log(xm);
+        if (error != 0 && args->recover) {
+                /*
+                 * Recovery claims the device exclusively and writes to it.
+                 * The mount's claim is dropped for that and taken again
+                 * before anything is read for the mount.
+                 */
+                printf("xfs: %s: replaying the XFS V4 journal\n", xm->dev->bd_name);
+                blkdev_unclaim(xm->dev, BLKDEV_IN_USE);
+                binval(xm->dev);
+                error = xfs_recover(xm);
+                binval(xm->dev);
+                int claim = blkdev_claim(xm->dev, BLKDEV_IN_USE);
+
+                if (claim != 0) {
+                        vfsp->vfs_blkdev = NULL;
+                        error = claim;
+                        goto fail;
+                }
+                if (error != 0) {
+                        printf("xfs: %s: journal recovery failed (error %d)\n",
+                            xm->dev->bd_name, error);
+                        goto fail;
+                }
+                printf("xfs: %s: journal replayed\n", xm->dev->bd_name);
+                error = xfs_clean_log(xm);
+        }
         if (error != 0) {
-                printf("xfs: %s: could not verify a clean XFS V4 journal\n",
-                    xm->dev->bd_name);
+                printf("xfs: %s: could not verify a clean XFS V4 journal%s\n",
+                    xm->dev->bd_name, args->recover ? "" :
+                    "; mount -o recover replays a dirty one");
                 goto fail;
         }
         error = xfs_read_inode(xm, xm->root, &probe);

@@ -717,10 +717,59 @@ allocation groups, including a short final group, and exercise restart
 after the checkpoint body flush and after the home flush.
 [XFS superblock counters](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/allocation_groups.asciidoc)
 
-The write path has no mount caller. Growing beyond three levels,
-and splitting a single oversized extent-free intent remain Stage 2 work.
-A torn header or body that fails the stamp and byte checks is rejected.
-Recovery of those cases and live transaction reservations remain open.
+### Mount-time recovery
+
+A read-only mount replays a dirty journal only when asked:
+`mount -F xfs -o ro,recover /dev/<device> /mountpoint`. Without
+`recover`, a dirty journal refuses the mount, and the console message
+names the option. `mount` passes a versioned `struct xfs_mount_data`
+(`<sys/mount.h>`) as the mount data argument. The kernel rejects an
+unknown version, unknown flags or a size mismatch with `EINVAL`, and
+`mount` refuses `recover` for other filesystem types.
+
+For a recovery mount, `xfs_mountfs` drops its ordinary device claim,
+invalidates cached buffers and runs `xfs_recover`, which takes the
+exclusive recovery claim. It then reclaims the ordinary claim,
+invalidates the cache again and requires a clean journal before it
+mounts. If another claimant takes the device in between, the mount
+fails without touching it.
+
+`xfs_recover` (`sys/fs/xfs/xfs_recover.c`) composes the recovery steps
+described above. If the journal ends in an unpublished checkpoint from
+an earlier interrupted recovery, it first rebuilds and publishes that
+checkpoint with the extent-free planner, then with the orphan planner.
+It then stages the journal. While staging reports outstanding
+extent-free intents, it publishes free checkpoints until
+`free_remaining` is clear. While it reports open unlinked inodes, it
+publishes a reclaim checkpoint. Each publish is followed by a fresh
+staging pass. Once staging succeeds, it writes the home after-images
+and the clean record. A clean journal needs no writes. Any other
+refusal from staging ends recovery with its error, and a bound on the
+number of rounds stops a cycle with `EIO`. A self-test drives
+`xfs_recover` over an image with both an outstanding intent and an
+open unlinked inode, in both sector sizes and with lazy counters. It
+injects a crash at every write of the sequence, reverting the image to
+its last flushed state, and requires a second run to complete the same
+result. A corrupt image is refused with no writes.
+
+### V4 driver limitations
+
+The V4 driver does not handle the following cases. Recovery fails
+before it writes any home metadata, and the mount is refused. A
+checkpoint that an earlier batch already published stays valid. Such a
+volume needs stock Linux recovery or `xfs_repair`.
+
+- **Torn journal records.** A record header or body that fails the
+  cycle-stamp and byte checks is rejected rather than truncated at the
+  last good record.
+- **Deep free-space trees.** Recovery resizes free-space indexes of up
+  to three levels. A tree that would need a fourth level fails.
+- **Oversized extent-free intents.** An EFD must name its intent's
+  whole extent list, so an intent whose groups and completion do not
+  fit in one journal record fails with `ENOSPC`. Batches of smaller
+  intents are split across checkpoints.
+
+Live transaction reservations belong to the Stage 3 writer.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)
 [XFS directory layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/directories.asciidoc)
 [XFS short-form attribute layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/extended_attributes.asciidoc)
@@ -739,7 +788,9 @@ The initial read-only implementation lives in
 `mount -F xfs -o ro /dev/<device> /mountpoint`. It accepts regular files,
 directories, symlinks, device nodes, FIFOs and sockets with V2 inodes. It
 checks the journal's current cycle for a valid final unmount record,
-including records that span the journal ring boundary.
+including records that span the journal ring boundary. With
+`-o ro,recover` it replays a dirty journal first (see "Mount-time
+recovery" above).
 
 Stage 1 reader details (2026-12-06):
 
@@ -812,10 +863,9 @@ Keep regular data in the vnode page cache and give metadata buffers
 one canonical cache key per disk range to avoid aliasing. Align the
 locking plan with the VM fault path, which can enter `VOP_GETPAGE`
 under the address-space lock. Document ordering and the unmount drain
-before adding locks. An initial implementation can use Belka's
-existing mount ABI and `MS_RDONLY`. If the legacy policy later needs
-an option payload, extend the existing mount data argument with a
-versioned, validated structure.
+before adding locks. The read-only mount uses `MS_RDONLY`. Its one option, `recover`, travels
+in the mount data argument as the versioned, validated
+`struct xfs_mount_data`.
 [Belka VFS operations](../../sys/sys/vfs.h)
 [Belka vnode operations](../../sys/sys/vnode.h)
 [Belka lock order](lock-order.md)

@@ -479,6 +479,11 @@ CONST(MS_FSS)
 CONST(MS_DATA)
 CONST(MS_NOSUID)
 CONST(MS_REMOUNT)
+CONST(XFS_MOUNT_VERSION)
+CONST(XFS_MOUNT_RECOVER)
+SIZE(struct xfs_mount_data, struct xfs_mount_data)
+OFF(struct xfs_mount_data, xmd_version, struct xfs_mount_data, xmd_version)
+OFF(struct xfs_mount_data, xmd_flags, struct xfs_mount_data, xmd_flags)
 
 /* Memory mapping. */
 CONST(PROT_NONE)

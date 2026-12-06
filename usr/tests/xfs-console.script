@@ -87,6 +87,11 @@ expect \r\nunmounted-0\r\n
 
 send mount -F xfs -o ro /dev/vd1 /mnt/duplicate; echo remount-$?; umount /mnt/duplicate\r
 expect \r\nremount-0\r\n
+send mount -F xfs -o ro,recover /dev/vd1 /mnt/duplicate; echo recover-clean-$?; umount /mnt/duplicate\r
+expect \r\nrecover-clean-0\r\n
+send mount -F ufs -o ro,recover /dev/vd1 /mnt/duplicate; echo recover-foreign-$?\r
+expect recover is an xfs option
+expect recover-foreign-1\r\n
 
 send mount -F xfs -o ro /dev/vd2 /mnt/xfs; echo v5-ro-$?\r
 expect xfs: vd2: unsupported XFS on-disk format version\x205 15000

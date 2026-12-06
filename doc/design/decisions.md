@@ -6428,3 +6428,48 @@ Closes the reader gaps against the Stage 1 exit gate in
   mappings. It goes on the V4 images rather than the root image, so
   running it also covers exec from XFS. It is one of the ordinary
   user-mode test programs and is also copied to the ext2 test images.
+
+## XFS V4 recovery on request at mount (2026-12-06)
+
+A read-only XFS mount replays a dirty journal only when the mount asks
+for it with `-o recover`. Details are in
+[xfs-v4.md](xfs-v4.md#mount-time-recovery).
+
+- **Opt-in replay.** Recovery writes to a volume that was offered
+  read-only, so it is never implicit. A dirty journal without the
+  option refuses the mount and names the option on the console.
+- **Mount data ABI.** The option travels in the existing mount data
+  argument as `struct xfs_mount_data` (version and flags), which the
+  kernel and mlibc both define and `tools/abicheck` compares. The
+  kernel reads the data argument only for `xfs`. It rejects an unknown
+  version, an unknown flag or a wrong size with `EINVAL`, so later
+  versions can add fields.
+- **Claims.** The mount gives up its ordinary device claim while
+  recovery holds the exclusive one, then reclaims it. A competing
+  claimant in that window makes the mount fail cleanly.
+- **Limitations.** Torn journal records, free-space trees past three
+  levels and extent-free intents too large for one journal record are
+  documented V4 driver limitations, not open work. Recovery refuses
+  them before writing any home metadata.
+
+## S-PF at boot (2026-12-06)
+
+`/etc/rc.d/spf` loads the S-PF policy named by `spf_rules`
+(`/etc/spf.conf`) when `rc.conf` sets `spf=YES`. It is ordered
+before `network`, so no interface is attached or addressed without the
+policy. The default is `spf=NO`: S-PF still starts disabled.
+
+- The script checks the file with `spfctl check` before loading it. A
+  policy that fails its check is not loaded. At boot the filter then stays
+  disabled and the script fails. A reload keeps the policy already loaded,
+  as the kernel does for an invalid replacement.
+- `stop` disables the filter, `status` runs `spfctl status`, and
+  `check` and `reload` are extra commands. No process is involved,
+  so there is no pidfile.
+- The shipped `/etc/spf.conf` is a host policy: `default block`, loopback
+  passed, outbound TCP and UDP with state, DHCP's broadcasts by
+  stateless rules after the UDP rule (state follows unicast flows only),
+  ICMP out and its replies and errors in, all ICMPv6, and SSH in.
+- The test image boots with `spf=YES` and the shipped policy, so the boot
+  and utility tests run under it. utiltest checks the ordering, the boot
+  load, and each of the script's commands.
