@@ -2402,6 +2402,82 @@ recovery_test_orphan_dir_image(unsigned ss, unsigned scenario)
                 recovery_test_be64(second + 64, 0);
                 recovery_test_be32(second + 76, 0);
                 memcpy(second + XFS_INODE_CORE, local, 6);
+        } else if (scenario >= 21) {
+                /*
+                 * Leaf format (21, 23, 24): data blocks 58 and 59, LEAF1 block 45.
+                 * Node format (22): data block 58, node 44 over LEAFN blocks 45
+                 * and 46, free index 47.
+                 */
+                const uint64_t leaf_lbn = XFS_DIR_SPACE / XFS_BLOCK_SIZE;
+                unsigned char *data = media + 58 * XFS_BLOCK_SIZE;
+                unsigned char *index = media + 45 * XFS_BLOCK_SIZE;
+                int node = scenario == 22;
+
+                second[5] = XFS_EXTENTS;
+                recovery_test_be64(second + 56, (node ? 1 : 2) * XFS_BLOCK_SIZE);
+                recovery_test_be64(second + 64, node ? 5 : 3);
+                recovery_test_be32(second + 76, node ? 3 : 2);
+                recovery_test_extent_record(second + XFS_INODE_CORE, 0, 58, node ? 1 : 2, 0);
+                recovery_test_extent_record(second + XFS_INODE_CORE + 16, leaf_lbn,
+                    node ? 44 : 45, node ? 3 : 1, 0);
+                if (node)
+                        recovery_test_extent_record(second + XFS_INODE_CORE + 32, 2 * leaf_lbn, 47, 1, 0);
+                memset(media + 44 * XFS_BLOCK_SIZE, 0, 4 * XFS_BLOCK_SIZE);
+                memset(data, 0, 2 * XFS_BLOCK_SIZE);
+                recovery_test_be32(data, 0x58443244);
+                recovery_test_be64(data + 16, 193);
+                data[24] = 1;
+                data[25] = '.';
+                data[31] = 16;
+                recovery_test_be64(data + 32, 128);
+                data[40] = 2;
+                data[41] = data[42] = '.';
+                data[47] = 32;
+                recovery_test_be32(data + 48, (UINT32_C(0xffff) << 16) | (XFS_BLOCK_SIZE - 48));
+                data[XFS_BLOCK_SIZE - 1] = 48;
+                if (!node) {
+                        unsigned char *empty = data + XFS_BLOCK_SIZE;
+                        unsigned at = 16;
+
+                        recovery_test_be32(empty, 0x58443244);
+                        if (scenario == 23) {
+                                /* A name left in a later data block. */
+                                recovery_test_be64(empty + 16, 200);
+                                empty[24] = 1;
+                                empty[25] = 'x';
+                                empty[31] = 16;
+                                at = 32;
+                        }
+                        recovery_test_be32(empty + at, (UINT32_C(0xffff) << 16) | (XFS_BLOCK_SIZE - at));
+                        recovery_test_be32(empty + XFS_BLOCK_SIZE - 4, at);
+                        recovery_test_be32(index + 8, 0xd2f1u << 16);
+                        recovery_test_be32(index + 12, 2u << 16 | (scenario == 24));
+                        recovery_test_be32(index + 16, '.');
+                        recovery_test_be32(index + 20, 2);
+                        recovery_test_be32(index + 24, ('.' << 7) ^ '.');
+                        recovery_test_be32(index + 28, 4);
+                        recovery_test_be32(index + XFS_BLOCK_SIZE - 4, 2);
+                } else {
+                        unsigned char *root = media + 44 * XFS_BLOCK_SIZE;
+
+                        recovery_test_be32(root + 8, 0xfebeu << 16);
+                        recovery_test_be32(root + 12, 2u << 16 | 1);
+                        recovery_test_be32(root + 16, '.');
+                        recovery_test_be32(root + 20, (uint32_t)leaf_lbn + 1);
+                        recovery_test_be32(root + 24, ('.' << 7) ^ '.');
+                        recovery_test_be32(root + 28, (uint32_t)leaf_lbn + 2);
+                        for (unsigned i = 0; i < 2; i++) {
+                                unsigned char *leaf = index + i * XFS_BLOCK_SIZE;
+
+                                recovery_test_be32(leaf, i == 0 ? 2 + (uint32_t)leaf_lbn : 0);
+                                recovery_test_be32(leaf + 4, i == 0 ? 0 : 1 + (uint32_t)leaf_lbn);
+                                recovery_test_be32(leaf + 8, 0xd2ffu << 16);
+                                recovery_test_be32(leaf + 12, 1u << 16);
+                                recovery_test_be32(leaf + 16, i == 0 ? '.' : ('.' << 7) ^ '.');
+                                recovery_test_be32(leaf + 20, i == 0 ? 2 : 4);
+                        }
+                        recovery_test_be32(media + 47 * XFS_BLOCK_SIZE, 0x58443246);
+                }
         } else if (scenario == 16 || scenario == 18 || scenario == 19) {
                 second[5] = scenario == 18 ? XFS_LOCAL : XFS_EXTENTS;
                 recovery_test_be64(second + 56, 0);
@@ -2496,15 +2572,15 @@ test_xfs_orphan_dir_reclaim(struct xfs_mount *xm)
 
                 xm->dev->bd_secsize = ss;
                 xm->dev->bd_nsectors = bytes / ss;
-                for (unsigned n = 0; n < 21; n++) {
+                for (unsigned n = 0; n < 25; n++) {
                         struct xfs_recovery *r = NULL;
                         struct xfs_replay_free *extent = NULL;
                         struct xfs_replay_orphans *orphan = NULL;
                         struct xfs_replay_buffers *redo = NULL;
                         const struct xfs_log_vector *vectors;
                         size_t count;
-                        int valid = n < 3 || (n >= 10 && n <= 12) || n == 16 || n == 17;
-                        int expected = valid ? 0 : n == 9 ? EOPNOTSUPP : EIO;
+                        int valid = n < 3 || (n >= 10 && n <= 12) || n == 16 || n == 17 || n == 21 || n == 22;
+                        int expected = valid ? 0 : EIO;
 
                         recovery_test_orphan_dir_image(ss, n);
                         CHECK(xfs_recovery_begin(xm, &r) == 0);
@@ -2522,9 +2598,9 @@ test_xfs_orphan_dir_reclaim(struct xfs_mount *xm)
                         }
                         if (error != 0)
                                 goto done;
-                        if (n >= 10 && n <= 12) {
+                        if ((n >= 10 && n <= 12) || n == 21 || n == 22) {
                                 unsigned cancellations = 0;
-                                unsigned size = n == 12 ? 16 * XFS_BLOCK_SIZE : 2 * XFS_BLOCK_SIZE;
+                                unsigned size = n == 12 ? 16 * XFS_BLOCK_SIZE : n >= 21 ? XFS_BLOCK_SIZE : 2 * XFS_BLOCK_SIZE;
 
                                 for (size_t j = 0; j < count; j++) {
                                         const unsigned char *p = vectors[j].bytes;
@@ -2535,7 +2611,7 @@ test_xfs_orphan_dir_reclaim(struct xfs_mount *xm)
                                                 cancellations++;
                                         }
                                 }
-                                CHECK(cancellations == (n == 11 ? 2u : 1u));
+                                CHECK(cancellations == (n == 11 ? 2u : n == 21 ? 3u : n == 22 ? 5u : 1u));
                         }
                         error = xfs_recovery_publish_checkpoint(r, vectors, count);
                         CHECK(error == 0);
@@ -2564,7 +2640,7 @@ test_xfs_orphan_dir_reclaim(struct xfs_mount *xm)
                         if (redo != NULL) {
                                 const struct xfs_recovery_write *writes = xfs_recovery_buffer_writes(redo, &count);
                                 const unsigned char *first = media + 129 * 256, *second = media + 193 * 256;
-                                unsigned gained = n == 10 ? 2 : n == 11 ? 4 : n == 12 ? 16 : n != 0;
+                                unsigned gained = n == 10 ? 2 : n == 11 ? 4 : n == 12 ? 16 : n == 21 ? 3 : n == 22 ? 5 : n != 0;
 
                                 CHECK(xfs_recovery_write(r, writes, count) == 0);
                                 CHECK(xfs_clean_log(xm) == 0);

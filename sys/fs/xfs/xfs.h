@@ -189,4 +189,15 @@ int xfs_readdir(struct vnode *, struct uio *, int *, struct cred *);
 int xfs_empty_short_dir(const unsigned char *, size_t, uint64_t *);
 int xfs_empty_block_dir(const unsigned char *, unsigned, unsigned, uint64_t, uint64_t *);
 
+/* The state of an emptiness check over a leaf or node directory's blocks. */
+struct xfs_empty_dir {
+        uint64_t self, parent;
+        uint64_t data_end;              /* end of the last data block */
+        uint32_t dot, dotdot;           /* data addresses, in 8-byte units */
+        unsigned indexed, leaves;
+};
+int xfs_empty_dir_block(const unsigned char *, unsigned, uint64_t, unsigned,
+    struct xfs_empty_dir *);
+int xfs_empty_dir_done(const struct xfs_empty_dir *);
+
 #endif

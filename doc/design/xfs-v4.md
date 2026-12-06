@@ -491,7 +491,8 @@ link counts, cycles, and bounds within the allocation group. Corrupt
 chains fail the metadata checks. When each chunk retains another allocated
 inode, the kernel can prepare an orphan checkpoint for regular V2 inodes with
 inline or B+tree extent maps, V2 symbolic links with inline or single-block
-targets, empty V2 directories in short form or in one directory block, and
+targets, empty V2 directories in short form, in one directory block, or in
+leaf or node format with an extent-list mapping, and
 V2 device nodes, FIFOs and socket inodes. The checkpoint updates the inode
 cores, allocation bits, AGI buckets and free-inode counts.
 Recovery must stage the published checkpoint again before writing home
@@ -571,6 +572,16 @@ data extents have been detached, and still checks and frees its attribute
 fork. If the data fork still holds one complete directory block, recovery
 checks its dot entries and leaf index before releasing it. Any separate
 extent-free intent completes before orphan reclaim proceeds.
+An empty directory in leaf or node format has blocks in the leaf space,
+and may also have blocks in the free-index space. Recovery reads every
+mapped directory block in logical order. Data blocks may hold only the
+directory's own "." record and its "..", once each, and leaf blocks may
+index only those two records, with a stale count that matches their
+unused entries. Node and free-index blocks are checked by magic number.
+A nonzero size must end at the last data block. Each directory block must
+lie within one extent. Recovery frees all of them with the inode and
+cancels earlier logged writes to each block. A B+tree mapping is still
+refused with `EOPNOTSUPP`.
 [XFS directory layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/directories.asciidoc)
 
 Special inodes have a device-format data fork with no data extents. The
@@ -698,7 +709,7 @@ after the checkpoint body flush and after the home flush.
 
 The write path has no mount caller. Growing beyond three levels,
 splitting extent-free batches across multiple checkpoints, and reclaim of
-orphan directories in leaf or node format remain Stage 2 work.
+orphan directories with a B+tree mapping remain Stage 2 work.
 A torn header or body that fails the stamp and byte checks is rejected.
 Recovery of those cases and live transaction reservations remain open.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)

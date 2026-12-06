@@ -226,6 +226,84 @@ xfs_empty_block_dir(const unsigned char *p, unsigned size, unsigned ftype,
         return dot == 0 && dotdot == 0 ? 0 : EIO;
 }
 
+#define DIR2_FREE_MAGIC 0x58443246
+
+/*
+ * One directory block of a leaf or node directory, at its logical byte
+ * offset, for a directory that must be empty. Data blocks may name only
+ * "." (the directory itself) and "..", once each. Leaf blocks may index
+ * only those two records, and their stale count must match their unused
+ * entries. Node and free-index blocks are checked by magic. Blocks are
+ * passed in logical order, so data blocks precede the index.
+ */
+int
+xfs_empty_dir_block(const unsigned char *p, unsigned size, uint64_t offset,
+    unsigned ftype, struct xfs_empty_dir *dir)
+{
+        if (offset < XFS_DIR_SPACE) {
+                if (xfs_be32(p) != DIR2_DATA)
+                        return EIO;
+                for (unsigned at = DIR2_HEADER; at < size;) {
+                        unsigned bytes, len;
+                        int error = dir_record(p, at, size, ftype, &bytes, &len);
+
+                        if (error != 0)
+                                return error;
+                        if (len == 1 && p[at + 9] == '.' && dir->dot == 0 &&
+                            xfs_be64(p + at) == dir->self) {
+                                dir->dot = (uint32_t)((offset + at) / 8);
+                        } else if (len == 2 && p[at + 9] == '.' && p[at + 10] == '.' &&
+                            dir->dotdot == 0) {
+                                dir->dotdot = (uint32_t)((offset + at) / 8);
+                                dir->parent = xfs_be64(p + at);
+                        } else if (len != 0) {
+                                return EIO;
+                        }
+                        at += bytes;
+                }
+                dir->data_end = offset + size;
+                return 0;
+        }
+        if (offset >= 2 * XFS_DIR_SPACE)
+                return offset < 3 * XFS_DIR_SPACE &&
+                    xfs_be32(p) == DIR2_FREE_MAGIC ? 0 : EIO;
+
+        unsigned magic = xfs_be16(p + 8), count = xfs_be16(p + 12);
+
+        if (magic == DA_NODE)
+                return xfs_be16(p + 14) != 0 && count != 0 &&
+                    count <= (size - DA_HEADER) / 8 ? 0 : EIO;
+        if ((magic != DIR2_LEAF1 && magic != DIR2_LEAFN) ||
+            count > (size - DA_HEADER) / 8)
+                return EIO;
+        unsigned stale = xfs_be16(p + 14), unused = 0;
+
+        for (unsigned i = 0; i < count; i++) {
+                const unsigned char *e = p + DA_HEADER + i * 8;
+                uint32_t hash = xfs_be32(e), address = xfs_be32(e + 4);
+
+                if (address == 0)
+                        unused++;
+                else if (address == dir->dot && hash == '.' && !(dir->indexed & 1))
+                        dir->indexed |= 1;
+                else if (address == dir->dotdot && hash == (('.' << 7) ^ '.') &&
+                    !(dir->indexed & 2))
+                        dir->indexed |= 2;
+                else
+                        return EIO;
+        }
+        dir->leaves++;
+        return unused == stale ? 0 : EIO;
+}
+
+/* After the last block: both records exist and the index names both. */
+int
+xfs_empty_dir_done(const struct xfs_empty_dir *dir)
+{
+        return dir->dot != 0 && dir->dotdot != 0 && dir->indexed == 3 &&
+            dir->leaves != 0 ? 0 : EIO;
+}
+
 static int
 dir_block(struct xfs_inode *ip, struct dir_walk *walk, unsigned char *p,
     uint64_t offset, unsigned size)

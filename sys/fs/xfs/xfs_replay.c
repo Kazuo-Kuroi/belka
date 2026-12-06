@@ -1092,6 +1092,73 @@ collect_orphan_block_dir(struct orphan_bmap *map, const unsigned char *fork,
         return error;
 }
 
+/* A directory with blocks in the leaf space is in leaf or node format. */
+static int
+orphan_leaf_dir(const unsigned char *fork, unsigned capacity, unsigned extents)
+{
+        struct xfs_extent last;
+
+        if (extents == 0 || extents > capacity / 16)
+                return 0;
+        xfs_decode_extent(fork + (extents - 1) * 16, &last);
+        return last.start >= XFS_DIR_SPACE / XFS_BLOCK_SIZE;
+}
+
+/*
+ * Each directory block must lie within one extent, so that it can be
+ * read whole and its buffer cancelled whole. Logged writes to a block
+ * are cancelled with the same range that the directory buffer used.
+ */
+static int
+collect_orphan_leaf_dir(struct orphan_bmap *map, const unsigned char *fork,
+    unsigned capacity, unsigned extents, uint64_t size, uint64_t ino, uint64_t *parent)
+{
+        const struct xfs_recovery *r = map->scan->r;
+        const unsigned blocks = 1u << r->dir_shift;
+        const unsigned dir_size = XFS_BLOCK_SIZE << r->dir_shift;
+        struct xfs_empty_dir dir = { .self = ino };
+
+        for (unsigned i = 0; i < extents; i++) {
+                struct xfs_extent extent;
+
+                xfs_decode_extent(fork + i * 16, &extent);
+                if (extent.unwritten || extent.start % blocks != 0 || extent.count % blocks != 0)
+                        return EIO;
+        }
+        int error = collect_orphan_map(map, fork, capacity, XFS_EXTENTS, extents);
+
+        if (error != 0)
+                return error;
+        unsigned char *data = kmem_alloc(dir_size, KM_NOSLEEP);
+
+        if (data == NULL)
+                return ENOMEM;
+        for (unsigned i = 0; i < extents && error == 0; i++) {
+                struct xfs_extent extent;
+
+                xfs_decode_extent(fork + i * 16, &extent);
+                for (uint64_t done = 0; done < extent.count && error == 0; done += blocks) {
+                        uint64_t block = orphan_basic_block(r, extent.disk + done);
+
+                        error = read_afterimage(map->scan, block, dir_size, data);
+                        if (error == 0)
+                                error = xfs_empty_dir_block(data, dir_size,
+                                    (extent.start + done) * XFS_BLOCK_SIZE, r->ftype, &dir);
+                        if (error == 0)
+                                error = stage_orphan_image(map->scan, map->plan, block,
+                                    dir_size, 0, NULL);
+                }
+        }
+        kmem_free(data, dir_size);
+        if (error == 0)
+                error = xfs_empty_dir_done(&dir);
+        if (error == 0 && size != 0 && size != dir.data_end)
+                error = EIO;
+        if (error == 0)
+                *parent = dir.parent;
+        return error;
+}
+
 static int
 collect_orphan_directory(struct orphan_bmap *map, const unsigned char *inode, unsigned bytes,
     uint64_t ino)
@@ -1109,14 +1176,19 @@ collect_orphan_directory(struct orphan_bmap *map, const unsigned char *inode, un
         } else {
                 unsigned dir_size = XFS_BLOCK_SIZE << r->dir_shift;
 
-                if (inode[5] != XFS_EXTENTS || size > dir_size)
+                /* A B+tree mapping is left to a later stage. */
+                if (inode[5] != XFS_EXTENTS)
                         return EOPNOTSUPP;
                 /* Inactivation can commit the zero size before its block frees. */
                 if (size == 0 && extents == 0)
                         return 0;
-                if (size != 0 && size != dir_size)
+                if (orphan_leaf_dir(fork, bytes, extents))
+                        error = collect_orphan_leaf_dir(map, fork, bytes, extents, size, ino,
+                            &parent);
+                else if (size != 0 && size != dir_size)
                         return EIO;
-                error = collect_orphan_block_dir(map, fork, bytes, extents, ino, &parent);
+                else
+                        error = collect_orphan_block_dir(map, fork, bytes, extents, ino, &parent);
         }
         if (error == 0 && (parent == ino || !valid_intent_extent(r, parent >> r->inop_shift, 1)))
                 return EIO;
