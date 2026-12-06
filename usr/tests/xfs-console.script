@@ -46,8 +46,8 @@ expect \r\n13 0 13 0 0 \r\n
 send stat -f %z /mnt/xfs/data/prealloc; tr -d '\\000' < /mnt/xfs/data/prealloc | tr '\\n' ' '; echo\r
 expect \r\n16400\r\nprealloc-000000 prealloc-000001 \r\n
 
-send cd /mnt/xfs/special; for f in *; do stat -f '%N %HT %r %Sp %u %g' $f; done; cd /\r
-expect \r\nbdev Block Device 30064771081 brw-r----- 0 6\r\ncdev Character Device 17179869189 crw--w---- 0 5\r\nfifo Fifo File 0 prw-rw-rw- 0 0\r\nsock Socket 0 srw-rw-rw- 0 0\r\n
+send cd /mnt/xfs/special; for f in *; do stat -f '%N %HT %r %Hr,%Lr %Sp %u %g' $f; done; cd /\r
+expect \r\nbdev Block Device 30064771081 7,9 brw-r----- 0 6\r\ncdev Character Device 17179869189 4,5 crw--w---- 0 5\r\nfifo Fifo File 0 0,0 prw-rw-rw- 0 0\r\nsock Socket 0 0,0 srw-rw-rw- 0 0\r\n
 send ls -F /mnt/xfs/special | tr '\\n' ' '; echo\r
 expect \r\nbdev cdev fifo| sock= \r\n
 send cat /mnt/xfs/special/cdev; echo cdev-$?\r
@@ -98,8 +98,10 @@ expect I/O error
 expect \r\nbadindex-4k-1\r\n
 send tr -d '\\000' < /mnt/xfs/data/btree | sed -n '255p;600p'; tr -d '\\000' < /mnt/xfs/data/prealloc | wc -l\r
 expect \r\nbtree-000508\r\nbtree-001198\r\n2\r\n 30000
-send ls -F /mnt/xfs/special | tr '\\n' ' '; echo; stat -f '%HT %r' /mnt/xfs/special/cdev\r
-expect \r\nbdev cdev fifo| sock= \r\nCharacter Device 17179869189\r\n
+send ls -F /mnt/xfs/special | tr '\\n' ' '; echo; stat -f '%HT %Hr,%Lr' /mnt/xfs/special/cdev\r
+expect \r\nbdev cdev fifo| sock= \r\nCharacter Device 4,5\r\n
+send ls -l /mnt/xfs/special/bdev | awk '{ print $5 $6 }'\r
+expect \r\n7,9\r\n
 send cd /mnt/xfs/attr; cat none short leaf node remote acldefault | wc -l; cat acl; cd /\r
 expect \r\n6\r\n 30000
 expect Operation not supported

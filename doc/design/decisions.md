@@ -6413,7 +6413,11 @@ Closes the reader gaps against the Stage 1 exit gate in
   trusted namespace) returns `EOPNOTSUPP`. The value encoding is left
   until a documented source for it is found. Default lists are
   accepted because a read-only mount creates nothing.
-- **Known gap.** mlibc's `major()` and `minor()` decode Linux's `dev_t`
-  layout, not the kernel's `makedev` (major in the high 32 bits). So
-  `ls -l` prints the wrong numbers for every device node, devfs included.
-  The test checks the raw `st_rdev`.
+- **Device-number headers.** mlibc now installs Belka's `<sys/mkdev.h>`
+  and a `<sys/sysmacros.h>` that includes it, both with the kernel's
+  layout (major in the high 32 bits, minor in the low 32). Before, the
+  sysroot had neither header, and the generic `<bits/sysmacros.h>` uses
+  Linux's encoding. The userland compat header includes `<sys/mkdev.h>`
+  instead of keeping its own copy. ksenon-utils keeps its platform
+  functions. The XFS test checks the raw `st_rdev` and the major and minor
+  that `stat` and `ls -l` decode.

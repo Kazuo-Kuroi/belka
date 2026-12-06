@@ -127,16 +127,8 @@ int chflags(const char *, unsigned long);
 int string_to_flags(char **, unsigned long *, unsigned long *);
 void strmode(mode_t, char *);
 
-/*
- * Device numbers, Belka's way (the major in the upper 32 bits); not
- * mlibc's <sys/sysmacros.h>, which has Linux's.
- */
-#undef major
-#undef minor
-#undef makedev
-#define major(d)        ((unsigned int)((uint64_t)(d) >> 32))
-#define minor(d)        ((unsigned int)((uint64_t)(d) & 0xffffffffu))
-#define makedev(ma, mi) ((dev_t)(((uint64_t)(ma) << 32) | (uint32_t)(mi)))
+/* Device numbers, Belka's way (the major in the upper 32 bits). */
+#include <sys/mkdev.h>
 
 /* <limits.h>: exec's limit on arguments and environment (the kernel's). */
 #ifndef ARG_MAX
