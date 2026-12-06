@@ -102,6 +102,7 @@ struct xfs_recovery {
         size_t marker_sectors;
         int walked, attempted, needs_staging, tentative, pending_deferred;
         int lazy_counts, counts_staged, pending_orphans;
+        int free_remaining;             /* intents left for another free batch */
         unsigned char marker[XFS_LOG_MAXHDR + XFS_BLOCK_SIZE];
 };
 
@@ -159,7 +160,12 @@ int xfs_recovery_stage_buffers(struct xfs_recovery *, struct xfs_replay_buffers 
 const struct xfs_recovery_write *xfs_recovery_buffer_writes(
     const struct xfs_replay_buffers *, size_t *);
 void xfs_recovery_free_buffers(struct xfs_replay_buffers *);
-/* Build an extent-free checkpoint. Vectors live in the returned plan. */
+/*
+ * Build an extent-free checkpoint. Vectors live in the returned plan. When
+ * the pending intents do not fit in one journal record, the checkpoint
+ * completes as many whole intents as fit and sets free_remaining; publish
+ * it and call again for the rest.
+ */
 struct xfs_replay_free;
 int xfs_recovery_prepare_free(struct xfs_recovery *, struct xfs_replay_free **,
     const struct xfs_log_vector **, size_t *);

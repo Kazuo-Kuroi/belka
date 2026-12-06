@@ -39,6 +39,7 @@ struct buffer_cancel {
 struct active_intent {
         struct active_intent *next;
         uint64_t id;
+        int selected;                   /* completed by the batch being built */
         size_t extent_bytes;
         uint32_t count;
         unsigned stride;
@@ -644,6 +645,7 @@ match_intent(struct buffer_scan *s, const struct xfs_log_region *region, unsigne
                 return ENOMEM;
         intent->next = NULL;
         intent->id = decoded.id;
+        intent->selected = 0;
         intent->extent_bytes = bytes;
         intent->count = decoded.count;
         intent->stride = decoded.stride;
@@ -2628,6 +2630,7 @@ struct free_leaf_images {
 
 struct xfs_replay_free {
         size_t size, count;
+        int remaining;
         struct free_leaf_images *leaves;
         unsigned char sb_format[FREE_FORMAT_SIZE];
         unsigned char sb[XFS_BLOCK_SIZE];
@@ -4287,7 +4290,7 @@ encode_free_buffer(struct xfs_log_vector *vectors, unsigned char *format,
         return 0;
 }
 
-static int prepare_free_batch(struct buffer_scan *, struct xfs_replay_free **);
+static int prepare_free_batch(struct buffer_scan *, struct xfs_replay_free **, int);
 
 static int
 prepare_orphan_intent(struct xfs_recovery *r, struct buffer_scan *s,
@@ -4343,7 +4346,7 @@ prepare_orphan_intent(struct xfs_recovery *r, struct buffer_scan *s,
                 }
         }
         if (error == 0)
-                error = prepare_free_batch(s, &completion);
+                error = prepare_free_batch(s, &completion, 1);
         if (error == 0)
                 error = xfs_recovery_check_followup(r, plan->vectors, index + 1,
                     completion->vectors, completion->count);
@@ -4553,7 +4556,7 @@ prepare_group_free(struct buffer_scan *s, uint64_t ag, const uint64_t *ranges,
 }
 
 static size_t
-gather_group_ranges(const struct buffer_scan *s, uint32_t group, uint64_t *ranges)
+gather_group_ranges(const struct buffer_scan *s, uint32_t group, uint64_t *ranges, int all)
 {
         const unsigned shift = s->r->ag_shift;
         const uint64_t base = (uint64_t)group << shift;
@@ -4563,6 +4566,8 @@ gather_group_ranges(const struct buffer_scan *s, uint32_t group, uint64_t *range
                 for (const struct active_intent *i = s->intent[slot]; i != NULL; i = i->next) {
                         const unsigned char *p = i->extents;
 
+                        if (!all && !i->selected)
+                                continue;
                         for (uint32_t j = 0; j < i->count; j++, p += i->stride) {
                                 uint64_t fsb = xfs_le64(p);
 
@@ -4583,6 +4588,9 @@ encode_free_completions(const struct buffer_scan *s, struct xfs_replay_free *pla
                         const struct xfs_log_extent_item item = {
                             i->id, i->count, i->stride, i->extents
                         };
+
+                        if (!i->selected)
+                                continue;
                         int bytes = xfs_log_encode_efd(efd, space, &item);
 
                         if (bytes < 0)
@@ -4595,8 +4603,69 @@ encode_free_completions(const struct buffer_scan *s, struct xfs_replay_free *pla
         return 0;
 }
 
+/*
+ * Before a batch completes only some of the pending intents, check that
+ * no two pending extents overlap. A conflict found only by a later batch
+ * would come after an earlier batch had already been published.
+ */
 static int
-prepare_free_batch(struct buffer_scan *s, struct xfs_replay_free **out)
+check_pending_overlap(const struct buffer_scan *s, size_t extents)
+{
+        const struct xfs_recovery *r = s->r;
+        const size_t map_bytes = (r->ag_count + 7) / 8;
+        const size_t range_bytes = extents * sizeof(uint64_t);
+        unsigned char *seen = kmem_zalloc(map_bytes, KM_NOSLEEP);
+        uint64_t *ranges = kmem_alloc(range_bytes, KM_NOSLEEP);
+        int error = seen == NULL || ranges == NULL ? ENOMEM : 0;
+
+        for (unsigned slot = 0; slot < REPLAY_BUCKETS && error == 0; slot++) {
+                for (const struct active_intent *i = s->intent[slot];
+                    i != NULL && error == 0; i = i->next) {
+                        const unsigned char *p = i->extents;
+
+                        for (uint32_t j = 0; j < i->count && error == 0; j++, p += i->stride) {
+                                uint32_t group = (uint32_t)(xfs_le64(p) >> r->ag_shift);
+
+                                if (seen[group / 8] & (1u << (group % 8)))
+                                        continue;
+                                seen[group / 8] |= 1u << (group % 8);
+                                size_t count = gather_group_ranges(s, group, ranges, 1);
+
+                                sort_keys(ranges, count);
+                                for (size_t k = 1; k < count; k++)
+                                        if ((ranges[k - 1] >> 32) + (uint32_t)ranges[k - 1] >
+                                            ranges[k] >> 32)
+                                                error = EIO;
+                        }
+                }
+        }
+        if (seen != NULL)
+                kmem_free(seen, map_bytes);
+        if (ranges != NULL)
+                kmem_free(ranges, range_bytes);
+        return error;
+}
+
+static void
+remove_group(uint32_t *groups, size_t *n_groups, uint32_t group)
+{
+        size_t pos = 0;
+
+        while (pos < *n_groups && groups[pos] != group)
+                pos++;
+        if (pos == *n_groups)
+                return;
+        memmove(groups + pos, groups + pos + 1, (*n_groups - pos - 1) * sizeof(groups[0]));
+        (*n_groups)--;
+}
+
+/*
+ * Complete pending intents in one checkpoint. Whole intents are taken in
+ * bucket order while the journal record has room; with whole set, every
+ * intent must fit. The plan records whether any intent was left over.
+ */
+static int
+prepare_free_batch(struct buffer_scan *s, struct xfs_replay_free **out, int whole)
 {
         const struct xfs_recovery *r = s->r;
         const unsigned ss = r->log_sector_step * r->dev->bd_secsize;
@@ -4606,22 +4675,23 @@ prepare_free_batch(struct buffer_scan *s, struct xfs_replay_free **out)
         size_t payload = XFS_LOG_CHECKPOINT_OVERHEAD +
             (sb_vectors ? ss + FREE_BUFFER_OVERHEAD : 0);
         uint32_t groups[XFS_LOG_MAXDATA / (2 * XFS_BLOCK_SIZE)];
-        size_t n_groups = 0, extents = 0, completion_bytes = 0;
+        uint32_t added[sizeof(groups) / sizeof(groups[0])];
+        size_t n_groups = 0, extents = 0, all_extents = 0, completion_bytes = 0;
+        size_t selected = 0, skipped = 0;
         uint64_t freed = 0;
         int error = 0;
 
-        /* Count the full record and collect group numbers in publication order. */
+        /* Choose the intents, and collect their groups in publication order. */
         for (unsigned slot = 0; slot < REPLAY_BUCKETS; slot++) {
-                for (const struct active_intent *i = s->intent[slot]; i != NULL; i = i->next) {
+                for (struct active_intent *i = s->intent[slot]; i != NULL; i = i->next) {
                         size_t bytes = 16 + (size_t)i->count * 16;
+                        size_t trial = payload + bytes + XFS_LOG_OP_SIZE, n_added = 0;
                         const unsigned char *p = i->extents;
+                        int fits = trial <= r->record_size;
 
-                        payload += bytes + XFS_LOG_OP_SIZE;
-                        if (payload > r->record_size)
-                                return ENOSPC;
-                        completion_bytes += bytes;
-                        extents += i->count;
-                        for (uint32_t j = 0; j < i->count; j++, p += i->stride) {
+                        all_extents += i->count;
+                        i->selected = 0;
+                        for (uint32_t j = 0; j < i->count && fits; j++, p += i->stride) {
                                 uint32_t group = (uint32_t)(xfs_le64(p) >> r->ag_shift);
                                 size_t pos = 0;
 
@@ -4629,16 +4699,39 @@ prepare_free_batch(struct buffer_scan *s, struct xfs_replay_free **out)
                                         pos++;
                                 if (pos < n_groups && groups[pos] == group)
                                         continue;
-                                payload += group_bytes;
-                                if (payload > r->record_size ||
-                                    n_groups == sizeof(groups) / sizeof(groups[0]))
-                                        return ENOSPC;
+                                trial += group_bytes;
+                                if (trial > r->record_size ||
+                                    n_groups == sizeof(groups) / sizeof(groups[0])) {
+                                        fits = 0;
+                                        break;
+                                }
                                 memmove(groups + pos + 1, groups + pos,
                                     (n_groups - pos) * sizeof(groups[0]));
                                 groups[pos] = group;
                                 n_groups++;
+                                added[n_added++] = group;
                         }
+                        if (!fits) {
+                                if (whole)
+                                        return ENOSPC;
+                                while (n_added != 0)
+                                        remove_group(groups, &n_groups, added[--n_added]);
+                                skipped++;
+                                continue;
+                        }
+                        payload = trial;
+                        completion_bytes += bytes;
+                        extents += i->count;
+                        i->selected = 1;
+                        selected++;
                 }
+        }
+        if (selected == 0)
+                return ENOSPC;
+        if (skipped != 0) {
+                error = check_pending_overlap(s, all_extents);
+                if (error != 0)
+                        return error;
         }
 
         size_t extra = (r->record_size - payload) / (XFS_LOG_OP_SIZE + FREE_FORMAT_SIZE);
@@ -4654,6 +4747,7 @@ prepare_free_batch(struct buffer_scan *s, struct xfs_replay_free **out)
         plan->size = plan_bytes;
         plan->count = sb_vectors;
         plan->leaves = NULL;
+        plan->remaining = skipped != 0;
         uint64_t *ranges = kmem_alloc(range_bytes, KM_NOSLEEP);
         struct free_ag_images *images = (struct free_ag_images *)(plan->vectors + capacity);
 
@@ -4662,7 +4756,7 @@ prepare_free_batch(struct buffer_scan *s, struct xfs_replay_free **out)
                 goto out;
         }
         for (size_t i = 0; i < n_groups; i++) {
-                size_t pending = gather_group_ranges(s, groups[i], ranges);
+                size_t pending = gather_group_ranges(s, groups[i], ranges, 0);
 
                 sort_keys(ranges, pending);
                 error = prepare_group_free(s, groups[i], ranges, pending, &images[i], plan,
@@ -4695,7 +4789,8 @@ prepare_free_batch(struct buffer_scan *s, struct xfs_replay_free **out)
         if (error == 0)
                 *out = plan;
 out:
-        kmem_free(ranges, range_bytes);
+        if (ranges != NULL)
+                kmem_free(ranges, range_bytes);
         if (error != 0)
                 xfs_recovery_free_extent_plan(plan);
         return error;
@@ -4712,18 +4807,20 @@ xfs_recovery_prepare_free(struct xfs_recovery *r, struct xfs_replay_free **out,
         *out = NULL;
         *vectors = NULL;
         *count = 0;
+        r->free_remaining = 0;
         r->walked = 0;
         s = kmem_zalloc(sizeof(*s), KM_NOSLEEP);
         if (s == NULL)
                 return ENOMEM;
         error = scan_replay(r, s, 1, NULL);
         if (error == 0)
-                error = prepare_free_batch(s, &plan);
+                error = prepare_free_batch(s, &plan, 0);
         free_scan(s, NULL);
         if (error != 0) {
                 r->walked = 0;
                 return error;
         }
+        r->free_remaining = plan->remaining;
         r->needs_staging = 0;
         *out = plan;
         *vectors = plan->vectors;

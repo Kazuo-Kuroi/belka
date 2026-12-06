@@ -694,6 +694,15 @@ groups. Recovery validates the whole batch and reserves space for the
 checkpoint and clean record before writing to the device. It rebuilds
 the same vectors after an unpublished append and stages the journal
 again before writing home sectors.
+When the pending intents do not all fit in one journal record, the
+checkpoint completes whole intents in bucket order while there is room,
+and `free_remaining` tells the caller to publish it and build another.
+An EFD must name its intent's whole extent list, so a single intent is
+never split. An intent whose own groups and completion overflow the
+record still fails with `ENOSPC`. Before a partial batch, recovery
+checks that no two pending extents in any group overlap. Otherwise a
+later batch could fail on a conflict after an earlier one had been
+published. The orphan preflight still requires its intent to fit whole.
 [XFS allocation-group layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/728d229c0c67ee41f8ac9e67ec7356d0235d8d0a/design/XFS_Filesystem_Structure/allocation_groups.asciidoc)
 [XFS journal format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/journaling_log.asciidoc)
 
@@ -708,8 +717,8 @@ after the checkpoint body flush and after the home flush.
 [XFS superblock counters](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/allocation_groups.asciidoc)
 
 The write path has no mount caller. Growing beyond three levels,
-splitting extent-free batches across multiple checkpoints, and reclaim of
-orphan directories with a B+tree mapping remain Stage 2 work.
+splitting a single oversized extent-free intent, and reclaim of orphan
+directories with a B+tree mapping remain Stage 2 work.
 A torn header or body that fails the stamp and byte checks is rejected.
 Recovery of those cases and live transaction reservations remain open.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)

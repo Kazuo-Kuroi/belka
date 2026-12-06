@@ -6639,13 +6639,13 @@ done:
 }
 
 static void
-recovery_cross_group_image(int lazy, unsigned log_blocks)
+recovery_cross_group_image(int lazy, unsigned log_blocks, const char *records)
 {
         unsigned char *media = recovery_disk.volatile_data;
         unsigned char *ag1 = media + RECOVERY_BLOCKS * XFS_BLOCK_SIZE;
         unsigned char *agf = ag1 + XFS_LOG_BASIC;
 
-        recovery_root_free_image("yt");
+        recovery_root_free_image(records);
         recovery_test_lazy_image();
         if (!lazy) {
                 media[100] &= ~(XFS_V4_MOREBITS >> 8);
@@ -6688,19 +6688,19 @@ test_xfs_cross_group_free(struct xfs_mount *xm)
         unsigned header_step = 0;
 
         xm->dev->bd_nsectors = RECOVERY_MULTI_BLOCKS * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
-        for (unsigned n = 0; n < 6; n++) {
+        for (unsigned n = 0; n < 7; n++) {
                 int lazy = n == 1 || n == 2;
-                int expected = n == 3 ? EIO : n == 4 ? ENOSPC : 0;
+                int expected = n == 3 || n == 6 ? EIO : 0;
                 struct xfs_recovery *r = NULL;
                 struct xfs_replay_free *extent = NULL;
                 struct xfs_replay_buffers *redo = NULL;
                 const struct xfs_log_vector *vectors;
                 size_t count;
 
-                recovery_cross_group_image(lazy, n == 5 ? 5 : 6);
+                recovery_cross_group_image(lazy, n == 5 ? 5 : 6, n == 6 ? "yz" : "yt");
                 if (n == 3)
                         recovery_test_be32(ag1 + 2 * XFS_BLOCK_SIZE + 16, 7);
-                if (n == 4) {
+                if (n == 4 || n == 6) {
                         unsigned char *log = media + RECOVERY_LOG_FIRST * XFS_BLOCK_SIZE;
 
                         for (unsigned i = 0; i < 2; i++)
@@ -6715,6 +6715,33 @@ test_xfs_cross_group_free(struct xfs_mount *xm)
                 CHECK(error == expected);
                 CHECK(recovery_disk.step == 0);
                 CHECK(xfs_recovery_write(r, NULL, 0) == EINVAL);
+                if (n == 4 && error == 0) {
+                        /*
+                         * A 16 KiB record holds one group's buffers: intent 9 (one
+                         * group) completes first, and intent 7 (two groups) waits.
+                         */
+                        struct xfs_log_extent_item efd;
+
+                        CHECK(r->free_remaining == 1 && count == 9);
+                        CHECK(xfs_log_extent_decode(vectors[count - 1].bytes,
+                            vectors[count - 1].length, &efd) == 0);
+                        CHECK(efd.id == UINT64_C(0x1234567800000009) && efd.count == 1);
+                        CHECK(xfs_recovery_publish_checkpoint(r, vectors, count) == 0);
+                        xfs_recovery_free_extent_plan(extent);
+                        extent = NULL;
+                        xfs_recovery_end(r);
+                        r = NULL;
+                        memcpy(media, recovery_disk.durable, sizeof(recovery_disk.durable));
+                        recovery_disk.step = 0;
+                        CHECK(xfs_recovery_begin(xm, &r) == 0);
+                        if (r == NULL)
+                                goto done;
+                        /* Intent 7 alone still needs two groups, so it never fits. */
+                        CHECK(xfs_recovery_prepare_free(r, &extent, &vectors, &count) == ENOSPC);
+                        CHECK(recovery_disk.step == 0 && r->free_remaining == 0);
+                        CHECK(memcmp(media, recovery_disk.durable, sizeof(recovery_disk.durable)) == 0);
+                        goto done;
+                }
                 if (error != 0 || expected != 0)
                         goto done;
                 CHECK(count == (lazy ? 14u : 16u));
