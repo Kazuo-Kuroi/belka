@@ -454,7 +454,7 @@ LIBC_DBGDIR     := $(LIBC_DIR)-debug
 LIBC_PROGS      := hello segv argtest utest sigtest lwptest libctest \
                    threadtest dyntest credtest ttytest ptytest sproctest \
                    strtest nettest iptest udptest tcptest fwdtest \
-                   ethertest ip6test
+                   ethertest ip6test maptest
 LIBC_SPROGS     := libctest-static sproctest-static
 LIBC_PIEPROGS   := dyntest-pie
 LIBC_DBGBINS    := $(addprefix $(LIBC_DBGDIR)/,$(LIBC_PROGS))
@@ -732,16 +732,18 @@ test-xfs-log: $(XFS_LOGCHECK) $(XFS_LOG_FIXTURE) tools/test-xfs-log.sh
 
 # XFS fixtures need a host mkfs.xfs with V4 support. xfs_db and xfs_repair
 # default to the same directory; set XFS_DB and XFS_REPAIR to override.
+# maptest goes on the V4 images, so that running it there also execs from XFS.
 MKFS_XFS        ?= mkfs.xfs
 XFS_TEST_DIR    := $(BUILD)/xfs-test
 
 .PHONY: test-xfs
 test-xfs: test-xfs-log $(BOOT_ISO) $(ROOT_DEPS) $(CONDRIVE) \
+          $(LIBC_DIR)/maptest \
           usr/tests/xfs-console.script \
           tools/mkxfs-test.sh tools/console-test.sh
 	MKFS_XFS=$(MKFS_XFS) $(if $(XFS_DB),XFS_DB=$(XFS_DB)) \
 	    $(if $(XFS_REPAIR),XFS_REPAIR=$(XFS_REPAIR)) \
-	    sh tools/mkxfs-test.sh $(XFS_TEST_DIR)
+	    sh tools/mkxfs-test.sh $(XFS_TEST_DIR) $(LIBC_DIR)/maptest
 	sh tools/mkroot.sh $(XFS_TEST_DIR)/root.img $(SYS_DIR) $(LIBC_SODIR)
 	cd $(XFS_TEST_DIR) && sha256sum v4.img v5.img v4-4k.img > preboot.sha
 	sh tools/console-test.sh $(CONDRIVE) usr/tests/xfs-console.script \

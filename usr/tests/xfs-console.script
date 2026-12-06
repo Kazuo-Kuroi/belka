@@ -73,6 +73,15 @@ expect \r\n9\r\n
 send touch /mnt/xfs/fail; echo write-$?\r
 expect Read-only file system
 expect \r\nwrite-1\r\n
+# Every mutating operation must fail with EROFS, one line each; a line
+# starting "bad:" names one that did not.
+send e() { if (eval "$1") </dev/null 2>/tmp/xfs-error || ! grep -q 'Read-only file system' /tmp/xfs-error; then echo "bad: $1"; else echo erofs; fi; }\r
+send cd /mnt/xfs/small; for c in 'mkdir new' 'rmdir /mnt/xfs/small' 'rm hello' 'unlink hello' 'ln hello link' 'ln -s hello sym' 'mv hello moved' 'chmod 600 hello' 'chown 1 hello' 'touch hello' 'echo x >> hello' ': > hello' 'mkfifo pipe'; do e "$c"; done | sort | uniq -c; cd /\r
+expect \r\n13 erofs\r\n 30000
+# Read-only mappings, including holes, unwritten extents and a B+tree
+# fork, and exec from XFS: maptest itself lives on the image.
+send /mnt/xfs/data/maptest /mnt/xfs/data/extents /mnt/xfs/data/btree /mnt/xfs/data/prealloc /mnt/xfs/data/maptest /mnt/xfs/node/collide-000008; echo maptest-$?\r
+expect \r\nmaptest: ok\r\nmaptest-0\r\n 30000
 send umount /mnt/xfs; echo unmounted-$?\r
 expect \r\nunmounted-0\r\n
 
@@ -98,6 +107,11 @@ expect I/O error
 expect \r\nbadindex-4k-1\r\n
 send tr -d '\\000' < /mnt/xfs/data/btree | sed -n '255p;600p'; tr -d '\\000' < /mnt/xfs/data/prealloc | wc -l\r
 expect \r\nbtree-000508\r\nbtree-001198\r\n2\r\n 30000
+send /mnt/xfs/data/maptest /mnt/xfs/data/extents /mnt/xfs/data/btree /mnt/xfs/data/prealloc /mnt/xfs/data/maptest; echo maptest-4k-$?\r
+expect \r\nmaptest: ok\r\nmaptest-4k-0\r\n 30000
+send touch /mnt/xfs/small/hello; mkdir /mnt/xfs/new; echo erofs-4k-$?\r
+expect Read-only file system
+expect \r\nerofs-4k-1\r\n
 send ls -F /mnt/xfs/special | tr '\\n' ' '; echo; stat -f '%HT %Hr,%Lr' /mnt/xfs/special/cdev\r
 expect \r\nbdev cdev fifo| sock= \r\nCharacter Device 4,5\r\n
 send ls -l /mnt/xfs/special/bdev | awk '{ print $5 $6 }'\r

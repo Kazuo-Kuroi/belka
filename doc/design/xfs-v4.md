@@ -756,6 +756,16 @@ layout, and `xfs_repair -n` must accept the result. Deliberate damage
 follows: placeholder access lists, an unmapped remote value and a
 block-directory index entry that points into the middle of an entry.
 `XFS_DB` and `XFS_REPAIR` override the tool paths.
+The console test then checks the rest of the Stage 1 gate. Thirteen
+mutating commands, covering create, mkdir, rmdir, remove, unlink, hard
+and symbolic links, rename, chmod, chown, utimes, append, truncate and
+mkfifo, must each fail with `EROFS`. `usr/tests/maptest`, installed on
+the V4 images and run from them, so that exec also maps XFS pages,
+compares shared, private and offset read-only mappings with `read()`
+for holes, unwritten extents and the B+tree fork. It also checks that
+private writes stay out of the file and that shared writable mappings
+of a read-only descriptor are refused. Both run on the 512-byte and
+4 KiB sector images.
 
 | Stage | Belka work | Exit gate |
 | --- | --- | --- |

@@ -6421,3 +6421,10 @@ Closes the reader gaps against the Stage 1 exit gate in
   instead of keeping its own copy. ksenon-utils keeps its platform
   functions. The XFS test checks the raw `st_rdev` and the major and minor
   that `stat` and `ls -l` decode.
+- **Gate checks.** The console test runs thirteen mutating commands and
+  requires `EROFS` from each one. Each command runs in its own subshell,
+  because a failed redirection on a special builtin ends the shell. No
+  installed utility maps files, so `usr/tests/maptest` checks read-only
+  mappings. It goes on the V4 images rather than the root image, so
+  running it also covers exec from XFS. It is one of the ordinary
+  user-mode test programs and is also copied to the ext2 test images.

@@ -4,6 +4,8 @@
 # Created: 2026-12-03
 # SPDX-License-Identifier: MIT
 #
+# usage: mkxfs-test.sh directory maptest
+#
 # Populate disposable fixtures using a V4-capable mkfs.xfs, then shape the
 # cases a prototype file cannot express with xfs_db from the same xfsprogs:
 # unwritten extents, a socket, extended attributes and a damaged directory
@@ -12,6 +14,8 @@
 set -eu
 
 out=$1
+# A Belka program for the guest to run from the image: maptest.
+maptest=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
 mkfs=${MKFS_XFS:-mkfs.xfs}
 case $mkfs in
 */*)    tools=$(dirname "$mkfs") ;;
@@ -69,7 +73,8 @@ collide='collide-000008 collide-100000'
         printf '%s\n' 'data d--755 0 0' \
             "extents ---644 0 0 $out/extents" \
             "btree ---644 0 0 $out/btree" \
-            "prealloc ---644 0 0 $out/prealloc" '$'
+            "prealloc ---644 0 0 $out/prealloc" \
+            "maptest ---755 0 0 $maptest" '$'
         printf '%s\n' 'special d--755 0 0' 'cdev c--620 0 5 4 5' \
             'bdev b--640 0 6 7 9' 'fifo p--666 0 0' 'sock p--666 0 0' '$'
         printf 'attr d--755 0 0\n'
