@@ -835,6 +835,10 @@ struct orphan_bmap {
         uint64_t end, blocks;
         uint32_t remaining;
         int attribute;
+        /* With keep_records set, leaf records are kept for a directory check. */
+        int keep_records;
+        unsigned char *records;
+        size_t record_count, record_capacity;
 };
 
 static int
@@ -868,6 +872,16 @@ collect_orphan_extents(struct orphan_bmap *map, const unsigned char *p, unsigned
 
         if (error != 0)
                 return error;
+        if (map->keep_records) {
+                unsigned char *records = grow_alloc_array(map->records, &map->record_capacity,
+                    map->record_count + count, 16);
+
+                if (records == NULL)
+                        return ENOMEM;
+                map->records = records;
+                memcpy(records + map->record_count * 16, p, (size_t)count * 16);
+                map->record_count += count;
+        }
         for (unsigned i = 0; i < count; i++, p += 16) {
                 struct xfs_extent extent;
 
@@ -1107,35 +1121,34 @@ orphan_leaf_dir(const unsigned char *fork, unsigned capacity, unsigned extents)
 }
 
 /*
- * Each directory block must lie within one extent, so that it can be
- * read whole and its buffer cancelled whole. Logged writes to a block
- * are cancelled with the same range that the directory buffer used.
+ * The extent records, already collected for freeing, come from the inode
+ * or from the leaves of its B+tree mapping. Each directory block must lie
+ * within one extent, so that it can be read whole and its buffer
+ * cancelled whole. Logged writes to a block are cancelled with the same
+ * range that the directory buffer used.
  */
 static int
 collect_orphan_leaf_dir(struct orphan_bmap *map, const unsigned char *fork,
-    unsigned capacity, unsigned extents, uint64_t size, uint64_t ino, uint64_t *parent)
+    size_t extents, uint64_t size, uint64_t ino, uint64_t *parent)
 {
         const struct xfs_recovery *r = map->scan->r;
         const unsigned blocks = 1u << r->dir_shift;
         const unsigned dir_size = XFS_BLOCK_SIZE << r->dir_shift;
         struct xfs_empty_dir dir = { .self = ino };
 
-        for (unsigned i = 0; i < extents; i++) {
+        for (size_t i = 0; i < extents; i++) {
                 struct xfs_extent extent;
 
                 xfs_decode_extent(fork + i * 16, &extent);
                 if (extent.unwritten || extent.start % blocks != 0 || extent.count % blocks != 0)
                         return EIO;
         }
-        int error = collect_orphan_map(map, fork, capacity, XFS_EXTENTS, extents);
-
-        if (error != 0)
-                return error;
+        int error = 0;
         unsigned char *data = kmem_alloc(dir_size, KM_NOSLEEP);
 
         if (data == NULL)
                 return ENOMEM;
-        for (unsigned i = 0; i < extents && error == 0; i++) {
+        for (size_t i = 0; i < extents && error == 0; i++) {
                 struct xfs_extent extent;
 
                 xfs_decode_extent(fork + i * 16, &extent);
@@ -1178,20 +1191,38 @@ collect_orphan_directory(struct orphan_bmap *map, const unsigned char *inode, un
         } else {
                 unsigned dir_size = XFS_BLOCK_SIZE << r->dir_shift;
 
-                /* A B+tree mapping is left to a later stage. */
+                /* Only a leaf or node directory needs a B+tree mapping. */
+                if (inode[5] == XFS_BTREE) {
+                        map->keep_records = 1;
+                        error = collect_orphan_map(map, fork, bytes, XFS_BTREE, extents);
+                        if (error == 0 && !orphan_leaf_dir(map->records,
+                            (unsigned)map->record_count * 16, (unsigned)map->record_count))
+                                error = EIO;
+                        if (error == 0)
+                                error = collect_orphan_leaf_dir(map, map->records,
+                                    map->record_count, size, ino, &parent);
+                        kmem_free(map->records, map->record_capacity * 16);
+                        map->records = NULL;
+                        map->record_count = map->record_capacity = 0;
+                        map->keep_records = 0;
+                        goto checked;
+                }
                 if (inode[5] != XFS_EXTENTS)
                         return EOPNOTSUPP;
                 /* Inactivation can commit the zero size before its block frees. */
                 if (size == 0 && extents == 0)
                         return 0;
-                if (orphan_leaf_dir(fork, bytes, extents))
-                        error = collect_orphan_leaf_dir(map, fork, bytes, extents, size, ino,
-                            &parent);
-                else if (size != 0 && size != dir_size)
+                if (orphan_leaf_dir(fork, bytes, extents)) {
+                        error = collect_orphan_map(map, fork, bytes, XFS_EXTENTS, extents);
+                        if (error == 0)
+                                error = collect_orphan_leaf_dir(map, fork, extents, size, ino,
+                                    &parent);
+                } else if (size != 0 && size != dir_size)
                         return EIO;
                 else
                         error = collect_orphan_block_dir(map, fork, bytes, extents, ino, &parent);
         }
+checked:
         if (error == 0 && (parent == ino || !valid_intent_extent(r, parent >> r->inop_shift, 1)))
                 return EIO;
         return error;

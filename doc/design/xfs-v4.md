@@ -580,8 +580,9 @@ index only those two records, with a stale count that matches their
 unused entries. Node and free-index blocks are checked by magic number.
 A nonzero size must end at the last data block. Each directory block must
 lie within one extent. Recovery frees all of them with the inode and
-cancels earlier logged writes to each block. A B+tree mapping is still
-refused with `EOPNOTSUPP`.
+cancels earlier logged writes to each block. With a B+tree mapping,
+recovery takes the extent records from the tree leaves while it collects
+the tree blocks, and frees those blocks too.
 [XFS directory layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/directories.asciidoc)
 
 Special inodes have a device-format data fork with no data extents. The
@@ -717,8 +718,7 @@ after the checkpoint body flush and after the home flush.
 [XFS superblock counters](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/allocation_groups.asciidoc)
 
 The write path has no mount caller. Growing beyond three levels,
-splitting a single oversized extent-free intent, and reclaim of orphan
-directories with a B+tree mapping remain Stage 2 work.
+and splitting a single oversized extent-free intent remain Stage 2 work.
 A torn header or body that fails the stamp and byte checks is rejected.
 Recovery of those cases and live transaction reservations remain open.
 [XFS symlink layout](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/symbolic_links.asciidoc)

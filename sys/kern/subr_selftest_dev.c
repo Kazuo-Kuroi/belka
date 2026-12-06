@@ -2422,6 +2422,22 @@ recovery_test_orphan_dir_image(unsigned ss, unsigned scenario)
                     node ? 44 : 45, node ? 3 : 1, 0);
                 if (node)
                         recovery_test_extent_record(second + XFS_INODE_CORE + 32, 2 * leaf_lbn, 47, 1, 0);
+                if (scenario == 25) {
+                        /* The same two records, in a B+tree leaf (block 55) under the inode root. */
+                        unsigned char *fork = second + XFS_INODE_CORE;
+                        unsigned char *bmap = media + 55 * XFS_BLOCK_SIZE;
+                        const unsigned max = (256 - XFS_INODE_CORE - 4) / 16;
+
+                        memset(bmap, 0, XFS_BLOCK_SIZE);
+                        recovery_test_bmap_header(bmap, 0, 2, UINT64_MAX, UINT64_MAX);
+                        memcpy(bmap + 24, fork, 32);
+                        memset(fork, 0, 256 - XFS_INODE_CORE);
+                        recovery_test_be32(fork, 1u << 16 | 1);
+                        recovery_test_be64(fork + 4, 0);
+                        recovery_test_be64(fork + 4 + max * 8, 55);
+                        second[5] = XFS_BTREE;
+                        recovery_test_be64(second + 64, 4);
+                }
                 memset(media + 44 * XFS_BLOCK_SIZE, 0, 4 * XFS_BLOCK_SIZE);
                 memset(data, 0, 2 * XFS_BLOCK_SIZE);
                 recovery_test_be32(data, 0x58443244);
@@ -2572,14 +2588,14 @@ test_xfs_orphan_dir_reclaim(struct xfs_mount *xm)
 
                 xm->dev->bd_secsize = ss;
                 xm->dev->bd_nsectors = bytes / ss;
-                for (unsigned n = 0; n < 25; n++) {
+                for (unsigned n = 0; n < 26; n++) {
                         struct xfs_recovery *r = NULL;
                         struct xfs_replay_free *extent = NULL;
                         struct xfs_replay_orphans *orphan = NULL;
                         struct xfs_replay_buffers *redo = NULL;
                         const struct xfs_log_vector *vectors;
                         size_t count;
-                        int valid = n < 3 || (n >= 10 && n <= 12) || n == 16 || n == 17 || n == 21 || n == 22;
+                        int valid = n < 3 || (n >= 10 && n <= 12) || n == 16 || n == 17 || n == 21 || n == 22 || n == 25;
                         int expected = valid ? 0 : EIO;
 
                         recovery_test_orphan_dir_image(ss, n);
@@ -2598,7 +2614,7 @@ test_xfs_orphan_dir_reclaim(struct xfs_mount *xm)
                         }
                         if (error != 0)
                                 goto done;
-                        if ((n >= 10 && n <= 12) || n == 21 || n == 22) {
+                        if ((n >= 10 && n <= 12) || n == 21 || n == 22 || n == 25) {
                                 unsigned cancellations = 0;
                                 unsigned size = n == 12 ? 16 * XFS_BLOCK_SIZE : n >= 21 ? XFS_BLOCK_SIZE : 2 * XFS_BLOCK_SIZE;
 
@@ -2611,7 +2627,7 @@ test_xfs_orphan_dir_reclaim(struct xfs_mount *xm)
                                                 cancellations++;
                                         }
                                 }
-                                CHECK(cancellations == (n == 11 ? 2u : n == 21 ? 3u : n == 22 ? 5u : 1u));
+                                CHECK(cancellations == (n == 11 ? 2u : n == 21 ? 3u : n == 22 ? 5u : n == 25 ? 4u : 1u));
                         }
                         error = xfs_recovery_publish_checkpoint(r, vectors, count);
                         CHECK(error == 0);
@@ -2640,7 +2656,7 @@ test_xfs_orphan_dir_reclaim(struct xfs_mount *xm)
                         if (redo != NULL) {
                                 const struct xfs_recovery_write *writes = xfs_recovery_buffer_writes(redo, &count);
                                 const unsigned char *first = media + 129 * 256, *second = media + 193 * 256;
-                                unsigned gained = n == 10 ? 2 : n == 11 ? 4 : n == 12 ? 16 : n == 21 ? 3 : n == 22 ? 5 : n != 0;
+                                unsigned gained = n == 10 ? 2 : n == 11 ? 4 : n == 12 ? 16 : n == 21 ? 3 : n == 22 ? 5 : n == 25 ? 4 : n != 0;
 
                                 CHECK(xfs_recovery_write(r, writes, count) == 0);
                                 CHECK(xfs_clean_log(xm) == 0);
