@@ -2094,8 +2094,13 @@ reclaim_orphan_inode(const struct buffer_scan *s, struct xfs_replay_orphans *pla
         unsigned char *inode = block + member->inode_offset;
         unsigned mode = xfs_be16(inode + 2) & S_IFMT;
 
+        /*
+         * Behaviour flags such as preallocation, which stock prototype files
+         * carry, do not change what freeing releases. Realtime data is not
+         * in the data device, so its extents cannot be freed here.
+         */
         if ((mode != S_IFREG && mode != S_IFLNK && mode != S_IFDIR && !special_inode_mode(mode)) ||
-            xfs_be16(inode + 90) != 0)
+            (xfs_be16(inode + 90) & XFS_DIFLAG_REALTIME) != 0)
                 return EOPNOTSUPP;
         if (mode == S_IFREG && inode[5] != XFS_EXTENTS && inode[5] != XFS_BTREE)
                 return EOPNOTSUPP;
@@ -2126,6 +2131,7 @@ reclaim_orphan_inode(const struct buffer_scan *s, struct xfs_replay_orphans *pla
         if (++inode[31] == 0)
                 inode[30]++;
         memset(inode + 64, 0, 18);
+        inode[90] = inode[91] = 0;
         store_be32(inode + 92, xfs_be32(inode + 92) + 1);
         store_be32(inode + XFS_DINODE_CORE, NULL_AGINO);
         return 0;

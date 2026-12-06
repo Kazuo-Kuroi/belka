@@ -70,6 +70,7 @@
 #define XFS_ILOG_DATA           (XFS_ILOG_DDATA | XFS_ILOG_DEXT | XFS_ILOG_DBROOT)
 #define XFS_ILOG_ATTR           (XFS_ILOG_ADATA | XFS_ILOG_AEXT | XFS_ILOG_ABROOT)
 #define XFS_INODE_MAGIC         0x494eu
+#define XFS_DIFLAG_REALTIME     0x0001u /* di_flags: data on the realtime device */
 
 #define XFS_BLF_INODE_BUF       0x0001u
 #define XFS_BLF_CANCEL          0x0002u
