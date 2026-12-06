@@ -4,7 +4,7 @@
 # Created: 2026-12-03
 # SPDX-License-Identifier: MIT
 #
-# usage: mkxfs-test.sh directory maptest
+# usage: mkxfs-test.sh directory maptest xfs-logcheck
 #
 # Populate disposable fixtures using a V4-capable mkfs.xfs, then shape the
 # cases a prototype file cannot express with xfs_db from the same xfsprogs:
@@ -16,6 +16,7 @@ set -eu
 out=$1
 # A Belka program for the guest to run from the image: maptest.
 maptest=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+logcheck=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
 mkfs=${MKFS_XFS:-mkfs.xfs}
 case $mkfs in
 */*)    tools=$(dirname "$mkfs") ;;
@@ -165,4 +166,44 @@ for name in v4 v4-4k; do
         fi
         damage "$img" > "$out/damage-$name"
         "$db" -x -f "$img" < "$out/damage-$name" > "$out/damage-$name.log"
+done
+
+# Crash fixtures: a clean image is checked by xfs_repair -n, then put in the
+# state a crash leaves after an unlink and a truncate commit and before their
+# completions. At home, /orphan/victim loses its name and links and
+# /crash/freed loses its one extent. xfs-logcheck then appends a checkpoint
+# that puts the victim on its AGI unlinked list and leaves an extent-free
+# intent for the detached blocks. Only the journal holds that pointer and
+# intent, so only replay can make the image consistent again.
+head -c 16384 /dev/zero | tr '\0' 'f' > "$out/four"
+{
+        printf '%s\n' none '0 0' 'd--755 0 0' 'crash d--755 0 0' \
+            "keep ---644 0 0 $out/payload" "freed ---644 0 0 $out/four" '$' \
+            'orphan d--755 0 0' "victim ---644 0 0 $out/four" '$' '$'
+} > "$out/crash-prototype"
+for name in dirty dirty-4k; do
+        img=$out/$name.img
+        truncate -s 0 "$img"
+        truncate -s 320M "$img"
+        "$mkfs" -q -f -m crc=0 -i sparse=0 -n ftype=1 \
+            $([ $name = dirty-4k ] && echo -s size=4096) \
+            -p "$out/crash-prototype" "$img"
+        if ! "$repair" -n -f "$img" > "$out/repair-$name.log" 2>&1; then
+                echo "mkxfs-test: xfs_repair -n rejects $img" >&2
+                exit 1
+        fi
+        ino=$("$db" -r -f -c 'path /orphan' -c 'print u.sfdir3.list[0].inumber.i4' "$img")
+        ino=${ino##* }
+        extent=$("$db" -r -f -c 'path /crash/freed' -c 'print u.bmx[0]' "$img" |
+            sed -n 's/^0:\[0,\([0-9]*\),\([0-9]*\),0\]$/\1 \2/p')
+        [ -n "$ino" ] && [ -n "$extent" ] || {
+                echo "mkxfs-test: cannot find the crash inode or extent in $img" >&2
+                exit 1
+        }
+        "$db" -x -f -c 'path /crash/freed' -c 'write core.nextents 0' \
+            -c 'write core.size 0' -c 'write core.nblocks 0' \
+            -c 'path /orphan/victim' -c 'write core.nlinkv2 0' \
+            -c 'path /orphan' -c 'write u.sfdir3.hdr.count 0' \
+            -c 'write core.size 6' "$img" > "$out/crash-$name.log"
+        "$logcheck" --inject-crash "$ino" $extent "$img" >> "$out/crash-$name.log"
 done

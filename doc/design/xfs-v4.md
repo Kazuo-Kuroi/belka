@@ -752,6 +752,46 @@ injects a crash at every write of the sequence, reverting the image to
 its last flushed state, and requires a second run to complete the same
 result. A corrupt image is refused with no writes.
 
+`make test-xfs` also recovers stock images. `tools/mkxfs-test.sh` builds a
+512-byte and a 4 KiB sector V4 image with stock `mkfs.xfs`, which
+`xfs_repair -n` must accept. It then gives each image the state a crash
+leaves after an unlink and a truncate commit but before either completes.
+`xfs_db -x` removes `/orphan/victim`'s name and links and `/crash/freed`'s
+only extent at home. `xfs-logcheck --inject-crash` then appends one
+checkpoint after the clean record. The checkpoint logs the AGI sector
+with the victim on its unlinked list and an extent-free intent for the
+detached blocks. Only the journal holds that pointer and intent, so the
+image is consistent only after replay. Stock `xfs_logprint -t` decodes
+the record. The orphan is in allocation group 1, the intent is in group 0
+and the journal is in group 2.
+
+The console test refuses a plain read-only mount of the 512-byte copy and
+then mounts it with `recover`. It reads the surviving file and checks that
+the orphan directory is empty and the truncated file has no data. After
+the boot, `xfs_repair -n` must accept the image.
+
+`tools/xfs-crash-test.sh` then cuts power at every write of recovery.
+Each copy of either image is on its own NVMe namespace behind QEMU's
+`blkdebug` driver. The driver fails every write from the Kth on, so the
+device keeps exactly the first K-1. One boot runs recovery into the cuts.
+A second boot without them must finish recovery on every copy and find
+the same files. On the host, `xfs_repair -n` must accept every copy, its
+journal must be clean, and its bytes outside the journal must match the
+copy whose recovery finished before its cut. Batches of 24 cut points per
+sector size continue until a copy finishes before its cut. Recovery made
+60 writes on the 512-byte image and 17 on the 4 KiB image. A kernel with
+the interrupted-checkpoint resume disabled fails this sweep.
+
+The stock images exposed one refusal. Stock prototype files carry the
+preallocation flag, and orphan reclaim had refused any inode flags.
+Reclaim now refuses only the realtime flag, whose extents are not on the
+data device. It clears the flags of an inode it frees, as it already
+clears the mode, size and fork fields.
+
+The other direction of the Stage 2 gate, a Linux V4 kernel replaying a
+journal that an interrupted Belka recovery extended, needs such a kernel
+and remains a manual check.
+
 ### V4 driver limitations
 
 The V4 driver does not handle the following cases. Recovery fails

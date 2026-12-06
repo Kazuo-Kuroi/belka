@@ -1,0 +1,15 @@
+# Copyright (c) 2026 Setsuna Software L.C.
+# Created: 2026-12-06
+# SPDX-License-Identifier: MIT
+#
+# The boot after the power cuts (tools/xfs-crash-test.sh): recovery must
+# finish on every image and leave the files the crash fixture expects.
+# The host checks the "checked N bad 0" line and then the images.
+
+expect login:\x20 60000
+send root\r
+expect #\x20 15000
+send mkdir -p /mnt/cut; n=0; bad=0; for d in /dev/nvd*; do n=$((n + 1)); if mount -F xfs -o ro,recover $d /mnt/cut; then [ "$(cat /mnt/cut/crash/keep)" = "Belka XFS V4" ] && [ ! -s /mnt/cut/crash/freed ] && [ $(ls -a /mnt/cut/orphan | wc -l) -eq 2 ] || { echo "bad files on $d"; bad=$((bad + 1)); }; umount /mnt/cut || bad=$((bad + 1)); else echo "bad mount of $d"; bad=$((bad + 1)); fi; done; echo checked $n bad $bad\r
+expect \r\nchecked\x20 600000
+send halt\r
+expect halted 30000

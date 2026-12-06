@@ -730,22 +730,31 @@ $(XFS_LOG_FIXTURE): tools/xfs-log-fixture.c sys/fs/xfs/xfs_logfmt.c $(XFS_FORMAT
 test-xfs-log: $(XFS_LOGCHECK) $(XFS_LOG_FIXTURE) tools/test-xfs-log.sh
 	sh tools/test-xfs-log.sh $(XFS_LOGCHECK) $(XFS_LOG_FIXTURE)
 
-# XFS fixtures need a host mkfs.xfs with V4 support. xfs_db and xfs_repair
-# default to the same directory; set XFS_DB and XFS_REPAIR to override.
+# XFS fixtures need a host mkfs.xfs with V4 support. xfs_db, xfs_repair and
+# xfs_logprint default to the same directory; set XFS_DB, XFS_REPAIR and
+# XFS_LOGPRINT to override. A dirty fixture is recovered on vd3 and checked
+# with xfs_repair -n, then tools/xfs-crash-test.sh cuts power at every write
+# of recovery on copies of both sector sizes.
 # maptest goes on the V4 images, so that running it there also execs from XFS.
 MKFS_XFS        ?= mkfs.xfs
 XFS_TEST_DIR    := $(BUILD)/xfs-test
+XFS_TOOLS_DIR    = $(dir $(shell command -v $(MKFS_XFS)))
+XFS_DB_CMD       = $(or $(XFS_DB),$(XFS_TOOLS_DIR)xfs_db)
+XFS_REPAIR_CMD   = $(or $(XFS_REPAIR),$(XFS_TOOLS_DIR)xfs_repair)
+XFS_LOGPRINT_CMD = $(or $(XFS_LOGPRINT),$(XFS_TOOLS_DIR)xfs_logprint)
 
 .PHONY: test-xfs
 test-xfs: test-xfs-log $(BOOT_ISO) $(ROOT_DEPS) $(CONDRIVE) \
-          $(LIBC_DIR)/maptest \
-          usr/tests/xfs-console.script \
+          $(LIBC_DIR)/maptest $(XFS_LOGCHECK) \
+          usr/tests/xfs-console.script usr/tests/xfs-cut.script \
+          usr/tests/xfs-cut-check.script tools/xfs-crash-test.sh \
           tools/mkxfs-test.sh tools/console-test.sh
 	MKFS_XFS=$(MKFS_XFS) $(if $(XFS_DB),XFS_DB=$(XFS_DB)) \
 	    $(if $(XFS_REPAIR),XFS_REPAIR=$(XFS_REPAIR)) \
-	    sh tools/mkxfs-test.sh $(XFS_TEST_DIR) $(LIBC_DIR)/maptest
+	    sh tools/mkxfs-test.sh $(XFS_TEST_DIR) $(LIBC_DIR)/maptest $(XFS_LOGCHECK)
 	sh tools/mkroot.sh $(XFS_TEST_DIR)/root.img $(SYS_DIR) $(LIBC_SODIR)
 	cd $(XFS_TEST_DIR) && sha256sum v4.img v5.img v4-4k.img > preboot.sha
+	cp --sparse=always $(XFS_TEST_DIR)/dirty.img $(XFS_TEST_DIR)/recover.img
 	sh tools/console-test.sh $(CONDRIVE) usr/tests/xfs-console.script \
 	    $(BUILD)/test-xfs-serial.log $(QEMU) \
 	    $(call QEMU_ROOT_FLAGS,$(XFS_TEST_DIR)/root.img) -cdrom $(BOOT_ISO) \
@@ -753,10 +762,16 @@ test-xfs: test-xfs-log $(BOOT_ISO) $(ROOT_DEPS) $(CONDRIVE) \
 	    -device virtio-blk-pci,drive=vd1,disable-legacy=on \
 	    -drive file=$(XFS_TEST_DIR)/v5.img,if=none,id=vd2,format=raw \
 	    -device virtio-blk-pci,drive=vd2,disable-legacy=on \
+	    -drive file=$(XFS_TEST_DIR)/recover.img,if=none,id=vd3,format=raw \
+	    -device virtio-blk-pci,drive=vd3,disable-legacy=on \
 	    -drive file=$(XFS_TEST_DIR)/v4-4k.img,if=none,id=xfs4k,format=raw \
 	    -device nvme,serial=belka-xfs,id=xfsnvme \
 	    -device nvme-ns,bus=xfsnvme,drive=xfs4k,logical_block_size=4096,physical_block_size=4096
 	cd $(XFS_TEST_DIR) && sha256sum -c preboot.sha
+	$(XFS_REPAIR_CMD) -n -f $(XFS_TEST_DIR)/recover.img
+	XFS_DB=$(XFS_DB_CMD) XFS_REPAIR=$(XFS_REPAIR_CMD) XFS_LOGPRINT=$(XFS_LOGPRINT_CMD) \
+	    sh tools/xfs-crash-test.sh $(CONDRIVE) $(XFS_TEST_DIR) $(QEMU) \
+	    $(call QEMU_ROOT_FLAGS,$(XFS_TEST_DIR)/root.img) -cdrom $(BOOT_ISO)
 	$(E2FSCK) -fn $(XFS_TEST_DIR)/root.img
 
 # A panic shown on a display a user-mode driver lent the console: the

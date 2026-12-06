@@ -126,5 +126,16 @@ expect \r\n6\r\n 30000
 expect Operation not supported
 send umount /mnt/xfs; echo unmounted-4k-$?\r
 expect \r\nunmounted-4k-0\r\n
+# A crash fixture (vd3): refused without recover, then replayed and clean.
+send mount -F xfs -o ro /dev/vd3 /mnt/xfs; echo dirty-$?\r
+expect clean XFS V4 journal; mount -o recover replays a dirty one 15000
+expect \r\ndirty-1\r\n
+send mount -F xfs -o ro,recover /dev/vd3 /mnt/xfs; echo recovered-$?\r
+expect xfs: vd3: journal replayed 60000
+expect \r\nrecovered-0\r\n
+send cat /mnt/xfs/crash/keep; ls -a /mnt/xfs/orphan | wc -l; wc -c < /mnt/xfs/crash/freed\r
+expect \r\nBelka XFS V4\r\n2\r\n0\r\n
+send umount /mnt/xfs; mount -F xfs -o ro /dev/vd3 /mnt/xfs; echo clean-$?; umount /mnt/xfs\r
+expect \r\nclean-0\r\n
 send halt\r
 expect halted 30000

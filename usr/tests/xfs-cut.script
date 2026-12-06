@@ -1,0 +1,15 @@
+# Copyright (c) 2026 Setsuna Software L.C.
+# Created: 2026-12-06
+# SPDX-License-Identifier: MIT
+#
+# Power cuts during XFS V4 journal recovery (tools/xfs-crash-test.sh): each
+# NVMe namespace is a dirty image whose writes fail from a chosen one on.
+# Recovery on each runs until its cut; the host then inspects the images.
+
+expect login:\x20 60000
+send root\r
+expect #\x20 15000
+send mkdir -p /mnt/cut; for d in /dev/nvd*; do mount -F xfs -o ro,recover $d /mnt/cut && umount /mnt/cut; done; echo swept\r
+expect \r\nswept\r\n 600000
+send halt\r
+expect halted 30000

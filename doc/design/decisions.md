@@ -6451,6 +6451,17 @@ for it with `-o recover`. Details are in
   levels and extent-free intents too large for one journal record are
   documented V4 driver limitations, not open work. Recovery refuses
   them before writing any home metadata.
+- **Stock-image gate.** `make test-xfs` recovers stock `mkfs.xfs` images
+  that `xfs-logcheck --inject-crash` has made dirty, and
+  `tools/xfs-crash-test.sh` cuts power at every write of that recovery
+  with QEMU's `blkdebug`. Every copy must then finish recovery, pass
+  `xfs_repair -n` and match an uninterrupted recovery outside the
+  journal. The cut is a write failure that persists until the next
+  boot, so the device keeps exactly the writes before it. Unflushed
+  writes are never lost, so the sweep complements the kernel self-test,
+  which models a volatile cache.
+- **Inode flags in orphan reclaim.** Reclaim accepts every inode flag
+  except realtime, and clears the flags of the inode it frees.
 
 ## S-PF at boot (2026-12-06)
 

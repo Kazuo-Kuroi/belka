@@ -560,6 +560,76 @@ finalize_image(struct journal *j, const struct xfs_replay *rp,
             head / j->blocks, head % j->blocks);
 }
 
+/*
+ * Turn a clean image into a crash fixture, in place: append one checkpoint
+ * that puts an inode on its AGI unlinked list and leaves an extent-free
+ * intent pending, as a crash after an unlink and a truncate commit and
+ * before their completions would. The pointer goes only into the journal,
+ * so replay alone delivers it. The caller has already detached the inode
+ * from its directory with no links, and the extent from its file.
+ */
+static void
+inject_crash(struct journal *j, const struct xfs_replay *g, unsigned char *image,
+    uint64_t ino, uint64_t fsb, uint32_t blocks)
+{
+        static unsigned char record[XFS_LOG_MAXHDR + XFS_LOG_MAXDATA];
+        unsigned char format[64], agi[4096], efi[32];
+        const unsigned bits = g->ag_shift + g->inop_shift;
+        const uint64_t agno = ino >> bits;
+        const uint32_t agino = (uint32_t)(ino & ((UINT64_C(1) << bits) - 1));
+        const unsigned bytes = g->sector_step * XFS_LOG_BASIC;
+        const uint64_t daddr = agno * g->ag_blocks * (XFS_BLOCK_SIZE / XFS_LOG_BASIC) +
+            2 * g->sector_step;
+        const struct xfs_log_free_extent extent = { fsb, blocks };
+        struct xfs_log_record last;
+        uint64_t head = log_head(j, &last);
+        unsigned char *bucket;
+
+        unpack(j, position(j, last.lsn), &last);
+        if (last.operations != 1 || !xfs_log_unmount(j->data, last.data_bytes, last.format))
+                errx(1, "the journal is not clean");
+        if (agno >= g->ag_count || agino == 0 || bytes > sizeof(agi) || blocks == 0 ||
+            !xfs_valid_extent(g, fsb, blocks))
+                errx(1, "invalid inode or extent");
+        memcpy(agi, image + daddr * XFS_LOG_BASIC, bytes);
+        bucket = agi + XFS_AGI_UNLINK + (agino % 64) * 4;
+        if (xfs_be32(agi) != 0x58414749u || xfs_be32(bucket) != UINT32_MAX)
+                errx(1, "expected an AGI with an empty unlinked bucket");
+        bucket[0] = (unsigned char)(agino >> 24);
+        bucket[1] = (unsigned char)(agino >> 16);
+        bucket[2] = (unsigned char)(agino >> 8);
+        bucket[3] = (unsigned char)agino;
+
+        int fb = xfs_log_encode_full_buffer(format, sizeof(format), daddr,
+            g->sector_step, XFS_BLFT_AGI);
+        int eb = xfs_log_encode_efi(efi, sizeof(efi), UINT64_C(0x42454c4b00000001), &extent, 1);
+        if (fb < 0 || eb < 0)
+                errx(1, "cannot encode the crash items");
+        const struct xfs_log_vector vectors[] = {
+                { format, (size_t)fb }, { agi, bytes }, { efi, (size_t)eb }
+        };
+        const uint64_t lsn = (head / j->blocks) << 32 | (head % j->blocks);
+        const struct xfs_log_emit emit = {
+                .uuid = j->uuid, .lsn = lsn, .tail = lsn, .previous = last.lsn,
+                .ring_blocks = j->blocks, .size = xfs_be32(j->headers + 320),
+                .alignment = j->alignment
+        };
+        int sectors = xfs_log_encode_checkpoint(record, sizeof(record), &emit,
+            0x42454c4bu, vectors, 3);
+        unsigned char *out = image + g->log_sector * XFS_LOG_BASIC;
+
+        if (sectors < 0)
+                errx(1, "cannot encode the crash checkpoint");
+        for (int i = 0; i < sectors; i++)
+                memcpy(out + ((head + i) % j->blocks) * XFS_LOG_BASIC,
+                    record + i * XFS_LOG_BASIC, XFS_LOG_BASIC);
+        if (log_head(j, &last) != head + (uint64_t)sectors || last.lsn != lsn)
+                errx(1, "the crash checkpoint failed journal validation");
+        printf("crash: lsn=%" PRIu64 ":%" PRIu64 " agi=%" PRIu64 " agino=%" PRIu32
+            " efi=%" PRIu64 "+%" PRIu32 "\n", head / j->blocks, head % j->blocks,
+            agno, agino, fsb, blocks);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -574,6 +644,31 @@ main(int argc, char **argv)
         unsigned char uuid[16];
         int finalize = 0, reclaim = 0, check_unlinked = 0, check_intents = 0, apply_intents = 0;
 
+        if (argc == 6 && strcmp(argv[1], "--inject-crash") == 0) {
+                char *end;
+                uint64_t ino = strtoull(argv[2], &end, 0);
+                uint64_t fsb = *end == '\0' ? strtoull(argv[3], &end, 0) : 0;
+                unsigned long blocks = *end == '\0' ? strtoul(argv[4], &end, 0) : 0;
+
+                if (*end != '\0' || blocks > UINT32_MAX)
+                        errx(1, "usage: xfs-logcheck --inject-crash inode fsb blocks image");
+                fd = open(argv[5], O_RDWR);
+                if (fd < 0 || fstat(fd, &st) != 0)
+                        err(1, "%s", argv[5]);
+                if (!S_ISREG(st.st_mode) || st.st_size < XFS_BLOCK_SIZE ||
+                    (uint64_t)st.st_size > SIZE_MAX)
+                        errx(1, "%s: expected an offline filesystem image", argv[5]);
+                image = mmap(NULL, (size_t)st.st_size, PROT_READ | PROT_WRITE,
+                    MAP_SHARED, fd, 0);
+                if (image == MAP_FAILED)
+                        err(1, "%s", argv[5]);
+                read_geometry(&j, &replay, image, (uint64_t)st.st_size);
+                inject_crash(&j, &replay, image, ino, fsb, (uint32_t)blocks);
+                if (msync(image, (size_t)st.st_size, MS_SYNC) != 0)
+                        err(1, "%s", argv[5]);
+                close(fd);
+                return 0;
+        }
         while (argc > 1) {
                 if (strcmp(argv[1], "--finalize") == 0) {
                         finalize = reclaim = apply_intents = 1;
@@ -598,7 +693,8 @@ main(int argc, char **argv)
         } else if (argc == 2 && !apply_intents && !reclaim) {
                 path = argv[1];
         } else {
-                errx(1, "usage: xfs-logcheck [--check-unlinked] [--check-intents] "
+                errx(1, "usage: xfs-logcheck --inject-crash inode fsb blocks image\n"
+                    "       xfs-logcheck [--check-unlinked] [--check-intents] "
                     "[[--apply-intents] [--reclaim-unlinked] [--finalize] --replay output-image] image");
         }
         fd = open(path, O_RDONLY);
