@@ -6484,3 +6484,41 @@ policy. The default is `spf=NO`: S-PF still starts disabled.
 - The test image boots with `spf=YES` and the shipped policy, so the boot
   and utility tests run under it. utiltest checks the ordering, the boot
   load, and each of the script's commands.
+
+## S-PF states across reloads (2026-12-06)
+
+This revises parts of
+[S-PF connection tracking](#s-pf-connection-tracking-2026-12-02).
+
+- A valid load carries each live state into the new slot when the new
+  policy still passes the state's opening packet with `keep state`, at
+  each hook that kept it. Its rule numbers are renumbered, and hooks
+  passed without `keep state` go back to the policy. A blocked hook, or
+  no hook left keeping it, ends the state. Under `default block`, a
+  reload no longer cuts every established connection, including an SSH
+  session that runs `/etc/rc.d/spf reload`. Disabling the filter, or a
+  policy without `keep state`, still ends every state. An invalid load
+  changes nothing.
+- The load's ioctl runs in the IPv4 syncq, so IPv4 states are carried
+  during the load. The IPv6 table belongs to the IPv6 syncq, so the new
+  slot holds a reference to its source (`sp_carry6`). The first IPv6
+  packet carries them before it is evaluated. A second load before
+  that inherits the same source, so only one old slot is held for it
+  and the four slots still suffice.
+- A `keep state` rule passes matching traffic that is not a unicast flow
+  without a state: broadcasts, multicasts and the unspecified address.
+  Previously it dropped them. Packets without ports, or with port 0,
+  are still dropped.
+- When a new flow's set is full, the half-open TCP entry nearest expiry
+  gives way to it. Established and UDP entries are never displaced, so
+  a SYN flood on a passed port cannot crowd out established flows.
+- A TCP reset is accepted anywhere from the last acknowledged sequence
+  number to the end of the sender's data, and its ACK anywhere in the
+  same span of the other side's data. Previously it was accepted only at
+  the last acknowledgment, which dropped resets sent with data
+  outstanding and left their states for up to a day. Establishing the
+  exact next sequence number remains the receiver's check (RFC 5961).
+- `subr_selftest_spf.c` tests the reset window, eviction and the carry
+  decision. fwdtest reloads with an IPv4 state open and then drops it
+  with a policy without `keep state`. ip6test reloads with a TCP
+  connection open under `default block`.

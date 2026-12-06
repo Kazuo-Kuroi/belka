@@ -897,6 +897,14 @@ check_spf_state(int ipfd)
         watch(125, SENDER, &fwd, 0, NULL);
         CHECK(fwd == 1);
 
+        /* A reload that still keeps the opening flow carries its state. */
+        CHECK(istr(ipfd, SPF_REPLACE, &cfg, sizeof(cfg)) == 0);
+        host_send_ip(ifmac, FAR, SENDER, 5, 0, 4001, 4000);
+        watch(125, SENDER, &fwd, 0, NULL);
+        CHECK(fwd == 1);
+        /* One that passes it at both hooks without state ends it. */
+        cfg.sc_rules[0].sr_flags = SPF_DPORT;
+        cfg.sc_rules[2].sr_flags = SPF_DPORT;
         CHECK(istr(ipfd, SPF_REPLACE, &cfg, sizeof(cfg)) == 0);
         host_send_ip(ifmac, FAR, SENDER, 5, 0, 4001, 4000);
         watch(125, SENDER, &fwd, 0, NULL);

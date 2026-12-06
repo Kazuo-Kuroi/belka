@@ -988,7 +988,7 @@ tcp_established(int fd)
 }
 
 static void
-check_tcp_loopback(void)
+check_tcp_loopback(int control, const struct strioctl *reload)
 {
         struct sockaddr_in6 to = socket_address6(loopaddr, 0, 0), from, own;
         struct sockaddr_in v4 = { .sin_family = AF_INET };
@@ -1039,6 +1039,18 @@ check_tcp_loopback(void)
             own.sin6_port == to.sin6_port &&
             memcmp(&own.sin6_addr, loopaddr, 16) == 0);
 
+        /*
+         * The same policy again, with the connection open: under its
+         * default block, the data below passes only if the state was
+         * carried into the new policy (at the next IPv6 packet).
+         */
+        {
+                struct strioctl again = *reload;
+
+                /* The last load's reply left its length at 0. */
+                again.ic_len = sizeof(struct spf_config);
+                CHECK(ioctl(control, I_STR, &again) == 0);
+        }
         for (size_t i = 0; i < sizeof(msg); i++)
                 msg[i] = i % 251;
         CHECK(send(client, msg, sizeof(msg), 0) == sizeof(msg));
@@ -1753,7 +1765,7 @@ main(void)
             .sr_family = 6, .sr_proto = IPPROTO_TCP, .sr_action = SPF_PASS,
             .sr_link = SPF_LOOPBACK, .sr_flags = SPF_KEEP_STATE };
         CHECK(ioctl(control, I_STR, &load) == 0);
-        check_tcp_loopback();
+        check_tcp_loopback(control, &load);
         policy.sc_count--;
         load.ic_len = sizeof(policy);
         /* Preserve the ICMPv6 messages needed during interface bring-up. */

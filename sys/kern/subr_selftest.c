@@ -58,6 +58,7 @@ int selftest_proc(void);
 int selftest_swap(void);
 int selftest_iommu(void);
 int selftest_str(void);
+int selftest_spf(void);
 static void selftest_clock(void);
 static void selftest_kmem(void);
 static void selftest_kva(void);
@@ -699,6 +700,7 @@ selftest_run(void)
         selftest_failures += selftest_ext2();
         selftest_failures += selftest_dosfs();
         selftest_failures += selftest_str();
+        selftest_failures += selftest_spf();
         selftest_failures += selftest_detach();
         selftest_failures += selftest_proc();
         selftest_failures += selftest_swap();

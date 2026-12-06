@@ -96,6 +96,9 @@ Add
 to a TCP or UDP
 .Ic pass
 rule to track valid unicast flows.
+Traffic the rule matches that is not a unicast flow, such as broadcasts,
+multicasts and packets from the unspecified address, is passed without
+a state.
 A state is bound to the IP attachments on the opening path.
 It admits traffic in both directions at the hooks that requested state.
 Other hooks still require a matching policy.
@@ -110,11 +113,23 @@ stateful TCP support.
 UDP entries expire after 60 seconds of inactivity.
 TCP entries expire after 30 seconds during the handshake, 24 hours
 once established, 15 minutes after one FIN, and two minutes after both.
-A valid reset expires the entry immediately.
-The state table has bounded capacity and a new flow requiring state is
-dropped if its set is full of active entries.
-A successful load or disable clears state.
-Reloading a policy can therefore interrupt existing connections.
+A reset is valid anywhere between the last acknowledged sequence number
+and the end of the data its sender has sent, and expires the entry
+immediately.
+The state table has bounded capacity.
+When a new flow's set has no free entry, the half-open TCP entry nearest
+expiry gives way to it; with none, the new flow is dropped.
+Established and UDP entries are never displaced.
+.Pp
+A successful load carries each state into the new policy if the new
+policy still passes the state's opening packet with
+.Ic keep state
+at the hooks where it was kept, so existing connections continue across
+a reload.
+States the new policy no longer keeps end.
+Disabling the filter, or loading a policy without
+.Ic keep state
+rules, ends all states.
 Related ICMP errors require explicit policy.
 .Sh FILES
 .Bl -tag -width "/etc/rc.d/spf" -compact

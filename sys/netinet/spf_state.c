@@ -30,7 +30,10 @@ enum spf_tcp_phase { SPF_SYN_SENT, SPF_SYN_REPLIED, SPF_ESTABLISHED };
 
 /*
  * Both directions hash to the same set. Ports and link IDs participate
- * in the keyed hash along with the addresses.
+ * in the keyed hash along with the addresses. With no expired entry in
+ * the set, the slot offered for a new flow is its half-open TCP entry
+ * nearest expiry, if it has one: a flood of opening SYNs then competes
+ * only with other unfinished handshakes, never with established flows.
  */
 struct spf_flow *
 spf_flow_find(struct spf_flows *table, const uint8_t *secret,
@@ -41,6 +44,7 @@ spf_flow_find(struct spf_flows *table, const uint8_t *secret,
             siphash24(secret, &key->sk_end[1], sizeof(key->sk_end[1]));
         struct spf_flow *set =
             table->st_bucket[(h ^ key->sk_proto) % SPF_FLOW_BUCKETS];
+        struct spf_flow *victim = NULL;
 
         *free_slot = NULL;
         for (unsigned int i = 0; i < SPF_FLOW_WAYS; i++) {
@@ -51,6 +55,10 @@ spf_flow_find(struct spf_flows *table, const uint8_t *secret,
                                 *free_slot = f;
                         continue;
                 }
+                if (f->sf_key.sk_proto == IPPROTO_TCP &&
+                    f->sf_phase != SPF_ESTABLISHED &&
+                    (victim == NULL || f->sf_until < victim->sf_until))
+                        victim = f;
                 if (f->sf_key.sk_proto != key->sk_proto)
                         continue;
                 for (unsigned int j = 0; j < 2; j++)
@@ -62,6 +70,8 @@ spf_flow_find(struct spf_flows *table, const uint8_t *secret,
                                 return f;
                         }
         }
+        if (*free_slot == NULL)
+                *free_slot = victim;
         return NULL;
 }
 
@@ -262,10 +272,20 @@ spf_tcp_data(struct spf_flow *f, const struct spf_segment *s, int rev,
         if (final_ack && (rev || s->sg_ack != peer->sp_sent ||
             s->sg_seq != sender->sp_sent))
                 return 0;
+        /*
+         * The receiver takes a reset only at the next sequence number it
+         * expects. The filter sees that number only to within the sender's
+         * unacknowledged data, so it accepts a reset anywhere from the
+         * last acknowledgment to the end of what was sent, and an ACK on
+         * it within the same span of the receiver's own data.
+         */
         if ((s->sg_flags & SPF_RST) != 0) {
                 if (final_ack || (s->sg_flags & (SPF_FIN | SPF_SYN)) != 0 ||
-                    s->sg_data != 0 || s->sg_seq != sender->sp_ack ||
-                    ((s->sg_flags & SPF_ACK) != 0 && s->sg_ack != peer->sp_ack))
+                    s->sg_data != 0 ||
+                    s->sg_seq - sender->sp_ack >
+                    sender->sp_sent - sender->sp_ack ||
+                    ((s->sg_flags & SPF_ACK) != 0 &&
+                    s->sg_ack - peer->sp_ack > peer->sp_sent - peer->sp_ack))
                         return 0;
                 f->sf_until = now;
                 return 1;

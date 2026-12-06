@@ -110,6 +110,7 @@ MI_SRCS         := sys/kern/init_main.c \
                    sys/kern/subr_selftest_swap.c \
                    sys/kern/subr_selftest_iommu.c \
                    sys/kern/subr_selftest_str.c \
+                   sys/kern/subr_selftest_spf.c \
                    sys/libkern/string.c \
                    sys/libkern/crc32.c \
                    sys/vm/vm_kva.c \
