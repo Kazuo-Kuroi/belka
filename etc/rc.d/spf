@@ -1,0 +1,56 @@
+#!/bin/sh
+#
+# Copyright (c) 2026 Setsuna Software L.C.
+# Created: 2026-12-06
+# SPDX-License-Identifier: MIT
+#
+# The S-PF packet filter (spfctl(8)): the policy in spf_rules, loaded
+# before the network is configured, so that no interface is up without
+# it. A policy that fails its check is not loaded: at boot the filter
+# then stays disabled (S-PF starts disabled) and the script fails; on a
+# reload the policy already loaded stays. "stop" disables the filter,
+# "status" shows it with its counters, "check" checks spf_rules alone.
+
+# PROVIDE: spf
+# REQUIRE: mountcritlocal
+# BEFORE: network
+
+$_rc_subr_loaded . /etc/rc.subr
+
+name="spf"
+rcvar=$name
+extra_commands="check reload status"
+start_precmd="spf_check"
+start_cmd="spf_start"
+reload_precmd="spf_check"
+reload_cmd="spf_start"
+stop_cmd="spf_stop"
+status_cmd="/sbin/spfctl status"
+check_cmd="spf_check"
+
+spf_check()
+{
+        if [ ! -r "$spf_rules" ]; then
+                echo "S-PF: no $spf_rules: not loaded."
+                return 1
+        fi
+        if ! /sbin/spfctl check "$spf_rules"; then
+                echo "S-PF: $spf_rules is not valid: not loaded."
+                return 1
+        fi
+}
+
+spf_start()
+{
+        /sbin/spfctl load "$spf_rules" || return 1
+        echo "S-PF: $spf_rules loaded."
+}
+
+spf_stop()
+{
+        /sbin/spfctl disable || return 1
+        echo "S-PF: disabled."
+}
+
+load_rc_config $name
+run_rc_command "$1"

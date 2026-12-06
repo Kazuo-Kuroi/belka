@@ -188,6 +188,18 @@ printf '# PROVIDE: y\n# REQUIRE: x\n' > rco/y
 status "rcorder: circle" 1 rcorder rco/x rco/y
 check "rc.d order" "mountall terminfo local" sh -c 'echo $(rcorder -s nostart /etc/rc.d/* | sed "s,.*/,," | grep -e mountall -e terminfo -e local)'
 
+# S-PF (rc.d/spf): the test image says spf=YES, so the boot loaded
+# /etc/spf.conf before rc.d/network, and every test after this one runs
+# under it. stop and start go round once; reload keeps it loaded.
+check "rc.d order: spf" "spf network" sh -c 'echo $(rcorder -s nostart /etc/rc.d/* | sed "s,.*/,," | grep -x -e spf -e network)'
+check "spf at boot" "default block, 11 rules" sh -c 'spfctl status | sed -n "1s/, [0-9]* fallback verdicts$//p"'
+status "rc.d/spf check" 0 /etc/rc.d/spf check
+check "rc.d/spf stop" "S-PF: disabled.
+disabled" sh -c '/etc/rc.d/spf stop && spfctl status'
+check "rc.d/spf start" "S-PF: /etc/spf.conf loaded." /etc/rc.d/spf start
+check "rc.d/spf reload" "S-PF: /etc/spf.conf loaded." /etc/rc.d/spf reload
+check "rc.d/spf status" "default block, 11 rules" sh -c '/etc/rc.d/spf status | sed -n "1s/, [0-9]* fallback verdicts$//p"'
+
 # Devices, the terminal and processes.
 check "ls -l console" "c 1, 0" sh -c 'set -- $(ls -l /dev/console) && echo ${1%${1#?}} $5 $6'
 check "ls -l null" "2, 0" sh -c 'set -- $(ls -l /dev/null) && echo $5 $6'

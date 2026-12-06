@@ -116,6 +116,27 @@ dropped if its set is full of active entries.
 A successful load or disable clears state.
 Reloading a policy can therefore interrupt existing connections.
 Related ICMP errors require explicit policy.
+.Sh FILES
+.Bl -tag -width "/etc/rc.d/spf" -compact
+.It Pa /etc/spf.conf
+The policy
+.Pa /etc/rc.d/spf
+loads at boot, before the network is configured, when
+.Pa /etc/rc.conf
+sets
+.Va spf=YES ;
+.Va spf_rules
+names another file.
+The script's
+.Ic check ,
+.Ic reload ,
+.Ic status
+and
+.Ic stop
+commands run the matching
+.Nm
+operations.
+.El
 .Sh EXAMPLES
 The following policy blocks inbound TCP port 23 on external interfaces
 and uses a pass fallback for other traffic:

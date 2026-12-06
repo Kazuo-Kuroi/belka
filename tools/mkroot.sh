@@ -407,7 +407,7 @@ cp -R contrib/compiler-runtime-licenses/. "$src/usr/share/licenses/compiler-runt
 
 for f in rc rc.conf ttys passwd shadow group shells profile vfstab \
     hosts resolv.conf services defaults/rc.conf dhcpcd.conf inetd.conf \
-    syslog.conf; do
+    syslog.conf spf.conf; do
         cp "etc/$f" "$src/etc/$f"
 done
 # /bin is /usr/bin, and /var/log the shared prefix's logs.
@@ -481,6 +481,9 @@ if [ $test -eq 1 ]; then
 # The boot test: in the background, so that init goes on to multi-user.
 /usr/tests/boottest test belka-test 100 /usr/people/test &
 EOF
+        # The boot and its tests under the shipped S-PF policy.
+        printf '\n# The test image: S-PF on (rc.d/spf).\nspf=YES\n' \
+            >> "$src/etc/rc.conf"
 fi
 
 image_size=128M
