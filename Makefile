@@ -735,8 +735,8 @@ test-xfs-log: $(XFS_LOGCHECK) $(XFS_LOG_FIXTURE) tools/test-xfs-log.sh
 # XFS_LOGPRINT to override. A dirty fixture is recovered on vd3 and checked
 # with xfs_repair -n, then tools/xfs-crash-test.sh cuts power at every write
 # of recovery on copies of both sector sizes.
-# The unfinished writer changes attributes on copies of both V4 images
-# (vd4 and the second NVMe namespace), which tools/xfs-writer-check.sh
+# The unfinished writer changes attributes and sizes on copies of both V4
+# images (vd4 and the second NVMe namespace), which tools/xfs-writer-check.sh
 # then checks with xfs_repair -n, xfs_logprint and xfs_db.
 # maptest goes on the V4 images, so that running it there also execs from XFS.
 MKFS_XFS        ?= mkfs.xfs
@@ -779,10 +779,15 @@ test-xfs: test-xfs-log $(BOOT_ISO) $(ROOT_DEPS) $(CONDRIVE) \
 	$(XFS_REPAIR_CMD) -n -f $(XFS_TEST_DIR)/recover.img
 	XFS_DB=$(XFS_DB_CMD) XFS_REPAIR=$(XFS_REPAIR_CMD) XFS_LOGPRINT=$(XFS_LOGPRINT_CMD) \
 	    sh tools/xfs-writer-check.sh $(XFS_TEST_DIR)/writer.img \
-	    /small/hello 0100751 12 34 /node 040700 0 0
+	    /small/hello core.mode 0100751 /small/hello core.uid 12 \
+	    /small/hello core.gid 34 /node core.mode 040700 \
+	    /data/extents core.size 30000 /data/prealloc core.size 0 \
+	    /data/prealloc core.nblocks 0 /data/prealloc core.nextents 0
 	XFS_DB=$(XFS_DB_CMD) XFS_REPAIR=$(XFS_REPAIR_CMD) XFS_LOGPRINT=$(XFS_LOGPRINT_CMD) \
 	    sh tools/xfs-writer-check.sh $(XFS_TEST_DIR)/writer-4k.img \
-	    /small/hello 0100640 56 78
+	    /small/hello core.mode 0100640 /small/hello core.uid 56 \
+	    /small/hello core.gid 78 /data/extents core.size 0 \
+	    /data/extents core.nblocks 0
 	XFS_DB=$(XFS_DB_CMD) XFS_REPAIR=$(XFS_REPAIR_CMD) XFS_LOGPRINT=$(XFS_LOGPRINT_CMD) \
 	    sh tools/xfs-crash-test.sh $(CONDRIVE) $(XFS_TEST_DIR) $(QEMU) \
 	    $(call QEMU_ROOT_FLAGS,$(XFS_TEST_DIR)/root.img) -cdrom $(BOOT_ISO)

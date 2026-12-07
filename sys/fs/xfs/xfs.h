@@ -70,6 +70,7 @@ struct xfs_fork {
  */
 struct xfs_inode {
         struct xfs_mount *mount;
+        struct mrlock rwlock;           /* a regular file's size and data fork */
         struct xfs_inode *next;
         struct vnode *vp;
         struct vattr attr;

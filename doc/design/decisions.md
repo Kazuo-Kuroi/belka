@@ -6491,6 +6491,14 @@ Stage 3 starts behind an explicit mount option. Details are in
   header write leaves new-cycle sectors past the head. The mount's
   clean check and recovery's fallback accept them within one record's
   span. A published record with a damaged body is still refused.
+- **Truncation (added the same day).** Shrinks commit the size first and
+  then free one extent per transaction; grows free post-EOF blocks and
+  zero the old last block before committing the size. Either way a crash
+  leaves at most blocks past the end of file. Frees edit free-space
+  B+tree records in place, at any depth, and log the superblock even
+  with lazy counters. A free that needs a split or a join, and any
+  B+tree data fork, fail with `EOPNOTSUPP` until allocation brings them.
+  A per-inode rwlock now orders truncation against reads.
 - **Stale journal sectors.** Recovery and the writer's open restamp
   unpublished sectors past the head with the previous cycle, and flush,
   before they write. A record written at the head would otherwise leave

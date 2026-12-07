@@ -284,13 +284,18 @@ const struct vfsops xfs_vfsops = {
 static int
 xfs_open(struct vnode **vpp, int flags, struct cred *cr __unused)
 {
+        const struct xfs_inode *ip = (*vpp)->v_data;
+
         /*
          * Device nodes name a device without reaching it: Belka opens
          * devices through devfs, and fifofs stands in for FIFOs.
          */
         if ((*vpp)->v_type == VCHR || (*vpp)->v_type == VBLK)
                 return ENXIO;
-        return flags & FWRITE ? unwritten(*vpp) : 0;
+        /* The writer changes sizes; xfs_write still refuses data. */
+        if ((flags & FWRITE) != 0 && ip->mount->log == NULL)
+                return EROFS;
+        return 0;
 }
 
 static int
@@ -325,9 +330,9 @@ xfs_getattr(struct vnode *vp, struct vattr *va, struct cred *cr __unused)
         return 0;
 }
 
+/* Find or fill a file page. The inode's rwlock is held. */
 static int
-xfs_getpage(struct vnode *vp, off_t off, struct page **ppp,
-    struct cred *cr __unused)
+getpage_locked(struct vnode *vp, off_t off, struct page **ppp)
 {
         struct xfs_inode *ip = vp->v_data;
         struct xfs_extent ex;
@@ -370,23 +375,39 @@ xfs_getpage(struct vnode *vp, off_t off, struct page **ppp,
 }
 
 static int
-xfs_read(struct vnode *vp, struct uio *uio, int flags __unused, struct cred *cr)
+xfs_getpage(struct vnode *vp, off_t off, struct page **ppp,
+    struct cred *cr __unused)
 {
-        const struct xfs_inode *ip = vp->v_data;
+        struct xfs_inode *ip = vp->v_data;
+        int error;
+
+        if (vp->v_type != VREG)
+                return ENODEV;
+        mraccess(&ip->rwlock);
+        error = getpage_locked(vp, off, ppp);
+        mrunlock(&ip->rwlock);
+        return error;
+}
+
+static int
+xfs_read(struct vnode *vp, struct uio *uio, int flags __unused, struct cred *cr __unused)
+{
+        struct xfs_inode *ip = vp->v_data;
+        int error = 0;
 
         if (vp->v_type == VDIR)
                 return EISDIR;
         if (vp->v_type != VREG || uio->uio_offset < 0)
                 return EINVAL;
+        mraccess(&ip->rwlock);
         while (uio->uio_resid > 0 && uio->uio_offset < ip->attr.va_size) {
                 off_t remaining = ip->attr.va_size - uio->uio_offset;
                 size_t offset = (uint64_t)uio->uio_offset % PAGESIZE;
                 size_t n = PAGESIZE - offset;
                 struct page *pp;
-                int error = xfs_getpage(vp, uio->uio_offset, &pp, cr);
 
-                if (error != 0)
-                        return error;
+                if ((error = getpage_locked(vp, uio->uio_offset, &pp)) != 0)
+                        break;
                 if ((uint64_t)n > (uint64_t)remaining)
                         n = (size_t)remaining;
                 if (n > (size_t)uio->uio_resid)
@@ -395,9 +416,10 @@ xfs_read(struct vnode *vp, struct uio *uio, int flags __unused, struct cred *cr)
                     UIO_READ, uio);
                 page_rele(pp);
                 if (error != 0)
-                        return error;
+                        break;
         }
-        return 0;
+        mrunlock(&ip->rwlock);
+        return error;
 }
 
 static int

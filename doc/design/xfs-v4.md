@@ -975,8 +975,10 @@ range and the superblock's inode-alignment feature, which stock
 `recover` if asked) and the device reports a working cache flush.
 Until each operation is written, a writer mount fails it with
 `EOPNOTSUPP`, while a read-only mount keeps `EROFS`. So far only
-`VOP_SETATTR` is written, for mode, owner, group and times. A size
-change still fails.
+`VOP_SETATTR` is written, for mode, owner, group, times and the size of
+a regular file (see "Stage 3 writer: truncation"). A writer mount opens
+regular files for writing, so that `ftruncate` and `O_TRUNC` work;
+`VOP_WRITE` still fails.
 
 Each transaction commits synchronously, one at a time under the
 journal mutex:
@@ -1023,3 +1025,66 @@ appending fail with `EOPNOTSUPP`. On the host,
 with a clean journal, and reads the new attributes back with `xfs_db`.
 A Linux V4 kernel reading these copies, or replaying a commit cut short,
 remains a manual check.
+
+### Stage 3 writer: truncation
+
+A size change of a regular file runs in its own transactions before any
+other attribute in the same request, under the inode's rwlock (readers
+and page faults take it shared) and the journal mutex. Blocks are kept
+up to the end of the smaller of the old and new sizes, rounded up to a
+block:
+
+- **Shrink.** One inode-core transaction sets the new size, modification
+  and change times. Then each extent, or part of an extent, mapped past
+  the kept blocks is freed in one transaction of its own, last extent
+  first. A crash in between leaves blocks mapped past the end of file,
+  which a stock volume allows, never data inside the file that is gone.
+- **Grow.** Blocks mapped past the old end, such as preallocation, are
+  freed the same way. The rest of the old last block, if it is mapped
+  and written, is zeroed with a direct data write and a flush (data is
+  not journalled). Then one inode-core transaction sets the size and
+  times. A crash before that leaves the old size, with only bytes past
+  the end zeroed, so the new range always reads as zeros.
+
+A free transaction logs the inode item with the core and, if any extents
+remain, the data fork extent list (`XFS_ILOG_DEXT`), and full buffer
+items for the AGF, the superblock and each free-space B+tree block it
+changed. The freed range merges with its free neighbours, which may sit
+in a sibling leaf. Records change in place: in the by-block tree the
+neighbour grows or a record is inserted, and in the by-count tree the
+merged neighbours move to the merged extent's place. When a leaf's
+first record changes, the keys above it follow. The AGF's free count and
+longest extent (the last by-count record) and the superblock's free
+count change to match. The superblock is logged even with lazy counters, so
+that a clean unmount leaves counts that a stock mount, which trusts
+them, gets right. After a change, cached pages from the old or new last
+page on are dropped. Truncation refuses with `ETXTBSY` while the file is
+mapped and with `EPERM` on an immutable or append-only inode.
+
+A B+tree data fork, or a volume whose sector size differs from the
+device's, fails with `EOPNOTSUPP` before any change. A free that would
+split a full leaf or empty one, or that would touch more tree blocks than
+one transaction reads (16) or fit in one journal record, is refused
+before its own transaction. A grow then fails with the old size; a
+shrink has already committed its size, so it succeeds, leaves the rest
+of the blocks mapped past the end and says so on the console. Splits,
+joins and AGFL refills come with allocation.
+
+A kernel self-test truncates a file of two extents on the recovered
+mixed fixture, whose free-space trees are single leaves, to 10 bytes.
+That frees one extent whole and the second block of the other. It then
+grows the file to 10000 bytes, in both sector sizes, with a crash at
+every write. The crashes include those between a free's body and its
+header, which the stale-sector restamp (see "Unpublished record
+bodies") makes recoverable. After recovery the image shows one of the
+steps, never an earlier step than a crash at an earlier write showed.
+In every step both trees hold the same records, in order and apart, and
+the AGF and superblock account for exactly the blocks that the inode
+gave up. The grown file's first block is zero past byte 10. In
+`make test-xfs` the console test shrinks and grows `/data/extents` on
+the 512-byte writer copy with `dd`; its group's free-space trees have
+two levels, because `/data/btree` fragments it. The test empties
+`/data/prealloc` (written and unwritten extents) with `O_TRUNC`, sees
+`/data/btree` refused, and empties `/data/extents` on the 4 KiB copy. `tools/xfs-writer-check.sh`
+now takes path, `xfs_db` field and value triples and checks the sizes
+and block counts after `xfs_repair -n` accepts the free space.

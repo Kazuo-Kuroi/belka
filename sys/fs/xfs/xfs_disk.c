@@ -321,6 +321,7 @@ xfs_read_inode(struct xfs_mount *xm, uint64_t ino, struct xfs_inode **ipp)
         }
         ip = kmem_zalloc(sizeof(*ip) + literal, KM_SLEEP);
         ip->mount = xm;
+        mrinit(&ip->rwlock, "xfsinode");
         ip->literal_size = (uint16_t)literal;
         ip->fork_size = (uint16_t)fork_size;
         ip->format = (uint8_t)format;

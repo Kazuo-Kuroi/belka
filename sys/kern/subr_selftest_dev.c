@@ -7434,6 +7434,192 @@ test_xfs_generated_checkpoint(struct xfs_mount *xm)
         kmem_free(record, 2 * XFS_BLOCK_SIZE);
 }
 
+/*
+ * Which step of the truncate sequence the image shows, or -1 if it is not
+ * consistent: 0 untouched, 1 the shrink's size, 2 and 3 after each free,
+ * 4 the grow. Free space must account for exactly the blocks the inode
+ * gave up, in both trees, the AGF and the superblock.
+ */
+static int
+truncate_test_state(unsigned ss, const unsigned char *media, uint64_t fdblocks)
+{
+        const unsigned char *inode = media + 194 * 256, *agf = media + ss;
+        const unsigned char *bno = media + RECOVERY_MIXED_BNO * XFS_BLOCK_SIZE;
+        const unsigned char *cnt = media + RECOVERY_MIXED_CNT * XFS_BLOCK_SIZE;
+        const unsigned char *data = media + 45 * XFS_BLOCK_SIZE;
+        const uint64_t size = xfs_be64(inode + 56), nblocks = xfs_be64(inode + 64);
+        const unsigned nextents = xfs_be32(inode + 76), records = xfs_be16(bno + 6);
+        uint64_t freed = 0, mapped = 0, longest = 0;
+        struct xfs_extent ex[2];
+        int state;
+
+        if (nextents < 1 || nextents > 2 || xfs_be16(cnt + 6) != records)
+                return -1;
+        for (unsigned i = 0; i < nextents; i++) {
+                xfs_decode_extent(inode + XFS_INODE_CORE + 16 * i, &ex[i]);
+                mapped += ex[i].count;
+        }
+        if (mapped != nblocks || ex[0].start != 0 || ex[0].disk != 45)
+                return -1;
+        for (unsigned i = 0; i < records; i++) {
+                uint32_t start = xfs_be32(bno + 16 + 8 * i);
+                uint32_t length = xfs_be32(bno + 20 + 8 * i);
+                int found = 0;
+
+                for (unsigned j = 0; j < records; j++)
+                        found |= xfs_be32(cnt + 16 + 8 * j) == start &&
+                            xfs_be32(cnt + 20 + 8 * j) == length;
+                if (!found || (i != 0 && start <= xfs_be32(bno + 8 + 8 * i) +
+                    xfs_be32(bno + 12 + 8 * i)))
+                        return -1;
+                freed += length;
+                if (length > longest)
+                        longest = length;
+        }
+        if (freed + nblocks != 10 || xfs_be32(agf + 52) != freed ||
+            xfs_be32(agf + 56) != longest || xfs_be64(media + 144) != fdblocks + freed - 5)
+                return -1;
+        if (size == 5 * XFS_BLOCK_SIZE - 100)
+                state = 0;
+        else if (size == 10 && nextents == 2)
+                state = 1;
+        else if (size == 10 && ex[0].count == 2)
+                state = 2;
+        else if (size == 10)
+                state = 3;
+        else if (size == 10000)
+                state = 4;
+        else
+                return -1;
+        if (state <= 1 && (nextents != 2 || ex[0].count != 2 || ex[1].start != 2 ||
+            ex[1].disk != 53 || ex[1].count != 3))
+                return -1;
+        if (state >= 2 && nextents != 1)
+                return -1;
+        if (state == 4) {
+                if (ex[0].count != 1 || data[9] != 0xaa)
+                        return -1;
+                for (unsigned i = 10; i < XFS_BLOCK_SIZE; i++)
+                        if (data[i] != 0)
+                                return -1;
+        }
+        return state;
+}
+
+/*
+ * Truncate through the live journal: a shrink that frees a whole extent
+ * and part of another, then a grow that zeroes the old last block's tail.
+ * A crash at every write leaves, after recovery, one of the steps in
+ * order, with free space that matches.
+ */
+static void
+test_xfs_live_truncate(struct xfs_mount *xm)
+{
+        const uint64_t sectors = xm->dev->bd_nsectors;
+        const unsigned secsize = xm->dev->bd_secsize;
+        const unsigned sizes[] = { 512, 4096 };
+        const size_t bytes = RECOVERY_MIXED_BLOCKS * XFS_BLOCK_SIZE;
+        unsigned char *media = kmem_alloc(bytes, KM_SLEEP);
+        unsigned char *durable = kmem_alloc(bytes, KM_SLEEP);
+        unsigned char *base = kmem_alloc(bytes, KM_SLEEP);
+        unsigned char *inode = base + 194 * 256;
+
+        recovery_disk.large = media;
+        recovery_disk.large_durable = durable;
+        recovery_disk.large_size = bytes;
+        for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+                unsigned ss = sizes[i], total = 0;
+                int last = 0;
+                uint64_t fdblocks;
+
+                xm->dev->bd_secsize = ss;
+                xm->dev->bd_nsectors = bytes / ss;
+                recovery_test_mixed_reclaim_image(ss, 0, 20, 0);
+                media[101] |= XFS_V4_ALIGN;
+                memcpy(durable, media, bytes);
+                recovery_disk.fail = recovery_disk.step = 0;
+                CHECK(xfs_recover(xm) == 0);
+                memcpy(base, media, bytes);
+                recovery_test_be64(inode + 56, 5 * XFS_BLOCK_SIZE - 100);
+                recovery_test_be64(inode + 64, 5);
+                recovery_test_be32(inode + 76, 2);
+                recovery_test_extent_record(inode + XFS_INODE_CORE, 0, 45, 2, 0);
+                recovery_test_extent_record(inode + XFS_INODE_CORE + 16, 2, 53, 3, 0);
+                memset(base + 45 * XFS_BLOCK_SIZE, 0xaa, XFS_BLOCK_SIZE);
+                fdblocks = xfs_be64(base + 144);
+                CHECK(truncate_test_state(ss, base, fdblocks) == 0);
+
+                for (unsigned fail = 0; fail == 0 || fail <= total; fail++) {
+                        static const off_t steps[] = { 10, 10000 };
+                        struct xfs_inode *ip = NULL;
+                        struct vattr va;
+                        int error = 0, state;
+
+                        memcpy(media, base, bytes);
+                        memcpy(durable, base, bytes);
+                        binval(xm->dev);
+                        recovery_disk.fail = recovery_disk.step = 0;
+                        CHECK(xfs_super(xm) == 0);
+                        CHECK(xfs_log_open(xm) == 0);
+                        if (xm->log == NULL)
+                                break;
+                        CHECK(xfs_read_inode(xm, 194, &ip) == 0);
+                        if (ip == NULL) {
+                                xfs_log_close(xm, 0);
+                                break;
+                        }
+                        recovery_disk.step = 0;
+                        recovery_disk.fail = fail;
+                        for (unsigned s = 0; s < 2 && error == 0; s++) {
+                                memset(&va, 0, sizeof(va));
+                                va.va_mask = AT_SIZE;
+                                va.va_size = steps[s];
+                                error = xfs_setattr_inode(ip, &va);
+                                if (error == 0)
+                                        CHECK(ip->attr.va_size == steps[s]);
+                        }
+                        if (error == 0)
+                                error = xfs_log_close(xm, 1);
+                        else
+                                (void)xfs_log_close(xm, 0);
+                        if (fail == 0) {
+                                CHECK(error == 0);
+                                CHECK(ip->nextents == 1 && ip->attr.va_nblocks == 8);
+                                total = recovery_disk.step;
+                                CHECK(xfs_clean_log(xm) == 0);
+                                CHECK(truncate_test_state(ss, media, fdblocks) == 4);
+                                CHECK(xfs_be16(media + RECOVERY_MIXED_BNO * XFS_BLOCK_SIZE +
+                                    6) == 2);
+                                xfs_free_inode(ip);
+                                continue;
+                        }
+                        xfs_free_inode(ip);
+                        CHECK(error == EIO);
+                        /* The power failed: only flushed writes remain. */
+                        memcpy(media, durable, bytes);
+                        binval(xm->dev);
+                        recovery_disk.fail = recovery_disk.step = 0;
+                        CHECK(xfs_recover(xm) == 0);
+                        CHECK(xfs_clean_log(xm) == 0);
+                        state = truncate_test_state(ss, media, fdblocks);
+                        CHECK(state >= last);
+                        if (state >= last)
+                                last = state;
+                }
+                CHECK(last == 4);
+                CHECK(total >= 20);
+        }
+        recovery_disk.large = recovery_disk.large_durable = NULL;
+        recovery_disk.large_size = 0;
+        recovery_disk.fail = recovery_disk.step = 0;
+        xm->dev->bd_secsize = secsize;
+        xm->dev->bd_nsectors = sectors;
+        binval(xm->dev);
+        kmem_free(base, bytes);
+        kmem_free(durable, bytes);
+        kmem_free(media, bytes);
+}
+
 static void
 test_xfs_recovery_io(void)
 {
@@ -7461,6 +7647,7 @@ test_xfs_recovery_io(void)
         test_xfs_mixed_reclaim(xm);
         test_xfs_recover_driver(xm);
         test_xfs_live_commit(xm);
+        test_xfs_live_truncate(xm);
         test_xfs_orphan_extent_reclaim(xm, 0);
         test_xfs_orphan_extent_reclaim(xm, 1);
         test_xfs_orphan_attr_reclaim(xm);

@@ -221,6 +221,8 @@ int xfs_log_encode_cancel_buffer(unsigned char *, size_t, uint64_t, unsigned);
 #define XFS_LOG_INODE_FORMAT 56
 int xfs_log_encode_inode(unsigned char *, size_t, uint64_t, uint64_t, unsigned,
     unsigned);
+int xfs_log_encode_inode_extents(unsigned char *, size_t, uint64_t, uint64_t,
+    unsigned, unsigned, unsigned);
 struct xfs_log_free_extent {
         uint64_t fsb;
         uint32_t blocks;

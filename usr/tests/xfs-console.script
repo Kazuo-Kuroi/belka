@@ -139,9 +139,10 @@ send umount /mnt/xfs; mount -F xfs -o ro /dev/vd3 /mnt/xfs; echo clean-$?; umoun
 expect \r\nclean-0\r\n
 
 # The unfinished writer, on copies of the stock images (vd4 with 512-byte
-# sectors, nvd1 with 4 KiB): attribute changes go through the journal, the
-# rest is refused, and unmount leaves a clean journal. The host then runs
-# xfs_repair -n and reads the changed inodes back with xfs_db.
+# sectors, nvd1 with 4 KiB): attribute and size changes go through the
+# journal, the rest is refused, and unmount leaves a clean journal. The
+# host then runs xfs_repair -n and reads the changed inodes back with
+# xfs_db.
 send mount -F xfs /dev/vd4 /mnt/xfs; echo rw-refused-$?\r
 expect mount -o writer enables the unfinished writer 15000
 expect \r\nrw-refused-1\r\n
@@ -154,15 +155,25 @@ send chmod 751 /mnt/xfs/small/hello && chown 12:34 /mnt/xfs/small/hello && touch
 expect \r\nsetattr-0\r\n 30000
 send stat -f '%Lp %u %g %m' /mnt/xfs/small/hello; stat -f '%Lp' /mnt/xfs/node\r
 expect \r\n751 12 34 981173106\r\n700\r\n
+send dd if=/dev/null of=/mnt/xfs/data/extents bs=1 seek=20000 2>/dev/null; wc -c < /mnt/xfs/data/extents\r
+expect \r\n20000\r\n 30000
+send dd if=/dev/null of=/mnt/xfs/data/extents bs=1 seek=30000 2>/dev/null; wc -c < /mnt/xfs/data/extents; tail -c 10000 /mnt/xfs/data/extents | tr -d '\\000' | wc -c\r
+expect \r\n30000\r\n0\r\n 30000
+send dd if=/mnt/xfs/data/extents bs=4096 skip=4 count=1 2>/dev/null | dd bs=14 count=1 2>/dev/null; echo\r
+expect \r\nextents-000004\r\n
+send true > /mnt/xfs/data/prealloc; wc -c < /mnt/xfs/data/prealloc\r
+expect \r\n0\r\n 30000
+send true > /mnt/xfs/data/btree; echo btree-$?\r
+expect Operation not supported
+expect \r\nbtree-1\r\n
 send touch /mnt/xfs/small/new; echo create-$?\r
 expect Operation not supported
 expect \r\ncreate-1\r\n
 send echo more >> /mnt/xfs/small/hello; echo append-$?\r
-expect Operation not supported
 expect \r\nappend-1\r\n
-send umount /mnt/xfs; mount -F xfs -o ro /dev/vd4 /mnt/xfs && stat -f '%Lp %u %g %m' /mnt/xfs/small/hello; umount /mnt/xfs\r
-expect \r\n751 12 34 981173106\r\n 30000
-send mount -F xfs -o writer /dev/nvd1 /mnt/xfs && chmod 640 /mnt/xfs/small/hello && chown 56:78 /mnt/xfs/small/hello && umount /mnt/xfs; echo writer-4k-$?\r
+send umount /mnt/xfs; mount -F xfs -o ro /dev/vd4 /mnt/xfs && stat -f '%Lp %u %g %m' /mnt/xfs/small/hello; wc -c < /mnt/xfs/data/extents; umount /mnt/xfs\r
+expect \r\n751 12 34 981173106\r\n30000\r\n 30000
+send mount -F xfs -o writer /dev/nvd1 /mnt/xfs && chmod 640 /mnt/xfs/small/hello && chown 56:78 /mnt/xfs/small/hello && true > /mnt/xfs/data/extents && umount /mnt/xfs; echo writer-4k-$?\r
 expect \r\nwriter-4k-0\r\n 30000
 send halt\r
 expect halted 30000

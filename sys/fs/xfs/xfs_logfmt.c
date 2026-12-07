@@ -450,21 +450,25 @@ xfs_log_encode_cancel_buffer(unsigned char *p, size_t capacity, uint64_t block,
 }
 
 /*
- * The 56-byte Linux 64-bit inode item format for a core-only update: the
- * inode number and the buffer (basic blocks) and byte offset that hold it.
- * The logged core follows as a second vector.
+ * The 56-byte Linux 64-bit inode item format: the inode number and the
+ * buffer (basic blocks) and byte offset that hold it. The logged core
+ * follows as a second vector. With extent_bytes nonzero, a third vector
+ * holds that many bytes of data fork extent records, as on disk.
  */
 int
-xfs_log_encode_inode(unsigned char *p, size_t capacity, uint64_t ino,
-    uint64_t block, unsigned blocks, unsigned offset)
+xfs_log_encode_inode_extents(unsigned char *p, size_t capacity, uint64_t ino,
+    uint64_t block, unsigned blocks, unsigned offset, unsigned extent_bytes)
 {
         if (capacity < XFS_LOG_INODE_FORMAT || ino == 0 || blocks == 0 ||
-            offset >= blocks * XFS_LOG_BASIC)
+            offset >= blocks * XFS_LOG_BASIC || extent_bytes % 16 != 0 ||
+            extent_bytes > UINT16_MAX)
                 return -1;
         for (unsigned i = 0; i < XFS_LOG_INODE_FORMAT; i++)
                 p[i] = 0;
-        log_store_le32(p, XFS_LI_INODE | (2u << 16));
-        log_store_le32(p + 4, XFS_ILOG_CORE);
+        log_store_le32(p, XFS_LI_INODE | ((extent_bytes != 0 ? 3u : 2u) << 16));
+        log_store_le32(p + 4, XFS_ILOG_CORE | (extent_bytes != 0 ? XFS_ILOG_DEXT : 0));
+        p[10] = (unsigned char)extent_bytes;
+        p[11] = (unsigned char)(extent_bytes >> 8);
         log_store_le32(p + 16, (uint32_t)ino);
         log_store_le32(p + 20, (uint32_t)(ino >> 32));
         log_store_le32(p + 40, (uint32_t)block);
@@ -526,4 +530,12 @@ xfs_log_encode_efd(unsigned char *p, size_t capacity, const struct xfs_log_exten
                 log_store_le32(dst + 12, 0);
         }
         return (int)bytes;
+}
+
+/* A core-only inode item. */
+int
+xfs_log_encode_inode(unsigned char *p, size_t capacity, uint64_t ino,
+    uint64_t block, unsigned blocks, unsigned offset)
+{
+        return xfs_log_encode_inode_extents(p, capacity, ino, block, blocks, offset, 0);
 }
