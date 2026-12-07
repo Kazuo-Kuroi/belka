@@ -121,6 +121,39 @@ struct xfs_inode_addr {
 int xfs_inode_home(struct xfs_mount *, uint64_t, struct xfs_inode_addr *);
 int xfs_setattr_inode(struct xfs_inode *, const struct vattr *);
 
+/*
+ * Free-space changes inside one writer transaction, on one group: each
+ * block is read once and logged as the 128-byte chunks that changed.
+ */
+#define XFS_ALLOC_BLOCKS 24             /* tree blocks one transaction may touch */
+struct xfs_alloc_rec {
+        uint32_t start, count;
+};
+struct xfs_alloc_buf {
+        uint64_t daddr;                 /* basic blocks */
+        uint32_t agb;                   /* a tree block's group block */
+        unsigned size, type;
+        uint32_t dirty;                 /* changed 128-byte chunks */
+        unsigned char format[XFS_BUF_FORMAT_BYTES(XFS_BLOCK_SIZE)];
+        unsigned char data[XFS_BLOCK_SIZE];
+};
+struct xfs_alloc_trans {
+        struct xfs_mount *xm;
+        uint64_t base;                  /* the group's first linear block */
+        uint32_t length;                /* blocks in the group */
+        unsigned slots;                 /* AGFL entries */
+        unsigned used;
+        struct xfs_alloc_buf sb, agf, agfl;
+        struct xfs_alloc_buf blocks[XFS_ALLOC_BLOCKS];
+};
+int xfs_alloc_begin(struct xfs_alloc_trans *, struct xfs_mount *, uint32_t);
+int xfs_alloc_free(struct xfs_alloc_trans *, uint32_t, uint32_t);
+int xfs_alloc_log(struct xfs_alloc_trans *, struct xfs_log_vector *, size_t, size_t *,
+    size_t *);
+int xfs_alloc_write_home(struct xfs_alloc_trans *);
+/* Free an extent on its own, as one transaction (for tests and later callers). */
+int xfs_free_extent(struct xfs_mount *, uint64_t, uint32_t);
+
 static inline int
 xfs_valid_symlink_target(const unsigned char *p, size_t n)
 {

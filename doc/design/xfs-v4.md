@@ -1047,28 +1047,17 @@ block:
   the end zeroed, so the new range always reads as zeros.
 
 A free transaction logs the inode item with the core and, if any extents
-remain, the data fork extent list (`XFS_ILOG_DEXT`), and full buffer
-items for the AGF, the superblock and each free-space B+tree block it
-changed. The freed range merges with its free neighbours, which may sit
-in a sibling leaf. Records change in place: in the by-block tree the
-neighbour grows or a record is inserted, and in the by-count tree the
-merged neighbours move to the merged extent's place. When a leaf's
-first record changes, the keys above it follow. The AGF's free count and
-longest extent (the last by-count record) and the superblock's free
-count change to match. The superblock is logged even with lazy counters, so
-that a clean unmount leaves counts that a stock mount, which trusts
-them, gets right. After a change, cached pages from the old or new last
+remain, the data fork extent list (`XFS_ILOG_DEXT`), and the free-space
+changes described in "Stage 3 writer: free space". After a change, cached pages from the old or new last
 page on are dropped. Truncation refuses with `ETXTBSY` while the file is
 mapped and with `EPERM` on an immutable or append-only inode.
 
 A B+tree data fork, or a volume whose sector size differs from the
 device's, fails with `EOPNOTSUPP` before any change. A free that would
-split a full leaf or empty one, or that would touch more tree blocks than
-one transaction reads (16) or fit in one journal record, is refused
-before its own transaction. A grow then fails with the old size; a
-shrink has already committed its size, so it succeeds, leaves the rest
-of the blocks mapped past the end and says so on the console. Splits,
-joins and AGFL refills come with allocation.
+need more buffers than one transaction holds or a journal record fits
+is refused before its own transaction. A grow then fails with the old
+size; a shrink has already committed its size, so it succeeds, leaves
+the rest of the blocks mapped past the end and says so on the console.
 
 A kernel self-test truncates a file of two extents on the recovered
 mixed fixture, whose free-space trees are single leaves, to 10 bytes.
@@ -1079,7 +1068,8 @@ header, which the stale-sector restamp (see "Unpublished record
 bodies") makes recoverable. After recovery the image shows one of the
 steps, never an earlier step than a crash at an earlier write showed.
 In every step both trees hold the same records, in order and apart, and
-the AGF and superblock account for exactly the blocks that the inode
+the free extents, the AGFL and the tree blocks, as the AGF and
+superblock count them, account for exactly the blocks that the inode
 gave up. The grown file's first block is zero past byte 10. In
 `make test-xfs` the console test shrinks and grows `/data/extents` on
 the 512-byte writer copy with `dd`; its group's free-space trees have
@@ -1088,3 +1078,66 @@ two levels, because `/data/btree` fragments it. The test empties
 `/data/btree` refused, and empties `/data/extents` on the 4 KiB copy. `tools/xfs-writer-check.sh`
 now takes path, `xfs_db` field and value triples and checks the sizes
 and block counts after `xfs_repair -n` accepts the free space.
+
+### Stage 3 writer: free space
+
+`xfs_alloc.c` changes one AG's free-space B+trees inside a transaction.
+`xfs_alloc_begin()` reads the superblock, AGF and AGFL sectors and checks
+the AGF and the AGFL ring. Each tree block it then reads is checked for
+its magic, its level and its record count, and is kept with a map of
+the 128-byte chunks the transaction changed. At commit, each changed
+buffer is logged as a buffer item covering only those chunks, one
+region per run of changed chunks, which Linux and Belka replay alike.
+The home writes go out after the checkpoint is durable, as for inode
+items. A transaction holds up to 24 tree blocks. One that needs more,
+or whose items do not fit one journal record, is refused with
+`EOPNOTSUPP` before anything is written.
+
+A free of an extent:
+
+1. **Refills the AGFL** to one block per level of each tree plus two:
+   enough for a split at every level of both trees and a new root on
+   each. The blocks come from the end of the longest free extent, which
+   shrinks or leaves both trees. An AG with too little free space puts
+   blocks from the start of the extent being freed on the list instead.
+   They still count as free in the superblock.
+2. **Merges** the extent with the free extents just before and after it,
+   which may sit in a sibling leaf. The merged neighbours leave the
+   by-count tree, the by-block tree updates one neighbour in place (or
+   inserts the extent) and drops the other, and the merged extent goes
+   into the by-count tree.
+3. **Updates** the AGF's free count and longest extent (the last
+   by-count record), and the superblock's free count. The superblock is
+   logged even with lazy counters, so that a clean unmount leaves counts
+   that a stock mount, which trusts them, gets right.
+
+An insert into a full block splits it in half. The new right block comes
+from the AGFL, the sibling links on both sides follow, and its first key
+goes into the parent, which splits the same way when full. A full root
+gets a new root above it, and the AGF records the new root and depth. A
+delete that leaves a block other than the root below half full takes
+one entry from its left sibling under the same parent, or else from the
+right one. If neither has one to spare, it joins the pair into the left
+block, returns the right one to the AGFL and deletes its entry from the
+parent, which may underflow in turn. A root node left with one child is
+freed, and the child becomes the root. When a block's first key
+changes, the keys above it follow. The AGF's count of tree blocks
+(`btreeblks`, all tree blocks except the two roots) follows every new
+and freed block. So the free extents, the AGFL and those blocks always
+add up to the superblock's free count.
+
+A kernel self-test grows the recovered mixed fixture to one AG of 1280
+blocks whose two trees are full single leaves: 509 one-block extents and
+one long one. Five one-block frees then split both roots, take entries
+from siblings, join the leaves and collapse both roots. A second case
+frees ten blocks into an AG with one free block, so that three of them
+refill the AGFL. Both run in both sector sizes, with a crash at every
+write. Its fake disk copies only the ranges written since the last
+flush into the durable image, which keeps the sweep to a few seconds.
+After each recovery a checker walks both trees from the AGF:
+ordering, keys, sibling links, levels and minimum fill, the same
+extents in both and none adjacent, the AGF counts, an AGFL of distinct
+blocks that are neither free nor tree blocks, and the superblock count.
+The image shows a prefix of the frees, never a shorter one than a crash
+at an earlier write left. The test does not reach a node split, which
+takes about 87,000 free extents.

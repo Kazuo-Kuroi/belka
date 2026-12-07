@@ -539,3 +539,31 @@ xfs_log_encode_inode(unsigned char *p, size_t capacity, uint64_t ino,
 {
         return xfs_log_encode_inode_extents(p, capacity, ino, block, blocks, offset, 0);
 }
+
+/*
+ * The format of a buffer item that logs only some 128-byte chunks of a
+ * buffer of at most 32 chunks: bit i of map marks chunk i. Each run of
+ * marked chunks follows as its own vector, in order.
+ */
+int
+xfs_log_encode_buffer_chunks(unsigned char *p, size_t capacity, uint64_t block,
+    unsigned sectors, unsigned type, uint32_t map)
+{
+        unsigned chunks = sectors * (XFS_LOG_BASIC / XFS_BUF_CHUNK), runs = 0;
+
+        if (sectors == 0 || chunks > 32 || map == 0 ||
+            (chunks < 32 && (map >> chunks) != 0) ||
+            (type != 0 && (type < XFS_BLFT_BTREE || type > XFS_BLFT_SB)) ||
+            capacity < XFS_BUF_FORMAT_BYTES(sectors * XFS_LOG_BASIC))
+                return -1;
+        for (unsigned i = 0; i < chunks; i++)
+                if (((map >> i) & 1) != 0 && (i == 0 || ((map >> (i - 1)) & 1) == 0))
+                        runs++;
+        log_store_le32(p, XFS_LI_BUF | ((1u + runs) << 16));
+        log_store_le32(p + 4, (sectors << 16) | (type << XFS_BLFT_SHIFT));
+        log_store_le32(p + 8, (uint32_t)block);
+        log_store_le32(p + 12, (uint32_t)(block >> 32));
+        log_store_le32(p + 16, 1);
+        log_store_le32(p + 20, map);
+        return (int)XFS_BUF_FORMAT_BYTES(sectors * XFS_LOG_BASIC);
+}

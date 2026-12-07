@@ -6600,3 +6600,31 @@ This revises parts of
   is the endpoints' to catch. The checksum never defended against a
   hostile sender, which can compute one.
 - `subr_selftest_spf.c` tests which segments are verified.
+
+## XFS V4 writer: free-space tree splits and joins (2026-12-07)
+
+Frees no longer stop at a full or underfull free-space B+tree block.
+This supersedes the in-place limit in
+[the writer entry](#xfs-v4-writer-an-opt-in-gate-and-synchronous-commits-2026-12-06).
+Details are in [xfs-v4.md](xfs-v4.md#stage-3-writer-free-space).
+
+- **One AG transaction object.** `xfs_alloc.c` holds the superblock,
+  AGF, AGFL and up to 24 tree blocks for one transaction, with a map of
+  changed 128-byte chunks for each, and logs them as partial buffer
+  items. Truncation and the standalone `xfs_free_extent()` both use it;
+  allocation will add its records to the same object.
+- **Refill first.** Every change starts by topping the AGFL up to one
+  block per level of each tree plus two, the most that a split at every
+  level of both trees can take, so a split never finds the list empty
+  halfway. The blocks come from the end of the longest free extent; an
+  AG with too little free space feeds the list from the extent being
+  freed.
+- **Classic B+tree balancing.** Full blocks split in half; a block
+  other than the root below half full borrows one entry from a sibling
+  under the same parent, else joins its right-hand block into the left
+  one; a root node with one child goes away. Non-root blocks therefore
+  always hold at least the minimum that `xfs_repair` checks, which the
+  in-place edits could not promise.
+- **Recovery keeps its own code.** The orphan reclaim in `xfs_replay.c`
+  builds whole tree images for its frees and stays as it is. Moving it
+  onto `xfs_alloc.c` is left until allocation settles the interface.

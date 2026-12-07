@@ -1,0 +1,904 @@
+/*
+ * Copyright (c) 2026 Setsuna Software L.C.
+ * Created: 2026-12-07
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
+ * The free-space B+trees of one allocation group, changed inside one
+ * writer transaction. Blocks are read once into the transaction, edited
+ * there, and logged as buffer items of the 128-byte chunks that changed;
+ * nothing reaches the disk until the transaction commits.
+ *
+ * Both trees are short-form B+trees of 4 KiB blocks. The by-block tree
+ * orders free extents by start and the by-count tree by length, then
+ * start. A node's key for a child is the child's first record. Every
+ * block other than the root holds at least half its maximum.
+ *
+ * New tree blocks come from the AGFL, the group's small reserve of free
+ * blocks, and emptied ones go back to it. Before a change the AGFL is
+ * refilled from the longest free extent so that it holds a block for
+ * every level of both trees, and one more for a new root of each. The
+ * AGF counts AGFL and tree blocks apart from free extents, so moving a
+ * block between them leaves the volume's free count alone.
+ */
+#include <sys/blkdev.h>
+#include <sys/buf.h>
+#include <sys/errno.h>
+#include <sys/kmem.h>
+#include <sys/systm.h>
+
+#include "fs/xfs/xfs.h"
+
+#define AGF_MAGIC       0x58414746u
+#define ABTB_MAGIC      0x41425442u
+#define ABTC_MAGIC      0x41425443u
+#define HEADER          16
+#define LEAF_MAX        ((XFS_BLOCK_SIZE - HEADER) / 8)
+#define NODE_MAX        ((XFS_BLOCK_SIZE - HEADER) / 12)
+#define PTRS            (HEADER + NODE_MAX * 8)
+#define NULL_AGBLOCK    0xffffffffu
+#define MAX_DEPTH       8
+
+/* AGF fields */
+#define AGF_ROOTS       16
+#define AGF_LEVELS      28
+#define AGF_FLFIRST     40
+#define AGF_FLLAST      44
+#define AGF_FLCOUNT     48
+#define AGF_FREEBLKS    52
+#define AGF_LONGEST     56
+#define AGF_BTREEBLKS   60
+
+struct tree {
+        struct xfs_alloc_trans *t;
+        unsigned which;                 /* 0 by block, 1 by count */
+        uint32_t magic;
+};
+
+/* Blocks and slots from a leaf (level 0) up to the root. */
+struct path {
+        struct xfs_alloc_buf *block[MAX_DEPTH];
+        unsigned slot[MAX_DEPTH];
+};
+
+static void
+store_be16(unsigned char *p, uint16_t v)
+{
+        p[0] = (unsigned char)(v >> 8);
+        p[1] = (unsigned char)v;
+}
+
+static void
+store_be32(unsigned char *p, uint32_t v)
+{
+        store_be16(p, (uint16_t)(v >> 16));
+        store_be16(p + 2, (uint16_t)v);
+}
+
+/* Mark bytes [offset, offset + length) of a buffer as changed. */
+static void
+touch(struct xfs_alloc_buf *b, unsigned offset, unsigned length)
+{
+        for (unsigned c = offset / XFS_BUF_CHUNK; c * XFS_BUF_CHUNK < offset + length; c++)
+                b->dirty |= UINT32_C(1) << c;
+}
+
+static void
+set_field(struct xfs_alloc_buf *b, unsigned offset, uint32_t value)
+{
+        store_be32(b->data + offset, value);
+        touch(b, offset, 4);
+}
+
+static int
+load(struct xfs_mount *xm, struct xfs_alloc_buf *b, uint64_t daddr, unsigned size,
+    unsigned type)
+{
+        const unsigned ss = xm->dev->bd_secsize;
+        struct buf *bp;
+        int error;
+
+        b->daddr = daddr;
+        b->size = size;
+        b->type = type;
+        b->dirty = 0;
+        b->agb = NULL_AGBLOCK;
+        error = bread(xm->dev, daddr * XFS_LOG_BASIC / ss, size, &bp);
+        if (error != 0)
+                return error;
+        memcpy(b->data, bp->b_data, size);
+        brelse(bp);
+        return 0;
+}
+
+static uint32_t
+agf_get(const struct xfs_alloc_trans *t, unsigned offset)
+{
+        return xfs_be32(t->agf.data + offset);
+}
+
+static unsigned
+depth(const struct tree *tr)
+{
+        return agf_get(tr->t, AGF_LEVELS + 4 * tr->which);
+}
+
+static unsigned
+nrecs(const struct xfs_alloc_buf *b)
+{
+        return xfs_be16(b->data + 6);
+}
+
+static void
+set_nrecs(struct xfs_alloc_buf *b, unsigned n)
+{
+        store_be16(b->data + 6, (uint16_t)n);
+        touch(b, 6, 2);
+}
+
+static unsigned char *
+entry(struct xfs_alloc_buf *b, unsigned i)
+{
+        return b->data + HEADER + 8 * i;
+}
+
+static unsigned char *
+pointer(struct xfs_alloc_buf *b, unsigned i)
+{
+        return b->data + PTRS + 4 * i;
+}
+
+static unsigned
+max_entries(unsigned level)
+{
+        return level == 0 ? LEAF_MAX : NODE_MAX;
+}
+
+static struct xfs_alloc_rec
+entry_rec(struct xfs_alloc_buf *b, unsigned i)
+{
+        const unsigned char *p = entry(b, i);
+
+        return (struct xfs_alloc_rec){ xfs_be32(p), xfs_be32(p + 4) };
+}
+
+static int
+compare(const struct tree *tr, struct xfs_alloc_rec a, struct xfs_alloc_rec b)
+{
+        if (tr->which == 1 && a.count != b.count)
+                return a.count < b.count ? -1 : 1;
+        return a.start < b.start ? -1 : a.start > b.start;
+}
+
+static int
+valid_agb(const struct xfs_alloc_trans *t, uint32_t agb)
+{
+        return agb * (uint64_t)XFS_BLOCK_SIZE >= 4u * t->xm->sector_size &&
+            agb < t->length;
+}
+
+static struct xfs_alloc_buf *
+cached(struct xfs_alloc_trans *t, uint32_t agb)
+{
+        for (unsigned i = 0; i < t->used; i++)
+                if (t->blocks[i].agb == agb)
+                        return &t->blocks[i];
+        return NULL;
+}
+
+/* A tree block at level, read once per transaction and checked. */
+static int
+get_block(const struct tree *tr, uint32_t agb, unsigned level, struct xfs_alloc_buf **out)
+{
+        struct xfs_alloc_trans *t = tr->t;
+        struct xfs_alloc_buf *b = cached(t, agb);
+        unsigned n;
+        int error;
+
+        if (!valid_agb(t, agb))
+                return EIO;
+        if (b == NULL) {
+                if (t->used == XFS_ALLOC_BLOCKS)
+                        return EOPNOTSUPP;
+                b = &t->blocks[t->used];
+                error = load(t->xm, b, (t->base + agb) * (XFS_BLOCK_SIZE / XFS_LOG_BASIC),
+                    XFS_BLOCK_SIZE, XFS_BLFT_BTREE);
+                if (error != 0)
+                        return error;
+                b->agb = agb;
+                t->used++;
+        }
+        n = nrecs(b);
+        /* Only a root leaf may be empty: the group has no free space. */
+        if (xfs_be32(b->data) != tr->magic || xfs_be16(b->data + 4) != level ||
+            n > max_entries(level) || (n == 0 && !(level == 0 && depth(tr) == 1)))
+                return EIO;
+        *out = b;
+        return 0;
+}
+
+/* Take a block from the AGFL for a tree. */
+static int
+agfl_take(struct xfs_alloc_trans *t, uint32_t *agb)
+{
+        uint32_t first = agf_get(t, AGF_FLFIRST), count = agf_get(t, AGF_FLCOUNT);
+
+        if (count == 0)
+                return EOPNOTSUPP;
+        *agb = xfs_be32(t->agfl.data + 4 * first);
+        if (!valid_agb(t, *agb))
+                return EIO;
+        set_field(&t->agf, AGF_FLFIRST, (first + 1) % t->slots);
+        set_field(&t->agf, AGF_FLCOUNT, count - 1);
+        return 0;
+}
+
+/* Put a block on the AGFL. */
+static int
+agfl_put(struct xfs_alloc_trans *t, uint32_t agb)
+{
+        uint32_t last = agf_get(t, AGF_FLLAST), count = agf_get(t, AGF_FLCOUNT);
+
+        if (count == t->slots)
+                return EOPNOTSUPP;
+        last = (last + 1) % t->slots;
+        set_field(&t->agfl, 4 * last, agb);
+        set_field(&t->agf, AGF_FLLAST, last);
+        set_field(&t->agf, AGF_FLCOUNT, count + 1);
+        return 0;
+}
+
+/* A new, empty tree block at level, taken from the AGFL. */
+static int
+new_block(const struct tree *tr, unsigned level, struct xfs_alloc_buf **out)
+{
+        struct xfs_alloc_trans *t = tr->t;
+        struct xfs_alloc_buf *b;
+        uint32_t agb;
+        int error = agfl_take(t, &agb);
+
+        if (error != 0)
+                return error;
+        if ((b = cached(t, agb)) == NULL) {
+                if (t->used == XFS_ALLOC_BLOCKS)
+                        return EOPNOTSUPP;
+                b = &t->blocks[t->used++];
+        }
+        b->daddr = (t->base + agb) * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
+        b->size = XFS_BLOCK_SIZE;
+        b->type = XFS_BLFT_BTREE;
+        b->agb = agb;
+        memset(b->data, 0, XFS_BLOCK_SIZE);
+        store_be32(b->data, tr->magic);
+        store_be16(b->data + 4, (uint16_t)level);
+        store_be32(b->data + 8, NULL_AGBLOCK);
+        store_be32(b->data + 12, NULL_AGBLOCK);
+        b->dirty = UINT32_MAX;
+        set_field(&t->agf, AGF_BTREEBLKS, agf_get(t, AGF_BTREEBLKS) + 1);
+        *out = b;
+        return 0;
+}
+
+/* Return an emptied tree block to the AGFL; its image is not written. */
+static int
+free_block(const struct tree *tr, struct xfs_alloc_buf *b)
+{
+        struct xfs_alloc_trans *t = tr->t;
+        int error = agfl_put(t, b->agb);
+
+        if (error != 0)
+                return error;
+        set_field(&t->agf, AGF_BTREEBLKS, agf_get(t, AGF_BTREEBLKS) - 1);
+        b->agb = NULL_AGBLOCK;
+        b->dirty = 0;
+        return 0;
+}
+
+/*
+ * Descend to the leaf where key belongs. The leaf slot is the first
+ * record not below key; *exact says whether that record equals it.
+ */
+static int
+lookup(const struct tree *tr, struct xfs_alloc_rec key, struct path *path, int *exact)
+{
+        uint32_t agb = agf_get(tr->t, AGF_ROOTS + 4 * tr->which);
+        unsigned levels = depth(tr);
+
+        if (levels == 0 || levels > MAX_DEPTH)
+                return EIO;
+        for (unsigned level = levels; level-- > 0;) {
+                struct xfs_alloc_buf *b;
+                unsigned n, slot = 0;
+                int error = get_block(tr, agb, level, &b);
+
+                if (error != 0)
+                        return error;
+                n = nrecs(b);
+                path->block[level] = b;
+                if (level == 0) {
+                        while (slot < n && compare(tr, entry_rec(b, slot), key) < 0)
+                                slot++;
+                        path->slot[0] = slot;
+                        *exact = slot < n && compare(tr, entry_rec(b, slot), key) == 0;
+                        return 0;
+                }
+                while (slot + 1 < n && compare(tr, entry_rec(b, slot + 1), key) <= 0)
+                        slot++;
+                path->slot[level] = slot;
+                agb = xfs_be32(pointer(b, slot));
+        }
+        return EIO;
+}
+
+/* Copy a block's first key into its parent, as far up as it changed. */
+static void
+fix_keys(const struct tree *tr, struct path *path, unsigned level)
+{
+        for (unsigned up = level + 1; up < depth(tr); up++) {
+                struct xfs_alloc_buf *child = path->block[up - 1], *parent = path->block[up];
+                unsigned slot = path->slot[up];
+
+                if (nrecs(child) == 0 || memcmp(entry(parent, slot), entry(child, 0), 8) == 0)
+                        return;
+                memcpy(entry(parent, slot), entry(child, 0), 8);
+                touch(parent, HEADER + 8 * slot, 8);
+                if (slot != 0)
+                        return;
+        }
+}
+
+static void
+put_entry(struct xfs_alloc_buf *b, unsigned level, unsigned i, const unsigned char *key,
+    uint32_t ptr)
+{
+        memcpy(entry(b, i), key, 8);
+        touch(b, HEADER + 8 * i, 8);
+        if (level != 0) {
+                store_be32(pointer(b, i), ptr);
+                touch(b, PTRS + 4 * i, 4);
+        }
+}
+
+/* Open a gap of count entries at i, or close one with count negative. */
+static void
+shift_entries(struct xfs_alloc_buf *b, unsigned level, unsigned i, int count)
+{
+        unsigned n = nrecs(b), moved = n - i;
+        unsigned to = (unsigned)((int)i + count);
+
+        memmove(entry(b, to), entry(b, i), 8 * moved);
+        touch(b, HEADER + 8 * (to < i ? to : i), 8 * (moved + (count < 0 ? -count : count)));
+        if (level != 0) {
+                memmove(pointer(b, to), pointer(b, i), 4 * moved);
+                touch(b, PTRS + 4 * (to < i ? to : i), 4 * (moved + (count < 0 ? -count : count)));
+        }
+        if (count < 0) {
+                memset(entry(b, n + count), 0, 8 * -count);
+                if (level != 0)
+                        memset(pointer(b, n + count), 0, 4 * -count);
+        }
+        set_nrecs(b, (unsigned)((int)n + count));
+}
+
+/* Move entries [i, n) of from to the end of to. */
+static void
+move_tail(struct xfs_alloc_buf *from, struct xfs_alloc_buf *to, unsigned level, unsigned i)
+{
+        unsigned n = nrecs(from), m = nrecs(to);
+
+        for (unsigned k = i; k < n; k++)
+                put_entry(to, level, m + k - i, entry(from, k),
+                    level != 0 ? xfs_be32(pointer(from, k)) : 0);
+        set_nrecs(to, m + n - i);
+        memset(entry(from, i), 0, 8 * (n - i));
+        touch(from, HEADER + 8 * i, 8 * (n - i));
+        if (level != 0) {
+                memset(pointer(from, i), 0, 4 * (n - i));
+                touch(from, PTRS + 4 * i, 4 * (n - i));
+        }
+        set_nrecs(from, i);
+}
+
+static void
+set_sibling(struct xfs_alloc_buf *b, unsigned offset, uint32_t agb)
+{
+        set_field(b, offset, agb);
+}
+
+/*
+ * Insert key (with ptr, above the leaves) at path's slot on level, split
+ * the block when it is full, and carry the new block's key upward. A
+ * root that splits gets a new root above it.
+ */
+static int
+insert_at(const struct tree *tr, struct path *path, unsigned level,
+    const unsigned char *key, uint32_t ptr)
+{
+        struct xfs_alloc_trans *t = tr->t;
+        struct xfs_alloc_buf *b = path->block[level], *right, *next;
+        unsigned slot = path->slot[level], n = nrecs(b), keep = n / 2;
+        unsigned char moved[8];
+        int error;
+
+        if (n < max_entries(level)) {
+                shift_entries(b, level, slot, 1);
+                put_entry(b, level, slot, key, ptr);
+                fix_keys(tr, path, level);
+                return 0;
+        }
+        if (level + 1 == depth(tr) && depth(tr) == MAX_DEPTH)
+                return EOPNOTSUPP;
+        if ((error = new_block(tr, level, &right)) != 0)
+                return error;
+        move_tail(b, right, level, keep);
+        if (slot <= keep) {
+                shift_entries(b, level, slot, 1);
+                put_entry(b, level, slot, key, ptr);
+        } else {
+                shift_entries(right, level, slot - keep, 1);
+                put_entry(right, level, slot - keep, key, ptr);
+        }
+        if (xfs_be32(b->data + 12) != NULL_AGBLOCK) {
+                if ((error = get_block(tr, xfs_be32(b->data + 12), level, &next)) != 0)
+                        return error;
+                set_sibling(next, 8, right->agb);
+        }
+        set_sibling(right, 12, xfs_be32(b->data + 12));
+        set_sibling(right, 8, b->agb);
+        set_sibling(b, 12, right->agb);
+        if (slot == 0)
+                fix_keys(tr, path, level);
+        memcpy(moved, entry(right, 0), 8);
+
+        if (level + 1 < depth(tr)) {
+                path->slot[level + 1]++;
+                return insert_at(tr, path, level + 1, moved, right->agb);
+        }
+        /* The root split: a new root holds both halves. */
+        struct xfs_alloc_buf *root;
+
+        if ((error = new_block(tr, level + 1, &root)) != 0)
+                return error;
+        put_entry(root, level + 1, 0, entry(b, 0), b->agb);
+        put_entry(root, level + 1, 1, moved, right->agb);
+        set_nrecs(root, 2);
+        set_field(&t->agf, AGF_ROOTS + 4 * tr->which, root->agb);
+        set_field(&t->agf, AGF_LEVELS + 4 * tr->which, level + 2);
+        return 0;
+}
+
+/*
+ * Remove the entry at path's slot on level. A block left below half full
+ * borrows from a sibling under the same parent, or joins it; the parent
+ * then loses an entry in turn. A root node left with one child gives way
+ * to that child.
+ */
+static int
+delete_at(const struct tree *tr, struct path *path, unsigned level)
+{
+        struct xfs_alloc_trans *t = tr->t;
+        struct xfs_alloc_buf *b = path->block[level], *parent, *left, *right, *next;
+        unsigned slot = path->slot[level], half = max_entries(level) / 2, ps;
+        int error;
+
+        shift_entries(b, level, slot + 1, -1);
+        if (level + 1 == depth(tr)) {
+                if (level != 0 && nrecs(b) == 1) {
+                        uint32_t child = xfs_be32(pointer(b, 0));
+
+                        set_field(&t->agf, AGF_ROOTS + 4 * tr->which, child);
+                        set_field(&t->agf, AGF_LEVELS + 4 * tr->which, level);
+                        return free_block(tr, b);
+                }
+                return 0;
+        }
+        if (slot == 0)
+                fix_keys(tr, path, level);
+        if (nrecs(b) >= half)
+                return 0;
+
+        parent = path->block[level + 1];
+        ps = path->slot[level + 1];
+        if (ps > 0) {
+                if ((error = get_block(tr, xfs_be32(pointer(parent, ps - 1)), level, &left)) != 0)
+                        return error;
+                if (nrecs(left) > half) {
+                        unsigned last = nrecs(left) - 1;
+
+                        shift_entries(b, level, 0, 1);
+                        put_entry(b, level, 0, entry(left, last),
+                            level != 0 ? xfs_be32(pointer(left, last)) : 0);
+                        shift_entries(left, level, last + 1, -1);
+                        memcpy(entry(parent, ps), entry(b, 0), 8);
+                        touch(parent, HEADER + 8 * ps, 8);
+                        return 0;
+                }
+        }
+        if (ps + 1 < nrecs(parent)) {
+                if ((error = get_block(tr, xfs_be32(pointer(parent, ps + 1)), level, &right)) != 0)
+                        return error;
+                if (nrecs(right) > half) {
+                        unsigned n = nrecs(b);
+
+                        put_entry(b, level, n, entry(right, 0),
+                            level != 0 ? xfs_be32(pointer(right, 0)) : 0);
+                        set_nrecs(b, n + 1);
+                        shift_entries(right, level, 1, -1);
+                        memcpy(entry(parent, ps + 1), entry(right, 0), 8);
+                        touch(parent, HEADER + 8 * (ps + 1), 8);
+                        if (n == 0)
+                                fix_keys(tr, path, level);
+                        return 0;
+                }
+        } else if (ps == 0) {
+                return EIO;             /* a parent other than the root has one child */
+        }
+
+        /* Join: the right block of the pair empties into the left one. */
+        if (ps > 0) {
+                right = b;
+                path->slot[level + 1] = ps;
+        } else {
+                left = b;
+                path->slot[level + 1] = ps + 1;
+        }
+        move_tail(right, left, level, 0);
+        if (xfs_be32(right->data + 12) != NULL_AGBLOCK) {
+                if ((error = get_block(tr, xfs_be32(right->data + 12), level, &next)) != 0)
+                        return error;
+                set_sibling(next, 8, left->agb);
+        }
+        set_sibling(left, 12, xfs_be32(right->data + 12));
+        if ((error = free_block(tr, right)) != 0)
+                return error;
+        return delete_at(tr, path, level + 1);
+}
+
+static int
+tree_insert(const struct tree *tr, struct xfs_alloc_rec rec)
+{
+        struct path path;
+        unsigned char key[8];
+        int exact, error = lookup(tr, rec, &path, &exact);
+
+        if (error != 0)
+                return error;
+        if (exact)
+                return EIO;
+        store_be32(key, rec.start);
+        store_be32(key + 4, rec.count);
+        return insert_at(tr, &path, 0, key, 0);
+}
+
+static int
+tree_delete(const struct tree *tr, struct xfs_alloc_rec rec)
+{
+        struct path path;
+        int exact, error = lookup(tr, rec, &path, &exact);
+
+        if (error != 0)
+                return error;
+        return exact ? delete_at(tr, &path, 0) : EIO;
+}
+
+/* Change a record whose place in the tree's order stays the same. */
+static int
+tree_update(const struct tree *tr, struct xfs_alloc_rec old, struct xfs_alloc_rec rec)
+{
+        struct path path;
+        unsigned char key[8];
+        int exact, error = lookup(tr, old, &path, &exact);
+
+        if (error != 0)
+                return error;
+        if (!exact)
+                return EIO;
+        store_be32(key, rec.start);
+        store_be32(key + 4, rec.count);
+        put_entry(path.block[0], 0, path.slot[0], key, 0);
+        fix_keys(tr, &path, 0);
+        return 0;
+}
+
+/* The free extents around block agb in the by-block tree. */
+static int
+neighbours(const struct tree *bno, uint32_t agb, struct xfs_alloc_rec *prev,
+    struct xfs_alloc_rec *next, int *has_prev, int *has_next)
+{
+        struct path path;
+        struct xfs_alloc_buf *leaf, *sib;
+        int exact, error = lookup(bno, (struct xfs_alloc_rec){ agb, 0 }, &path, &exact);
+
+        if (error != 0)
+                return error;
+        if (exact)
+                return EIO;             /* agb is already free */
+        leaf = path.block[0];
+        *has_prev = *has_next = 0;
+        if (path.slot[0] > 0) {
+                *prev = entry_rec(leaf, path.slot[0] - 1);
+                *has_prev = 1;
+        } else if (xfs_be32(leaf->data + 8) != NULL_AGBLOCK) {
+                if ((error = get_block(bno, xfs_be32(leaf->data + 8), 0, &sib)) != 0)
+                        return error;
+                *prev = entry_rec(sib, nrecs(sib) - 1);
+                *has_prev = 1;
+        }
+        if (path.slot[0] < nrecs(leaf)) {
+                *next = entry_rec(leaf, path.slot[0]);
+                *has_next = 1;
+        } else if (xfs_be32(leaf->data + 12) != NULL_AGBLOCK) {
+                if ((error = get_block(bno, xfs_be32(leaf->data + 12), 0, &sib)) != 0)
+                        return error;
+                *next = entry_rec(sib, 0);
+                *has_next = 1;
+        }
+        return 0;
+}
+
+/* The longest free extent: the last by-count record, or none. */
+static int
+longest(const struct tree *cnt, struct xfs_alloc_rec *rec)
+{
+        uint32_t agb = agf_get(cnt->t, AGF_ROOTS + 4);
+
+        for (unsigned level = depth(cnt); level-- > 0;) {
+                struct xfs_alloc_buf *b;
+                int error = get_block(cnt, agb, level, &b);
+
+                if (error != 0)
+                        return error;
+                if (nrecs(b) == 0) {
+                        *rec = (struct xfs_alloc_rec){ 0, 0 };
+                        return 0;
+                }
+                if (level == 0) {
+                        *rec = entry_rec(b, nrecs(b) - 1);
+                        return 0;
+                }
+                agb = xfs_be32(pointer(b, nrecs(b) - 1));
+        }
+        return EIO;
+}
+
+static int
+update_longest(const struct tree *cnt)
+{
+        struct xfs_alloc_rec rec;
+        int error = longest(cnt, &rec);
+
+        if (error == 0)
+                set_field(&cnt->t->agf, AGF_LONGEST, rec.count);
+        return error;
+}
+
+/*
+ * Keep a block on the AGFL for every level of both trees and one more for
+ * each, enough for one free's splits. Blocks come from the end of the
+ * longest free extent; its records change before the AGFL is counted
+ * again, since that can split the by-count tree too.
+ */
+static int
+refill(struct xfs_alloc_trans *t, const struct tree *bno, const struct tree *cnt)
+{
+        for (unsigned round = 0;; round++) {
+                uint32_t need = depth(bno) + depth(cnt) + 2;
+                uint32_t have = agf_get(t, AGF_FLCOUNT);
+                struct xfs_alloc_rec big, rest;
+                uint32_t take;
+                int error;
+
+                if (have >= need)
+                        return 0;
+                if (round == 2 * MAX_DEPTH + 2)
+                        return EOPNOTSUPP;
+                if (need > t->slots)
+                        return EOPNOTSUPP;
+                if ((error = longest(cnt, &big)) != 0)
+                        return error;
+                if (big.count == 0)
+                        return ENOSPC;
+                take = need - have < big.count ? need - have : big.count;
+                for (uint32_t i = 0; i < take; i++)
+                        if ((error = agfl_put(t, big.start + big.count - take + i)) != 0)
+                                return error;
+                set_field(&t->agf, AGF_FREEBLKS, agf_get(t, AGF_FREEBLKS) - take);
+                rest = (struct xfs_alloc_rec){ big.start, big.count - take };
+                error = rest.count != 0 ? tree_update(bno, big, rest) : tree_delete(bno, big);
+                if (error == 0)
+                        error = tree_delete(cnt, big);
+                if (error == 0 && rest.count != 0)
+                        error = tree_insert(cnt, rest);
+                if (error == 0)
+                        error = update_longest(cnt);
+                if (error != 0)
+                        return error;
+        }
+}
+
+int
+xfs_alloc_begin(struct xfs_alloc_trans *t, struct xfs_mount *xm, uint32_t ag)
+{
+        const unsigned fs_basic = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
+        const unsigned ss_basic = xm->sector_size / XFS_LOG_BASIC;
+        uint32_t first, last, count;
+        int error;
+
+        if (ag >= xm->agcount || xm->sector_size != xm->dev->bd_secsize)
+                return ag >= xm->agcount ? EIO : EOPNOTSUPP;
+        t->xm = xm;
+        t->used = 0;
+        t->base = (uint64_t)ag * xm->agblocks;
+        t->length = (uint32_t)(xm->blocks - t->base < xm->agblocks ?
+            xm->blocks - t->base : xm->agblocks);
+        t->slots = xm->sector_size / 4;
+        if ((error = load(xm, &t->sb, 0, xm->sector_size, XFS_BLFT_SB)) != 0 ||
+            (error = load(xm, &t->agf, t->base * fs_basic + ss_basic, xm->sector_size,
+                XFS_BLFT_AGF)) != 0 ||
+            (error = load(xm, &t->agfl, t->base * fs_basic + 3 * ss_basic, xm->sector_size,
+                XFS_BLFT_AGFL)) != 0)
+                return error;
+        first = agf_get(t, AGF_FLFIRST);
+        last = agf_get(t, AGF_FLLAST);
+        count = agf_get(t, AGF_FLCOUNT);
+        if (xfs_be32(t->agf.data) != AGF_MAGIC || agf_get(t, 4) != 1 ||
+            agf_get(t, 8) != ag || agf_get(t, 12) != t->length ||
+            first >= t->slots || last >= t->slots || count > t->slots ||
+            (first + count + t->slots - 1) % t->slots != last)
+                return EIO;
+        return 0;
+}
+
+int
+xfs_alloc_free(struct xfs_alloc_trans *t, uint32_t agb, uint32_t length)
+{
+        const struct tree bno = { t, 0, ABTB_MAGIC }, cnt = { t, 1, ABTC_MAGIC };
+        struct xfs_alloc_rec prev, next, merged;
+        uint64_t fdblocks;
+        int has_prev, has_next, left, right, error;
+
+        if (length == 0 || !valid_agb(t, agb) || length > t->length - agb)
+                return EIO;
+        if ((error = neighbours(&bno, agb, &prev, &next, &has_prev, &has_next)) != 0)
+                return error;
+        if ((has_prev && prev.start + (uint64_t)prev.count > agb) ||
+            (has_next && agb + (uint64_t)length > next.start))
+                return EIO;
+        fdblocks = xfs_be64(t->sb.data + 144) + length;
+        if (fdblocks > t->xm->blocks)
+                return EIO;
+        set_field(&t->sb, 144, (uint32_t)(fdblocks >> 32));
+        set_field(&t->sb, 148, (uint32_t)fdblocks);
+        error = refill(t, &bno, &cnt);
+        /*
+         * An AG too full to refill the free list from its own free space
+         * feeds the list from the start of the extent being freed. The
+         * blocks still count as free in the superblock.
+         */
+        while (error == ENOSPC && length != 0) {
+                if ((error = agfl_put(t, agb)) != 0)
+                        return error;
+                agb++;
+                length--;
+                error = refill(t, &bno, &cnt);
+        }
+        if (error != 0 || length == 0)
+                return error;
+        /* Refilling may have used or shortened a neighbour. */
+        if ((error = neighbours(&bno, agb, &prev, &next, &has_prev, &has_next)) != 0)
+                return error;
+        merged = (struct xfs_alloc_rec){ agb, length };
+        left = has_prev && prev.start + prev.count == agb;
+        right = has_next && agb + length == next.start;
+        if (left) {
+                merged.start = prev.start;
+                merged.count += prev.count;
+        }
+        if (right)
+                merged.count += next.count;
+
+        /* The merged neighbours leave the by-count order first. */
+        if ((left && (error = tree_delete(&cnt, prev)) != 0) ||
+            (right && (error = tree_delete(&cnt, next)) != 0))
+                return error;
+        if (left)
+                error = tree_update(&bno, prev, merged);
+        else if (right)
+                error = tree_update(&bno, next, merged);
+        else
+                error = tree_insert(&bno, merged);
+        if (error == 0 && left && right)
+                error = tree_delete(&bno, next);
+        if (error == 0)
+                error = tree_insert(&cnt, merged);
+        if (error == 0)
+                error = update_longest(&cnt);
+        if (error != 0)
+                return error;
+        set_field(&t->agf, AGF_FREEBLKS, agf_get(t, AGF_FREEBLKS) + length);
+        return 0;
+}
+
+static int
+log_buffer(struct xfs_alloc_buf *b, struct xfs_log_vector *v, size_t cap, size_t *count,
+    size_t *payload)
+{
+        unsigned chunks = b->size / XFS_BUF_CHUNK;
+        int bytes;
+
+        if (b->dirty == 0)
+                return 0;
+        bytes = xfs_log_encode_buffer_chunks(b->format, sizeof(b->format), b->daddr,
+            b->size / XFS_LOG_BASIC, b->type, b->dirty);
+        if (bytes < 0)
+                return EINVAL;
+        if (*count == cap)
+                return EOPNOTSUPP;
+        v[(*count)++] = (struct xfs_log_vector){ b->format, (size_t)bytes };
+        *payload += XFS_LOG_OP_SIZE + (size_t)bytes;
+        for (unsigned i = 0; i < chunks;) {
+                unsigned run = 0;
+
+                if (((b->dirty >> i) & 1) == 0) {
+                        i++;
+                        continue;
+                }
+                while (i + run < chunks && ((b->dirty >> (i + run)) & 1) != 0)
+                        run++;
+                if (*count == cap)
+                        return EOPNOTSUPP;
+                v[(*count)++] = (struct xfs_log_vector){ b->data + i * XFS_BUF_CHUNK,
+                        run * XFS_BUF_CHUNK };
+                *payload += XFS_LOG_OP_SIZE + run * XFS_BUF_CHUNK;
+                i += run;
+        }
+        return 0;
+}
+
+int
+xfs_alloc_log(struct xfs_alloc_trans *t, struct xfs_log_vector *v, size_t cap,
+    size_t *count, size_t *payload)
+{
+        int error = log_buffer(&t->sb, v, cap, count, payload);
+
+        if (error == 0)
+                error = log_buffer(&t->agf, v, cap, count, payload);
+        if (error == 0)
+                error = log_buffer(&t->agfl, v, cap, count, payload);
+        for (unsigned i = 0; i < t->used && error == 0; i++)
+                error = log_buffer(&t->blocks[i], v, cap, count, payload);
+        return error;
+}
+
+static int
+write_buffer(struct xfs_mount *xm, const struct xfs_alloc_buf *b)
+{
+        struct buf *bp;
+        int error;
+
+        if (b->dirty == 0)
+                return 0;
+        error = bread(xm->dev, b->daddr * XFS_LOG_BASIC / xm->dev->bd_secsize, b->size, &bp);
+        if (error != 0)
+                return error;
+        memcpy(bp->b_data, b->data, b->size);
+        return bwrite(bp);
+}
+
+/* Write the changed buffers home after their checkpoint; the caller flushes. */
+int
+xfs_alloc_write_home(struct xfs_alloc_trans *t)
+{
+        int error = write_buffer(t->xm, &t->sb);
+
+        if (error == 0)
+                error = write_buffer(t->xm, &t->agf);
+        if (error == 0)
+                error = write_buffer(t->xm, &t->agfl);
+        for (unsigned i = 0; i < t->used && error == 0; i++)
+                error = write_buffer(t->xm, &t->blocks[i]);
+        if (error == 0)
+                t->xm->fdblocks = xfs_be64(t->sb.data + 144);
+        return error;
+}
