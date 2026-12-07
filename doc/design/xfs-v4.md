@@ -814,12 +814,17 @@ by searching back from the head over the same span.
 The clean-journal check at mount uses the tolerant scan, since leftovers
 after a clean record change nothing. Recovery first tries the strict scan
 and, when it fails, the resume of its own interrupted checkpoint. If
-neither applies, it starts again with the tolerant scan, and the next
-append overwrites the leftovers. Self-tests place leftovers after a dirty
+neither applies, it starts again with the tolerant scan. Before it writes
+anything, it restamps the leftovers with the stamp a never-written block
+there carries, and flushes; the writer's open does the same on a clean
+journal. A record written at the head could otherwise end just before
+them, so that the stamps fit two heads (a stock head search would back
+up over that record instead). Self-tests place leftovers after a dirty
 and a clean record, wrapped to the start of the ring and at the edge of
 the span. They reject a leftover in the header's slot, one block past the
 span and a cycle no writer has reached. `xfs_recover` finishes an image
-with a leftover body past its head.
+with a leftover body past its head, after which the strict scan agrees,
+and a writer's open on a clean journal restamps one.
 
 ### V4 driver limitations
 

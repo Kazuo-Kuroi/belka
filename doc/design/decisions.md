@@ -6491,6 +6491,12 @@ Stage 3 starts behind an explicit mount option. Details are in
   header write leaves new-cycle sectors past the head. The mount's
   clean check and recovery's fallback accept them within one record's
   span. A published record with a damaged body is still refused.
+- **Stale journal sectors.** Recovery and the writer's open restamp
+  unpublished sectors past the head with the previous cycle, and flush,
+  before they write. A record written at the head would otherwise leave
+  them just past its end, where a head search reads them as the newest
+  lap and finds two heads, or, on a stock kernel, backs up over the new
+  record.
 
 ## S-PF at boot (2026-12-06)
 

@@ -20,6 +20,8 @@ struct log_end {
         uint64_t at;
         uint64_t last;
         uint64_t frontier;              /* end of the last record, unwrapped */
+        uint32_t head, lap;             /* the tolerant scan's head and its lap */
+        uint32_t strays;                /* blocks from the head to past the last stray */
         unsigned char header[XFS_LOG_BASIC];
 };
 
@@ -27,6 +29,7 @@ struct log_end {
 #define LOG_STRICT      0       /* every stamp in order */
 #define LOG_FIND_HEADER 1       /* the last header, whatever follows it */
 #define LOG_TOLERANT    2       /* allow an unpublished body past the head */
+#define LOG_CLEAR       3       /* tolerant, then restamp what lies past the head */
 
 struct log_append {
         uint64_t first;
@@ -200,6 +203,18 @@ scan_unpublished(struct xfs_mount *xm, struct log_end *end, unsigned char *buf)
                 goto out;
         head = runs[h].start;
         lap = runs[h].stamp + 1;
+        end->head = head;
+        end->lap = lap;
+        end->strays = 0;
+        for (unsigned i = 0; i < count; i++) {
+                uint32_t first = runs[i].start;
+                uint32_t last = (i + 1 < count ? runs[i + 1].start : ring) - 1;
+                uint32_t distance = first >= head ? first - head : first + ring - head;
+
+                if (runs[i].stamp == (first >= head ? lap : lap + 1) &&
+                    distance + (last - first) + 1 > end->strays)
+                        end->strays = distance + (last - first) + 1;
+        }
 
         /* The last record ends at the head, so its header lies within a span. */
         span = kmem_alloc((size_t)window * XFS_LOG_BASIC, KM_SLEEP);
@@ -229,6 +244,53 @@ out:
         return error;
 }
 
+/*
+ * Restamp the unpublished sectors past a tolerant head with the cycle that
+ * a never-written block there carries, and flush, before anything else is
+ * written. Otherwise a record written at the head could leave them just
+ * past its end, where they would read as part of the ring's newest lap.
+ * The sectors hold nothing that recovery needs: the newest record ends at
+ * the head and is its own tail.
+ */
+static int
+clear_unpublished(struct xfs_mount *xm, const struct log_end *end)
+{
+        const unsigned ss = xm->dev->bd_secsize, step = ss / XFS_LOG_BASIC;
+        const uint64_t base = xm->log_start * (XFS_BLOCK_SIZE / ss);
+        const uint32_t ring = (uint32_t)((uint64_t)xm->log_blocks * XFS_BLOCK_SIZE /
+            XFS_LOG_BASIC), ring_sectors = ring / step;
+        const uint32_t sectors = (end->strays + step - 1) / step;
+        const size_t bytes = (size_t)sectors * ss;
+        unsigned char *buf;
+        int error = 0;
+
+        if (end->strays == 0)
+                return 0;
+        buf = kmem_zalloc(bytes, KM_SLEEP);
+        for (uint32_t i = 0; i < sectors * step; i++) {
+                uint32_t at = (end->head + i) % ring;
+                uint32_t stamp = at >= end->head ? end->lap - 1 : end->lap;
+                unsigned char *p = buf + (size_t)i * XFS_LOG_BASIC;
+
+                p[0] = (unsigned char)(stamp >> 24);
+                p[1] = (unsigned char)(stamp >> 16);
+                p[2] = (unsigned char)(stamp >> 8);
+                p[3] = (unsigned char)stamp;
+        }
+        for (uint32_t done = 0; done < sectors && error == 0;) {
+                uint32_t at = (end->head / step + done) % ring_sectors;
+                uint32_t n = ring_sectors - at < sectors - done ? ring_sectors - at :
+                    sectors - done;
+
+                error = blkdev_write(xm->dev, base + at, buf + (size_t)done * ss, n);
+                done += n;
+        }
+        if (error == 0)
+                error = blkdev_flush(xm->dev);
+        kmem_free(buf, bytes);
+        return error;
+}
+
 static int
 read_log_end(struct xfs_mount *xm, struct xfs_log_record *rec, uint32_t *size,
     int *clean, int mode, const struct log_append *skip_body)
@@ -244,7 +306,7 @@ read_log_end(struct xfs_mount *xm, struct xfs_log_record *rec, uint32_t *size,
         if (log_bytes / XFS_LOG_BASIC > UINT32_MAX)
                 return EIO;
         scratch = kmem_alloc(LOG_CHUNK, KM_SLEEP);
-        if (mode == LOG_TOLERANT)
+        if (mode >= LOG_TOLERANT)
                 error = scan_unpublished(xm, &end, scratch);
         else
                 error = scan_log(xm, &end, scratch, mode == LOG_FIND_HEADER, skip_body);
@@ -277,6 +339,8 @@ read_log_end(struct xfs_mount *xm, struct xfs_log_record *rec, uint32_t *size,
                 }
         }
         kmem_free(record, record_bytes);
+        if (error == 0 && mode == LOG_CLEAR)
+                error = clear_unpublished(xm, &end);
 out:
         kmem_free(scratch, LOG_CHUNK);
         return error;
@@ -392,7 +456,7 @@ reserve_clean_record(struct xfs_mount *xm, struct xfs_recovery *r, int mode)
         error = read_log_end(xm, &last, &size, &clean, mode, NULL);
         if (error == 0)
                 return clean ? EALREADY : prepare_clean_record(xm, r, &last, size);
-        if (error != EIO || mode == LOG_TOLERANT)
+        if (error != EIO || mode >= LOG_TOLERANT)
                 return error;
 
         /*
@@ -464,7 +528,7 @@ xfs_recovery_begin(struct xfs_mount *xm, struct xfs_recovery **out)
 int
 xfs_recovery_begin_unpublished(struct xfs_mount *xm, struct xfs_recovery **out)
 {
-        return begin_recovery(xm, out, LOG_TOLERANT);
+        return begin_recovery(xm, out, LOG_CLEAR);
 }
 
 void
@@ -981,8 +1045,9 @@ xfs_log_open(struct xfs_mount *xm)
         head = (last.lsn >> 32) * ring + (uint32_t)last.lsn + last.disk_blocks;
         if (head / ring >= XFS_LOG_MAGIC - 1 || head % (xm->sector_size / XFS_LOG_BASIC))
                 return EOPNOTSUPP;
-        /* Every commit is a durability boundary. */
-        if ((error = blkdev_flush(xm->dev)) != 0)
+        /* Clear what a crash left past the head; every commit needs a flush. */
+        if ((error = read_log_end(xm, &last, &size, &clean, LOG_CLEAR, NULL)) != 0 ||
+            (error = blkdev_flush(xm->dev)) != 0)
                 return error;
         log = kmem_zalloc(sizeof(*log), KM_SLEEP);
         log->record = kmem_alloc(CHECKPOINT_CAPACITY, KM_SLEEP);

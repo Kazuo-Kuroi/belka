@@ -705,7 +705,7 @@ recovery_test_stray(unsigned char *log, unsigned block, unsigned ss, uint32_t cy
  * new-cycle sectors past the head. The strict scan refuses them; the
  * tolerant one finds the same head when they lie within one record's span
  * after it, wrapped or not, and refuses a stray in the header's slot or
- * beyond that span.
+ * beyond that span. Recovery restamps what it accepted before it writes.
  */
 static void
 test_xfs_unpublished_head(struct xfs_mount *xm)
@@ -720,6 +720,7 @@ test_xfs_unpublished_head(struct xfs_mount *xm)
                 const unsigned ss = sizes[i], step = ss / XFS_LOG_BASIC;
                 /* The image's record ends here, in the first lap. */
                 const unsigned head = ss == 512 ? ring - 1 : ring - 8;
+                struct xfs_recovery *r0 = NULL;
 
                 xm->dev->bd_secsize = ss;
                 xm->dev->bd_nsectors = RECOVERY_BLOCKS * XFS_BLOCK_SIZE / ss;
@@ -754,13 +755,22 @@ test_xfs_unpublished_head(struct xfs_mount *xm)
                         CHECK(xfs_recovery_begin(xm, &r) == (scenario == 0 ? 0 : EIO));
                         if (r != NULL)
                                 xfs_recovery_end(r);
+                        recovery_disk.step = 0;
                         CHECK(xfs_recovery_begin_unpublished(xm, &r) == (good ? 0 : EIO));
                         CHECK(xfs_clean_log(xm) == EIO);
-                        if (r == NULL)
+                        if (r == NULL) {
+                                CHECK(recovery_disk.step == 0);
                                 continue;
+                        }
                         CHECK(r->head == ring + head && r->marker_first == head / step);
-                        CHECK(recovery_disk.step == 0);
+                        /* Begin restamped the leftovers, so the strict scan now agrees. */
+                        CHECK((recovery_disk.step == 0) == (scenario == 0));
                         xfs_recovery_end(r);
+                        CHECK(xfs_recovery_begin(xm, &r) == 0);
+                        if (r != NULL) {
+                                CHECK(r->head == ring + head);
+                                xfs_recovery_end(r);
+                        }
                 }
 
                 /* After a clean record the same leftovers keep the journal clean. */
@@ -774,6 +784,14 @@ test_xfs_unpublished_head(struct xfs_mount *xm)
                 CHECK(xfs_clean_log(xm) == 0);
                 recovery_test_stray(log, 0, ss, 2);
                 CHECK(xfs_clean_log(xm) == 0);
+                /* A writer's open restamps them before its first record. */
+                CHECK(xfs_log_open(xm) == 0);
+                if (xm->log != NULL)
+                        (void)xfs_log_close(xm, 0);
+                CHECK(xfs_be32(log) == 1);
+                CHECK(xfs_recovery_begin(xm, &r0) == EALREADY);
+                if (r0 != NULL)
+                        xfs_recovery_end(r0);
                 recovery_test_stray(log, ring - step, ss, 1);
                 CHECK(xfs_clean_log(xm) == EIO);
         }
