@@ -6628,3 +6628,25 @@ Details are in [xfs-v4.md](xfs-v4.md#stage-3-writer-free-space).
 - **Recovery keeps its own code.** The orphan reclaim in `xfs_replay.c`
   builds whole tree images for its frees and stays as it is. Moving it
   onto `xfs_alloc.c` is left until allocation settles the interface.
+
+## XFS V4 writer: block allocation (2026-12-07)
+
+`xfs_alloc_alloc()` takes an extent of between a minimum and a maximum
+length from one AG, in the same transaction object as frees. Details are
+in [xfs-v4.md](xfs-v4.md#stage-3-writer-free-space).
+
+- **Policy.** The hint first, so a file grows contiguously; then the
+  shortest extent at least the maximum length, which leaves long extents
+  whole for later; then the longest extent that reaches the minimum.
+  A search of the by-block tree for space near a target block is left
+  out: it serves placement goals (data near its inode, files near their
+  directory) that no caller has yet.
+- **No reservation yet.** The AGFL is refilled before anything is taken,
+  but there is no per-mount reserve of blocks for metadata, so an
+  allocation can take the last free blocks. A later free then refills
+  the AGFL from the blocks it frees. A reserve comes with delayed
+  allocation or with callers that need room for their own metadata.
+- **Owners log themselves.** `xfs_alloc_extent()` allocates in a
+  transaction of its own, for tests. Callers that keep the blocks will
+  log their mapping in the same transaction, so a crash never leaves
+  blocks taken from free space with nothing pointing at them.

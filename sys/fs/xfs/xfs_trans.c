@@ -185,6 +185,45 @@ xfs_free_extent(struct xfs_mount *xm, uint64_t fsb, uint32_t length)
 }
 
 /*
+ * Allocate between minlen and maxlen blocks in the group of hint, at hint
+ * when possible, as one transaction. Nothing records an owner: callers
+ * that keep the blocks log their owner in the same transaction instead.
+ */
+int
+xfs_alloc_extent(struct xfs_mount *xm, uint64_t hint, uint32_t minlen, uint32_t maxlen,
+    uint64_t *fsb, uint32_t *length)
+{
+        const uint32_t ag = (uint32_t)(hint >> xm->ag_shift);
+        const uint32_t mask = (uint32_t)((UINT64_C(1) << xm->ag_shift) - 1);
+        struct free_trans *t;
+        uint32_t agb = 0;
+        int error;
+
+        if (xm->log == NULL)
+                return EROFS;
+        t = kmem_alloc(sizeof(*t), KM_SLEEP);
+        mutex_lock(&xm->log->lock);
+        error = xfs_alloc_begin(&t->alloc, xm, ag);
+        if (error == 0)
+                error = xfs_alloc_alloc(&t->alloc, (uint32_t)hint & mask, minlen, maxlen,
+                    &agb, length);
+        if (error == 0)
+                error = commit_alloc(xm, &t->alloc, t->vectors, 0, XFS_LOG_CHECKPOINT_OVERHEAD);
+        if (error == 0) {
+                error = xfs_alloc_write_home(&t->alloc);
+                if (error == 0)
+                        error = blkdev_flush(xm->dev);
+                if (error != 0)
+                        home_failed(xm, error);
+                /* The checkpoint is durable: the blocks are taken either way. */
+                *fsb = (uint64_t)ag << xm->ag_shift | agb;
+        }
+        mutex_unlock(&xm->log->lock);
+        kmem_free(t, sizeof(*t));
+        return error;
+}
+
+/*
  * Free the last extent of the fork in t->disk past block keep, or its
  * part past keep, in one transaction. The home inode in t->disk is
  * updated to match only when it commits.

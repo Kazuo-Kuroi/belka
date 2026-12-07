@@ -820,6 +820,139 @@ xfs_alloc_free(struct xfs_alloc_trans *t, uint32_t agb, uint32_t length)
         return 0;
 }
 
+/* The first record at or after key, crossing into the next leaf. */
+static int
+ceiling(const struct tree *cnt, struct xfs_alloc_rec key, struct xfs_alloc_rec *rec, int *found)
+{
+        struct path path;
+        struct xfs_alloc_buf *leaf;
+        int exact, error = lookup(cnt, key, &path, &exact);
+
+        if (error != 0)
+                return error;
+        leaf = path.block[0];
+        *found = 0;
+        if (path.slot[0] == nrecs(leaf)) {
+                if (xfs_be32(leaf->data + 12) == NULL_AGBLOCK)
+                        return 0;
+                if ((error = get_block(cnt, xfs_be32(leaf->data + 12), 0, &leaf)) != 0)
+                        return error;
+                if (nrecs(leaf) == 0)
+                        return EIO;
+                path.slot[0] = 0;
+        }
+        *rec = entry_rec(leaf, path.slot[0]);
+        *found = 1;
+        return 0;
+}
+
+/* The free extent holding block agb, if there is one. */
+static int
+containing(const struct tree *bno, uint32_t agb, struct xfs_alloc_rec *rec, int *found)
+{
+        struct path path;
+        struct xfs_alloc_buf *leaf;
+        int exact, error;
+
+        *found = 0;
+        if (!valid_agb(bno->t, agb))
+                return 0;
+        if ((error = lookup(bno, (struct xfs_alloc_rec){ agb, 0 }, &path, &exact)) != 0)
+                return error;
+        leaf = path.block[0];
+        if (exact) {
+                *rec = entry_rec(leaf, path.slot[0]);
+                *found = 1;
+                return 0;
+        }
+        if (path.slot[0] > 0) {
+                *rec = entry_rec(leaf, path.slot[0] - 1);
+        } else if (xfs_be32(leaf->data + 8) != NULL_AGBLOCK) {
+                if ((error = get_block(bno, xfs_be32(leaf->data + 8), 0, &leaf)) != 0)
+                        return error;
+                if (nrecs(leaf) == 0)
+                        return EIO;
+                *rec = entry_rec(leaf, nrecs(leaf) - 1);
+        } else {
+                return 0;
+        }
+        *found = agb - rec->start < rec->count;
+        return 0;
+}
+
+/*
+ * Allocate between minlen and maxlen blocks: at agb itself when the free
+ * extent there is long enough, else from the start of the shortest extent
+ * of maxlen blocks or more, else the longest extent of minlen or more.
+ * Takes from free space only after the AGFL is full enough for the
+ * splits that this and a later free may need.
+ */
+int
+xfs_alloc_alloc(struct xfs_alloc_trans *t, uint32_t agb, uint32_t minlen, uint32_t maxlen,
+    uint32_t *got, uint32_t *length)
+{
+        const struct tree bno = { t, 0, ABTB_MAGIC }, cnt = { t, 1, ABTC_MAGIC };
+        struct xfs_alloc_rec rec, left, right;
+        uint32_t start, n;
+        uint64_t fdblocks;
+        int found, error;
+
+        if (minlen == 0 || minlen > maxlen)
+                return EINVAL;
+        if ((error = refill(t, &bno, &cnt)) != 0)
+                return error;
+        if ((error = containing(&bno, agb, &rec, &found)) != 0)
+                return error;
+        if (found && rec.start + rec.count - agb >= minlen) {
+                start = agb;
+                n = rec.start + rec.count - agb;
+        } else {
+                if ((error = ceiling(&cnt, (struct xfs_alloc_rec){ 0, maxlen }, &rec,
+                    &found)) != 0)
+                        return error;
+                if (!found && (error = longest(&cnt, &rec)) != 0)
+                        return error;
+                if (rec.count < minlen)
+                        return ENOSPC;
+                start = rec.start;
+                n = rec.count;
+        }
+        if (n > maxlen)
+                n = maxlen;
+
+        /* What is left on either side stays free. */
+        left = (struct xfs_alloc_rec){ rec.start, start - rec.start };
+        right = (struct xfs_alloc_rec){ start + n, rec.start + rec.count - start - n };
+        if ((error = tree_delete(&cnt, rec)) != 0)
+                return error;
+        if (left.count != 0)
+                error = tree_update(&bno, rec, left);
+        else if (right.count != 0)
+                error = tree_update(&bno, rec, right);
+        else
+                error = tree_delete(&bno, rec);
+        if (error == 0 && left.count != 0 && right.count != 0)
+                error = tree_insert(&bno, right);
+        if (error == 0 && left.count != 0)
+                error = tree_insert(&cnt, left);
+        if (error == 0 && right.count != 0)
+                error = tree_insert(&cnt, right);
+        if (error == 0)
+                error = update_longest(&cnt);
+        if (error != 0)
+                return error;
+        fdblocks = xfs_be64(t->sb.data + 144);
+        if (fdblocks < n || agf_get(t, AGF_FREEBLKS) < n)
+                return EIO;
+        fdblocks -= n;
+        set_field(&t->sb, 144, (uint32_t)(fdblocks >> 32));
+        set_field(&t->sb, 148, (uint32_t)fdblocks);
+        set_field(&t->agf, AGF_FREEBLKS, agf_get(t, AGF_FREEBLKS) - n);
+        *got = start;
+        *length = n;
+        return 0;
+}
+
 static int
 log_buffer(struct xfs_alloc_buf *b, struct xfs_log_vector *v, size_t cap, size_t *count,
     size_t *payload)

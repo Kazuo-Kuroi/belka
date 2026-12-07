@@ -148,11 +148,14 @@ struct xfs_alloc_trans {
 };
 int xfs_alloc_begin(struct xfs_alloc_trans *, struct xfs_mount *, uint32_t);
 int xfs_alloc_free(struct xfs_alloc_trans *, uint32_t, uint32_t);
+int xfs_alloc_alloc(struct xfs_alloc_trans *, uint32_t, uint32_t, uint32_t, uint32_t *,
+    uint32_t *);
 int xfs_alloc_log(struct xfs_alloc_trans *, struct xfs_log_vector *, size_t, size_t *,
     size_t *);
 int xfs_alloc_write_home(struct xfs_alloc_trans *);
-/* Free an extent on its own, as one transaction (for tests and later callers). */
+/* One-transaction frees and allocations, for tests and later callers. */
 int xfs_free_extent(struct xfs_mount *, uint64_t, uint32_t);
+int xfs_alloc_extent(struct xfs_mount *, uint64_t, uint32_t, uint32_t, uint64_t *, uint32_t *);
 
 static inline int
 xfs_valid_symlink_target(const unsigned char *p, size_t n)

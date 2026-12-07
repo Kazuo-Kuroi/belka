@@ -7879,9 +7879,15 @@ alloc_test_image(unsigned char *media, unsigned ss, const struct xfs_alloc_rec *
         recovery_test_be64(media + 144, freed);
 }
 
-/* How many of the frees the image shows, as a prefix of ops, or -1. */
+/* A free of start and count, or an allocation at hint expected to get them. */
+struct alloc_test_op {
+        int alloc;
+        uint32_t hint, minlen, maxlen, start, count;
+};
+
+/* How many of ops the image shows done, as a prefix, or -1. */
 static int
-alloc_test_state(const unsigned char *media, unsigned ss, const struct xfs_alloc_rec *ops,
+alloc_test_state(const unsigned char *media, unsigned ss, const struct alloc_test_op *ops,
     unsigned nops, uint64_t fdblocks)
 {
         struct alloc_test_walk bno;
@@ -7890,14 +7896,21 @@ alloc_test_state(const unsigned char *media, unsigned ss, const struct xfs_alloc
         if (alloc_test_check(media, ss, &bno) < 0)
                 done = -1;
         for (unsigned i = 0; done >= 0 && i < nops; i++) {
-                if (alloc_test_free(&bno, ops[i].start + ops[i].count - 1)) {
-                        if (done != (int)i)
-                                done = -1;
-                        else {
-                                done++;
-                                fdblocks += ops[i].count;
-                        }
+                /* A free shows at its last block; that may not go to the AGFL. */
+                int shows = ops[i].alloc ? !alloc_test_free(&bno, ops[i].start) :
+                    alloc_test_free(&bno, ops[i].start + ops[i].count - 1);
+
+                if (!shows)
+                        continue;
+                if (done != (int)i) {
+                        done = -1;
+                        break;
                 }
+                done++;
+                if (ops[i].alloc)
+                        fdblocks -= ops[i].count;
+                else
+                        fdblocks += ops[i].count;
         }
         if (done >= 0 && xfs_be64(media + 144) != fdblocks)
                 done = -1;
@@ -7906,19 +7919,34 @@ alloc_test_state(const unsigned char *media, unsigned ss, const struct xfs_alloc
 }
 
 /*
- * Single-block frees through the live journal that split both full root
- * leaves, borrow records from a sibling, join the leaves and collapse the
- * roots; and a free into an AG with too little free space to refill its
- * free list. A crash at every write leaves, after recovery, a consistent
- * AG showing a prefix of the frees, never fewer than before.
+ * Free-space changes through the live journal, each its own transaction:
+ * single-block frees that split both full root leaves, borrow records from
+ * a sibling, join the leaves and collapse the roots; a free into an AG
+ * with too little free space to refill its free list; and allocations at
+ * a hint, of a whole extent, of the shortest extent that fits, and from
+ * the middle of an extent, the first of which splits both roots. A crash
+ * at every write leaves, after recovery, a consistent AG showing a prefix
+ * of the changes, never fewer than before.
  */
 static void
 test_xfs_live_free_space(struct xfs_mount *xm)
 {
-        static const struct xfs_alloc_rec split_ops[] = {
-                { 1100, 1 }, { 1102, 1 }, { 65, 1 }, { 67, 1 }, { 69, 1 }
+        static const struct alloc_test_op split_ops[] = {
+                { 0, 0, 0, 0, 1100, 1 }, { 0, 0, 0, 0, 1102, 1 }, { 0, 0, 0, 0, 65, 1 },
+                { 0, 0, 0, 0, 67, 1 }, { 0, 0, 0, 0, 69, 1 }
         };
-        static const struct xfs_alloc_rec full_ops[] = { { 300, 10 } };
+        static const struct alloc_test_op full_ops[] = { { 0, 0, 0, 0, 300, 10 } };
+        static const struct alloc_test_op alloc_ops[] = {
+                { 1, 1160, 1, 10, 1160, 10 }, { 1, 64, 1, 4, 64, 1 },
+                { 1, 0, 3, 3, 1150, 3 }, { 1, 1200, 5, 5, 1200, 5 }
+        };
+        static const struct {
+                const struct alloc_test_op *ops;
+                unsigned nops, records, bno_levels, cnt_levels;
+        } cases[] = {
+                { split_ops, 5, 509, 1, 1 }, { full_ops, 1, 1, 1, 1 }, { alloc_ops, 4, 511, 2, 2 }
+        };
+        const unsigned ncases = sizeof(cases) / sizeof(cases[0]);
         const uint64_t sectors = xm->dev->bd_nsectors;
         const unsigned secsize = xm->dev->bd_secsize;
         const unsigned sizes[] = { 512, 4096 };
@@ -7933,10 +7961,11 @@ test_xfs_live_free_space(struct xfs_mount *xm)
         recovery_disk.large_size = bytes;
         recovery_disk.track = 1;
         recovery_disk.ndirty = 0;
-        for (unsigned c = 0; c < 2 * sizeof(sizes) / sizeof(sizes[0]); c++) {
-                unsigned ss = sizes[c / 2], total = 0, nrecs, nops;
-                const struct xfs_alloc_rec *ops;
-                int split = c % 2 == 0, last = 0;
+        for (unsigned c = 0; c < ncases * sizeof(sizes) / sizeof(sizes[0]); c++) {
+                unsigned ss = sizes[c / ncases], k = c % ncases, total = 0, nrecs;
+                const struct alloc_test_op *ops = cases[k].ops;
+                const unsigned nops = cases[k].nops;
+                int last = 0;
                 struct alloc_test_walk w;
                 uint64_t fdblocks;
 
@@ -7948,18 +7977,14 @@ test_xfs_live_free_space(struct xfs_mount *xm)
                 recovery_disk.fail = recovery_disk.step = 0;
                 CHECK(xfs_recover(xm) == 0);
                 memcpy(base, media, bytes);
-                if (split) {
+                if (ops != full_ops) {
                         /* A full leaf: 509 single blocks and one long extent. */
                         for (nrecs = 0; nrecs < 509; nrecs++)
                                 recs[nrecs] = (struct xfs_alloc_rec){ 64 + 2 * nrecs, 1 };
                         recs[nrecs++] = (struct xfs_alloc_rec){ 1150, 120 };
-                        ops = split_ops;
-                        nops = sizeof(split_ops) / sizeof(split_ops[0]);
                 } else {
                         recs[0] = (struct xfs_alloc_rec){ 100, 1 };
                         nrecs = 1;
-                        ops = full_ops;
-                        nops = 1;
                 }
                 alloc_test_image(base, ss, recs, nrecs);
                 fdblocks = xfs_be64(base + 144);
@@ -7979,14 +8004,32 @@ test_xfs_live_free_space(struct xfs_mount *xm)
                         recovery_disk.step = 0;
                         recovery_disk.fail = fail;
                         for (unsigned i = 0; i < nops && error == 0; i++) {
-                                error = xfs_free_extent(xm, ops[i].start, ops[i].count);
+                                uint64_t got = 0;
+                                uint32_t length = 0;
+
+                                if (ops[i].alloc)
+                                        error = xfs_alloc_extent(xm, ops[i].hint, ops[i].minlen,
+                                            ops[i].maxlen, &got, &length);
+                                else
+                                        error = xfs_free_extent(xm, ops[i].start, ops[i].count);
                                 if (fail != 0 || error != 0)
                                         continue;
+                                if (ops[i].alloc)
+                                        CHECK(got == ops[i].start && length == ops[i].count);
                                 CHECK(alloc_test_state(media, ss, ops, nops, fdblocks) ==
                                     (int)i + 1);
-                                if (split && i == 0)
+                                if (ops != full_ops && i == 0)
                                         CHECK(xfs_be32(media + ss + 28) == 2 &&
                                             xfs_be32(media + ss + 32) == 2);
+                        }
+                        if (fail == 0 && error == 0 && ops == alloc_ops) {
+                                uint64_t got;
+                                uint32_t length;
+
+                                /* Nothing that long is free; nothing changes. */
+                                CHECK(xfs_alloc_extent(xm, 0, 200, 200, &got, &length) ==
+                                    ENOSPC);
+                                CHECK(recovery_disk.ndirty == 0);
                         }
                         if (error == 0)
                                 error = xfs_log_close(xm, 1);
@@ -7999,12 +8042,11 @@ test_xfs_live_free_space(struct xfs_mount *xm)
                                 CHECK(alloc_test_state(media, ss, ops, nops, fdblocks) ==
                                     (int)nops);
                                 CHECK(alloc_test_check(media, ss, &w) ==
-                                    (split ? 509 : 1));
+                                    (int)cases[k].records);
                                 kmem_free(w.recs, ALLOC_TEST_RECORDS * sizeof(w.recs[0]));
-                                if (split)
-                                        CHECK(xfs_be32(media + ss + 28) == 1 &&
-                                            xfs_be32(media + ss + 32) == 1);
-                                else
+                                CHECK(xfs_be32(media + ss + 28) == cases[k].bno_levels &&
+                                    xfs_be32(media + ss + 32) == cases[k].cnt_levels);
+                                if (ops == full_ops)
                                         CHECK(xfs_be32(media + ss + 48) == 4 &&
                                             xfs_be32(media + ss + 52) == 7);
                                 continue;

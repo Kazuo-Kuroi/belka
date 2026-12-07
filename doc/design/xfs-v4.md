@@ -1111,6 +1111,18 @@ A free of an extent:
    logged even with lazy counters, so that a clean unmount leaves counts
    that a stock mount, which trusts them, gets right.
 
+An allocation of between a minimum and a maximum length also refills the
+AGFL first. It then takes the blocks at the hint when the free extent
+there runs long enough past it. Otherwise it takes them from the start
+of the shortest extent of the maximum length or more (the first such
+by-count record), or else from the longest extent if that reaches the
+minimum. When none does, it fails with `ENOSPC` and changes nothing.
+What remains of the extent on either side stays free, so a cut from the
+middle adds a record to each tree. The AGF and superblock counts drop by
+the length taken. `xfs_alloc_extent()` runs one allocation as its own
+transaction for the self-test. A caller that keeps the blocks will log
+the owner's mapping in the same transaction.
+
 An insert into a full block splits it in half. The new right block comes
 from the AGFL, the sibling links on both sides follow, and its first key
 goes into the parent, which splits the same way when full. A full root
@@ -1131,13 +1143,17 @@ blocks whose two trees are full single leaves: 509 one-block extents and
 one long one. Five one-block frees then split both roots, take entries
 from siblings, join the leaves and collapse both roots. A second case
 frees ten blocks into an AG with one free block, so that three of them
-refill the AGFL. Both run in both sector sizes, with a crash at every
+refill the AGFL. A third makes four allocations from the full leaves:
+one at a hint that leaves free space on both sides and so splits both
+roots, a whole one-block extent, the shortest extent that fits with no
+usable hint, and five blocks from the middle of an extent. An allocation
+longer than any free extent then fails with `ENOSPC` and writes nothing. Both run in both sector sizes, with a crash at every
 write. Its fake disk copies only the ranges written since the last
 flush into the durable image, which keeps the sweep to a few seconds.
 After each recovery a checker walks both trees from the AGF:
 ordering, keys, sibling links, levels and minimum fill, the same
 extents in both and none adjacent, the AGF counts, an AGFL of distinct
 blocks that are neither free nor tree blocks, and the superblock count.
-The image shows a prefix of the frees, never a shorter one than a crash
+The image shows a prefix of the changes, never a shorter one than a crash
 at an earlier write left. The test does not reach a node split, which
 takes about 87,000 free extents.
