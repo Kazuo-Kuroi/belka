@@ -6730,8 +6730,9 @@ are in [xfs-v4.md](xfs-v4.md#stage-3-writer-directories).
 - **Pure block edits.** `xfs_dirw.c` changes a block's bytes and
   nothing else, so a self-test can check them against a model without
   a volume. The writer logs only the 128-byte chunks that changed.
-- **Leaf form later.** A full block fails with `EOPNOTSUPP` until the
-  leaf form, with its separate index and free-space blocks, is written.
+- **Leaf form later.** A full block becomes a leaf directory; see "Leaf
+  directories" below. A full leaf fails with `EOPNOTSUPP` until the node
+  form is written.
 
 ## XFS V4 writer: rmdir, links and rename (2026-12-07)
 
@@ -6753,3 +6754,26 @@ the last release of a removed directory frees it. Details are in
 - **Phases and dirty blocks in the test.** The crash sweep of 33
   operations runs in phases and restores only the blocks each run
   wrote, which keeps it to a few seconds of the self-tests' time limit.
+
+## XFS V4 writer: leaf directories (2026-12-07)
+
+A full block-form directory becomes a leaf directory with one leaf
+block, and grows by data blocks. Details are in
+[xfs-v4.md](xfs-v4.md#stage-3-writer-leaf-directories).
+
+- **Shape changes on their own.** Conversion to leaf form and each new
+  data block are transactions of their own before the name's, as the
+  conversion to block form is. A crash between leaves the shapes Linux
+  also leaves, and the name's transaction never allocates, so it never
+  needs a second group's free space beside an unlinked-list change.
+- **Empty data blocks stay.** Removal never frees a data block. Linux
+  does the same when it cannot, so the shape is valid, and freeing
+  waits for the directory's own removal, which frees every block in one
+  transaction so recovery never finds a leaf directory without its leaf.
+- **Lookups by magic.** The reader chose block form by size alone, which
+  a leaf directory with one data block breaks; it now checks the first
+  block's magic.
+- **A sampled crash sweep.** The leaf part of the namespace self-test
+  sweeps crashes through the operations that change a directory's form
+  and a sample of the rest, which keeps the self-tests in their time
+  limit.

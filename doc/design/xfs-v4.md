@@ -1342,8 +1342,8 @@ a filesystem block), `sys/fs/xfs/xfs_dirw.c` edits the block's bytes:
   entry are taken from the region before the index; the index entry is
   inserted in hash order, after any of the same hash. A block with no
   unused region before the index, or no region that holds the entry,
-  has no room: the leaf form comes later, so the create fails with
-  `EOPNOTSUPP`.
+  has no room: the directory becomes a leaf directory (see "Stage 3
+  writer: leaf directories").
 - **Remove.** The entry's index entry goes stale (address zero, stale
   count up) and its bytes join the unused regions on either side.
 - **Best free.** After each change the header's three slots are
@@ -1353,7 +1353,7 @@ a filesystem block), `sys/fs/xfs/xfs_dirw.c` edits the block's bytes:
 Entries never move, so readdir offsets and index addresses stay valid.
 One transaction logs the directory's core and the 128-byte chunks of
 the block that changed, with the new or removed inode's changes as for
-short form. Directories with larger directory blocks, and leaf or node
+short form. Directories with larger directory blocks, and node
 directories, fail with `EOPNOTSUPP`.
 
 `VOP_MKDIR` creates a directory in a short-form or block-form directory
@@ -1455,3 +1455,69 @@ loop, `ENOENT`) leave the image as it was. In `make test-xfs` the
 console test links, moves and renames files and directories on the
 512-byte copy and reads them back after a read-only remount, and links,
 renames and removes a directory on the 4 KiB copy.
+
+### Stage 3 writer: leaf directories
+
+A block-form directory whose block has no room for a new name becomes a
+leaf directory, in a transaction of its own. The block becomes the first
+data block (magic `XD2D`): its index and counts become unused space,
+joined to any unused region before them, and the best-free slots are
+rewritten. A new leaf block (magic 0xd2f1) at the start of the leaf
+space (byte offset 2^35) holds the live index entries in hash order,
+their count and stale count, and at its end the best-free table: the
+longest unused region of each data block, and how many there are. The
+inode gains the leaf's extent; the size stays at the end of the data
+blocks. The transaction logs the inode with its extent list, the data
+block's changed chunks (buffer type 11, `XFS_BLFT_DIR_DATA`) and the
+whole leaf (type 13, `XFS_BLFT_DIR_LEAF1`).
+
+A leaf directory whose data blocks have no unused region long enough
+for the new entry gains an empty data block first, also in a
+transaction of its own: one unused region after the header, a new
+best-free entry (the table grows down into the space before it, after
+the leaf drops its stale entries if it must), and the size one block
+further. The block extends the last data extent when it follows it on
+disk, else it takes a new extent before the leaf's; an extent list that
+would outgrow the inode fails with `EOPNOTSUPP`. A crash between either
+of these transactions and the name's own leaves a valid directory
+without the name; Linux leaves the same shapes.
+
+Names then go into the first data block whose best-free entry holds
+them, and an index entry goes into the leaf after any of the same hash
+(stale entries are dropped first when the leaf is full). Removal frees
+the entry's bytes, joining them to unused regions on either side, and
+makes its index entry stale. Rename repoints an entry in place. Each
+change logs the changed chunks of the data blocks it read and of the
+leaf, and the best-free entry of the data block it changed. Data blocks
+that become empty stay until the directory is removed. A leaf that
+cannot index one more name fails with `EOPNOTSUPP` before any change:
+the node form, with several leaves and free-index blocks, comes later.
+
+Removing a leaf directory frees its data blocks and its leaf together
+when the last reference goes: one transaction logs the core with size,
+blocks and extent list at zero, a cancel item for every block, and the
+free space, so recovery never sees a leaf directory without its leaf.
+Blocks spread over more than one group, or more than 64 of them, are
+left on the unlinked list for recovery to reclaim, as it already can.
+
+Lookups on a mount (`sys/fs/xfs/xfs_dir.c`) took a directory whose size
+is one block to be in block form. A leaf directory has that size until
+it needs a second data block, as on Linux, so lookups now decide by the
+first block's magic.
+
+The namespace self-test continues past its first 33 operations with a
+leaf directory: 30 links to one file under 255-byte names make it a
+block at the first, a leaf directory with a second data block at the
+15th and give it a third at the 30th, which the test checks. Renames
+within it and out of it, a refused `rmdir` (`ENOTEMPTY`), removal of
+the names in an interleaved order, `rmdir` of the directory with its
+four blocks, and removal of the file follow. Crashes are swept through
+every write of the operations that change a directory's form and of a
+sample of the rest, which run once otherwise. The test reads leaf
+directories from the image itself and checks that the leaf indexes
+every entry and that the best-free table has one entry per data block.
+In `make test-xfs` the console test makes `/small/big` a leaf
+directory with 40 links under 200-byte names, removes two, renames one
+out and reads them back after a read-only remount; makes another and
+removes it; and `xfs_repair -n` accepts the image. The 4 KiB copy has
+16 KiB directory blocks, which the writer does not change.

@@ -9051,6 +9051,69 @@ struct dir_test_entry {
 };
 
 /*
+ * The names in a leaf directory's data blocks, or -1: data blocks from
+ * offset zero, then one leaf block whose live entries count every name.
+ */
+static int
+dir_test_list_leaf(const unsigned char *media, const unsigned char *inode, unsigned ftype,
+    struct dir_test_entry *out, unsigned max, uint64_t *parent)
+{
+        const unsigned nextents = xfs_be32(inode + 76);
+        const uint64_t ndata = xfs_be64(inode + 56) / XFS_BLOCK_SIZE;
+        unsigned n = 0, live = 0, total = 0;
+        struct xfs_extent ex;
+        const unsigned char *leaf;
+
+        if (nextents < 2 || nextents > 9 || xfs_be64(inode + 56) % XFS_BLOCK_SIZE != 0)
+                return -1;
+        for (uint64_t lbn = 0; lbn < ndata; lbn++) {
+                const unsigned char *p = NULL;
+
+                for (unsigned i = 0; i + 1 < nextents; i++) {
+                        xfs_decode_extent(inode + 100 + 16 * i, &ex);
+                        if (lbn >= ex.start && lbn - ex.start < ex.count &&
+                            ex.disk + (lbn - ex.start) < ALLOC_TEST_BLOCKS)
+                                p = media + (ex.disk + (lbn - ex.start)) * XFS_BLOCK_SIZE;
+                }
+                if (p == NULL || xfs_be32(p) != 0x58443244)
+                        return -1;
+                for (unsigned at = 16; at < XFS_BLOCK_SIZE;) {
+                        unsigned bytes;
+
+                        if (xfs_be16(p + at) == 0xffff) {
+                                bytes = xfs_be16(p + at + 2);
+                        } else {
+                                bytes = (11 + p[at + 8] + ftype + 7) & ~7u;
+                                total++;
+                                if (lbn == 0 && at == 32)
+                                        *parent = xfs_be64(p + at);
+                                if ((lbn != 0 || at >= 48) && n < max) {
+                                        out[n].name = p + at + 9;
+                                        out[n].len = p[at + 8];
+                                        out[n].ino = xfs_be64(p + at);
+                                        n++;
+                                }
+                        }
+                        if (bytes < 8 || bytes > XFS_BLOCK_SIZE - at ||
+                            xfs_be16(p + at + bytes - 2) != at)
+                                return -1;
+                        at += bytes;
+                }
+        }
+        xfs_decode_extent(inode + 100 + 16 * (nextents - 1), &ex);
+        if (ex.start != XFS_DIR_SPACE / XFS_BLOCK_SIZE || ex.count != 1 ||
+            ex.disk >= ALLOC_TEST_BLOCKS)
+                return -1;
+        leaf = media + ex.disk * XFS_BLOCK_SIZE;
+        if (xfs_be16(leaf + 8) != 0xd2f1 || xfs_be32(leaf + XFS_BLOCK_SIZE - 4) != ndata)
+                return -1;
+        for (unsigned i = 0; i < xfs_be16(leaf + 12); i++)
+                if (xfs_be32(leaf + 16 + 8 * i + 4) != 0)
+                        live++;
+        return live == total ? (int)n : -1;
+}
+
+/*
  * The names in directory ino other than "." and "..", or -1, and its
  * parent.
  */
@@ -9079,6 +9142,9 @@ dir_test_list_at(const unsigned char *media, uint64_t ino, unsigned ftype,
                 }
                 return xfs_be64(inode + 56) == cursor ? (int)n : -1;
         }
+        if (inode[5] == XFS_EXTENTS && (xfs_be32(inode + 76) != 1 ||
+            xfs_be64(inode + 56) != XFS_BLOCK_SIZE))
+                return dir_test_list_leaf(media, inode, ftype, out, max, parent);
         if (inode[5] != XFS_EXTENTS || xfs_be32(inode + 76) != 1 ||
             xfs_be64(inode + 56) != XFS_BLOCK_SIZE)
                 return -1;
@@ -9343,7 +9409,9 @@ test_xfs_live_dirs(struct xfs_mount *xm)
  */
 #define NAMES_TEST_SLOTS 16
 #define NAMES_TEST_NONE 0xff
-#define NAMES_TEST_PRINT 2048
+#define NAMES_TEST_PRINT 16384
+#define NAMES_TEST_LONG 30
+#define NAMES_TEST_MAXOPS 128
 #define NAMES_TEST_REFS 32
 
 enum { NT_CREATE, NT_MKDIR, NT_LINK, NT_RENAME, NT_REMOVE, NT_RMDIR };
@@ -9351,15 +9419,19 @@ enum { NT_CREATE, NT_MKDIR, NT_LINK, NT_RENAME, NT_REMOVE, NT_RMDIR };
 struct names_test_op {
         unsigned char op, dir, dir2, src, victim, made;
         const char *name, *name2;
+        int expect;                     /* the error it must fail with */
 };
 
-#define NT_MAKE(o, d, n, m) { o, d, 0, 0, NAMES_TEST_NONE, m, n, NULL }
-#define NT_LINKTO(d, n, s) { NT_LINK, d, 0, s, NAMES_TEST_NONE, 0, n, NULL }
-#define NT_MOVE(d, n, s, d2, n2, v) { NT_RENAME, d, d2, s, v, 0, n, n2 }
-#define NT_DROP(o, d, n, s) { o, d, 0, s, NAMES_TEST_NONE, 0, n, NULL }
+#define NT_MAKE(o, d, n, m) { o, d, 0, 0, NAMES_TEST_NONE, m, n, NULL, 0 }
+#define NT_LINKTO(d, n, s) { NT_LINK, d, 0, s, NAMES_TEST_NONE, 0, n, NULL, 0 }
+#define NT_MOVE(d, n, s, d2, n2, v) { NT_RENAME, d, d2, s, v, 0, n, n2, 0 }
+#define NT_DROP(o, d, n, s) { o, d, 0, s, NAMES_TEST_NONE, 0, n, NULL, 0 }
 
-/* Slots: 0 the test directory, 1 a, 2 b (later a/c), 3 f, 4 x, 5 e, 6 w, 7-12 names. */
-static const struct names_test_op names_test_ops[] = {
+/*
+ * Slots: 0 the test directory, 1 a, 2 b (later a/c), 3 f, 4 x, 5 e, 6 w,
+ * 7-12 names, 13 leafdir, 14 lf.
+ */
+static const struct names_test_op names_test_fixed[] = {
         NT_MAKE(NT_MKDIR, 0, "a", 1),
         NT_MAKE(NT_MKDIR, 0, "b", 2),
         NT_MAKE(NT_CREATE, 1, "f", 3),
@@ -9394,10 +9466,90 @@ static const struct names_test_op names_test_ops[] = {
         NT_DROP(NT_RMDIR, 1, "c", 2),
         NT_DROP(NT_RMDIR, 0, "a", 1),
 };
-#define NAMES_TEST_OPS (sizeof(names_test_ops) / sizeof(names_test_ops[0]))
+#define NAMES_TEST_FIXED (sizeof(names_test_fixed) / sizeof(names_test_fixed[0]))
 
-/* Each phase starts from the clean image the one before it left. */
-static const unsigned names_test_phases[] = { 0, 8, 13, 21, 29, NAMES_TEST_OPS };
+static char names_test_long[NAMES_TEST_LONG][256];
+static struct names_test_op names_test_ops[NAMES_TEST_MAXOPS];
+static unsigned char names_test_sweep[NAMES_TEST_MAXOPS];
+static unsigned names_test_nops, names_test_leaf_full;
+/*
+ * Each phase starts from the clean image the one before it left, and is
+ * swept with crashes if its first operation is.
+ */
+static unsigned names_test_phases[NAMES_TEST_MAXOPS], names_test_nphases;
+
+static void
+names_test_add(struct names_test_op op, int sweep)
+{
+        if (names_test_nops < NAMES_TEST_MAXOPS) {
+                names_test_sweep[names_test_nops] = (unsigned char)sweep;
+                names_test_ops[names_test_nops++] = op;
+        }
+}
+
+/*
+ * The operations: the fixed ones, then leafdir filled with 30 links to lf
+ * under 255-byte names. The first link makes it a block, the 15th a leaf
+ * directory with a second data block, and the 30th gives it a third.
+ * Then renames in and out of it, a refused rmdir, the names removed odd
+ * ones first, and leafdir and lf removed. Crashes are swept through the
+ * operations that change a directory's form and a sample of the others;
+ * the rest run once.
+ */
+static void
+names_test_build(void)
+{
+        static const unsigned fixed_phases[] = { 0, 8, 13, 21, 29 };
+        unsigned removes = 0;
+
+        names_test_nops = names_test_nphases = 0;
+        for (unsigned i = 0; i < NAMES_TEST_FIXED; i++)
+                names_test_add(names_test_fixed[i], 1);
+        for (unsigned i = 0; i < NAMES_TEST_LONG; i++) {
+                char *name = names_test_long[i];
+
+                for (unsigned k = 0; k < 252; k++)
+                        name[k] = (char)('a' + (k + i) % 26);
+                name[252] = (char)('0' + i / 100);
+                name[253] = (char)('0' + i / 10 % 10);
+                name[254] = (char)('0' + i % 10);
+                name[255] = 0;
+        }
+        names_test_add((struct names_test_op)NT_MAKE(NT_MKDIR, 0, "leafdir", 13), 1);
+        names_test_add((struct names_test_op)NT_MAKE(NT_CREATE, 0, "lf", 14), 1);
+        for (unsigned i = 0; i < NAMES_TEST_LONG; i++)
+                names_test_add((struct names_test_op)NT_LINKTO(13, names_test_long[i], 14),
+                    i <= 1 || i == 14 || i == 15 || i == NAMES_TEST_LONG - 1);
+        names_test_leaf_full = names_test_nops;
+        names_test_add((struct names_test_op){ NT_RMDIR, 0, 0, 13, NAMES_TEST_NONE, 0,
+            "leafdir", NULL, ENOTEMPTY }, 1);
+        names_test_add((struct names_test_op)NT_MOVE(13, names_test_long[0], 14, 13,
+            "renamed-in-leaf", NAMES_TEST_NONE), 1);
+        names_test_add((struct names_test_op)NT_MOVE(13, names_test_long[20], 14, 0,
+            "out-of-leaf", NAMES_TEST_NONE), 1);
+        for (unsigned pass = 0; pass < 2; pass++)
+                for (unsigned i = 1 + pass; i < NAMES_TEST_LONG; i += 2)
+                        if (i != 20)
+                                names_test_add((struct names_test_op)NT_DROP(NT_REMOVE, 13,
+                                    names_test_long[i], 14), removes++ < 2);
+        names_test_add((struct names_test_op)NT_DROP(NT_REMOVE, 13, "renamed-in-leaf", 14), 1);
+        names_test_add((struct names_test_op)NT_DROP(NT_REMOVE, 0, "out-of-leaf", 14), 1);
+        names_test_add((struct names_test_op)NT_DROP(NT_RMDIR, 0, "leafdir", 13), 1);
+        names_test_add((struct names_test_op)NT_DROP(NT_REMOVE, 0, "lf", 14), 1);
+
+        /* A new phase where sweeping starts or stops, or after ten. */
+        for (unsigned i = 0; i < sizeof(fixed_phases) / sizeof(fixed_phases[0]); i++)
+                names_test_phases[names_test_nphases++] = fixed_phases[i];
+        for (unsigned s = NAMES_TEST_FIXED, start = s; s < names_test_nops; s++) {
+                if (s == start || names_test_sweep[s] != names_test_sweep[start] ||
+                    s - start == 10) {
+                        names_test_phases[names_test_nphases++] = s;
+                        start = s;
+                }
+        }
+        names_test_phases[names_test_nphases++] = names_test_nops;
+}
+#define NAMES_TEST_OPS names_test_nops
 
 static const struct vattr names_test_dir_va = {
         .va_type = VDIR, .va_mode = 0750, .va_uid = 7, .va_gid = 8
@@ -9459,7 +9611,7 @@ static int
 names_walk(const unsigned char *media, unsigned ss, unsigned ftype, uint64_t ino,
     uint64_t parent, unsigned depth, struct names_print *f)
 {
-        struct dir_test_entry list[24];
+        struct dir_test_entry list[48];
         const unsigned char *dir = media + ino * 256;
         unsigned subdirs = 0;
         uint64_t up;
@@ -9468,8 +9620,8 @@ names_walk(const unsigned char *media, unsigned ss, unsigned ftype, uint64_t ino
         if (depth > 4 || ino >= ALLOC_TEST_BLOCKS * 16 ||
             (xfs_be16(dir + 2) & S_IFMT) != S_IFDIR)
                 return -1;
-        n = dir_test_list_at(media, ino, ftype, list, 24, &up);
-        if (n < 0 || n >= 24 || (depth > 0 && up != parent))
+        n = dir_test_list_at(media, ino, ftype, list, 48, &up);
+        if (n < 0 || n >= 48 || (depth > 0 && up != parent))
                 return -1;
         f->dirblocks += xfs_be64(dir + 64);
         for (int i = 1; i < n; i++) {
@@ -9595,7 +9747,9 @@ names_test_op(struct xfs_mount *xm, const struct names_test_op *op, uint64_t *sl
                 gone = vp;
                 break;
         }
-        if (error == 0 && gone != NULL && gone->attr.va_nlink == 0)
+        if (op->expect != 0)
+                error = error == op->expect ? 0 : error == 0 ? EEXIST : error;
+        else if (error == 0 && gone != NULL && gone->attr.va_nlink == 0)
                 error = xfs_free_unlinked(gone);
         names_test_put(vp);
         names_test_put(ip);
@@ -9657,7 +9811,7 @@ test_xfs_live_names(struct xfs_mount *xm)
         const unsigned secsize = xm->dev->bd_secsize;
         const unsigned sizes[] = { 512, 4096 };
         const size_t bytes = ALLOC_TEST_BLOCKS * XFS_BLOCK_SIZE;
-        const size_t pbytes = (NAMES_TEST_OPS + 1) * NAMES_TEST_PRINT;
+        const size_t pbytes = (NAMES_TEST_MAXOPS + 1) * NAMES_TEST_PRINT;
         unsigned char *media = kmem_alloc(bytes, KM_SLEEP);
         unsigned char *durable = kmem_alloc(bytes, KM_SLEEP);
         unsigned char *base = kmem_alloc(bytes, KM_SLEEP);
@@ -9665,7 +9819,10 @@ test_xfs_live_names(struct xfs_mount *xm)
         unsigned char *touched = kmem_zalloc(ALLOC_TEST_BLOCKS, KM_SLEEP);
         unsigned char *prints = kmem_alloc(pbytes, KM_SLEEP);
         unsigned char *print = kmem_alloc(NAMES_TEST_PRINT, KM_SLEEP);
-        int lens[NAMES_TEST_OPS + 1];
+        int lens[NAMES_TEST_MAXOPS + 1];
+
+        names_test_build();
+        CHECK(names_test_nops < NAMES_TEST_MAXOPS);
 
         recovery_disk.large = media;
         recovery_disk.large_durable = durable;
@@ -9685,13 +9842,14 @@ test_xfs_live_names(struct xfs_mount *xm)
                 CHECK(lens[0] > 0);
                 CHECK(xfs_be32(base + 2 * ss + 28) >= 12);
 
-                for (unsigned p = 0; p + 1 < sizeof(names_test_phases) /
-                    sizeof(names_test_phases[0]); p++) {
+                for (unsigned p = 0; p + 1 < names_test_nphases; p++) {
                         const unsigned start = names_test_phases[p];
                         const unsigned end = names_test_phases[p + 1];
+                        const int sweep = names_test_sweep[start];
                         unsigned total = 0, last = start;
 
-                        for (unsigned fail = 0; fail == 0 || fail <= total; fail++) {
+                        for (unsigned fail = 0; fail == 0 || (sweep && fail <= total);
+                            fail++) {
                                 uint64_t run[NAMES_TEST_SLOTS];
                                 int error = 0, len;
                                 unsigned s, j;
@@ -9725,6 +9883,15 @@ test_xfs_live_names(struct xfs_mount *xm)
                                         lens[s + 1] = names_print(media, ss, ftype,
                                             prints + (s + 1) * NAMES_TEST_PRINT);
                                         CHECK(lens[s + 1] > 0);
+                                        if (s + 1 == names_test_leaf_full) {
+                                                const unsigned char *leafdir = media +
+                                                    run[13] * 256;
+
+                                                /* Three data blocks and the leaf. */
+                                                CHECK(xfs_be64(leafdir + 56) ==
+                                                    3 * XFS_BLOCK_SIZE &&
+                                                    xfs_be64(leafdir + 64) == 4);
+                                        }
                                         if (s == 2) {
                                                 names_test_refusals(xm, run);
                                                 CHECK(names_print(media, ss, ftype, print) ==
@@ -9769,8 +9936,8 @@ test_xfs_live_names(struct xfs_mount *xm)
                                 if (j <= end)
                                         last = j;
                         }
-                        CHECK(last == end);
-                        CHECK(total >= 3 * (end - start));
+                        CHECK(!sweep || last == end);
+                        CHECK(total >= end - start);
                         memcpy(base, next, bytes);
                 }
                 /* Everything made was freed again. */

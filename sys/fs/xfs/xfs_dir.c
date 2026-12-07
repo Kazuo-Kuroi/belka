@@ -517,8 +517,13 @@ indexed_lookup(struct xfs_inode *ip, struct dir_probe *probe)
         if (size == dbsize) {
                 unsigned end, live;
 
-                /* A block directory keeps its index at the end of the block. */
+                /*
+                 * A block directory keeps its index at the end of the block.
+                 * A leaf directory may also have just one data block.
+                 */
                 error = dir_read(ip, 0, p, dbsize);
+                if (error == 0 && xfs_be32(p) == DIR2_DATA)
+                        goto indexed;
                 if (error == 0 && xfs_be32(p) != DIR2_BLOCK)
                         error = EIO;
                 if (error == 0)
@@ -529,6 +534,7 @@ indexed_lookup(struct xfs_inode *ip, struct dir_probe *probe)
                             p, end, &tail);
                 goto out;
         }
+indexed:
         for (;;) {
                 uint32_t child;
 

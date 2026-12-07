@@ -296,6 +296,20 @@ int xfs_dir_block_remove(unsigned char *, unsigned, unsigned, const char *, unsi
     uint64_t *);
 int xfs_dir_block_from_short(const unsigned char *, unsigned, unsigned, uint64_t,
     unsigned char *, unsigned);
+void xfs_dir_data_init(unsigned char *, unsigned);
+unsigned xfs_dir_data_best(const unsigned char *);
+int xfs_dir_data_add(unsigned char *, unsigned, unsigned, const char *, unsigned, uint64_t,
+    unsigned, unsigned *);
+int xfs_dir_data_remove(unsigned char *, unsigned, unsigned, unsigned);
+int xfs_dir_block_to_leaf(unsigned char *, unsigned, unsigned, unsigned char *);
+int xfs_dir_leaf_room(const unsigned char *, unsigned, unsigned);
+int xfs_dir_leaf_count(const unsigned char *, unsigned);
+unsigned xfs_dir_leaf_best(const unsigned char *, unsigned, unsigned);
+void xfs_dir_leaf_set_best(unsigned char *, unsigned, unsigned, unsigned);
+int xfs_dir_leaf_add(unsigned char *, unsigned, uint32_t, uint32_t);
+int xfs_dir_leaf_remove(unsigned char *, unsigned, uint32_t, uint32_t);
+uint32_t xfs_dir_leaf_entry(const unsigned char *, unsigned, uint32_t *);
+int xfs_dir_leaf_add_best(unsigned char *, unsigned, unsigned);
 int xfs_da_node(const unsigned char *, unsigned, unsigned, uint32_t, uint32_t *);
 int xfs_read_block(struct xfs_mount *, uint64_t, void *);
 int xfs_write_block(struct xfs_mount *, uint64_t, const void *);

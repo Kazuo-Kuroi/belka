@@ -785,10 +785,11 @@ test-xfs: test-xfs-log $(BOOT_ISO) $(ROOT_DEPS) $(CONDRIVE) \
 	    /data/prealloc core.size 6 /data/prealloc core.nblocks 1 \
 	    /data/prealloc core.nextents 1 /small/new core.mode 0100644 \
 	    /small/new core.size 14 /small/new core.uid 0 \
-	    /small core.size 4096 /small core.nextents 1 /small core.nlinkv2 3 \
+	    /small core.size 4096 /small core.nextents 1 /small core.nlinkv2 4 \
 	    /small/tree/sub core.mode 040755 /small/tree/sub/f core.size 6 \
 	    /small/tree core.nlinkv2 3 /small/new core.nlinkv2 2 \
-	    /small/tree/sub/moved core.size 14
+	    /small/tree/sub/moved core.size 14 \
+	    /small/big/f core.nlinkv2 39 /small/from-leaf core.size 5
 	XFS_DB=$(XFS_DB_CMD) XFS_REPAIR=$(XFS_REPAIR_CMD) XFS_LOGPRINT=$(XFS_LOGPRINT_CMD) \
 	    sh tools/xfs-writer-check.sh $(XFS_TEST_DIR)/writer-4k.img \
 	    /small/hello core.mode 0100640 /small/hello core.uid 56 \
