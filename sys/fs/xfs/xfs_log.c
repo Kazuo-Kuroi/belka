@@ -19,8 +19,14 @@ struct log_end {
         uint32_t cycle, current;
         uint64_t at;
         uint64_t last;
+        uint64_t frontier;              /* end of the last record, unwrapped */
         unsigned char header[XFS_LOG_BASIC];
 };
+
+/* How read_log_end finds the last record. */
+#define LOG_STRICT      0       /* every stamp in order */
+#define LOG_FIND_HEADER 1       /* the last header, whatever follows it */
+#define LOG_TOLERANT    2       /* allow an unpublished body past the head */
 
 struct log_append {
         uint64_t first;
@@ -89,6 +95,7 @@ scan_log(struct xfs_mount *xm, struct log_end *end, unsigned char *buf,
                         }
                 }
         }
+        end->frontier = end->last + XFS_LOG_BASIC + (end->cycle != end->current ? bytes : 0);
         return 0;
 }
 
@@ -105,23 +112,142 @@ read_log_span(struct blkdev *dev, uint64_t base, uint64_t ring, uint64_t at,
         return error;
 }
 
+/*
+ * A writer flushes a record's body before it writes the header sector, so
+ * a crash between the two leaves sectors stamped with the new cycle just
+ * past the head while the header's slot keeps the old stamp. That body was
+ * never published. The tolerant scan accepts such sectors within one
+ * record's span of the head; anything else out of place still fails.
+ */
+#define LOG_UNPUBLISHED ((XFS_LOG_MAXHDR + XFS_LOG_MAXDATA) / XFS_LOG_BASIC)
+#define LOG_RUNS        (2 * LOG_UNPUBLISHED + 4)
+
+/* A run of journal blocks that carry the same cycle stamp. */
+struct log_run {
+        uint32_t start, stamp;
+};
+
+/*
+ * Whether a head at the start of runs[h] explains every stamp. Blocks from
+ * the head to the end of the ring keep the previous lap's stamp and blocks
+ * before it carry the head's lap. Within window blocks after the head,
+ * but not at it, a block may instead carry the stamp it will be published
+ * with.
+ */
+static int
+head_fits(const struct log_run *runs, unsigned count, unsigned h, uint32_t ring,
+    uint32_t window)
+{
+        uint32_t head = runs[h].start, lap = runs[h].stamp + 1;
+
+        for (unsigned i = 0; i < count; i++) {
+                uint32_t first = runs[i].start;
+                uint32_t last = (i + 1 < count ? runs[i + 1].start : ring) - 1;
+                uint32_t old = first >= head ? lap - 1 : lap;
+                uint32_t distance = first >= head ? first - head : first + ring - head;
+
+                if (runs[i].stamp == old)
+                        continue;
+                if (runs[i].stamp != old + 1 || distance == 0 ||
+                    distance + (last - first) >= window)
+                        return 0;
+        }
+        return 1;
+}
+
+static int
+scan_unpublished(struct xfs_mount *xm, struct log_end *end, unsigned char *buf)
+{
+        const unsigned ss = xm->dev->bd_secsize, step = ss / XFS_LOG_BASIC;
+        const uint64_t base = xm->log_start * (XFS_BLOCK_SIZE / ss);
+        const uint64_t bytes = (uint64_t)xm->log_blocks * XFS_BLOCK_SIZE;
+        const uint32_t ring = (uint32_t)(bytes / XFS_LOG_BASIC);
+        uint32_t window = LOG_UNPUBLISHED < ring / 2 ? LOG_UNPUBLISHED : ring / 2;
+        struct log_run *runs = kmem_alloc(LOG_RUNS * sizeof(*runs), KM_SLEEP);
+        unsigned char *span = NULL;
+        unsigned count = 0, found = 0, h = 0;
+        uint32_t head, lap;
+        int error = 0;
+
+        window -= window % step;
+        for (uint64_t pos = 0; pos < bytes && error == 0; pos += LOG_CHUNK) {
+                size_t n = bytes - pos < LOG_CHUNK ? (size_t)(bytes - pos) : LOG_CHUNK;
+
+                error = blkdev_read(xm->dev, base + pos / ss, buf, n / ss);
+                for (size_t i = 0; i < n && error == 0; i += XFS_LOG_BASIC) {
+                        uint32_t stamp = xfs_log_stamp(buf + i);
+
+                        if (stamp >= XFS_LOG_MAGIC) {
+                                error = EIO; /* cycle counter rollover */
+                        } else if (count == 0 || stamp != runs[count - 1].stamp) {
+                                if (count == LOG_RUNS)
+                                        error = EIO;
+                                else
+                                        runs[count++] = (struct log_run){
+                                                (uint32_t)((pos + i) / XFS_LOG_BASIC), stamp };
+                        }
+                }
+        }
+        for (unsigned i = 0; i < count && error == 0; i++) {
+                if (head_fits(runs, count, i, ring, window)) {
+                        found++;
+                        h = i;
+                }
+        }
+        if (error == 0 && (found != 1 || window == 0 || runs[h].start % step != 0))
+                error = EIO;
+        if (error != 0)
+                goto out;
+        head = runs[h].start;
+        lap = runs[h].stamp + 1;
+
+        /* The last record ends at the head, so its header lies within a span. */
+        span = kmem_alloc((size_t)window * XFS_LOG_BASIC, KM_SLEEP);
+        error = read_log_span(xm->dev, base, ring / step,
+            ((uint64_t)head + ring - window) % ring / step, span, window / step);
+        if (error != 0)
+                goto out;
+        error = EIO;
+        for (uint32_t k = window; k-- > 0;) {
+                const unsigned char *p = span + (size_t)k * XFS_LOG_BASIC;
+                uint32_t at = (uint32_t)(((uint64_t)head + ring - window + k) % ring);
+
+                if (xfs_be32(p) != XFS_LOG_MAGIC ||
+                    xfs_be32(p + 4) != (at < head ? lap : lap - 1))
+                        continue;
+                end->cycle = xfs_be32(p + 4);
+                end->at = (uint64_t)at * XFS_LOG_BASIC;
+                end->frontier = (uint64_t)head * XFS_LOG_BASIC + (at < head ? 0 : bytes);
+                memcpy(end->header, p, XFS_LOG_BASIC);
+                error = 0;
+                break;
+        }
+out:
+        if (span != NULL)
+                kmem_free(span, (size_t)window * XFS_LOG_BASIC);
+        kmem_free(runs, LOG_RUNS * sizeof(*runs));
+        return error;
+}
+
 static int
 read_log_end(struct xfs_mount *xm, struct xfs_log_record *rec, uint32_t *size,
-    int *clean, int find_header, const struct log_append *skip_body)
+    int *clean, int mode, const struct log_append *skip_body)
 {
         struct log_end end = { 0 };
         unsigned char *scratch;
         uint64_t log_bytes;
         unsigned char *record;
         size_t record_bytes;
-        uint64_t frontier;
         int error;
 
         log_bytes = (uint64_t)xm->log_blocks * XFS_BLOCK_SIZE;
         if (log_bytes / XFS_LOG_BASIC > UINT32_MAX)
                 return EIO;
         scratch = kmem_alloc(LOG_CHUNK, KM_SLEEP);
-        error = scan_log(xm, &end, scratch, find_header, skip_body);
+        if (mode == LOG_TOLERANT)
+                error = scan_unpublished(xm, &end, scratch);
+        else
+                error = scan_log(xm, &end, scratch, mode == LOG_FIND_HEADER, skip_body);
 
         if (error != 0)
                 goto out;
@@ -132,10 +258,7 @@ read_log_end(struct xfs_mount *xm, struct xfs_log_record *rec, uint32_t *size,
                 goto out;
 
         record_bytes = (size_t)rec->disk_blocks * XFS_LOG_BASIC;
-        frontier = end.last + XFS_LOG_BASIC;
-        if (end.cycle != end.current)
-                frontier += log_bytes;
-        if (!find_header && end.at + record_bytes != frontier)
+        if (mode != LOG_FIND_HEADER && end.at + record_bytes != end.frontier)
                 goto out;
         record = kmem_alloc(record_bytes, KM_SLEEP);
         unsigned ss = xm->dev->bd_secsize;
@@ -166,7 +289,8 @@ xfs_clean_log(struct xfs_mount *xm)
         uint32_t size;
         int clean, error;
 
-        error = read_log_end(xm, &rec, &size, &clean, 0, NULL);
+        /* A crash before a record header was written leaves the journal clean. */
+        error = read_log_end(xm, &rec, &size, &clean, LOG_TOLERANT, NULL);
         return error != 0 ? error : clean ? 0 : EIO;
 }
 
@@ -259,16 +383,16 @@ check_unpublished_body(const struct xfs_recovery *r, const struct log_append *ap
 }
 
 static int
-reserve_clean_record(struct xfs_mount *xm, struct xfs_recovery *r)
+reserve_clean_record(struct xfs_mount *xm, struct xfs_recovery *r, int mode)
 {
         struct xfs_log_record last, intact;
         uint32_t size;
         int clean, error;
 
-        error = read_log_end(xm, &last, &size, &clean, 0, NULL);
+        error = read_log_end(xm, &last, &size, &clean, mode, NULL);
         if (error == 0)
                 return clean ? EALREADY : prepare_clean_record(xm, r, &last, size);
-        if (error != EIO)
+        if (error != EIO || mode == LOG_TOLERANT)
                 return error;
 
         /*
@@ -276,13 +400,13 @@ reserve_clean_record(struct xfs_mount *xm, struct xfs_recovery *r)
          * only the exact body that this head and volume would have produced.
          * Then revalidate the original frontier with those free slots masked.
          */
-        if (read_log_end(xm, &last, &size, &clean, 1, NULL) != 0 || clean ||
+        if (read_log_end(xm, &last, &size, &clean, LOG_FIND_HEADER, NULL) != 0 || clean ||
             prepare_clean_record(xm, r, &last, size) != 0)
                 return EIO;
         const struct log_append append = { r->marker_first, r->marker_sectors, r->marker };
 
         if (check_unpublished_body(r, &append, 0) != 0 ||
-            read_log_end(xm, &intact, &size, &clean, 0, &append) != 0 ||
+            read_log_end(xm, &intact, &size, &clean, LOG_STRICT, &append) != 0 ||
             intact.lsn != last.lsn || clean)
                 return EIO;
         return 0;
@@ -313,8 +437,8 @@ claim_recovery(struct xfs_mount *xm, struct xfs_recovery **out)
         return 0;
 }
 
-int
-xfs_recovery_begin(struct xfs_mount *xm, struct xfs_recovery **out)
+static int
+begin_recovery(struct xfs_mount *xm, struct xfs_recovery **out, int mode)
 {
         struct xfs_recovery *r;
         int error = claim_recovery(xm, &r);
@@ -322,13 +446,25 @@ xfs_recovery_begin(struct xfs_mount *xm, struct xfs_recovery **out)
         *out = NULL;
         if (error != 0)
                 return error;
-        error = reserve_clean_record(xm, r);
+        error = reserve_clean_record(xm, r, mode);
         if (error != 0) {
                 xfs_recovery_end(r);
                 return error;
         }
         *out = r;
         return 0;
+}
+
+int
+xfs_recovery_begin(struct xfs_mount *xm, struct xfs_recovery **out)
+{
+        return begin_recovery(xm, out, LOG_STRICT);
+}
+
+int
+xfs_recovery_begin_unpublished(struct xfs_mount *xm, struct xfs_recovery **out)
+{
+        return begin_recovery(xm, out, LOG_TOLERANT);
 }
 
 void
@@ -718,13 +854,13 @@ xfs_recovery_resume_checkpoint(struct xfs_mount *xm, xfs_recovery_rebuild_fn reb
         error = claim_recovery(xm, &r);
         if (error != 0)
                 return error;
-        error = reserve_clean_record(xm, r);
+        error = reserve_clean_record(xm, r, LOG_STRICT);
         if (error != EIO) {
                 if (error == 0)
                         error = EALREADY;
                 goto fail;
         }
-        error = read_log_end(xm, &last, &size, &clean, 1, NULL);
+        error = read_log_end(xm, &last, &size, &clean, LOG_FIND_HEADER, NULL);
         if (error != 0 || clean) {
                 error = EIO;
                 goto fail;
@@ -750,7 +886,7 @@ xfs_recovery_resume_checkpoint(struct xfs_mount *xm, xfs_recovery_rebuild_fn reb
 
         error = check_unpublished_body(r, &append, 1);
         if (error == 0) {
-                error = read_log_end(xm, &intact, &size, &clean, 0, &append);
+                error = read_log_end(xm, &intact, &size, &clean, LOG_STRICT, &append);
                 if (error == 0 && (intact.lsn != last.lsn || clean))
                         error = EIO;
         }

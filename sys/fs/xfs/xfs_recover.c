@@ -98,9 +98,17 @@ xfs_recover(struct xfs_mount *xm)
         /* A clean journal needs nothing. */
         if (error == EALREADY)
                 return 0;
-        /* Begin found the journal torn, so a resume cannot find it intact. */
-        if (error == EIO && (error = resume_recovery(xm, &r)) == EALREADY)
-                error = EIO;
+        /*
+         * Begin found sectors past the head. If they are not a recovery
+         * checkpoint of ours that resume can finish, they are a body that a
+         * writer never published, and recovery starts from the head before
+         * them.
+         */
+        if (error == EIO && (error = resume_recovery(xm, &r)) != 0) {
+                error = xfs_recovery_begin_unpublished(xm, &r);
+                if (error == EALREADY)
+                        return 0;
+        }
         if (error != 0)
                 return error;
         for (unsigned round = 0;; round++) {

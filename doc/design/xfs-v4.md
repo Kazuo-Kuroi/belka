@@ -779,8 +779,9 @@ the same files. On the host, `xfs_repair -n` must accept every copy, its
 journal must be clean, and its bytes outside the journal must match the
 copy whose recovery finished before its cut. Batches of 24 cut points per
 sector size continue until a copy finishes before its cut. Recovery made
-60 writes on the 512-byte image and 17 on the 4 KiB image. A kernel with
-the interrupted-checkpoint resume disabled fails this sweep.
+60 writes on the 512-byte image and 17 on the 4 KiB image. Before the
+head scan below accepted unpublished bodies, a kernel with the
+interrupted-checkpoint resume disabled failed this sweep.
 
 The stock images exposed one refusal. Stock prototype files carry the
 preallocation flag, and orphan reclaim had refused any inode flags.
@@ -792,6 +793,34 @@ The other direction of the Stage 2 gate, a Linux V4 kernel replaying a
 journal that an interrupted Belka recovery extended, needs such a kernel
 and remains a manual check.
 
+### Unpublished record bodies
+
+A writer flushes a record's body before it writes the header sector, so a
+crash between the two leaves sectors stamped with the new cycle just past
+the head, while the header's slot still carries the previous lap's stamp.
+That body was never published. Belka's live writer (Stage 3) leaves this
+pattern, and so can a stock writer. The strict head scan rejects it.
+
+A tolerant scan reads the stamps of the whole ring as runs and looks for the
+one head that explains them. Blocks from the head to the end of the ring
+must carry the previous lap's stamp and blocks before it the head's lap.
+Within one maximal record (520 basic blocks, or half the ring if that is
+smaller) after the head, but never at it, a block may instead carry the
+stamp it would be published with. Exactly one head must fit. The last
+record must then end exactly at that head, so a published record with a
+missing body sector is still refused. The scan finds that record's header
+by searching back from the head over the same span.
+
+The clean-journal check at mount uses the tolerant scan, since leftovers
+after a clean record change nothing. Recovery first tries the strict scan
+and, when it fails, the resume of its own interrupted checkpoint. If
+neither applies, it starts again with the tolerant scan, and the next
+append overwrites the leftovers. Self-tests place leftovers after a dirty
+and a clean record, wrapped to the start of the ring and at the edge of
+the span. They reject a leftover in the header's slot, one block past the
+span and a cycle no writer has reached. `xfs_recover` finishes an image
+with a leftover body past its head.
+
 ### V4 driver limitations
 
 The V4 driver does not handle the following cases. Recovery fails
@@ -799,9 +828,10 @@ before it writes any home metadata, and the mount is refused. A
 checkpoint that an earlier batch already published stays valid. Such a
 volume needs stock Linux recovery or `xfs_repair`.
 
-- **Torn journal records.** A record header or body that fails the
-  cycle-stamp and byte checks is rejected rather than truncated at the
-  last good record.
+- **Torn journal records.** A published record whose header or body
+  fails the cycle-stamp and byte checks is rejected rather than truncated
+  at the last good record. Only an unpublished body past the head is
+  accepted (see "Unpublished record bodies").
 - **Deep free-space trees.** Recovery resizes free-space indexes of up
   to three levels. A tree that would need a fourth level fails.
 - **Oversized extent-free intents.** An EFD must name its intent's

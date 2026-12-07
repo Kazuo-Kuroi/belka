@@ -691,6 +691,96 @@ test_xfs_log_walk(struct xfs_mount *xm)
         }
 }
 
+/* Stamp one device sector of the journal as if a writer had flushed it. */
+static void
+recovery_test_stray(unsigned char *log, unsigned block, unsigned ss, uint32_t cycle)
+{
+        for (unsigned i = 0; i < ss / XFS_LOG_BASIC; i++)
+                recovery_test_be32(log + (block + i) * XFS_LOG_BASIC, cycle);
+}
+
+/*
+ * A writer flushes a record body before its header, so a crash can leave
+ * new-cycle sectors past the head. The strict scan refuses them; the
+ * tolerant one finds the same head when they lie within one record's span
+ * after it, wrapped or not, and refuses a stray in the header's slot or
+ * beyond that span.
+ */
+static void
+test_xfs_unpublished_head(struct xfs_mount *xm)
+{
+        unsigned char *log = recovery_disk.volatile_data + RECOVERY_LOG_FIRST * XFS_BLOCK_SIZE;
+        const unsigned ring = RECOVERY_LOG_BLOCKS * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
+        const unsigned sizes[] = { 512, 4096 };
+        const unsigned secsize = xm->dev->bd_secsize;
+        const uint64_t sectors = xm->dev->bd_nsectors;
+
+        for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+                const unsigned ss = sizes[i], step = ss / XFS_LOG_BASIC;
+                /* The image's record ends here, in the first lap. */
+                const unsigned head = ss == 512 ? ring - 1 : ring - 8;
+
+                xm->dev->bd_secsize = ss;
+                xm->dev->bd_nsectors = RECOVERY_BLOCKS * XFS_BLOCK_SIZE / ss;
+                for (unsigned scenario = 0; scenario < 6; scenario++) {
+                        struct xfs_recovery *r;
+                        int good = scenario < 3;
+
+                        recovery_test_image(ss, 0, 1);
+                        switch (scenario) {
+                        case 0:         /* nothing past the head */
+                                break;
+                        case 1:         /* a body wrapped to the start of the ring */
+                                recovery_test_stray(log, 0, ss, 2);
+                                if (ss == 512)
+                                        recovery_test_stray(log, 2, ss, 2);
+                                break;
+                        case 2:         /* the last sector the span allows */
+                                recovery_test_stray(log, 16 - step - (ring - head), ss, 2);
+                                break;
+                        case 3:         /* the header's own slot */
+                                recovery_test_stray(log, head, ss, 1);
+                                break;
+                        case 4:         /* just past the span */
+                                recovery_test_stray(log, 16 - (ring - head), ss, 2);
+                                break;
+                        case 5:         /* a cycle no writer has reached */
+                                recovery_test_stray(log, 0, ss, 3);
+                                break;
+                        }
+                        memcpy(recovery_disk.durable, recovery_disk.volatile_data,
+                            sizeof(recovery_disk.durable));
+                        CHECK(xfs_recovery_begin(xm, &r) == (scenario == 0 ? 0 : EIO));
+                        if (r != NULL)
+                                xfs_recovery_end(r);
+                        CHECK(xfs_recovery_begin_unpublished(xm, &r) == (good ? 0 : EIO));
+                        CHECK(xfs_clean_log(xm) == EIO);
+                        if (r == NULL)
+                                continue;
+                        CHECK(r->head == ring + head && r->marker_first == head / step);
+                        CHECK(recovery_disk.step == 0);
+                        xfs_recovery_end(r);
+                }
+
+                /* After a clean record the same leftovers keep the journal clean. */
+                const unsigned slot = head - (ss == 512 ? 2 : 8);
+                const uint64_t lsn = (UINT64_C(1) << 32) | slot;
+
+                recovery_test_image(ss, 0, 1);
+                CHECK(xfs_log_encode_clean(log + slot * XFS_LOG_BASIC,
+                    (ring - slot) * XFS_LOG_BASIC, recovery_disk.volatile_data + 32, ss,
+                    ring, 32768, lsn, lsn) == (int)(head - slot));
+                CHECK(xfs_clean_log(xm) == 0);
+                recovery_test_stray(log, 0, ss, 2);
+                CHECK(xfs_clean_log(xm) == 0);
+                recovery_test_stray(log, ring - step, ss, 1);
+                CHECK(xfs_clean_log(xm) == EIO);
+        }
+        xm->dev->bd_secsize = secsize;
+        xm->dev->bd_nsectors = sectors;
+        recovery_disk.step = 0;
+}
+
 static unsigned char *
 recovery_test_buffer(unsigned char *p, unsigned vectors, unsigned flags,
     unsigned sectors, unsigned block, unsigned map)
@@ -1790,6 +1880,21 @@ test_xfs_recover_driver(struct xfs_mount *xm)
                         CHECK(recovery_disk.step == 0);
                 }
                 CHECK(total > 4);
+                /* A body that a writer flushed but never published, past the head. */
+                recovery_test_mixed_reclaim_image(ss, 0, 20, 0);
+                unsigned char *log = media + RECOVERY_MIXED_LOG * XFS_BLOCK_SIZE;
+                unsigned head = 0, step = ss / XFS_LOG_BASIC;
+
+                while (xfs_log_stamp(log + head * XFS_LOG_BASIC) != 0)
+                        head++;
+                recovery_test_stray(log, head + step, ss, 1);
+                recovery_test_stray(log, head + 3 * step, ss, 1);
+                memcpy(durable, media, bytes);
+                recovery_disk.fail = recovery_disk.step = 0;
+                CHECK(xfs_clean_log(xm) == EIO);
+                CHECK(xfs_recover(xm) == 0);
+                CHECK(xfs_clean_log(xm) == 0);
+                recovery_test_mixed_done(ss, media);
                 for (unsigned fail = 1; fail <= total; fail++) {
                         recovery_test_mixed_reclaim_image(ss, 0, 20, 0);
                         recovery_disk.step = 0;
@@ -7211,6 +7316,7 @@ test_xfs_recovery_io(void)
         xm->dev = &testdev;
         CHECK(blkdev_register_name(&testdev) == 0);
         test_xfs_log_walk(xm);
+        test_xfs_unpublished_head(xm);
         test_xfs_buffer_replay(xm);
         test_xfs_inode_replay(xm);
         test_xfs_deferred_replay(xm);

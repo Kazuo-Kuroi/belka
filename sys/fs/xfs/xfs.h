@@ -129,6 +129,11 @@ struct xfs_recovery_write {
  */
 int xfs_recovery_begin(struct xfs_mount *, struct xfs_recovery **);
 /*
+ * Like begin, but accept sectors of a record body that a crash left
+ * unpublished just past the head; they are overwritten by the next append.
+ */
+int xfs_recovery_begin_unpublished(struct xfs_mount *, struct xfs_recovery **);
+/*
  * Checkpoints are delivered in commit order. The callback may stage only
  * in memory, and its region pointers are valid only during the call.
  */
