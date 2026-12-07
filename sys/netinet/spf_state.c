@@ -129,10 +129,19 @@ spf_tcp_options(struct spf_segment *seg, const uint8_t *opt, size_t len)
         return 1;
 }
 
-/* Validate lengths and checksums before changing connection state. */
+/*
+ * Validate a segment's lengths, and its checksum when it can open, end,
+ * or reset a state: a flow's first packet (f is NULL), a TCP segment
+ * before the handshake is done, and any carrying SYN, FIN, or RST. The
+ * other segments of a known flow only refresh its timer and move its
+ * sequence edges within the bounds spf_flow_step() enforces, so the
+ * bulk of the traffic is not summed here as well as by TCP or UDP. The
+ * checksum guards against corruption only: a sender that means harm
+ * computes a valid one.
+ */
 int
 spf_segment_read(const mblk_t *mp, size_t off, size_t end, unsigned int af,
-    uint8_t proto, struct spf_segment *seg)
+    uint8_t proto, const struct spf_flow *f, struct spf_segment *seg)
 {
         uint8_t header[SPF_TCP_MAX];
         size_t min = proto == IPPROTO_TCP ? SPF_TCP_MIN : SPF_UDP_LEN;
@@ -168,6 +177,10 @@ spf_segment_read(const mblk_t *mp, size_t off, size_t end, unsigned int af,
                     hlen - SPF_TCP_MIN)))
                         return 0;
         }
+        if (f != NULL && (proto == IPPROTO_UDP ||
+            (f->sf_phase == SPF_ESTABLISHED &&
+            (seg->sg_flags & (SPF_SYN | SPF_FIN | SPF_RST)) == 0)))
+                return 1;
         sum = in_sum(mp, af == 4 ? 12 : 8, af == 4 ? 8 : 32,
             (uint32_t)len + proto);
         return in_fold(in_sum(mp, off, len, sum)) == 0;

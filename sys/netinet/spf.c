@@ -5,8 +5,11 @@
  */
 
 #include <machine/atomic.h>
+#include <machine/cpu.h>
 #include <sys/errno.h>
+#include <sys/kmem.h>
 #include <sys/random.h>
+#include <sys/smp.h>
 #include <sys/spinlock.h>
 #include <sys/systm.h>
 
@@ -17,24 +20,48 @@
 #include <netinet/spf_rules.h>
 #include <netinet/spf_state.h>
 
+#define SPF_CACHELINE   64
+
+/*
+ * One processor's share of a policy: the packets it has in evaluation,
+ * and its counts, on lines no other processor writes in passing. A
+ * reader takes and drops its reference on the same entry even if it
+ * moves to another processor in between, so every entry stays at or
+ * above zero.
+ */
+struct spf_cpu {
+        volatile uint64_t       pc_refs;
+        volatile uint64_t       pc_fallback;
+        volatile uint64_t       pc_matches[SPF_MAX_RULES];
+        uint8_t                 pc_pad[SPF_CACHELINE -
+            (2 + SPF_MAX_RULES) * sizeof(uint64_t) % SPF_CACHELINE];
+};
+
 struct spf_policy {
         struct spf_config       sp_config;
+        /*
+         * Holds other than a packet's, under spf_lock: being active,
+         * being loaded, or a later slot's pending IPv6 carry.
+         */
         unsigned int            sp_refs;
-        volatile uint64_t       sp_fallback;
-        volatile uint64_t       sp_matches[SPF_MAX_RULES];
         int                     sp_stateful;
+        /* Allocated at the slot's first load and kept: see spf_hold(). */
+        struct spf_cpu          *sp_cpu;
+        unsigned int            sp_ncpu;
         uint8_t                 sp_secret[SIPHASH_KEYLEN];
         struct spf_flows        sp_flows[2];    /* Separate IPv4/IPv6 syncqs. */
         /*
          * The slot whose IPv6 states are still to be carried into this
          * one, held by a reference, until the first IPv6 packet does it
          * under the IPv6 syncq. IPv4 states are carried at the load.
+         * Written under spf_lock.
          */
-        struct spf_policy       *sp_carry6;
+        struct spf_policy *volatile sp_carry6;
 };
 
 struct spf_packet {
         const mblk_t    *pk_mp;
+        struct spf_cpu  *pk_cpu;        /* This evaluation's counts. */
         size_t          pk_off;
         size_t          pk_end;
         const uint8_t   *pk_src;
@@ -46,13 +73,14 @@ struct spf_packet {
         int             pk_fragment;
 };
 
+/* Taken by loads and by an IPv6 carry, never by a packet otherwise. */
 static struct spinlock spf_lock = SPINLOCK_INITIALIZER("spf");
 /*
  * One active slot, at most one retired reader per IP family, and a slot
  * for the next load. Readers never run allocation or reclamation code.
  */
 static struct spf_policy spf_slots[4];
-static struct spf_policy *spf_active;
+static struct spf_policy *volatile spf_active;
 static volatile uint32_t spf_enabled;
 
 static void spf_carry(struct spf_policy *, const struct spf_policy *,
@@ -70,40 +98,93 @@ spf_unref(struct spf_policy *p)
         }
 }
 
-/*
- * The active policy, held. An IPv6 caller (it is in the IPv6 syncq)
- * also takes over a pending carry of IPv6 states, to make it before
- * the first IPv6 packet is evaluated against the new tables.
- */
-static struct spf_policy *
-spf_hold(unsigned int family, struct spf_policy **carry)
-{
-        struct spf_policy *p;
-        int s;
-
-        *carry = NULL;
-        if (atomic_load_32(&spf_enabled) == 0)
-                return NULL;
-        s = spin_lock(&spf_lock);
-        p = spf_active;
-        if (p != NULL) {
-                p->sp_refs++;
-                if (family == 6) {
-                        *carry = p->sp_carry6;
-                        p->sp_carry6 = NULL;
-                }
-        }
-        spin_unlock(&spf_lock, s);
-        return p;
-}
-
 static void
-spf_release(struct spf_policy *p)
+spf_drop(struct spf_policy *p)
 {
         int s = spin_lock(&spf_lock);
 
         spf_unref(p);
         spin_unlock(&spf_lock, s);
+}
+
+/*
+ * Under spf_lock: whether a slot may take a new policy. Nothing holds
+ * it, and no packet is evaluating against it. A packet that read the
+ * slot as active before it was retired, but has not yet counted
+ * itself, is either seen here or, counting itself after this look,
+ * finds the slot retired and lets go of it unused (spf_hold()). The
+ * retirement was published by an earlier spf_lock section.
+ */
+static int
+spf_slot_free(const struct spf_policy *p)
+{
+        if (p->sp_refs != 0)
+                return 0;
+        membar_sync();
+        for (unsigned int i = 0; i < p->sp_ncpu; i++)
+                if (atomic_load_64(&p->sp_cpu[i].pc_refs) != 0)
+                        return 0;
+        return 1;
+}
+
+/*
+ * The active policy, held for one packet by a reference on this
+ * processor's entry, with no shared line written. The count comes
+ * before the second look at spf_active (the locked add orders them),
+ * which a retirement changes before spf_slot_free() looks at counts.
+ * A slot's processor entries are never freed, so a reader racing a
+ * retirement only ever touches valid memory. Processors started after
+ * the slot was first loaded share entries.
+ */
+static struct spf_policy *
+spf_hold(struct spf_cpu **pcp)
+{
+        struct spf_policy *p;
+        struct spf_cpu *pc;
+        unsigned int cpu;
+
+        if (atomic_load_32(&spf_enabled) == 0)
+                return NULL;
+        for (;;) {
+                if ((p = spf_active) == NULL)
+                        return NULL;
+                cpu = curcpu()->ci_cpuid;
+                if (cpu >= p->sp_ncpu)
+                        cpu %= p->sp_ncpu;
+                pc = &p->sp_cpu[cpu];
+                atomic_add_64(&pc->pc_refs, 1);
+                if (spf_active == p)
+                        break;
+                atomic_add_64(&pc->pc_refs, -1);
+        }
+        *pcp = pc;
+        return p;
+}
+
+static void
+spf_release(struct spf_cpu *pc)
+{
+        atomic_add_64(&pc->pc_refs, -1);
+}
+
+/*
+ * An IPv6 caller (it is in the IPv6 syncq) takes over a pending carry
+ * of IPv6 states, to make it before its packet is evaluated against
+ * the new tables. Once per load; other packets only read a NULL.
+ */
+static struct spf_policy *
+spf_take_carry6(struct spf_policy *p)
+{
+        struct spf_policy *carry;
+        int s;
+
+        if (p->sp_carry6 == NULL)
+                return NULL;
+        s = spin_lock(&spf_lock);
+        carry = p->sp_carry6;
+        p->sp_carry6 = NULL;
+        spin_unlock(&spf_lock, s);
+        return carry;
 }
 
 /*
@@ -129,7 +210,7 @@ spf_replace(const struct spf_config *cfg)
                 s = spin_lock(&spf_lock);
                 for (size_t i = 0; i < sizeof(spf_slots) / sizeof(*spf_slots);
                     i++) {
-                        if (spf_slots[i].sp_refs == 0) {
+                        if (spf_slot_free(&spf_slots[i])) {
                                 p = &spf_slots[i];
                                 p->sp_refs = 1;
                                 break;
@@ -138,13 +219,31 @@ spf_replace(const struct spf_config *cfg)
                 spin_unlock(&spf_lock, s);
                 if (p == NULL)
                         return EBUSY;
+                /* Never published yet, so no packet can be reading these. */
+                if (p->sp_cpu == NULL) {
+                        unsigned int n = ncpus != 0 ? ncpus : 1;
+
+                        p->sp_cpu = kmem_zalloc(n * sizeof(*p->sp_cpu),
+                            KM_NOSLEEP);
+                        if (p->sp_cpu == NULL) {
+                                spf_drop(p);
+                                return ENOMEM;
+                        }
+                        p->sp_ncpu = n;
+                }
                 p->sp_config.sc_default = cfg->sc_default;
                 p->sp_config.sc_count = cfg->sc_count;
-                p->sp_fallback = 0;
                 p->sp_stateful = 0;
+                /* Counts only: a late reader may still move pc_refs. */
+                for (unsigned int c = 0; c < p->sp_ncpu; c++) {
+                        struct spf_cpu *pc = &p->sp_cpu[c];
+
+                        pc->pc_fallback = 0;
+                        for (unsigned int i = 0; i < cfg->sc_count; i++)
+                                pc->pc_matches[i] = 0;
+                }
                 for (unsigned int i = 0; i < cfg->sc_count; i++) {
                         p->sp_config.sc_rules[i] = cfg->sc_rules[i];
-                        p->sp_matches[i] = 0;
                         if ((cfg->sc_rules[i].sr_flags & SPF_KEEP_STATE) != 0)
                                 p->sp_stateful = 1;
                 }
@@ -190,7 +289,8 @@ spf_replace(const struct spf_config *cfg)
 void
 spf_status(struct spf_status *status)
 {
-        struct spf_policy *carry, *p = spf_hold(4, &carry);
+        struct spf_cpu *self;
+        struct spf_policy *p = spf_hold(&self);
 
         memset(status, 0, sizeof(*status));
         status->ss_version = SPF_VERSION;
@@ -198,10 +298,15 @@ spf_status(struct spf_status *status)
                 return;
         status->ss_count = p->sp_config.sc_count;
         status->ss_default = p->sp_config.sc_default;
-        status->ss_fallback = atomic_load_64(&p->sp_fallback);
-        for (unsigned int i = 0; i < status->ss_count; i++)
-                status->ss_matches[i] = atomic_load_64(&p->sp_matches[i]);
-        spf_release(p);
+        for (unsigned int c = 0; c < p->sp_ncpu; c++) {
+                const struct spf_cpu *pc = &p->sp_cpu[c];
+
+                status->ss_fallback += atomic_load_64(&pc->pc_fallback);
+                for (unsigned int i = 0; i < status->ss_count; i++)
+                        status->ss_matches[i] +=
+                            atomic_load_64(&pc->pc_matches[i]);
+        }
+        spf_release(self);
 }
 
 static int
@@ -292,11 +397,11 @@ spf_eval(struct spf_policy *p, const struct spf_packet *pk, unsigned int dir,
         size_t index;
 
         if (match == NULL) {
-                atomic_add_64(&p->sp_fallback, 1);
+                atomic_add_64(&pk->pk_cpu->pc_fallback, 1);
                 return !pk->pk_fragment && cfg->sc_default == SPF_PASS;
         }
         index = (size_t)(match - cfg->sc_rules);
-        atomic_add_64(&p->sp_matches[index], 1);
+        atomic_add_64(&pk->pk_cpu->pc_matches[index], 1);
         if ((match->sr_flags & SPF_KEEP_STATE) != 0)
                 *keep = index + 1;
         return match->sr_action == SPF_PASS;
@@ -356,7 +461,7 @@ spf_rules(struct spf_policy *p, const struct spf_packet *pk,
                 if ((directions & dir) == 0)
                         continue;
                 if (rule != 0)
-                        atomic_add_64(&p->sp_matches[rule - 1], 1);
+                        atomic_add_64(&pk->pk_cpu->pc_matches[rule - 1], 1);
                 else if (!spf_eval(p, pk, dir, link, &keep[index]))
                         return 0;
         }
@@ -383,7 +488,7 @@ spf_eval_path(struct spf_policy *p, const struct spf_packet *pk,
                 if (found != NULL) {
                         pending = *found;
                         if (!spf_segment_read(pk->pk_mp, pk->pk_off, pk->pk_end,
-                            pk->pk_family, pk->pk_proto, &seg) ||
+                            pk->pk_family, pk->pk_proto, found, &seg) ||
                             !spf_flow_step(&pending, &seg, rev, now))
                                 return 0;
                 }
@@ -399,7 +504,7 @@ spf_eval_path(struct spf_policy *p, const struct spf_packet *pk,
                         return 1;
                 if (keyed < 0 || slot == NULL ||
                     !spf_segment_read(pk->pk_mp, pk->pk_off, pk->pk_end,
-                    pk->pk_family, pk->pk_proto, &seg) ||
+                    pk->pk_family, pk->pk_proto, NULL, &seg) ||
                     !spf_flow_start(&pending, &key, &seg, now))
                         return 0;
                 memcpy(pending.sf_rule, keep, sizeof(keep));
@@ -486,7 +591,7 @@ spf_check(struct spf_policy *p, struct spf_packet *pk, unsigned int dirs,
 
         spf_read_l4(pk);
         pass = spf_eval_path(p, pk, dirs, source, dest, update);
-        spf_release(p);
+        spf_release(pk->pk_cpu);
         return pass;
 }
 
@@ -495,10 +600,12 @@ static int
 spf_ip4_path(const mblk_t *mp, unsigned int dirs, int source, int dest,
     int update)
 {
-        struct spf_policy *carry, *p = spf_hold(4, &carry);
+        struct spf_cpu *pc;
+        struct spf_policy *p = spf_hold(&pc);
         const struct ip *ip = (const void *)mp->b_rptr;
         struct spf_packet pk = {
                 .pk_mp = mp,
+                .pk_cpu = pc,
                 .pk_off = IP_HLEN(ip),
                 .pk_end = ntohs(ip->ip_len),
                 .pk_src = (const void *)&ip->ip_src,
@@ -533,9 +640,11 @@ int
 spf_ip6(const mblk_t *mp, unsigned int dir, int link, size_t off,
     size_t end, uint8_t proto)
 {
-        struct spf_policy *carry, *p = spf_hold(6, &carry);
+        struct spf_cpu *pc;
+        struct spf_policy *carry, *p = spf_hold(&pc);
         struct spf_packet pk = {
                 .pk_mp = mp,
+                .pk_cpu = pc,
                 .pk_off = off,
                 .pk_end = end,
                 .pk_src = mp->b_rptr + 8,
@@ -546,9 +655,9 @@ spf_ip6(const mblk_t *mp, unsigned int dir, int link, size_t off,
 
         if (p == NULL)
                 return 1;
-        if (carry != NULL) {
+        if ((carry = spf_take_carry6(p)) != NULL) {
                 spf_carry(p, carry, 1);
-                spf_release(carry);
+                spf_drop(carry);
         }
         if (link == 0)
                 dir = SPF_IN | SPF_OUT;

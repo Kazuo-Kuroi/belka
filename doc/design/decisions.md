@@ -6551,3 +6551,38 @@ This revises parts of
   decision. fwdtest reloads with an IPv4 state open and then drops it
   with a policy without `keep state`. ip6test reloads with a TCP
   connection open under `default block`.
+
+## S-PF packet path costs (2026-12-06)
+
+This revises parts of
+[S-PF connection tracking](#s-pf-connection-tracking-2026-12-02).
+
+- A packet no longer takes `spf_lock`. Each policy slot has an array of
+  per-processor entries (`struct spf_cpu`), each on its own cache
+  lines, holding the packets evaluating against the slot on that
+  processor and that processor's match and fallback counts. A packet
+  adds itself to its processor's entry, then checks that the slot is
+  still active, and backs out to retry if it is not. It drops the same
+  entry when done, even after moving to another processor, so no entry
+  goes below zero. A load reuses a slot only when, under `spf_lock`,
+  nothing else holds it and every entry reads zero. A packet that read
+  the slot as active before its retirement either shows in that count
+  or sees the retirement on its second look. `SPF_STATUS` sums the
+  entries.
+- A slot's entries are allocated at its first load, for the processors
+  running then, and never freed, so a packet racing a retirement
+  touches only valid memory. Processors started later share entries.
+  An allocation failure fails the load with `ENOMEM`.
+- `spf_lock` is still taken by loads, and by the first IPv6 packet after
+  a load to take over the pending IPv6 carry. Other IPv6 packets read a
+  NULL `sp_carry6` without it.
+- The transport checksum is verified only for packets that can open,
+  end or reset a state: a flow's first packet, TCP segments before the
+  handshake completes, and those with SYN, FIN or RST. The rest of a
+  known flow's packets only refresh its timer and move its sequence
+  edges within the bounds the tracker checks. TCP and UDP verify what
+  they receive, so bulk traffic was being summed twice. Forwarded bulk
+  traffic is no longer verified by the host at all; corruption there
+  is the endpoints' to catch. The checksum never defended against a
+  hostile sender, which can compute one.
+- `subr_selftest_spf.c` tests which segments are verified.

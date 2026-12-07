@@ -9,7 +9,8 @@
  * resets accepted anywhere in the sender's unacknowledged data and no
  * further, a full set giving up its half-open TCP entry nearest expiry
  * but never an established or UDP one, and the decision whether a
- * state survives a new policy, and under which rules. The hooks
+ * state survives a new policy, and under which rules, and which
+ * segments have their checksum verified. The hooks
  * themselves are tested from user mode by fwdtest and ip6test.
  */
 
@@ -21,6 +22,7 @@
 #include <sys/systm.h>
 
 #include <netinet/in.h>
+#include <netinet/ip_var.h>
 #include <netinet/spf_state.h>
 #include <netinet/spf_var.h>
 
@@ -235,6 +237,96 @@ test_carry(void)
         CHECK(spf_flow_carry(&cfg, 4, &f, &out) && out.sf_rule[1] == 1);
 }
 
+/*
+ * An IPv4 datagram of a 20-byte header and a 20-byte TCP or 8-byte
+ * UDP header, with flags (TCP) and a correct transport checksum, or
+ * one off by one.
+ */
+static mblk_t *
+make_segment(uint8_t proto, uint8_t flags, int good)
+{
+        size_t tlen = proto == IPPROTO_TCP ? 20 : 8;
+        mblk_t *mp = allocb(20 + tlen, BPRI_MED);
+        uint8_t *ip, *th;
+        uint16_t sum;
+
+        if (mp == NULL)
+                return NULL;
+        ip = mp->b_rptr;
+        memset(ip, 0, 20 + tlen);
+        mp->b_wptr = ip + 20 + tlen;
+        ip[0] = 0x45;
+        ip[3] = (uint8_t)(20 + tlen);
+        ip[9] = proto;
+        ip[12] = 10;
+        ip[15] = 1;
+        ip[16] = 10;
+        ip[19] = 2;
+        th = ip + 20;
+        th[1] = 0xe8;                   /* port 1000 */
+        th[3] = 80;
+        if (proto == IPPROTO_TCP) {
+                th[12] = 5 << 4;
+                th[13] = flags;
+                th[15] = 100;           /* window */
+        } else {
+                th[5] = (uint8_t)tlen;
+        }
+        sum = in_fold(in_sum(mp, 12, 8, (uint32_t)tlen + proto) +
+            in_sum(mp, 20, tlen, 0));
+        sum = (uint16_t)(sum + (good ? 0 : 1));
+        th[proto == IPPROTO_TCP ? 16 : 6] = sum >> 8;
+        th[proto == IPPROTO_TCP ? 17 : 7] = sum & 0xff;
+        return mp;
+}
+
+/*
+ * Checksums are verified for what can open, end, or reset a state, and
+ * for anything before the handshake completes, not for the rest.
+ */
+static void
+test_checksum_scope(void)
+{
+        static const struct {
+                uint8_t proto, flags, phase;
+                int     known, verified;
+        } cases[] = {
+                { IPPROTO_TCP, SPF_T_SYN, 0, 0, 1 },
+                { IPPROTO_TCP, SPF_T_ACK, 0, 1, 1 },
+                { IPPROTO_TCP, SPF_T_ACK, 1, 1, 1 },
+                { IPPROTO_TCP, SPF_T_ACK, 2, 1, 0 },
+                { IPPROTO_TCP, SPF_T_ACK | SPF_T_FIN, 2, 1, 1 },
+                { IPPROTO_TCP, SPF_T_RST, 2, 1, 1 },
+                { IPPROTO_TCP, SPF_T_SYN | SPF_T_ACK, 2, 1, 1 },
+                { IPPROTO_UDP, 0, 0, 0, 1 },
+                { IPPROTO_UDP, 0, 0, 1, 0 },
+        };
+
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+                struct spf_flow f = { 0 };
+                struct spf_segment s;
+                mblk_t *good = make_segment(cases[i].proto, cases[i].flags, 1);
+                mblk_t *bad = make_segment(cases[i].proto, cases[i].flags, 0);
+
+                f.sf_key.sk_proto = cases[i].proto;
+                f.sf_phase = cases[i].phase;
+                if (good != NULL && bad != NULL) {
+                        const struct spf_flow *fp = cases[i].known ? &f : NULL;
+
+                        CHECK(spf_segment_read(good, 20, MBLKL(good), 4,
+                            cases[i].proto, fp, &s));
+                        CHECK(spf_segment_read(bad, 20, MBLKL(bad), 4,
+                            cases[i].proto, fp, &s) == !cases[i].verified);
+                } else {
+                        CHECK(!"allocb");
+                }
+                if (good != NULL)
+                        freemsg(good);
+                if (bad != NULL)
+                        freemsg(bad);
+        }
+}
+
 int
 selftest_spf(void)
 {
@@ -242,5 +334,6 @@ selftest_spf(void)
         test_reset_window();
         test_eviction();
         test_carry();
+        test_checksum_scope();
         return failures;
 }

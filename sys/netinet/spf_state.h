@@ -63,7 +63,7 @@ struct spf_flow *spf_flow_find(struct spf_flows *, const uint8_t *,
     const struct spf_key *, uint64_t, struct spf_flow **, int *);
 int spf_read_bytes(const mblk_t *, size_t, void *, size_t);
 int spf_segment_read(const mblk_t *, size_t, size_t, unsigned int, uint8_t,
-    struct spf_segment *);
+    const struct spf_flow *, struct spf_segment *);
 int spf_flow_start(struct spf_flow *, const struct spf_key *,
     const struct spf_segment *, uint64_t);
 int spf_flow_step(struct spf_flow *, const struct spf_segment *, int, uint64_t);
