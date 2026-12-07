@@ -121,12 +121,14 @@ struct xfs_inode_addr {
 int xfs_inode_home(struct xfs_mount *, uint64_t, struct xfs_inode_addr *);
 int xfs_setattr_inode(struct xfs_inode *, const struct vattr *);
 int xfs_write_inode(struct xfs_inode *, struct uio *, int, struct cred *);
+int xfs_create_inode(struct xfs_inode *, const char *, const struct vattr *, uint64_t *);
 
 /*
  * Free-space changes inside one writer transaction, on one group: each
  * block is read once and logged as the 128-byte chunks that changed.
  */
 #define XFS_ALLOC_BLOCKS 24             /* tree blocks one transaction may touch */
+#define XFS_IALLOC_BLOCKS 4             /* inode B+tree blocks one transaction may touch */
 struct xfs_alloc_rec {
         uint32_t start, count;
 };
@@ -146,6 +148,11 @@ struct xfs_alloc_trans {
         unsigned used;
         struct xfs_alloc_buf sb, agf, agfl;
         struct xfs_alloc_buf blocks[XFS_ALLOC_BLOCKS];
+        /* The inode side, loaded by xfs_ialloc_begin(). */
+        int has_agi;
+        unsigned iused;
+        struct xfs_alloc_buf agi;
+        struct xfs_alloc_buf iblocks[XFS_IALLOC_BLOCKS];
 };
 int xfs_alloc_begin(struct xfs_alloc_trans *, struct xfs_mount *, uint32_t);
 int xfs_alloc_free(struct xfs_alloc_trans *, uint32_t, uint32_t);
@@ -154,6 +161,8 @@ int xfs_alloc_alloc(struct xfs_alloc_trans *, uint32_t, uint32_t, uint32_t, uint
 int xfs_alloc_log(struct xfs_alloc_trans *, struct xfs_log_vector *, size_t, size_t *,
     size_t *);
 int xfs_alloc_write_home(struct xfs_alloc_trans *);
+int xfs_ialloc_begin(struct xfs_alloc_trans *);
+int xfs_ialloc_take(struct xfs_alloc_trans *, uint32_t *);
 /* One-transaction frees and allocations, for tests and later callers. */
 int xfs_free_extent(struct xfs_mount *, uint64_t, uint32_t);
 int xfs_alloc_extent(struct xfs_mount *, uint64_t, uint32_t, uint32_t, uint64_t *, uint32_t *);

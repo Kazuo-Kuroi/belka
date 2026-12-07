@@ -496,11 +496,29 @@ xfs_setattr(struct vnode *vp, struct vattr *va, struct cred *cr __unused)
 }
 
 static int
-xfs_create(struct vnode *dvp, const char *name __unused,
-    struct vattr *va __unused, int excl __unused, struct vnode **vpp __unused,
-    struct cred *cr __unused)
+xfs_create(struct vnode *dvp, const char *name, struct vattr *va, int excl,
+    struct vnode **vpp, struct cred *cr)
 {
-        return unwritten(dvp);
+        struct xfs_inode *dp = dvp->v_data;
+        uint64_t ino = 0;
+        int error;
+
+        if (dp->mount->log == NULL)
+                return EROFS;
+        if (va->va_type != VREG)
+                return EOPNOTSUPP;
+        error = xfs_create_inode(dp, name, va, &ino);
+        if (error == EEXIST && excl != EXCL) {
+                if ((error = xfs_lookup(dvp, name, vpp, cr)) == 0 &&
+                    (*vpp)->v_type == VDIR) {
+                        VN_RELE(*vpp);
+                        error = EISDIR;
+                }
+                return error;
+        }
+        if (error == 0)
+                error = xfs_vget(dp->mount, ino, vpp);
+        return error;
 }
 
 static int

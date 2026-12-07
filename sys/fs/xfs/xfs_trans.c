@@ -1143,3 +1143,256 @@ out:
         kmem_free(t, sizeof(*t));
         return error;
 }
+
+/*
+ * File creation, in a short-form directory, of an inode taken from a
+ * chunk that has one free. One transaction logs the directory inode with
+ * its new local data, the new inode's core, the AGI, the inode B+tree
+ * leaf and the superblock's free inode count.
+ */
+#define FT_REG_FILE 1
+
+struct create_trans {
+        struct free_trans t;            /* the directory in t.disk */
+        unsigned char format[XFS_LOG_INODE_FORMAT], core[XFS_DINODE_CORE];
+        unsigned char disk[XFS_BLOCK_SIZE];     /* the new inode */
+};
+
+/*
+ * Check a short-form directory's data and find where an entry for name
+ * would go: *found if name is there already, else *end, the byte where
+ * the entry list ends, and *offset, the block-form offset for a new last
+ * entry.
+ */
+static int
+short_dir_scan(const unsigned char *p, size_t size, unsigned ftype, const char *name,
+    size_t len, int *found, unsigned *end, unsigned *offset)
+{
+        unsigned width, cursor, next = 48;
+
+        if (size < 6)
+                return EIO;
+        width = p[1] != 0 ? 8 : 4;
+        if (size < 2 + width)
+                return EIO;
+        cursor = 2 + width;
+        *found = 0;
+        for (unsigned i = 0; i < p[0]; i++) {
+                const unsigned char *e = p + cursor;
+                unsigned elen, off, bytes;
+
+                if (size - cursor < 3)
+                        return EIO;
+                elen = e[0];
+                off = xfs_be16(e + 1);
+                bytes = 3 + elen + ftype + width;
+                if (elen == 0 || bytes > size - cursor || off < next || (off & 7) != 0)
+                        return EIO;
+                if (elen == len && memcmp(e + 3, name, len) == 0)
+                        *found = 1;
+                next = off + ((11 + elen + ftype + 7) & ~7u);
+                cursor += bytes;
+        }
+        if (cursor != size)
+                return EIO;
+        *end = cursor;
+        *offset = next;
+        return 0;
+}
+
+/* The core of a newly allocated inode, over its free image at home. */
+static int
+init_inode(unsigned char *disk, unsigned inode_size, const struct vattr *va,
+    const struct timespec *now)
+{
+        uint32_t gen;
+
+        if (xfs_be16(disk) != XFS_INODE_MAGIC || disk[4] != 2 || xfs_be16(disk + 2) != 0)
+                return EIO;
+        gen = xfs_be32(disk + 92) + 1;
+        memset(disk + 2, 0, 28);
+        memset(disk + 32, 0, 60);
+        memset(disk + XFS_INODE_CORE, 0, inode_size - XFS_INODE_CORE);
+        store_be16(disk + 2, (uint16_t)(S_IFREG | (va->va_mode & 07777)));
+        disk[4] = 2;
+        disk[5] = XFS_EXTENTS;
+        store_be32(disk + 8, (uint32_t)va->va_uid);
+        store_be32(disk + 12, (uint32_t)va->va_gid);
+        store_be32(disk + 16, 1);
+        store_time(disk + 32, now);
+        store_time(disk + 40, now);
+        store_time(disk + 48, now);
+        disk[83] = XFS_EXTENTS;
+        store_be32(disk + 92, gen);
+        return 0;
+}
+
+/*
+ * Create name as a new empty regular file in directory dp, returning its
+ * inode number. The caller checked that dp may be written and holds
+ * nothing. EEXIST if the name is taken. A directory that is not in short
+ * form, or whose data would outgrow the inode, and a volume with no free
+ * inode in an existing chunk, fail with EOPNOTSUPP for now.
+ */
+int
+xfs_create_inode(struct xfs_inode *dp, const char *name, const struct vattr *va,
+    uint64_t *inop)
+{
+        struct xfs_mount *xm = dp->mount;
+        const uint64_t dino = dp->attr.va_nodeid;
+        const unsigned fs_basic = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
+        const size_t len = strlen(name);
+        const unsigned ishift = xm->ag_shift + xm->inop_shift;
+        struct xfs_inode_addr da, na;
+        struct create_trans *c;
+        struct free_trans *t;
+        struct timespec now;
+        unsigned char *fork, *e;
+        unsigned end, offset, width, bytes, capacity, dbytes;
+        uint64_t size, ino = 0;
+        uint32_t agino = 0, ag = 0;
+        size_t count = 0, payload;
+        int error, found, durable = 0;
+
+        if (xm->log == NULL)
+                return EROFS;
+        if (dp->attr.va_type != VDIR)
+                return ENOTDIR;
+        if (va->va_type != VREG)
+                return EOPNOTSUPP;
+        if (len == 0 || len > 255 || strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+                return EINVAL;
+        for (size_t i = 0; i < len; i++)
+                if (name[i] == '/')
+                        return EINVAL;
+        gethrestime(&now);
+        if (!time_fits(&now))
+                return EOVERFLOW;
+        if ((error = xfs_inode_home(xm, dino, &da)) != 0)
+                return error;
+        c = kmem_alloc(sizeof(*c), KM_SLEEP);
+        t = &c->t;
+        mrupdate(&dp->rwlock);
+        mutex_lock(&xm->log->lock);
+        if ((error = read_home_inode(xm, &da, t->disk)) != 0)
+                goto out;
+        size = xfs_be64(t->disk + 56);
+        if (xfs_be16(t->disk) != XFS_INODE_MAGIC || t->disk[4] != 2 ||
+            (xfs_be16(t->disk + 2) & S_IFMT) != S_IFDIR ||
+            size != (uint64_t)dp->attr.va_size || xfs_be32(t->disk + 16) == 0) {
+                error = xfs_be32(t->disk + 16) == 0 ? ENOENT : EIO;
+                goto out;
+        }
+        if (t->disk[5] != XFS_LOCAL || dp->format != XFS_LOCAL) {
+                error = EOPNOTSUPP;
+                goto out;
+        }
+        fork = t->disk + XFS_INODE_CORE;
+        capacity = t->disk[82] != 0 ? t->disk[82] * 8u : xm->inode_size - XFS_INODE_CORE;
+        if (size > capacity) {
+                error = EIO;
+                goto out;
+        }
+        error = short_dir_scan(fork, (size_t)size, xm->ftype, name, len, &found, &end,
+            &offset);
+        if (error == 0 && found)
+                error = EEXIST;
+        if (error != 0)
+                goto out;
+        width = fork[1] != 0 ? 8 : 4;
+        bytes = 3 + (unsigned)len + xm->ftype + width;
+        if (size + bytes > capacity || fork[0] == 255 ||
+            offset + ((11 + len + xm->ftype + 7) & ~(size_t)7) >
+            ((size_t)XFS_BLOCK_SIZE << xm->dir_shift)) {
+                error = EOPNOTSUPP;
+                goto out;
+        }
+
+        /* An inode from the directory's group first, then the others. */
+        error = ENOSPC;
+        for (uint32_t i = 0; i < xm->agcount && error == ENOSPC; i++) {
+                ag = (uint32_t)(((dino >> ishift) + i) % xm->agcount);
+                if ((error = xfs_alloc_begin(&t->alloc, xm, ag)) == 0 &&
+                    (error = xfs_ialloc_begin(&t->alloc)) == 0)
+                        error = xfs_ialloc_take(&t->alloc, &agino);
+        }
+        if (error == ENOSPC)
+                error = EOPNOTSUPP;     /* new inode chunks come later */
+        if (error != 0)
+                goto out;
+        ino = (uint64_t)ag << ishift | agino;
+        if ((width == 4 && ino > UINT32_MAX) || ino == dino) {
+                error = ino == dino ? EIO : EOPNOTSUPP;
+                goto out;
+        }
+        if ((error = xfs_inode_home(xm, ino, &na)) != 0 ||
+            (error = read_home_inode(xm, &na, c->disk)) != 0 ||
+            (error = init_inode(c->disk, xm->inode_size, va, &now)) != 0)
+                goto out;
+
+        /* The entry goes last, past the highest offset in use. */
+        e = fork + end;
+        e[0] = (unsigned char)len;
+        store_be16(e + 1, (uint16_t)offset);
+        memcpy(e + 3, name, len);
+        if (xm->ftype)
+                e[3 + len] = FT_REG_FILE;
+        if (width == 8) {
+                store_be32(e + bytes - 8, (uint32_t)(ino >> 32));
+                store_be32(e + bytes - 4, (uint32_t)ino);
+        } else {
+                store_be32(e + bytes - 4, (uint32_t)ino);
+        }
+        fork[0]++;
+        size += bytes;
+        store_be32(t->disk + 56, (uint32_t)(size >> 32));
+        store_be32(t->disk + 60, (uint32_t)size);
+        store_time(t->disk + 40, &now);
+        store_time(t->disk + 48, &now);
+
+        dbytes = (unsigned)size;
+        /* The region is padded to four bytes; the format gives the exact size. */
+        memset(fork + dbytes, 0, ((dbytes + 3) & ~3u) - dbytes);
+        if (xfs_log_encode_inode_fork(t->format, sizeof(t->format), dino, da.cluster,
+            da.cluster_blocks, da.cluster_offset, XFS_ILOG_DDATA, dbytes) < 0 ||
+            xfs_log_encode_inode(c->format, sizeof(c->format), ino, na.cluster,
+            na.cluster_blocks, na.cluster_offset) < 0) {
+                error = EINVAL;
+                goto out;
+        }
+        xfs_log_swap_core(t->core, t->disk);
+        xfs_log_swap_core(c->core, c->disk);
+        t->vectors[count++] = (struct xfs_log_vector){ t->format, XFS_LOG_INODE_FORMAT };
+        t->vectors[count++] = (struct xfs_log_vector){ t->core, XFS_DINODE_CORE };
+        t->vectors[count++] = (struct xfs_log_vector){ fork, (dbytes + 3) & ~3u };
+        t->vectors[count++] = (struct xfs_log_vector){ c->format, XFS_LOG_INODE_FORMAT };
+        t->vectors[count++] = (struct xfs_log_vector){ c->core, XFS_DINODE_CORE };
+        payload = XFS_LOG_CHECKPOINT_OVERHEAD + 5 * XFS_LOG_OP_SIZE +
+            2 * (XFS_LOG_INODE_FORMAT + XFS_DINODE_CORE) + ((dbytes + 3) & ~3u);
+        if ((error = commit_alloc(xm, &t->alloc, t->vectors, count, payload)) != 0)
+                goto out;
+        /* The checkpoint is durable; a failure from here on needs recovery. */
+        durable = 1;
+        error = write_home(xm, da.bno * fs_basic, XFS_BLOCK_SIZE, da.offset, t->disk,
+            xm->inode_size);
+        if (error == 0)
+                error = write_home(xm, na.bno * fs_basic, XFS_BLOCK_SIZE, na.offset, c->disk,
+                    xm->inode_size);
+        if (error == 0)
+                error = xfs_alloc_write_home(&t->alloc);
+        if (error == 0)
+                error = blkdev_flush(xm->dev);
+        if (error != 0)
+                home_failed(xm, error);
+out:
+        if (durable) {
+                memcpy(dp->fork, fork, dp->fork_size);
+                dp->attr.va_size = (off_t)size;
+                dp->attr.va_mtime = dp->attr.va_ctime = now;
+                *inop = ino;
+        }
+        mutex_unlock(&xm->log->lock);
+        mrunlock(&dp->rwlock);
+        kmem_free(c, sizeof(*c));
+        return error;
+}

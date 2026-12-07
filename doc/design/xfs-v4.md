@@ -1200,7 +1200,7 @@ takes nothing else, and an immutable one nothing at all.
 
 Not yet: holes and unwritten blocks that would need more extent records
 than the inode's list holds fail with `EOPNOTSUPP`, as does a B+tree data
-fork. File creation, directories and links come later.
+fork. Creation is described next; removal, directories and links come later.
 
 A kernel self-test writes to a two-block file on the grown fixture, in
 both sector sizes, with a crash at every write: an overwrite inside a
@@ -1221,3 +1221,49 @@ holey `/data/extents`, and writes the emptied `/data/prealloc` afresh;
 On the 4 KiB copy it writes into `/data/prealloc`'s unwritten
 extent. `xfs_repair -n` accepts the images and `xfs_db` reads the new
 sizes, block counts and extent counts.
+
+### Stage 3 writer: file creation
+
+`VOP_CREATE` of a regular file in a short-form directory takes the
+directory's rwlock for update and the journal mutex, reads the
+directory inode from its home, and refuses a name that is there
+(`EEXIST`, which an open without `O_EXCL` turns into a lookup). The new
+inode comes from an existing inode chunk. The inode B+tree of the
+directory's group, then of each other group in turn, is walked from its
+leftmost leaf through the right siblings to the first record with a free
+inode, whose free count must match its mask. Its lowest free inode is
+taken: the mask bit is cleared and the record's, the AGI's and the
+superblock's free counts drop by one. The inode's free image at home
+must have the inode magic, version 2 and mode 0. Its generation is
+raised by one, and the rest becomes an empty regular file in extent
+format with the caller's mode, owner, group and times and one link.
+
+The entry goes after the last one, at the block-form offset past the
+highest in use, with the file type byte on volumes that have one and the
+inode number in the directory's width. The directory's size, mtime and
+ctime change with it. One transaction logs the directory's core and its
+local data (`XFS_ILOG_DDATA` at the data's exact length, in a region
+padded to four bytes), the new inode's core, and the AGI, the leaf and
+the superblock as partial buffers. The homes are written and flushed
+after it, as with the other transactions.
+
+Not yet: a directory in block, leaf or node form, or one whose entries
+would outgrow the inode's literal area; a group with no free inode in
+an existing chunk (a new chunk is not allocated); a narrow directory
+and an inode number past 32 bits; and directories, symbolic links and
+special files. All fail with `EOPNOTSUPP` before any change. Lookups
+and `readdir` now hold the directory's rwlock shared.
+
+A kernel self-test turns inode 194 of the grown fixture into a
+short-form directory with one entry and creates three names in it, in
+both sector sizes, with a crash at every write. After recovery the
+directory lists the first names in order, each naming a distinct inode
+that was free in the B+tree and is now an empty regular file of the
+given mode and owner with a raised generation. The leaf's masks lose
+exactly those inodes, the record, AGI and superblock free counts agree,
+and the step is no earlier than a crash at an earlier write left. With
+no crash, the existing and new names give `EEXIST`. In `make test-xfs`
+the console test creates `/small/new`, appends to it and lists the
+directory, reads the file back after a read-only remount, and creates
+`/small/new4k` on the 4 KiB copy. `xfs_repair -n` accepts both images
+and `xfs_db` reads the new files' mode, size, owner and block count.

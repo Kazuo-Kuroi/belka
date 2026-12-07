@@ -729,6 +729,8 @@ xfs_alloc_begin(struct xfs_alloc_trans *t, struct xfs_mount *xm, uint32_t ag)
                 return ag >= xm->agcount ? EIO : EOPNOTSUPP;
         t->xm = xm;
         t->used = 0;
+        t->has_agi = 0;
+        t->iused = 0;
         t->base = (uint64_t)ag * xm->agblocks;
         t->length = (uint32_t)(xm->blocks - t->base < xm->agblocks ?
             xm->blocks - t->base : xm->agblocks);
@@ -1001,6 +1003,10 @@ xfs_alloc_log(struct xfs_alloc_trans *t, struct xfs_log_vector *v, size_t cap,
                 error = log_buffer(&t->agfl, v, cap, count, payload);
         for (unsigned i = 0; i < t->used && error == 0; i++)
                 error = log_buffer(&t->blocks[i], v, cap, count, payload);
+        if (error == 0 && t->has_agi)
+                error = log_buffer(&t->agi, v, cap, count, payload);
+        for (unsigned i = 0; i < t->iused && error == 0; i++)
+                error = log_buffer(&t->iblocks[i], v, cap, count, payload);
         return error;
 }
 
@@ -1031,7 +1037,168 @@ xfs_alloc_write_home(struct xfs_alloc_trans *t)
                 error = write_buffer(t->xm, &t->agfl);
         for (unsigned i = 0; i < t->used && error == 0; i++)
                 error = write_buffer(t->xm, &t->blocks[i]);
-        if (error == 0)
+        if (error == 0 && t->has_agi)
+                error = write_buffer(t->xm, &t->agi);
+        for (unsigned i = 0; i < t->iused && error == 0; i++)
+                error = write_buffer(t->xm, &t->iblocks[i]);
+        if (error == 0) {
                 t->xm->fdblocks = xfs_be64(t->sb.data + 144);
+                t->xm->ifree = xfs_be64(t->sb.data + 136);
+                t->xm->icount = xfs_be64(t->sb.data + 128);
+        }
+        return error;
+}
+
+/*
+ * The inode B+tree of the same group. Leaf records are the first inode of
+ * a 64-inode chunk, its free count and a mask of its free inodes; node
+ * entries are first inodes and child pointers.
+ */
+#define AGI_MAGIC       0x58414749u
+#define IABT_MAGIC      0x49414254u
+#define AGI_COUNT       16
+#define AGI_ROOT        20
+#define AGI_LEVEL       24
+#define AGI_FREECOUNT   28
+#define INOBT_NODE_MAX  ((XFS_BLOCK_SIZE - HEADER) / 8)
+#define INOBT_LEAF_MAX  ((XFS_BLOCK_SIZE - HEADER) / 16)
+
+static unsigned
+popcount64(uint64_t v)
+{
+        unsigned n = 0;
+
+        for (; v != 0; v &= v - 1)
+                n++;
+        return n;
+}
+
+/* Read the group's AGI into the transaction and check it. */
+int
+xfs_ialloc_begin(struct xfs_alloc_trans *t)
+{
+        struct xfs_mount *xm = t->xm;
+        const unsigned ss_basic = xm->sector_size / XFS_LOG_BASIC;
+        const uint32_t ag = (uint32_t)(t->base / xm->agblocks);
+        int error = load(xm, &t->agi, t->base * (XFS_BLOCK_SIZE / XFS_LOG_BASIC) +
+            2 * ss_basic, xm->sector_size, XFS_BLFT_AGI);
+
+        if (error != 0)
+                return error;
+        if (xfs_be32(t->agi.data) != AGI_MAGIC || xfs_be32(t->agi.data + 4) != 1 ||
+            xfs_be32(t->agi.data + 8) != ag || xfs_be32(t->agi.data + 12) != t->length ||
+            xfs_be32(t->agi.data + AGI_LEVEL) == 0 ||
+            xfs_be32(t->agi.data + AGI_LEVEL) > MAX_DEPTH ||
+            !valid_agb(t, xfs_be32(t->agi.data + AGI_ROOT)) ||
+            xfs_be32(t->agi.data + AGI_FREECOUNT) > xfs_be32(t->agi.data + AGI_COUNT))
+                return EIO;
+        t->has_agi = 1;
+        t->iused = 0;
+        return 0;
+}
+
+/* Read inode B+tree block agb at level, without keeping it. */
+static int
+peek_iblock(struct xfs_alloc_trans *t, uint32_t agb, unsigned level, unsigned char *p)
+{
+        struct xfs_mount *xm = t->xm;
+        unsigned n;
+        struct buf *bp;
+        int error;
+
+        if (!valid_agb(t, agb))
+                return EIO;
+        error = bread(xm->dev, (t->base + agb) * (XFS_BLOCK_SIZE / xm->dev->bd_secsize),
+            XFS_BLOCK_SIZE, &bp);
+        if (error != 0)
+                return error;
+        memcpy(p, bp->b_data, XFS_BLOCK_SIZE);
+        brelse(bp);
+        n = xfs_be16(p + 6);
+        if (xfs_be32(p) != IABT_MAGIC || xfs_be16(p + 4) != level || n == 0 ||
+            n > (level == 0 ? INOBT_LEAF_MAX : INOBT_NODE_MAX))
+                return EIO;
+        return 0;
+}
+
+/*
+ * Take the lowest free inode of the first chunk that has one, walking the
+ * leaves from the left. ENOSPC when the group has no free inode; the
+ * caller then tries another group, as no new chunk is allocated yet.
+ */
+int
+xfs_ialloc_take(struct xfs_alloc_trans *t, uint32_t *agino)
+{
+        unsigned char *p;
+        uint32_t agb = xfs_be32(t->agi.data + AGI_ROOT), free;
+        unsigned level = xfs_be32(t->agi.data + AGI_LEVEL), leaves = 0;
+        uint64_t ifree = xfs_be64(t->sb.data + 136);
+        int error;
+
+        if (!t->has_agi)
+                return EINVAL;
+        free = xfs_be32(t->agi.data + AGI_FREECOUNT);
+        if (free == 0)
+                return ENOSPC;
+        if (ifree == 0 || t->iused == XFS_IALLOC_BLOCKS)
+                return EIO;
+        p = kmem_alloc(XFS_BLOCK_SIZE, KM_SLEEP);
+        while (level-- > 1) {
+                if ((error = peek_iblock(t, agb, level, p)) != 0)
+                        goto out;
+                agb = xfs_be32(p + HEADER + INOBT_NODE_MAX * 4);
+        }
+        for (;;) {
+                unsigned n;
+
+                if ((error = peek_iblock(t, agb, 0, p)) != 0)
+                        goto out;
+                n = xfs_be16(p + 6);
+                for (unsigned i = 0; i < n; i++) {
+                        const unsigned char *r = p + HEADER + 16 * i;
+                        uint64_t mask = xfs_be64(r + 8);
+
+                        if (xfs_be32(r + 4) != popcount64(mask)) {
+                                error = EIO;
+                                goto out;
+                        }
+                        if (mask != 0) {
+                                struct xfs_alloc_buf *b = &t->iblocks[t->iused];
+                                unsigned bit = 0;
+
+                                while (((mask >> bit) & 1) == 0)
+                                        bit++;
+                                if ((error = load(t->xm, b, (t->base + agb) *
+                                    (XFS_BLOCK_SIZE / XFS_LOG_BASIC), XFS_BLOCK_SIZE,
+                                    XFS_BLFT_BTREE)) != 0)
+                                        goto out;
+                                if (memcmp(b->data, p, XFS_BLOCK_SIZE) != 0) {
+                                        error = EIO;
+                                        goto out;
+                                }
+                                b->agb = agb;
+                                t->iused++;
+                                mask &= ~(UINT64_C(1) << bit);
+                                store_be32(b->data + HEADER + 16 * i + 8, (uint32_t)(mask >> 32));
+                                store_be32(b->data + HEADER + 16 * i + 12, (uint32_t)mask);
+                                set_field(b, HEADER + 16 * i + 4, xfs_be32(r + 4) - 1);
+                                touch(b, HEADER + 16 * i + 8, 8);
+                                set_field(&t->agi, AGI_FREECOUNT, free - 1);
+                                ifree--;
+                                set_field(&t->sb, 136, (uint32_t)(ifree >> 32));
+                                set_field(&t->sb, 140, (uint32_t)ifree);
+                                *agino = xfs_be32(r) + bit;
+                                goto out;
+                        }
+                }
+                agb = xfs_be32(p + 12);
+                /* The AGI counted free inodes the leaves do not have. */
+                if (agb == NULL_AGBLOCK || ++leaves > t->length) {
+                        error = EIO;
+                        goto out;
+                }
+        }
+out:
+        kmem_free(p, XFS_BLOCK_SIZE);
         return error;
 }

@@ -459,16 +459,32 @@ int
 xfs_log_encode_inode_extents(unsigned char *p, size_t capacity, uint64_t ino,
     uint64_t block, unsigned blocks, unsigned offset, unsigned extent_bytes)
 {
+        if (extent_bytes % 16 != 0)
+                return -1;
+        return xfs_log_encode_inode_fork(p, capacity, ino, block, blocks, offset,
+            XFS_ILOG_DEXT, extent_bytes);
+}
+
+/*
+ * An inode item with the core and, when bytes is not zero, a data fork
+ * region of that many bytes: field is XFS_ILOG_DEXT for an extent list or
+ * XFS_ILOG_DDATA for local data, of its exact length (the caller pads the
+ * region to four bytes).
+ */
+int
+xfs_log_encode_inode_fork(unsigned char *p, size_t capacity, uint64_t ino,
+    uint64_t block, unsigned blocks, unsigned offset, unsigned field, unsigned bytes)
+{
         if (capacity < XFS_LOG_INODE_FORMAT || ino == 0 || blocks == 0 ||
-            offset >= blocks * XFS_LOG_BASIC || extent_bytes % 16 != 0 ||
-            extent_bytes > UINT16_MAX)
+            offset >= blocks * XFS_LOG_BASIC || bytes > UINT16_MAX ||
+            (field != XFS_ILOG_DEXT && field != XFS_ILOG_DDATA))
                 return -1;
         for (unsigned i = 0; i < XFS_LOG_INODE_FORMAT; i++)
                 p[i] = 0;
-        log_store_le32(p, XFS_LI_INODE | ((extent_bytes != 0 ? 3u : 2u) << 16));
-        log_store_le32(p + 4, XFS_ILOG_CORE | (extent_bytes != 0 ? XFS_ILOG_DEXT : 0));
-        p[10] = (unsigned char)extent_bytes;
-        p[11] = (unsigned char)(extent_bytes >> 8);
+        log_store_le32(p, XFS_LI_INODE | ((bytes != 0 ? 3u : 2u) << 16));
+        log_store_le32(p + 4, XFS_ILOG_CORE | (bytes != 0 ? field : 0));
+        p[10] = (unsigned char)bytes;
+        p[11] = (unsigned char)(bytes >> 8);
         log_store_le32(p + 16, (uint32_t)ino);
         log_store_le32(p + 20, (uint32_t)(ino >> 32));
         log_store_le32(p + 40, (uint32_t)block);

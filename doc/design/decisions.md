@@ -6673,3 +6673,25 @@ Regular files take data on a writer mount. Details are in
   transaction limits whatever the tree shapes.
 - **No-vnode writes.** `xfs_write_inode()` also takes an inode without a
   vnode, writing through a scratch page, which the self-tests use.
+
+## XFS V4 writer: file creation (2026-12-07)
+
+`VOP_CREATE` makes regular files on a writer mount. Details are in
+[xfs-v4.md](xfs-v4.md#stage-3-writer-file-creation).
+
+- **One transaction.** The directory's new local data, the new inode's
+  core, the AGI, the inode B+tree leaf and the superblock's free inode
+  count are logged together, so a crash leaves either no trace of the
+  name or a complete empty file under it. No intent items are needed.
+- **Existing chunks first.** The inode is the lowest free one in the
+  leftmost B+tree record with any free, in the directory's group first.
+  Allocating a new chunk of 64 inodes, a short-form directory that
+  outgrows the inode and the larger directory forms come later and fail
+  with `EOPNOTSUPP` for now.
+- **Directory rwlock.** Directories take the inode rwlock too: shared
+  for lookups and `readdir`, for update by a create, before the journal
+  mutex, so a reader never sees the local data part way through a
+  change.
+- **Padded local data.** A local data fork is logged at its exact length
+  in the inode format, in a region padded to four bytes, as replay
+  already read it.

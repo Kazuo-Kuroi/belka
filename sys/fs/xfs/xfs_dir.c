@@ -672,6 +672,8 @@ xfs_lookup(struct vnode *vp, const char *name, struct vnode **vpp,
                 return ENOTDIR;
         if (len == 0 || len > 255)
                 return ENOENT;
+        /* A writer changes the directory under its rwlock. */
+        mraccess(&ip->rwlock);
         if (ip->format == XFS_LOCAL) {
                 struct dir_walk walk = { .name = name, .namelen = len };
 
@@ -687,6 +689,7 @@ xfs_lookup(struct vnode *vp, const char *name, struct vnode **vpp,
                 error = indexed_lookup(ip, &probe);
                 ino = probe.ino;
         }
+        mrunlock(&ip->rwlock);
         if (error != 0)
                 return error;
         return ino != 0 ? xfs_vget(ip->mount, ino, vpp) : ENOENT;
@@ -701,7 +704,9 @@ xfs_readdir(struct vnode *vp, struct uio *uio, int *eofp,
 
         if (uio->uio_offset < 0)
                 return EINVAL;
+        mraccess(&((struct xfs_inode *)vp->v_data)->rwlock);
         error = walk_dir(vp, &walk);
+        mrunlock(&((struct xfs_inode *)vp->v_data)->rwlock);
         *eofp = error == 0 && !walk.stopped;
         return error;
 }

@@ -225,6 +225,8 @@ int xfs_log_encode_inode(unsigned char *, size_t, uint64_t, uint64_t, unsigned,
     unsigned);
 int xfs_log_encode_inode_extents(unsigned char *, size_t, uint64_t, uint64_t,
     unsigned, unsigned, unsigned);
+int xfs_log_encode_inode_fork(unsigned char *, size_t, uint64_t, uint64_t,
+    unsigned, unsigned, unsigned, unsigned);
 struct xfs_log_free_extent {
         uint64_t fsb;
         uint32_t blocks;
