@@ -1052,6 +1052,7 @@ xfs_log_open(struct xfs_mount *xm)
         log = kmem_zalloc(sizeof(*log), KM_SLEEP);
         log->record = kmem_alloc(CHECKPOINT_CAPACITY, KM_SLEEP);
         mutex_init(&log->lock, "xfs log");
+        mutex_init(&log->rename, "xfs rename");
         log->head = head;
         log->last_lsn = last.lsn;
         log->last_blocks = last.disk_blocks;

@@ -566,23 +566,83 @@ xfs_remove(struct vnode *dvp, const char *name, struct cred *cr)
 }
 
 static int
-xfs_rmdir(struct vnode *dvp, const char *name __unused, struct cred *cr __unused)
+xfs_rmdir(struct vnode *dvp, const char *name, struct cred *cr)
 {
-        return unwritten(dvp);
+        struct xfs_inode *dp = dvp->v_data;
+        struct vnode *vp;
+        int error;
+
+        if (dp->mount->log == NULL)
+                return EROFS;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+                return EINVAL;
+        if ((error = xfs_lookup(dvp, name, &vp, cr)) != 0)
+                return error;
+        if (vp->v_type != VDIR)
+                error = ENOTDIR;
+        else if ((vp->v_flag & VROOT) != 0 || vp->v_vfsmountedhere != NULL)
+                error = EBUSY;
+        else
+                error = xfs_rmdir_inode(dp, name, vp->v_data);
+        VN_RELE(vp);
+        return error;
 }
 
 static int
-xfs_link(struct vnode *dvp, struct vnode *vp __unused,
-    const char *name __unused, struct cred *cr __unused)
+xfs_link(struct vnode *dvp, struct vnode *vp, const char *name, struct cred *cr __unused)
 {
-        return unwritten(dvp);
+        struct xfs_inode *dp = dvp->v_data;
+
+        if (dp->mount->log == NULL)
+                return EROFS;
+        if (vp->v_vfsp != dvp->v_vfsp)
+                return EXDEV;
+        return xfs_link_inode(dp, name, vp->v_data);
 }
 
+/*
+ * Rename snm in sdvp to tnm in tdvp. The names are looked up again here;
+ * xfs_rename_inode checks under its locks that they still name the same
+ * files.
+ */
 static int
-xfs_rename(struct vnode *sdvp, const char *snm __unused,
-    struct vnode *tdvp __unused, const char *tnm __unused, struct cred *cr __unused)
+xfs_rename(struct vnode *sdvp, const char *snm, struct vnode *tdvp, const char *tnm,
+    struct cred *cr)
 {
-        return unwritten(sdvp);
+        struct xfs_inode *sdp = sdvp->v_data;
+        struct vnode *svp, *tvp = NULL;
+        int error;
+
+        if (sdp->mount->log == NULL)
+                return EROFS;
+        if (tdvp->v_vfsp != sdvp->v_vfsp)
+                return EXDEV;
+        if (strcmp(snm, ".") == 0 || strcmp(snm, "..") == 0 || strcmp(tnm, ".") == 0 ||
+            strcmp(tnm, "..") == 0)
+                return EINVAL;
+        if ((error = xfs_lookup(sdvp, snm, &svp, cr)) != 0)
+                return error;
+        error = xfs_lookup(tdvp, tnm, &tvp, cr);
+        if (error == ENOENT) {
+                tvp = NULL;
+                error = 0;
+        }
+        if (error != 0)
+                goto out;
+        /* Two names for the same file: nothing to do. */
+        if (tvp == svp)
+                goto out;
+        if ((svp->v_flag & VROOT) != 0 || svp->v_vfsmountedhere != NULL ||
+            (tvp != NULL && ((tvp->v_flag & VROOT) != 0 || tvp->v_vfsmountedhere != NULL)))
+                error = EBUSY;
+        else
+                error = xfs_rename_inode(sdp, snm, svp->v_data, tdvp->v_data, tnm,
+                    tvp != NULL ? tvp->v_data : NULL);
+out:
+        if (tvp != NULL)
+                VN_RELE(tvp);
+        VN_RELE(svp);
+        return error;
 }
 
 static int

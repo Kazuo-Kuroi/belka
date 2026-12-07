@@ -172,6 +172,11 @@ send echo temp > /mnt/xfs/small/temp && exec 3< /mnt/xfs/small/temp && rm /mnt/x
 expect \r\ntemp\r\nhello local new remote remove-1\r\n
 send mkdir /mnt/xfs/small/sub && echo inner > /mnt/xfs/small/sub/f && cat /mnt/xfs/small/sub/f && for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo $i > /mnt/xfs/small/many-files-with-long-names-$i || break; done; ls /mnt/xfs/small | wc -l; rm /mnt/xfs/small/many-files-with-long-names-3; ls /mnt/xfs/small/sub; ls /mnt/xfs/small | wc -l; stat -f '%l' /mnt/xfs/small; echo dirs-$?\r
 expect \r\ninner\r\n17\r\nf\r\n16\r\n3\r\ndirs-0\r\n
+send cd /mnt/xfs/small && ln new hard && stat -f '%l' new && mv hard sub/moved && mkdir tree && mv sub tree/sub && mv many-files-with-long-names-12 renamed && mv renamed many-files-with-long-names-11 && mkdir gonedir && rmdir gonedir && ls tree/sub | tr '\\n' ' ' && stat -f '%l' . tree; echo names-$?; cd /\r
+expect \r\n2\r\nf moved 3\r\n3\r\nnames-0\r\n
+send rmdir /mnt/xfs/small/tree; echo notempty-$?; mv /mnt/xfs/small/tree /mnt/xfs/small/tree/sub/loop; echo loop-$?; ls /mnt/xfs/small | wc -l\r
+expect \r\nnotempty-1\r\n
+expect \r\nloop-1\r\n15\r\n
 send echo more >> /mnt/xfs/small/hello; echo append-$?; cat /mnt/xfs/small/hello\r
 expect \r\nappend-0\r\nBelka XFS V4\r\nmore\r\n
 send printf 'appended\\n' >> /mnt/xfs/data/extents; wc -c < /mnt/xfs/data/extents; tail -c 9 /mnt/xfs/data/extents\r
@@ -180,9 +185,9 @@ send dd if=/dev/zero bs=4096 count=40 2>/dev/null | tr '\\000' x >> /mnt/xfs/dat
 expect \r\n193849\r\n0\r\n 30000
 send echo fresh > /mnt/xfs/data/prealloc; cat /mnt/xfs/data/prealloc\r
 expect \r\nfresh\r\n 30000
-send umount /mnt/xfs; mount -F xfs -o ro /dev/vd4 /mnt/xfs && stat -f '%Lp %u %g' /mnt/xfs/small/hello; cat /mnt/xfs/small/new; cat /mnt/xfs/small/sub/f; cat /mnt/xfs/small/many-files-with-long-names-12; wc -c < /mnt/xfs/data/extents; tail -c 9 /mnt/xfs/data/extents | dd bs=4 count=1 2>/dev/null; echo; umount /mnt/xfs\r
-expect \r\n751 12 34\r\ncreated\r\nagain\r\ninner\r\n12\r\n193849\r\nxxxx\r\n 30000
-send mount -F xfs -o writer /dev/nvd1 /mnt/xfs && chmod 640 /mnt/xfs/small/hello && chown 56:78 /mnt/xfs/small/hello && true > /mnt/xfs/data/extents && echo 4k >> /mnt/xfs/small/hello && echo four > /mnt/xfs/small/new4k && echo gone > /mnt/xfs/small/gone && rm /mnt/xfs/small/gone && ! ls /mnt/xfs/small/gone 2>/dev/null && mkdir /mnt/xfs/small/d4k && touch /mnt/xfs/small/d4k/x; echo writer-4k-$?\r
+send umount /mnt/xfs; mount -F xfs -o ro /dev/vd4 /mnt/xfs && stat -f '%Lp %u %g' /mnt/xfs/small/hello; cat /mnt/xfs/small/new; cat /mnt/xfs/small/tree/sub/f; cat /mnt/xfs/small/tree/sub/moved; cat /mnt/xfs/small/many-files-with-long-names-11; wc -c < /mnt/xfs/data/extents; tail -c 9 /mnt/xfs/data/extents | dd bs=4 count=1 2>/dev/null; echo; umount /mnt/xfs\r
+expect \r\n751 12 34\r\ncreated\r\nagain\r\ninner\r\ncreated\r\nagain\r\n12\r\n193849\r\nxxxx\r\n 30000
+send mount -F xfs -o writer /dev/nvd1 /mnt/xfs && chmod 640 /mnt/xfs/small/hello && chown 56:78 /mnt/xfs/small/hello && true > /mnt/xfs/data/extents && echo 4k >> /mnt/xfs/small/hello && echo four > /mnt/xfs/small/new4k && echo gone > /mnt/xfs/small/gone && rm /mnt/xfs/small/gone && ! ls /mnt/xfs/small/gone 2>/dev/null && mkdir /mnt/xfs/small/d4k && touch /mnt/xfs/small/d4k/x && ln /mnt/xfs/small/d4k/x /mnt/xfs/small/y4k && mv /mnt/xfs/small/d4k /mnt/xfs/small/e4k && mkdir /mnt/xfs/small/z4k && mv /mnt/xfs/small/z4k /mnt/xfs/small/e4k/z && rmdir /mnt/xfs/small/e4k/z; echo writer-4k-$?\r
 expect \r\nwriter-4k-0\r\n 30000
 send printf 'converted\\n' | dd of=/mnt/xfs/data/prealloc bs=4096 seek=3 conv=notrunc 2>/dev/null; for b in 3 4; do dd if=/mnt/xfs/data/prealloc bs=4096 skip=$b count=1 2>/dev/null | tr -d '\\000'; done; wc -c < /mnt/xfs/data/prealloc; umount /mnt/xfs; echo umount-4k-$?\r
 expect \r\nconverted\r\n16400\r\numount-4k-0\r\n 30000

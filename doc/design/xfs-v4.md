@@ -1300,11 +1300,11 @@ orphans (see "Mount-time recovery"). A free that fails
 on a live mount leaves the inode on its list and says so; a later clean
 unmount does not reclaim it.
 
-Not yet: directories (`VOP_RMDIR`), symbolic links and special files; a
-file with an attribute fork outside the inode or a B+tree data fork; a
-short-form directory with eight-byte inode numbers. Removal from a
-block-form directory is described next. All fail with `EOPNOTSUPP`
-before any change. An immutable or append-only file gives `EPERM`.
+Not yet: symbolic links and special files; a file with an attribute
+fork outside the inode or a B+tree data fork; a short-form directory
+with eight-byte inode numbers. All fail with `EOPNOTSUPP` before any
+change. An immutable or append-only file gives `EPERM`. Removal from a
+block-form directory, and `VOP_RMDIR`, are described below.
 
 A kernel self-test starts from the creation test's image with its three
 files made, one of them given four blocks by a write, and removes the
@@ -1382,3 +1382,76 @@ in `/small`, which then has a block, removes one, and reads them back
 after a read-only remount; on the 4 KiB copy it makes `/small/d4k`.
 `xfs_repair -n` accepts both images, and `xfs_db` reads `/small` as one
 4096-byte extent with three links.
+
+### Stage 3 writer: rmdir, links and rename
+
+The namespace operations share two editors in `sys/fs/xfs/xfs_trans.c`.
+A directory editor reads a directory's home inode and, in block form,
+its block; it looks names up, adds, removes and repoints entries, reads
+and sets the parent, and logs the core with the local data or the
+128-byte chunks of the block that changed. An inode editor reads an
+inode's core, changes its links, and puts it on its AGI unlinked bucket
+when the last one goes. One transaction logs every directory and inode
+an operation changed, with the AGI when an inode joined a bucket, then
+writes them home. When a short-form directory must grow past the inode,
+it becomes a block-form directory first, in a transaction of its own,
+as for creation.
+
+`VOP_RMDIR` takes the parent's and the child's rwlocks for update, in
+inode number order, then the journal mutex. The child must still be the
+named directory, name the parent as its parent, and hold nothing but "."
+and ".." (else `ENOTEMPTY`). One transaction removes the name, takes the
+parent's link for the child's "..", and logs the child with no links at
+the head of its bucket. When the last reference goes, `VOP_INACTIVE`
+frees it: a block-form directory first logs its core with size, blocks
+and extent list at zero together with a cancel item for its block
+(`XFS_BLF_CANCEL`), so that replay never writes the block's earlier
+logged chunks over its next use, and frees the block in the same
+transaction; then the inode is freed as a file is. Recovery reclaims a
+directory left on its bucket at either point. The root, a mount point
+and a name other than a directory give `EBUSY` and `ENOTDIR`.
+
+`VOP_LINK` adds a name for a regular file and raises its link count in
+one transaction: up to 2^31 - 1 (then `EMLINK`); a directory gives
+`EPERM`, and a file that has lost its last name `ENOENT`.
+
+`VOP_RENAME` looks both names up again under the mount's rename mutex,
+which keeps directories from moving while it checks that a directory
+does not move below itself (`EINVAL`): it walks ".." from the target
+directory to the root, reading each inode from its home under the
+journal mutex. It then takes the rwlocks of the source and target
+directories, the moved directory and a replaced directory, in inode
+number order, and the journal mutex, and checks that the names still
+name the same files. A directory replaces only an empty directory
+(`ENOTEMPTY`), a file only a file (`ENOTDIR`, `EISDIR`); two names for
+the same file leave both. One transaction adds or repoints the new name,
+removes the old one, points a moved directory's ".." at its new parent
+(the old parent loses a link, the new one gains it), and takes a
+replaced file's link, or all of a replaced directory's and its parent's
+link for it, putting it on its bucket at none.
+
+Lock order: the rename mutex, then directory rwlocks in inode number
+order, then the journal mutex. Symbolic links and special files, and the
+cases that removal lists, still fail with `EOPNOTSUPP`.
+
+A kernel self-test runs 33 operations on inode 194 of the grown fixture:
+directories made and nested, a file linked and renamed across
+directories and over another file, a directory moved and renamed over an
+empty directory, six names that turn a directory into a block that
+then has names renamed within it, out of it and over each other, linked
+and removed, and every directory removed again, block form included; in
+both sector sizes with a crash at every write. Each step's image is
+summarised as its tree of names with each inode's mode, links and size,
+the inode B+tree leaf records, the AGI and superblock counts, and the
+free blocks plus directory blocks; links must match the names that
+count them, every bucket must be empty and free space must check. The
+operations run in five phases, each from the clean image the phase
+before left, and the test disk restores only the blocks a run wrote.
+After each crash, recovery must reach the summary of a step of the
+phase no earlier than the last crash's, and the run ends where it
+started. Refused operations
+(`EEXIST`, `EPERM`, `ENOTEMPTY`, `ENOTDIR`, `EISDIR`, `EINVAL` for a
+loop, `ENOENT`) leave the image as it was. In `make test-xfs` the
+console test links, moves and renames files and directories on the
+512-byte copy and reads them back after a read-only remount, and links,
+renames and removes a directory on the 4 KiB copy.

@@ -6732,3 +6732,24 @@ are in [xfs-v4.md](xfs-v4.md#stage-3-writer-directories).
   a volume. The writer logs only the 128-byte chunks that changed.
 - **Leaf form later.** A full block fails with `EOPNOTSUPP` until the
   leaf form, with its separate index and free-space blocks, is written.
+
+## XFS V4 writer: rmdir, links and rename (2026-12-07)
+
+`VOP_RMDIR`, `VOP_LINK` and `VOP_RENAME` work on a writer mount, and
+the last release of a removed directory frees it. Details are in
+[xfs-v4.md](xfs-v4.md#stage-3-writer-rmdir-links-and-rename).
+
+- **Two editors.** Every namespace operation is built from a directory
+  editor and an inode editor and commits whatever they changed as one
+  transaction. Create and remove were rewritten on them, so short and
+  block form, conversion and the unlinked list are handled in one place.
+- **A rename mutex.** One mutex per mount serializes renames, so the
+  walk up ".." that refuses a directory moving below itself sees a tree
+  that no other rename changes. Directory rwlocks are then taken in
+  inode number order, so operations that hold several never deadlock.
+- **Cancel the freed block.** A removed block-form directory frees its
+  block in a transaction that also logs a cancel item for it, so replay
+  never writes the block's earlier logged chunks over its next use.
+- **Phases and dirty blocks in the test.** The crash sweep of 33
+  operations runs in phases and restores only the blocks each run
+  wrote, which keeps it to a few seconds of the self-tests' time limit.

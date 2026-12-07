@@ -433,6 +433,7 @@ static struct {
         int track;             /* flushes copy only what was written since the last */
         unsigned ndirty;       /* ranges in dirty, or more than fit */
         size_t dirty[32][2];
+        unsigned char *touched; /* per 4 KiB block of large: written since cleared */
         uint64_t steps[8];      /* byte offsets, or UINT64_MAX for flush */
         unsigned fail, step;
 } recovery_disk;
@@ -495,6 +496,10 @@ recovery_test_write(struct blkdev *bd, uint64_t sector, const void *buf, size_t 
 
         if (error == 0)
                 memcpy(media + backed * bd->bd_secsize, buf, n * bd->bd_secsize);
+        if (error == 0 && recovery_disk.touched != NULL && recovery_disk.large != NULL)
+                for (uint64_t b = backed * bd->bd_secsize / XFS_BLOCK_SIZE;
+                    b <= ((backed + n) * bd->bd_secsize - 1) / XFS_BLOCK_SIZE; b++)
+                        recovery_disk.touched[b] = 1;
         if (error == 0 && recovery_disk.track &&
             recovery_disk.ndirty < sizeof(recovery_disk.dirty) / sizeof(recovery_disk.dirty[0])) {
                 recovery_disk.dirty[recovery_disk.ndirty][0] = backed * bd->bd_secsize;
@@ -9045,18 +9050,24 @@ struct dir_test_entry {
         uint64_t ino;
 };
 
-/* The names in directory 194 other than "." and "..", or -1. */
+/*
+ * The names in directory ino other than "." and "..", or -1, and its
+ * parent.
+ */
 static int
-dir_test_list(const unsigned char *media, unsigned ftype, struct dir_test_entry *out,
-    unsigned max)
+dir_test_list_at(const unsigned char *media, uint64_t ino, unsigned ftype,
+    struct dir_test_entry *out, unsigned max, uint64_t *parent)
 {
-        const unsigned char *inode = media + CREATE_TEST_DIR * 256, *fork = inode + 100;
+        const unsigned char *inode = media + ino * 256, *fork = inode + 100;
         unsigned n = 0;
+
+        *parent = 0;
 
         if (inode[5] == XFS_LOCAL) {
                 const unsigned width = fork[1] != 0 ? 8 : 4;
                 unsigned cursor = 2 + width;
 
+                *parent = width == 8 ? xfs_be64(fork + 2) : xfs_be32(fork + 2);
                 for (unsigned i = 0; i < fork[0] && n < max; i++, n++) {
                         const unsigned char *e = fork + cursor;
                         const unsigned char *q = e + 3 + e[0] + ftype;
@@ -9088,6 +9099,8 @@ dir_test_list(const unsigned char *media, unsigned ftype, struct dir_test_entry 
                         bytes = xfs_be16(p + at + 2);
                 } else {
                         bytes = (11 + p[at + 8] + ftype + 7) & ~7u;
+                        if (at == 32)
+                                *parent = xfs_be64(p + at);
                         if (at >= 48 && n < max) {
                                 out[n].name = p + at + 9;
                                 out[n].len = p[at + 8];
@@ -9100,6 +9113,15 @@ dir_test_list(const unsigned char *media, unsigned ftype, struct dir_test_entry 
                 at += bytes;
         }
         return (int)n;
+}
+
+static int
+dir_test_list(const unsigned char *media, unsigned ftype, struct dir_test_entry *out,
+    unsigned max)
+{
+        uint64_t parent;
+
+        return dir_test_list_at(media, CREATE_TEST_DIR, ftype, out, max, &parent);
 }
 
 static int
@@ -9310,6 +9332,468 @@ test_xfs_live_dirs(struct xfs_mount *xm)
         kmem_free(media, bytes);
 }
 
+
+/*
+ * Namespace changes on the create test's image: directories made, filled
+ * past short form, moved, replaced and removed; a file linked, renamed
+ * over another and unlinked; every inode freed again at the end. Each
+ * operation's image is summarised as its tree of names, link counts,
+ * inode masks and counts; a crash at any write must recover to the
+ * summary of a step no earlier than the last crash's.
+ */
+#define NAMES_TEST_SLOTS 16
+#define NAMES_TEST_NONE 0xff
+#define NAMES_TEST_PRINT 2048
+#define NAMES_TEST_REFS 32
+
+enum { NT_CREATE, NT_MKDIR, NT_LINK, NT_RENAME, NT_REMOVE, NT_RMDIR };
+
+struct names_test_op {
+        unsigned char op, dir, dir2, src, victim, made;
+        const char *name, *name2;
+};
+
+#define NT_MAKE(o, d, n, m) { o, d, 0, 0, NAMES_TEST_NONE, m, n, NULL }
+#define NT_LINKTO(d, n, s) { NT_LINK, d, 0, s, NAMES_TEST_NONE, 0, n, NULL }
+#define NT_MOVE(d, n, s, d2, n2, v) { NT_RENAME, d, d2, s, v, 0, n, n2 }
+#define NT_DROP(o, d, n, s) { o, d, 0, s, NAMES_TEST_NONE, 0, n, NULL }
+
+/* Slots: 0 the test directory, 1 a, 2 b (later a/c), 3 f, 4 x, 5 e, 6 w, 7-12 names. */
+static const struct names_test_op names_test_ops[] = {
+        NT_MAKE(NT_MKDIR, 0, "a", 1),
+        NT_MAKE(NT_MKDIR, 0, "b", 2),
+        NT_MAKE(NT_CREATE, 1, "f", 3),
+        NT_LINKTO(2, "g", 3),
+        NT_MOVE(2, "g", 3, 1, "h", NAMES_TEST_NONE),
+        NT_MAKE(NT_CREATE, 2, "x", 4),
+        NT_MOVE(1, "h", 3, 2, "x", 4),
+        NT_DROP(NT_REMOVE, 1, "f", 3),
+        NT_MOVE(0, "b", 2, 1, "c", NAMES_TEST_NONE),
+        NT_MAKE(NT_MKDIR, 2, "e", 5),
+        NT_MAKE(NT_MKDIR, 0, "w", 6),
+        NT_MOVE(2, "e", 5, 0, "w", 6),
+        NT_MOVE(0, "w", 5, 0, "v", NAMES_TEST_NONE),
+        NT_MAKE(NT_CREATE, 5, "entry-name-0001-pad", 7),
+        NT_MAKE(NT_CREATE, 5, "entry-name-0002-pad", 8),
+        NT_MAKE(NT_CREATE, 5, "entry-name-0003-pad", 9),
+        NT_MAKE(NT_CREATE, 5, "entry-name-0004-pad", 10),
+        NT_MAKE(NT_CREATE, 5, "entry-name-0005-pad", 11),
+        NT_MAKE(NT_CREATE, 5, "entry-name-0006-pad", 12),
+        NT_MOVE(5, "entry-name-0001-pad", 7, 5, "renamed", NAMES_TEST_NONE),
+        NT_MOVE(5, "entry-name-0002-pad", 8, 0, "out", NAMES_TEST_NONE),
+        NT_MOVE(5, "entry-name-0003-pad", 9, 5, "entry-name-0004-pad", 10),
+        NT_LINKTO(5, "entry-name-0007-pad", 11),
+        NT_DROP(NT_REMOVE, 5, "renamed", 7),
+        NT_DROP(NT_REMOVE, 0, "out", 8),
+        NT_DROP(NT_REMOVE, 5, "entry-name-0004-pad", 9),
+        NT_DROP(NT_REMOVE, 5, "entry-name-0005-pad", 11),
+        NT_DROP(NT_REMOVE, 5, "entry-name-0007-pad", 11),
+        NT_DROP(NT_REMOVE, 5, "entry-name-0006-pad", 12),
+        NT_DROP(NT_RMDIR, 0, "v", 5),
+        NT_DROP(NT_REMOVE, 2, "x", 3),
+        NT_DROP(NT_RMDIR, 1, "c", 2),
+        NT_DROP(NT_RMDIR, 0, "a", 1),
+};
+#define NAMES_TEST_OPS (sizeof(names_test_ops) / sizeof(names_test_ops[0]))
+
+/* Each phase starts from the clean image the one before it left. */
+static const unsigned names_test_phases[] = { 0, 8, 13, 21, 29, NAMES_TEST_OPS };
+
+static const struct vattr names_test_dir_va = {
+        .va_type = VDIR, .va_mode = 0750, .va_uid = 7, .va_gid = 8
+};
+
+struct names_print {
+        unsigned char *p;
+        unsigned n;
+        uint64_t dirblocks;
+        unsigned nrefs;
+        uint64_t ref_ino[NAMES_TEST_REFS];
+        uint32_t refs[NAMES_TEST_REFS];
+};
+
+static int
+names_put(struct names_print *f, const void *src, unsigned len)
+{
+        if (len > NAMES_TEST_PRINT - f->n)
+                return -1;
+        memcpy(f->p + f->n, src, len);
+        f->n += len;
+        return 0;
+}
+
+static int
+names_put64(struct names_print *f, uint64_t v)
+{
+        return names_put(f, &v, sizeof(v));
+}
+
+static int
+names_ref(struct names_print *f, uint64_t ino)
+{
+        unsigned i;
+
+        for (i = 0; i < f->nrefs && f->ref_ino[i] != ino; i++)
+                ;
+        if (i == NAMES_TEST_REFS)
+                return -1;
+        if (i == f->nrefs) {
+                f->ref_ino[f->nrefs++] = ino;
+                f->refs[i] = 0;
+        }
+        f->refs[i]++;
+        return 0;
+}
+
+static int
+names_before(const struct dir_test_entry *a, const struct dir_test_entry *b)
+{
+        const unsigned n = a->len < b->len ? a->len : b->len;
+        const int c = memcmp(a->name, b->name, n);
+
+        return c < 0 || (c == 0 && a->len < b->len);
+}
+
+/* Summarise directory ino, whose parent is parent, and what lies below it. */
+static int
+names_walk(const unsigned char *media, unsigned ss, unsigned ftype, uint64_t ino,
+    uint64_t parent, unsigned depth, struct names_print *f)
+{
+        struct dir_test_entry list[24];
+        const unsigned char *dir = media + ino * 256;
+        unsigned subdirs = 0;
+        uint64_t up;
+        int n;
+
+        if (depth > 4 || ino >= ALLOC_TEST_BLOCKS * 16 ||
+            (xfs_be16(dir + 2) & S_IFMT) != S_IFDIR)
+                return -1;
+        n = dir_test_list_at(media, ino, ftype, list, 24, &up);
+        if (n < 0 || n >= 24 || (depth > 0 && up != parent))
+                return -1;
+        f->dirblocks += xfs_be64(dir + 64);
+        for (int i = 1; i < n; i++) {
+                const struct dir_test_entry e = list[i];
+                int j = i;
+
+                while (j > 0 && names_before(&e, &list[j - 1])) {
+                        list[j] = list[j - 1];
+                        j--;
+                }
+                list[j] = e;
+        }
+        for (int i = 0; i < n; i++) {
+                const unsigned char *inode = media + list[i].ino * 256;
+                const unsigned char len = (unsigned char)list[i].len;
+
+                if (list[i].ino >= ALLOC_TEST_BLOCKS * 16 ||
+                    create_test_free(media, ss, (uint32_t)list[i].ino) != 0 ||
+                    xfs_be16(inode) != XFS_INODE_MAGIC ||
+                    names_put(f, &len, 1) != 0 || names_put(f, list[i].name, len) != 0 ||
+                    names_put64(f, list[i].ino) != 0 || names_put(f, inode + 2, 2) != 0 ||
+                    names_put(f, inode + 16, 4) != 0)
+                        return -1;
+                if ((xfs_be16(inode + 2) & S_IFMT) == S_IFDIR) {
+                        subdirs++;
+                        if (names_walk(media, ss, ftype, list[i].ino, ino, depth + 1, f) != 0)
+                                return -1;
+                } else if (names_ref(f, list[i].ino) != 0 || names_put(f, inode + 56, 8) != 0) {
+                        return -1;
+                }
+        }
+        if (depth > 0 && xfs_be32(dir + 16) != 2 + subdirs)
+                return -1;
+        return names_put(f, "/", 1);
+}
+
+/*
+ * The image's summary in p, or -1 if it is not consistent: every file's
+ * links counted by its names, every directory's by its subdirectories, no
+ * unlinked inodes, and free space that checks.
+ */
+static int
+names_print(const unsigned char *media, unsigned ss, unsigned ftype, unsigned char *p)
+{
+        const unsigned char *agi = media + 2 * ss;
+        const unsigned char *leaf = media + (size_t)xfs_be32(agi + 20) * XFS_BLOCK_SIZE;
+        struct names_print *f = kmem_zalloc(sizeof(*f), KM_SLEEP);
+        struct alloc_test_walk w;
+        int ok;
+
+        f->p = p;
+        ok = names_walk(media, ss, ftype, CREATE_TEST_DIR, 0, 0, f) == 0;
+        for (unsigned i = 0; ok && i < f->nrefs; i++)
+                if (f->ref_ino[i] != 128 &&
+                    xfs_be32(media + f->ref_ino[i] * 256 + 16) != f->refs[i])
+                        ok = 0;
+        for (unsigned i = 0; ok && i < 64; i++)
+                if (xfs_be32(agi + 40 + 4 * i) != UINT32_MAX)
+                        ok = 0;
+        for (unsigned i = 0; ok && i < xfs_be16(leaf + 6); i++)
+                ok = names_put(f, leaf + 16 + 16 * i, 16) == 0;
+        ok = ok && names_put(f, agi + 16, 4) == 0 && names_put(f, agi + 28, 4) == 0 &&
+            names_put(f, media + 128, 16) == 0 &&
+            names_put64(f, xfs_be64(media + 144) + f->dirblocks) == 0;
+        if (ok) {
+                ok = alloc_test_check(media, ss, &w) >= 0;
+                kmem_free(w.recs, ALLOC_TEST_RECORDS * sizeof(w.recs[0]));
+        }
+        ok = ok ? (int)f->n : -1;
+        kmem_free(f, sizeof(*f));
+        return ok;
+}
+
+static int
+names_test_get(struct xfs_mount *xm, const uint64_t *slots, unsigned slot,
+    struct xfs_inode **ipp)
+{
+        *ipp = NULL;
+        return slot == NAMES_TEST_NONE ? 0 : xfs_read_inode(xm, slots[slot], ipp);
+}
+
+static void
+names_test_put(struct xfs_inode *ip)
+{
+        if (ip != NULL)
+                xfs_free_inode(ip);
+}
+
+/* Run op on fresh copies of the inodes, then free what lost its last link. */
+static int
+names_test_op(struct xfs_mount *xm, const struct names_test_op *op, uint64_t *slots)
+{
+        struct xfs_inode *dp, *tdp = NULL, *ip = NULL, *vp = NULL, *gone = NULL;
+        int error;
+
+        if ((error = names_test_get(xm, slots, op->dir, &dp)) != 0)
+                return error;
+        switch (op->op) {
+        case NT_CREATE:
+        case NT_MKDIR:
+                error = xfs_create_inode(dp, op->name, op->op == NT_MKDIR ?
+                    &names_test_dir_va : &create_test_va, &slots[op->made]);
+                break;
+        case NT_LINK:
+                if ((error = names_test_get(xm, slots, op->src, &ip)) == 0)
+                        error = xfs_link_inode(dp, op->name, ip);
+                break;
+        case NT_REMOVE:
+        case NT_RMDIR:
+                if ((error = names_test_get(xm, slots, op->src, &ip)) == 0)
+                        error = op->op == NT_RMDIR ? xfs_rmdir_inode(dp, op->name, ip) :
+                            xfs_remove_inode(dp, op->name, ip);
+                gone = ip;
+                break;
+        case NT_RENAME:
+                if (op->dir2 != op->dir &&
+                    (error = names_test_get(xm, slots, op->dir2, &tdp)) != 0)
+                        break;
+                if ((error = names_test_get(xm, slots, op->src, &ip)) == 0 &&
+                    (error = names_test_get(xm, slots, op->victim, &vp)) == 0)
+                        error = xfs_rename_inode(dp, op->name, ip, tdp != NULL ? tdp : dp,
+                            op->name2, vp);
+                gone = vp;
+                break;
+        }
+        if (error == 0 && gone != NULL && gone->attr.va_nlink == 0)
+                error = xfs_free_unlinked(gone);
+        names_test_put(vp);
+        names_test_put(ip);
+        names_test_put(tdp);
+        names_test_put(dp);
+        return error;
+}
+
+/* Refused changes after the third step: a holds f, b is empty. */
+static void
+names_test_refusals(struct xfs_mount *xm, const uint64_t *slots)
+{
+        struct xfs_inode *d, *a, *b, *f;
+
+        CHECK(xfs_read_inode(xm, slots[0], &d) == 0);
+        CHECK(xfs_read_inode(xm, slots[1], &a) == 0);
+        CHECK(xfs_read_inode(xm, slots[2], &b) == 0);
+        CHECK(xfs_read_inode(xm, slots[3], &f) == 0);
+        if (d == NULL || a == NULL || b == NULL || f == NULL)
+                return;
+        CHECK(xfs_link_inode(a, "f", f) == EEXIST);
+        CHECK(xfs_link_inode(d, "dirlink", a) == EPERM);
+        CHECK(xfs_rmdir_inode(d, "a", a) == ENOTEMPTY);
+        CHECK(xfs_rmdir_inode(a, "f", f) == ENOTDIR);
+        CHECK(xfs_remove_inode(d, "a", a) == EPERM);
+        CHECK(xfs_remove_inode(d, "missing", f) == ENOENT);
+        CHECK(xfs_rename_inode(d, "a", a, a, "z", NULL) == EINVAL);
+        CHECK(xfs_rename_inode(d, "b", b, b, "z", NULL) == EINVAL);
+        CHECK(xfs_rename_inode(a, "f", f, d, "b", b) == EISDIR);
+        CHECK(xfs_rename_inode(d, "b", b, a, "f", f) == ENOTDIR);
+        CHECK(xfs_rename_inode(d, "b", b, d, "a", a) == ENOTEMPTY);
+        CHECK(xfs_rename_inode(a, "f", f, d, "b", NULL) == EEXIST);
+        CHECK(xfs_rename_inode(d, "nothing", f, a, "f2", NULL) == ENOENT);
+        CHECK(xfs_create_inode(d, "a", &names_test_dir_va, &(uint64_t){ 0 }) == EEXIST);
+        xfs_free_inode(f);
+        xfs_free_inode(b);
+        xfs_free_inode(a);
+        xfs_free_inode(d);
+}
+
+/* Copy the blocks written since the last clear from src to dst. */
+static void
+names_test_restore(unsigned char *dst, const unsigned char *src, unsigned char *touched,
+    int clear)
+{
+        for (size_t b = 0; b < ALLOC_TEST_BLOCKS; b++) {
+                if (touched[b] == 0)
+                        continue;
+                memcpy(dst + b * XFS_BLOCK_SIZE, src + b * XFS_BLOCK_SIZE, XFS_BLOCK_SIZE);
+                if (clear)
+                        touched[b] = 0;
+        }
+}
+
+static void
+test_xfs_live_names(struct xfs_mount *xm)
+{
+        const uint64_t sectors = xm->dev->bd_nsectors;
+        const unsigned secsize = xm->dev->bd_secsize;
+        const unsigned sizes[] = { 512, 4096 };
+        const size_t bytes = ALLOC_TEST_BLOCKS * XFS_BLOCK_SIZE;
+        const size_t pbytes = (NAMES_TEST_OPS + 1) * NAMES_TEST_PRINT;
+        unsigned char *media = kmem_alloc(bytes, KM_SLEEP);
+        unsigned char *durable = kmem_alloc(bytes, KM_SLEEP);
+        unsigned char *base = kmem_alloc(bytes, KM_SLEEP);
+        unsigned char *next = kmem_alloc(bytes, KM_SLEEP);
+        unsigned char *touched = kmem_zalloc(ALLOC_TEST_BLOCKS, KM_SLEEP);
+        unsigned char *prints = kmem_alloc(pbytes, KM_SLEEP);
+        unsigned char *print = kmem_alloc(NAMES_TEST_PRINT, KM_SLEEP);
+        int lens[NAMES_TEST_OPS + 1];
+
+        recovery_disk.large = media;
+        recovery_disk.large_durable = durable;
+        recovery_disk.touched = touched;
+        recovery_disk.large_size = bytes;
+        recovery_disk.track = 1;
+        recovery_disk.ndirty = 0;
+        for (unsigned n = 0; n < sizeof(sizes) / sizeof(sizes[0]); n++) {
+                const unsigned ss = sizes[n];
+                uint64_t slots[NAMES_TEST_SLOTS] = { CREATE_TEST_DIR };
+                unsigned ftype;
+
+                xm->dev->bd_secsize = ss;
+                xm->dev->bd_nsectors = bytes / ss;
+                ftype = create_test_base(xm, ss, base);
+                lens[0] = names_print(base, ss, ftype, prints);
+                CHECK(lens[0] > 0);
+                CHECK(xfs_be32(base + 2 * ss + 28) >= 12);
+
+                for (unsigned p = 0; p + 1 < sizeof(names_test_phases) /
+                    sizeof(names_test_phases[0]); p++) {
+                        const unsigned start = names_test_phases[p];
+                        const unsigned end = names_test_phases[p + 1];
+                        unsigned total = 0, last = start;
+
+                        for (unsigned fail = 0; fail == 0 || fail <= total; fail++) {
+                                uint64_t run[NAMES_TEST_SLOTS];
+                                int error = 0, len;
+                                unsigned s, j;
+
+                                memcpy(run, slots, sizeof(run));
+                                if (fail == 0) {
+                                        memcpy(media, base, bytes);
+                                        memcpy(durable, base, bytes);
+                                        memset(touched, 0, ALLOC_TEST_BLOCKS);
+                                } else {
+                                        names_test_restore(media, base, touched, 0);
+                                        names_test_restore(durable, base, touched, 1);
+                                }
+                                binval(xm->dev);
+                                recovery_disk.fail = recovery_disk.step = 0;
+                                CHECK(xfs_super(xm) == 0);
+                                CHECK(xfs_log_open(xm) == 0);
+                                if (xm->log == NULL)
+                                        break;
+                                recovery_disk.step = 0;
+                                recovery_disk.fail = fail;
+                                for (s = start; s < end && error == 0; s++) {
+                                        error = names_test_op(xm, &names_test_ops[s], run);
+                                        if (fail != 0)
+                                                continue;
+                                        if (error != 0) {
+                                                printf("names test: step %u: error %d\n", s,
+                                                    error);
+                                                break;
+                                        }
+                                        lens[s + 1] = names_print(media, ss, ftype,
+                                            prints + (s + 1) * NAMES_TEST_PRINT);
+                                        CHECK(lens[s + 1] > 0);
+                                        if (s == 2) {
+                                                names_test_refusals(xm, run);
+                                                CHECK(names_print(media, ss, ftype, print) ==
+                                                    lens[3] && memcmp(print, prints +
+                                                    3 * NAMES_TEST_PRINT, (size_t)lens[3]) == 0);
+                                        }
+                                }
+                                if (error == 0)
+                                        error = xfs_log_close(xm, 1);
+                                else
+                                        (void)xfs_log_close(xm, 0);
+                                if (fail == 0) {
+                                        CHECK(error == 0);
+                                        if (error != 0)
+                                                break;
+                                        total = recovery_disk.step;
+                                        CHECK(xfs_clean_log(xm) == 0);
+                                        len = names_print(media, ss, ftype, print);
+                                        CHECK(len == lens[end] && memcmp(print, prints +
+                                            end * NAMES_TEST_PRINT, (size_t)len) == 0);
+                                        /* The next phase starts from this image. */
+                                        memcpy(next, media, bytes);
+                                        memcpy(slots, run, sizeof(run));
+                                        continue;
+                                }
+                                CHECK(error == EIO);
+                                /* The power failed: only flushed writes remain. */
+                                names_test_restore(media, durable, touched, 0);
+                                binval(xm->dev);
+                                recovery_disk.fail = recovery_disk.step = 0;
+                                CHECK(xfs_recover(xm) == 0);
+                                CHECK(xfs_clean_log(xm) == 0);
+                                len = names_print(media, ss, ftype, print);
+                                for (j = last; j <= end; j++)
+                                        if (len == lens[j] && memcmp(print, prints +
+                                            j * NAMES_TEST_PRINT, (size_t)len) == 0)
+                                                break;
+                                if (j > end)
+                                        printf("names test: ss %u fail %u: no step matches "
+                                            "(last %u)\n", ss, fail, last);
+                                CHECK(j <= end);
+                                if (j <= end)
+                                        last = j;
+                        }
+                        CHECK(last == end);
+                        CHECK(total >= 3 * (end - start));
+                        memcpy(base, next, bytes);
+                }
+                /* Everything made was freed again. */
+                CHECK(lens[NAMES_TEST_OPS] == lens[0] && memcmp(prints, prints +
+                    NAMES_TEST_OPS * NAMES_TEST_PRINT, (size_t)lens[0]) == 0);
+        }
+        recovery_disk.track = 0;
+        recovery_disk.ndirty = 0;
+        recovery_disk.large = recovery_disk.large_durable = NULL;
+        recovery_disk.large_size = 0;
+        recovery_disk.fail = recovery_disk.step = 0;
+        xm->dev->bd_secsize = secsize;
+        xm->dev->bd_nsectors = sectors;
+        binval(xm->dev);
+        kmem_free(print, NAMES_TEST_PRINT);
+        kmem_free(prints, pbytes);
+        kmem_free(next, bytes);
+        recovery_disk.touched = NULL;
+        kmem_free(touched, ALLOC_TEST_BLOCKS);
+        kmem_free(base, bytes);
+        kmem_free(durable, bytes);
+        kmem_free(media, bytes);
+}
 static void
 test_xfs_recovery_io(void)
 {
@@ -9344,6 +9828,7 @@ test_xfs_recovery_io(void)
         test_xfs_live_remove(xm);
         test_xfs_dir_block_edits();
         test_xfs_live_dirs(xm);
+        test_xfs_live_names(xm);
         test_xfs_orphan_extent_reclaim(xm, 0);
         test_xfs_orphan_extent_reclaim(xm, 1);
         test_xfs_orphan_attr_reclaim(xm);

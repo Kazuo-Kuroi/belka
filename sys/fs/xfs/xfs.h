@@ -27,6 +27,7 @@ struct xfs_args {
 /* The journal of a writable mount. Commits are serialized by lock. */
 struct xfs_live_log {
         struct mutex lock;
+        struct mutex rename;            /* one rename at a time: no loops */
         uint64_t head;                  /* next basic block, as cycle * ring + offset */
         uint64_t last_lsn;              /* the newest record */
         uint64_t log_first, log_sectors; /* the ring, in device sectors */
@@ -123,6 +124,10 @@ int xfs_setattr_inode(struct xfs_inode *, const struct vattr *);
 int xfs_write_inode(struct xfs_inode *, struct uio *, int, struct cred *);
 int xfs_create_inode(struct xfs_inode *, const char *, const struct vattr *, uint64_t *);
 int xfs_remove_inode(struct xfs_inode *, const char *, struct xfs_inode *);
+int xfs_rmdir_inode(struct xfs_inode *, const char *, struct xfs_inode *);
+int xfs_link_inode(struct xfs_inode *, const char *, struct xfs_inode *);
+int xfs_rename_inode(struct xfs_inode *, const char *, struct xfs_inode *, struct xfs_inode *,
+    const char *, struct xfs_inode *);
 int xfs_free_unlinked(struct xfs_inode *);
 
 /*
