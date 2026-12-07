@@ -1247,12 +1247,12 @@ padded to four bytes), the new inode's core, and the AGI, the leaf and
 the superblock as partial buffers. The homes are written and flushed
 after it, as with the other transactions.
 
-Not yet: a directory in block, leaf or node form, or one whose entries
-would outgrow the inode's literal area; a group with no free inode in
-an existing chunk (a new chunk is not allocated); a narrow directory
-and an inode number past 32 bits; and directories, symbolic links and
-special files. All fail with `EOPNOTSUPP` before any change. Lookups
-and `readdir` now hold the directory's rwlock shared.
+Not yet: a group with no free inode in an existing chunk (a new chunk is
+not allocated); a narrow short-form directory and an inode number past
+32 bits; and symbolic links and special files. All fail with
+`EOPNOTSUPP` before any change. Lookups and `readdir` now hold the
+directory's rwlock shared. Directories past short form, and `mkdir`,
+are described under "Stage 3 writer: directories".
 
 A kernel self-test turns inode 194 of the grown fixture into a
 short-form directory with one entry and creates three names in it, in
@@ -1302,7 +1302,8 @@ unmount does not reclaim it.
 
 Not yet: directories (`VOP_RMDIR`), symbolic links and special files; a
 file with an attribute fork outside the inode or a B+tree data fork; a
-directory with eight-byte inode numbers. All fail with `EOPNOTSUPP`
+short-form directory with eight-byte inode numbers. Removal from a
+block-form directory is described next. All fail with `EOPNOTSUPP`
 before any change. An immutable or append-only file gives `EPERM`.
 
 A kernel self-test starts from the creation test's image with its three
@@ -1316,3 +1317,68 @@ directory gives `ENOENT`. In `make test-xfs` the console test removes a
 file it holds open on the 512-byte copy, reads it through the open
 descriptor and lists the directory, and creates and removes a file on
 the 4 KiB copy; `xfs_repair -n` accepts both images.
+
+### Stage 3 writer: directories
+
+A short-form directory whose next entry would not fit the inode's
+literal area (or its 255-entry count) becomes a block-form directory
+first, in a transaction of its own: a new block, in the directory's
+group near the inode when there is room, holds "." and "..", then every
+entry at the offset it had in short form, unused regions in the gaps
+and up to the index, and the hash index of all the entries in order. The
+inode's data fork becomes one extent of that block and its size the
+block size. The transaction logs the inode with its extent list
+(`XFS_ILOG_DEXT`), the whole block as a directory-block buffer item
+(type 10, `XFS_BLFT_DIR_BLOCK`) and the allocation; the name is then
+added as in a block-form directory. A crash between the two leaves the
+converted directory without the name.
+
+In a block-form directory (one block, with directory blocks the size of
+a filesystem block), `sys/fs/xfs/xfs_dirw.c` edits the block's bytes:
+
+- **Add.** Stale index entries are dropped first, and the space they
+  held joins the unused region before the index. The entry goes in the
+  first unused region that holds it, after eight bytes for its index
+  entry are taken from the region before the index; the index entry is
+  inserted in hash order, after any of the same hash. A block with no
+  unused region before the index, or no region that holds the entry,
+  has no room: the leaf form comes later, so the create fails with
+  `EOPNOTSUPP`.
+- **Remove.** The entry's index entry goes stale (address zero, stale
+  count up) and its bytes join the unused regions on either side.
+- **Best free.** After each change the header's three slots are
+  rewritten from the unused regions, longest first, the earlier region
+  first among equals; unused slots are zero.
+
+Entries never move, so readdir offsets and index addresses stay valid.
+One transaction logs the directory's core and the 128-byte chunks of
+the block that changed, with the new or removed inode's changes as for
+short form. Directories with larger directory blocks, and leaf or node
+directories, fail with `EOPNOTSUPP`.
+
+`VOP_MKDIR` creates a directory in a short-form or block-form directory
+the same way: the new inode is a short-form directory with no entries
+and the parent as its four-byte parent (a parent past 32 bits fails with
+`EOPNOTSUPP`), two links, and its six bytes of local data logged with
+its core. The parent gains a link in the same transaction, up to
+2^31 - 1 (then `EMLINK`).
+
+A kernel self-test edits a block on its own, with and without file type
+bytes: one made from short-form data, filled until it has no room,
+every third name removed and added again, then emptied. After each round
+the index is in hash order with live addresses on entries of that hash
+and a stale count that matches, the data tiles the space before the
+index with tags, the best-free slots name the three longest unused
+regions, and the block holds exactly the model's names. A second test
+creates six 19-byte names in inode 194 of the grown fixture, which
+outgrows the inode partway, makes a subdirectory and removes one file
+from the block, in both sector sizes with a crash at every write. After
+recovery the directory holds a step's names, each a live inode of the
+right kind; the removed file is free; the directory's links count the
+subdirectory; and the AGI, superblock and free-space counts match, less
+one block once the directory has its block. In `make test-xfs` the
+console test makes `/small/sub` with a file in it and twelve long names
+in `/small`, which then has a block, removes one, and reads them back
+after a read-only remount; on the 4 KiB copy it makes `/small/d4k`.
+`xfs_repair -n` accepts both images, and `xfs_db` reads `/small` as one
+4096-byte extent with three links.

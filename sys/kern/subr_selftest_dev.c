@@ -8850,6 +8850,466 @@ test_xfs_live_remove(struct xfs_mount *xm)
         kmem_free(media, bytes);
 }
 
+/*
+ * Block-form directory edits, on their own: a block made from short-form
+ * data, filled until it has no room, every third name removed and added
+ * again into the space that freed, then emptied. After each round the
+ * block is checked whole against a model of the names it holds.
+ */
+#define DIRW_TEST_NAMES 300
+
+static void
+dirw_test_name(unsigned i, char *buf, unsigned *len)
+{
+        unsigned n = 0;
+
+        buf[n++] = 'f';
+        buf[n++] = (char)('0' + i / 100);
+        buf[n++] = (char)('0' + i / 10 % 10);
+        buf[n++] = (char)('0' + i % 10);
+        for (unsigned k = 0; k < i % 13; k++)
+                buf[n++] = 'x';
+        *len = n;
+}
+
+/*
+ * The block's index is in hash order with live addresses on entries of
+ * that hash and a stale count that matches; the data tiles the space
+ * before it; the best-free slots name the three longest unused regions;
+ * and it holds ".", "..", "old" and exactly the live names of the model.
+ */
+static int
+dirw_test_check(const unsigned char *p, unsigned ftype, const int *live)
+{
+        const unsigned size = XFS_BLOCK_SIZE;
+        const unsigned count = xfs_be32(p + size - 8), stale = xfs_be32(p + size - 4);
+        const unsigned end = size - 8 - count * 8;
+        unsigned unused = 0, entries = 0, indexed = 0, want = 3, top[3] = { 0, 0, 0 }, at;
+        uint32_t previous = 0;
+
+        if (xfs_be32(p) != 0x58443242 || count > (size - 24) / 8)
+                return -1;
+        for (unsigned i = 0; i < count; i++) {
+                const uint32_t hash = xfs_be32(p + end + 8 * i);
+                const unsigned address = xfs_be32(p + end + 8 * i + 4) * 8;
+
+                if (hash < previous)
+                        return -1;
+                previous = hash;
+                if (address == 0) {
+                        unused++;
+                        continue;
+                }
+                if (address < 16 || address >= end || xfs_be16(p + address) == 0xffff ||
+                    xfs_da_hash(p + address + 9, p[address + 8]) != hash)
+                        return -1;
+                indexed++;
+        }
+        if (unused != stale)
+                return -1;
+        for (at = 16; at < end;) {
+                unsigned bytes;
+
+                if (xfs_be16(p + at) == 0xffff) {
+                        bytes = xfs_be16(p + at + 2);
+                        for (unsigned i = 0; i < 3; i++) {
+                                if (bytes <= top[i])
+                                        continue;
+                                for (unsigned j = 2; j > i; j--)
+                                        top[j] = top[j - 1];
+                                top[i] = bytes;
+                                break;
+                        }
+                } else {
+                        bytes = (11 + p[at + 8] + ftype + 7) & ~7u;
+                        entries++;
+                }
+                if (bytes < 8 || bytes > end - at || xfs_be16(p + at + bytes - 2) != at)
+                        return -1;
+                at += bytes;
+        }
+        if (at != end || entries != indexed)
+                return -1;
+        for (unsigned i = 0; i < 3; i++) {
+                const unsigned off = xfs_be16(p + 4 + 4 * i), len = xfs_be16(p + 6 + 4 * i);
+
+                if (len != top[i] || (len != 0 && (xfs_be16(p + off) != 0xffff ||
+                    xfs_be16(p + off + 2) != len)))
+                        return -1;
+        }
+        for (unsigned i = 0; i < DIRW_TEST_NAMES; i++) {
+                char name[20];
+                unsigned len, where;
+                uint64_t ino;
+                int error;
+
+                dirw_test_name(i, name, &len);
+                error = xfs_dir_block_find(p, size, ftype, name, len, &where, &ino);
+                if (live[i] ? error != 0 || ino != 1000 + i : error != ENOENT)
+                        return -1;
+                want += live[i] != 0;
+        }
+        return entries == want ? 0 : -1;
+}
+
+static void
+test_xfs_dir_block_edits(void)
+{
+        static const unsigned char plain[] = {
+                1, 0, 0, 0, 0, 128, 3, 0, 48, 'o', 'l', 'd', 0, 0, 0, 130
+        };
+        static const unsigned char typed[] = {
+                1, 0, 0, 0, 0, 128, 3, 0, 48, 'o', 'l', 'd', 1, 0, 0, 0, 130
+        };
+        unsigned char *p = kmem_alloc(XFS_BLOCK_SIZE, KM_SLEEP);
+        int *live = kmem_zalloc(DIRW_TEST_NAMES * sizeof(*live), KM_SLEEP);
+
+        for (unsigned ftype = 0; ftype < 2; ftype++) {
+                const unsigned char *sf = ftype ? typed : plain;
+                unsigned added = 0, at;
+                uint64_t ino = 0;
+                char name[20];
+                unsigned len;
+                int error = 0;
+
+                CHECK(xfs_dir_block_from_short(sf, ftype ? sizeof(typed) : sizeof(plain),
+                    ftype, 99, p, XFS_BLOCK_SIZE) == 0);
+                CHECK(xfs_dir_block_find(p, XFS_BLOCK_SIZE, ftype, ".", 1, &at, &ino) == 0 &&
+                    ino == 99 && at == 16);
+                CHECK(xfs_dir_block_find(p, XFS_BLOCK_SIZE, ftype, "..", 2, &at, &ino) == 0 &&
+                    ino == 128);
+                CHECK(xfs_dir_block_find(p, XFS_BLOCK_SIZE, ftype, "old", 3, &at, &ino) == 0 &&
+                    ino == 130 && at == 48);
+                CHECK(dirw_test_check(p, ftype, live) == 0);
+                for (unsigned i = 0; i < DIRW_TEST_NAMES; i++) {
+                        dirw_test_name(i, name, &len);
+                        error = xfs_dir_block_add(p, XFS_BLOCK_SIZE, ftype, name, len, 1000 + i,
+                            1, &at);
+                        if (error != 0)
+                                break;
+                        live[i] = 1;
+                        added++;
+                }
+                CHECK(error == ENOSPC && added > 50 && added < DIRW_TEST_NAMES);
+                CHECK(dirw_test_check(p, ftype, live) == 0);
+                for (unsigned i = 0; i < added; i += 3) {
+                        dirw_test_name(i, name, &len);
+                        CHECK(xfs_dir_block_remove(p, XFS_BLOCK_SIZE, ftype, name, len,
+                            &ino) == 0 && ino == 1000 + i);
+                        live[i] = 0;
+                }
+                CHECK(dirw_test_check(p, ftype, live) == 0);
+                dirw_test_name(0, name, &len);
+                CHECK(xfs_dir_block_remove(p, XFS_BLOCK_SIZE, ftype, name, len, &ino) ==
+                    ENOENT);
+                for (unsigned i = 0; i < added; i += 3) {
+                        dirw_test_name(i, name, &len);
+                        CHECK(xfs_dir_block_add(p, XFS_BLOCK_SIZE, ftype, name, len, 1000 + i,
+                            1, &at) == 0);
+                        live[i] = 1;
+                }
+                CHECK(dirw_test_check(p, ftype, live) == 0);
+                for (unsigned i = 0; i < added; i++) {
+                        dirw_test_name(i, name, &len);
+                        CHECK(xfs_dir_block_remove(p, XFS_BLOCK_SIZE, ftype, name, len,
+                            &ino) == 0);
+                        live[i] = 0;
+                }
+                CHECK(dirw_test_check(p, ftype, live) == 0);
+        }
+        kmem_free(live, DIRW_TEST_NAMES * sizeof(*live));
+        kmem_free(p, XFS_BLOCK_SIZE);
+}
+
+/*
+ * Directories past short form, on the create test's image: six names of
+ * 19 bytes outgrow inode 194, which becomes a block-form directory; then
+ * a subdirectory, and a removal from the block. A crash at every write.
+ */
+#define DIR_TEST_STEPS 8
+#define DIR_TEST_FILES 6
+
+static const char *const dir_test_names[DIR_TEST_FILES] = {
+        "entry-name-0001-pad", "entry-name-0002-pad", "entry-name-0003-pad",
+        "entry-name-0004-pad", "entry-name-0005-pad", "entry-name-0006-pad"
+};
+
+struct dir_test {
+        unsigned ftype;
+        uint64_t inos[DIR_TEST_STEPS];  /* the files, then "sub" */
+};
+
+struct dir_test_entry {
+        const unsigned char *name;
+        unsigned len;
+        uint64_t ino;
+};
+
+/* The names in directory 194 other than "." and "..", or -1. */
+static int
+dir_test_list(const unsigned char *media, unsigned ftype, struct dir_test_entry *out,
+    unsigned max)
+{
+        const unsigned char *inode = media + CREATE_TEST_DIR * 256, *fork = inode + 100;
+        unsigned n = 0;
+
+        if (inode[5] == XFS_LOCAL) {
+                const unsigned width = fork[1] != 0 ? 8 : 4;
+                unsigned cursor = 2 + width;
+
+                for (unsigned i = 0; i < fork[0] && n < max; i++, n++) {
+                        const unsigned char *e = fork + cursor;
+                        const unsigned char *q = e + 3 + e[0] + ftype;
+
+                        out[n].name = e + 3;
+                        out[n].len = e[0];
+                        out[n].ino = width == 8 ? xfs_be64(q) : xfs_be32(q);
+                        cursor += 3 + e[0] + ftype + width;
+                }
+                return xfs_be64(inode + 56) == cursor ? (int)n : -1;
+        }
+        if (inode[5] != XFS_EXTENTS || xfs_be32(inode + 76) != 1 ||
+            xfs_be64(inode + 56) != XFS_BLOCK_SIZE)
+                return -1;
+        struct xfs_extent ex;
+
+        xfs_decode_extent(fork, &ex);
+        if (ex.start != 0 || ex.count != 1 || ex.disk >= ALLOC_TEST_BLOCKS)
+                return -1;
+        const unsigned char *p = media + ex.disk * XFS_BLOCK_SIZE;
+        const unsigned end = XFS_BLOCK_SIZE - 8 - xfs_be32(p + XFS_BLOCK_SIZE - 8) * 8;
+
+        if (xfs_be32(p) != 0x58443242 || end > XFS_BLOCK_SIZE)
+                return -1;
+        for (unsigned at = 16; at < end;) {
+                unsigned bytes;
+
+                if (xfs_be16(p + at) == 0xffff) {
+                        bytes = xfs_be16(p + at + 2);
+                } else {
+                        bytes = (11 + p[at + 8] + ftype + 7) & ~7u;
+                        if (at >= 48 && n < max) {
+                                out[n].name = p + at + 9;
+                                out[n].len = p[at + 8];
+                                out[n].ino = xfs_be64(p + at);
+                                n++;
+                        }
+                }
+                if (bytes < 8 || bytes > end - at)
+                        return -1;
+                at += bytes;
+        }
+        return (int)n;
+}
+
+static int
+dir_test_has(const struct dir_test_entry *list, int n, const char *name, uint64_t *ino)
+{
+        const size_t len = strlen(name);
+
+        for (int i = 0; i < n; i++) {
+                if (list[i].len == len && memcmp(list[i].name, name, len) == 0) {
+                        *ino = list[i].ino;
+                        return 1;
+                }
+        }
+        return 0;
+}
+
+/*
+ * How many steps the image shows, or -1: the directory holds "old" and
+ * the step's names, each a live inode of the right kind; the removed file
+ * is free; the directory's links count the subdirectory; and the AGI,
+ * superblock and free-space counts match, less one block once the
+ * directory has its block.
+ */
+static int
+dir_test_state(const unsigned char *media, const unsigned char *base, unsigned ss,
+    const struct dir_test *dt)
+{
+        const unsigned char *dir = media + CREATE_TEST_DIR * 256;
+        struct dir_test_entry list[DIR_TEST_STEPS + 1];
+        const int n = dir_test_list(media, dt->ftype, list, DIR_TEST_STEPS + 1);
+        const int block = dir[5] == XFS_EXTENTS;
+        struct alloc_test_walk w;
+        uint64_t ino;
+        int k, ok;
+
+        if (n < 0 || !dir_test_has(list, n, "old", &ino) || ino != 128)
+                return -1;
+        for (k = 0; k <= DIR_TEST_STEPS; k++) {
+                const int files = k < DIR_TEST_FILES ? k : DIR_TEST_FILES;
+                int want = 1 + files + (k >= 7) - (k >= 8), match = 1;
+
+                for (int i = 0; i < files && match; i++) {
+                        const int gone = k >= 8 && i == 1;
+
+                        match = dir_test_has(list, n, dir_test_names[i], &ino) != gone;
+                }
+                if (match && (k >= 7) != dir_test_has(list, n, "sub", &ino))
+                        match = 0;
+                if (match && want == n)
+                        break;
+        }
+        if (k > DIR_TEST_STEPS)
+                return -1;
+        for (int i = 0; i < n; i++) {
+                const unsigned char *inode;
+                const int sub = list[i].len == 3 && memcmp(list[i].name, "sub", 3) == 0;
+
+                if (list[i].len == 3 && memcmp(list[i].name, "old", 3) == 0)
+                        continue;
+                if (list[i].ino >= ALLOC_TEST_BLOCKS * 16)
+                        return -1;
+                inode = media + list[i].ino * 256;
+                if (create_test_free(media, ss, (uint32_t)list[i].ino) != 0 ||
+                    xfs_be16(inode + 2) != (sub ? (S_IFDIR | 0750) : (S_IFREG | 0640)) ||
+                    xfs_be32(inode + 16) != (sub ? 2u : 1u))
+                        return -1;
+                if (sub && (inode[5] != XFS_LOCAL || xfs_be64(inode + 56) != 6 ||
+                    inode[100] != 0 || xfs_be32(inode + 102) != CREATE_TEST_DIR))
+                        return -1;
+        }
+        if (k >= 8 && (xfs_be16(media + dt->inos[1] * 256 + 2) != 0 ||
+            create_test_free(media, ss, (uint32_t)dt->inos[1]) != 1))
+                return -1;
+        const uint32_t live = (uint32_t)((k < DIR_TEST_FILES ? k : DIR_TEST_FILES) +
+            (k >= 7) - (k >= 8));
+
+        if (xfs_be32(dir + 16) != xfs_be32(base + CREATE_TEST_DIR * 256 + 16) + (k >= 7) ||
+            xfs_be32(media + 2 * ss + 28) != xfs_be32(base + 2 * ss + 28) - live ||
+            xfs_be64(media + 136) != xfs_be64(base + 136) - live ||
+            xfs_be64(media + 144) != xfs_be64(base + 144) - (block ? 1 : 0))
+                return -1;
+        ok = alloc_test_check(media, ss, &w) >= 0;
+        kmem_free(w.recs, ALLOC_TEST_RECORDS * sizeof(w.recs[0]));
+        return ok ? k : -1;
+}
+
+static int
+dir_test_step(struct xfs_mount *xm, struct xfs_inode *dp, struct dir_test *dt, unsigned s)
+{
+        static const struct vattr dir_va = {
+                .va_type = VDIR, .va_mode = 0750, .va_uid = 7, .va_gid = 8
+        };
+        struct xfs_inode *fp = NULL;
+        int error;
+
+        if (s < DIR_TEST_FILES)
+                return xfs_create_inode(dp, dir_test_names[s], &create_test_va, &dt->inos[s]);
+        if (s == 6)
+                return xfs_create_inode(dp, "sub", &dir_va, &dt->inos[6]);
+        if ((error = xfs_read_inode(xm, dt->inos[1], &fp)) != 0)
+                return error;
+        error = xfs_remove_inode(dp, dir_test_names[1], fp);
+        if (error == 0)
+                error = xfs_free_unlinked(fp);
+        xfs_free_inode(fp);
+        return error;
+}
+
+static void
+test_xfs_live_dirs(struct xfs_mount *xm)
+{
+        const uint64_t sectors = xm->dev->bd_nsectors;
+        const unsigned secsize = xm->dev->bd_secsize;
+        const unsigned sizes[] = { 512, 4096 };
+        const size_t bytes = ALLOC_TEST_BLOCKS * XFS_BLOCK_SIZE;
+        unsigned char *media = kmem_alloc(bytes, KM_SLEEP);
+        unsigned char *durable = kmem_alloc(bytes, KM_SLEEP);
+        unsigned char *base = kmem_alloc(bytes, KM_SLEEP);
+
+        recovery_disk.large = media;
+        recovery_disk.large_durable = durable;
+        recovery_disk.large_size = bytes;
+        recovery_disk.track = 1;
+        recovery_disk.ndirty = 0;
+        for (unsigned n = 0; n < sizeof(sizes) / sizeof(sizes[0]); n++) {
+                const unsigned ss = sizes[n];
+                struct dir_test dt = { 0, { 0 } };
+                unsigned total = 0;
+                int last = 0;
+
+                xm->dev->bd_secsize = ss;
+                xm->dev->bd_nsectors = bytes / ss;
+                dt.ftype = create_test_base(xm, ss, base);
+                CHECK(dir_test_state(base, base, ss, &dt) == 0);
+
+                for (unsigned fail = 0; fail == 0 || fail <= total; fail++) {
+                        struct xfs_inode *dp = NULL;
+                        int error = 0, state;
+
+                        memcpy(media, base, bytes);
+                        memcpy(durable, base, bytes);
+                        binval(xm->dev);
+                        recovery_disk.fail = recovery_disk.step = 0;
+                        CHECK(xfs_super(xm) == 0);
+                        CHECK(xfs_log_open(xm) == 0);
+                        if (xm->log == NULL)
+                                break;
+                        CHECK(xfs_read_inode(xm, CREATE_TEST_DIR, &dp) == 0);
+                        if (dp == NULL) {
+                                xfs_log_close(xm, 0);
+                                break;
+                        }
+                        recovery_disk.step = 0;
+                        recovery_disk.fail = fail;
+                        for (unsigned s = 0; s < DIR_TEST_STEPS && error == 0; s++) {
+                                uint64_t ino;
+
+                                error = dir_test_step(xm, dp, &dt, s);
+                                if (fail != 0 || error != 0)
+                                        continue;
+                                CHECK(dir_test_state(media, base, ss, &dt) == (int)s + 1);
+                                CHECK(xfs_create_inode(dp, "old", &create_test_va, &ino) ==
+                                    EEXIST);
+                                if (s < DIR_TEST_FILES)
+                                        CHECK(xfs_create_inode(dp, dir_test_names[s],
+                                            &create_test_va, &ino) == EEXIST);
+                        }
+                        if (error == 0)
+                                error = xfs_log_close(xm, 1);
+                        else
+                                (void)xfs_log_close(xm, 0);
+                        if (fail == 0) {
+                                CHECK(error == 0);
+                                CHECK(dp->format == XFS_EXTENTS && dp->attr.va_nlink ==
+                                    xfs_be32(base + CREATE_TEST_DIR * 256 + 16) + 1);
+                                total = recovery_disk.step;
+                                CHECK(xfs_clean_log(xm) == 0);
+                                CHECK(dir_test_state(media, base, ss, &dt) == DIR_TEST_STEPS);
+                                xfs_free_inode(dp);
+                                continue;
+                        }
+                        xfs_free_inode(dp);
+                        CHECK(error == EIO);
+                        /* The power failed: only flushed writes remain. */
+                        memcpy(media, durable, bytes);
+                        binval(xm->dev);
+                        recovery_disk.fail = recovery_disk.step = 0;
+                        CHECK(xfs_recover(xm) == 0);
+                        CHECK(xfs_clean_log(xm) == 0);
+                        state = dir_test_state(media, base, ss, &dt);
+                        CHECK(state >= last);
+                        if (state >= last)
+                                last = state;
+                }
+                CHECK(last == DIR_TEST_STEPS);
+                CHECK(total >= 3 * DIR_TEST_STEPS);
+        }
+        recovery_disk.track = 0;
+        recovery_disk.ndirty = 0;
+        recovery_disk.large = recovery_disk.large_durable = NULL;
+        recovery_disk.large_size = 0;
+        recovery_disk.fail = recovery_disk.step = 0;
+        xm->dev->bd_secsize = secsize;
+        xm->dev->bd_nsectors = sectors;
+        binval(xm->dev);
+        kmem_free(base, bytes);
+        kmem_free(durable, bytes);
+        kmem_free(media, bytes);
+}
+
 static void
 test_xfs_recovery_io(void)
 {
@@ -8882,6 +9342,8 @@ test_xfs_recovery_io(void)
         test_xfs_live_write(xm);
         test_xfs_live_create(xm);
         test_xfs_live_remove(xm);
+        test_xfs_dir_block_edits();
+        test_xfs_live_dirs(xm);
         test_xfs_orphan_extent_reclaim(xm, 0);
         test_xfs_orphan_extent_reclaim(xm, 1);
         test_xfs_orphan_attr_reclaim(xm);

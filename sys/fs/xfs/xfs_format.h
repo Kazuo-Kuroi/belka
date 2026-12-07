@@ -80,6 +80,7 @@
 #define XFS_BLFT_AGFL           6
 #define XFS_BLFT_AGI            7
 #define XFS_BLFT_DINO           8
+#define XFS_BLFT_DIR_BLOCK      10
 #define XFS_BLFT_SB             18
 #define XFS_BUF_CHUNK           128
 #define XFS_BUF_MAX_BYTES       (64 * 1024)

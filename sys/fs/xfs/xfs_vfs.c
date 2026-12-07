@@ -586,10 +586,20 @@ xfs_rename(struct vnode *sdvp, const char *snm __unused,
 }
 
 static int
-xfs_mkdir(struct vnode *dvp, const char *name __unused,
-    struct vattr *va __unused, struct vnode **vpp __unused, struct cred *cr __unused)
+xfs_mkdir(struct vnode *dvp, const char *name, struct vattr *va, struct vnode **vpp,
+    struct cred *cr __unused)
 {
-        return unwritten(dvp);
+        struct xfs_inode *dp = dvp->v_data;
+        uint64_t ino = 0;
+        int error;
+
+        if (dp->mount->log == NULL)
+                return EROFS;
+        va->va_type = VDIR;
+        error = xfs_create_inode(dp, name, va, &ino);
+        if (error == 0)
+                error = xfs_vget(dp->mount, ino, vpp);
+        return error;
 }
 
 static int

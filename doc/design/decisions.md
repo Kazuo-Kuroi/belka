@@ -6714,3 +6714,21 @@ release of a file with no links frees it. Details are in
 - **Chunks stay.** Freeing the last inode of a chunk leaves the chunk
   allocated. Releasing chunks, as recovery already can, comes with chunk
   allocation.
+
+## XFS V4 writer: block-form directories and mkdir (2026-12-07)
+
+Directories grow past the inode, and `VOP_MKDIR` makes them. Details
+are in [xfs-v4.md](xfs-v4.md#stage-3-writer-directories).
+
+- **Conversion on its own.** A short-form directory that outgrows the
+  inode becomes a block-form directory in a transaction of its own
+  before the entry is added. Each transaction stays small, and a crash
+  between them leaves a valid directory without the name.
+- **Offsets kept.** Short-form offsets are the block-form offsets the
+  entries get, and block edits never move an entry. Readdir positions
+  stay valid across conversion and edits.
+- **Pure block edits.** `xfs_dirw.c` changes a block's bytes and
+  nothing else, so a self-test can check them against a model without
+  a volume. The writer logs only the 128-byte chunks that changed.
+- **Leaf form later.** A full block fails with `EOPNOTSUPP` until the
+  leaf form, with its separate index and free-space blocks, is written.

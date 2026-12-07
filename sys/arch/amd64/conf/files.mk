@@ -93,6 +93,7 @@ MI_SRCS         := sys/kern/init_main.c \
                    sys/fs/xfs/xfs_trans.c \
                    sys/fs/xfs/xfs_alloc.c \
                    sys/fs/xfs/xfs_dir.c \
+                   sys/fs/xfs/xfs_dirw.c \
                    sys/fs/xfs/xfs_attr.c \
                    sys/fs/xfs/xfs_vfs.c \
                    sys/fs/fifofs/fifo_vnops.c \

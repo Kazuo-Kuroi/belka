@@ -92,6 +92,13 @@ xfs_read_block(struct xfs_mount *xm, uint64_t fsb, void *dst)
  * Write a data block straight to the device, past the buffer cache, after
  * dropping any cached copy of the block from its earlier life as metadata.
  */
+/* The linear block of filesystem block fsb, for a run of count. */
+int
+xfs_fsblock(struct xfs_mount *xm, uint64_t fsb, uint32_t count, uint64_t *bno)
+{
+        return fsblock(xm, fsb, count, bno);
+}
+
 int
 xfs_write_block(struct xfs_mount *xm, uint64_t fsb, const void *src)
 {
