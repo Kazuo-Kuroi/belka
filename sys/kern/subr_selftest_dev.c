@@ -8495,10 +8495,51 @@ create_test_state(const unsigned char *media, const unsigned char *base, unsigne
         return k;
 }
 
+/*
+ * The create and remove tests image: the recovered mixed fixture grown
+ * with free space, and inode 194 a short-form directory with one entry,
+ * "old", for inode 128. Returns whether entries carry a file type.
+ */
+static const struct vattr create_test_va = {
+        .va_type = VREG, .va_mode = 0640, .va_uid = 7, .va_gid = 8
+};
+
+static unsigned
+create_test_base(struct xfs_mount *xm, unsigned ss, unsigned char *base)
+{
+        static const struct xfs_alloc_rec recs[] = { { 47, 3 }, { 51, 1 }, { 200, 300 } };
+        unsigned char *media = recovery_disk.large, *dir = base + CREATE_TEST_DIR * 256;
+        const size_t bytes = recovery_disk.large_size;
+        unsigned ftype;
+
+        recovery_test_mixed_reclaim_image(ss, 0, 20, 0);
+        media[101] |= XFS_V4_ALIGN;
+        memcpy(recovery_disk.large_durable, media, bytes);
+        recovery_disk.fail = recovery_disk.step = 0;
+        CHECK(xfs_recover(xm) == 0);
+        memcpy(base, media, bytes);
+        alloc_test_image(base, ss, recs, 3);
+        ftype = xm->ftype;
+        recovery_test_be32(dir, XFS_INODE_MAGIC << 16 | S_IFDIR | 0755);
+        dir[5] = XFS_LOCAL;
+        memset(dir + 56, 0, 24);
+        memset(dir + XFS_INODE_CORE, 0, 256 - XFS_INODE_CORE);
+        recovery_test_be64(dir + 56, 6 + 3 + 3 + 4 + ftype);
+        dir[XFS_INODE_CORE] = 1;
+        recovery_test_be32(dir + XFS_INODE_CORE + 2, 128);
+        dir[XFS_INODE_CORE + 6] = 3;
+        dir[XFS_INODE_CORE + 8] = 48;
+        memcpy(dir + XFS_INODE_CORE + 9, "old", 3);
+        if (ftype)
+                dir[XFS_INODE_CORE + 12] = 1;
+        recovery_test_be32(dir + XFS_INODE_CORE + 12 + ftype, 128);
+        return ftype;
+}
+
 static void
 test_xfs_live_create(struct xfs_mount *xm)
 {
-        static const struct xfs_alloc_rec recs[] = { { 47, 3 }, { 51, 1 }, { 200, 300 } };
+        const struct vattr *va = &create_test_va;
         const uint64_t sectors = xm->dev->bd_nsectors;
         const unsigned secsize = xm->dev->bd_secsize;
         const unsigned sizes[] = { 512, 4096 };
@@ -8506,8 +8547,6 @@ test_xfs_live_create(struct xfs_mount *xm)
         unsigned char *media = kmem_alloc(bytes, KM_SLEEP);
         unsigned char *durable = kmem_alloc(bytes, KM_SLEEP);
         unsigned char *base = kmem_alloc(bytes, KM_SLEEP);
-        unsigned char *dir = base + CREATE_TEST_DIR * 256;
-        const struct vattr va = { .va_type = VREG, .va_mode = 0640, .va_uid = 7, .va_gid = 8 };
 
         recovery_disk.large = media;
         recovery_disk.large_durable = durable;
@@ -8521,28 +8560,7 @@ test_xfs_live_create(struct xfs_mount *xm)
 
                 xm->dev->bd_secsize = ss;
                 xm->dev->bd_nsectors = bytes / ss;
-                recovery_test_mixed_reclaim_image(ss, 0, 20, 0);
-                media[101] |= XFS_V4_ALIGN;
-                memcpy(durable, media, bytes);
-                recovery_disk.fail = recovery_disk.step = 0;
-                CHECK(xfs_recover(xm) == 0);
-                memcpy(base, media, bytes);
-                alloc_test_image(base, ss, recs, 3);
-                ftype = xm->ftype;
-                /* A directory with one entry, "old", for inode 128. */
-                recovery_test_be32(dir, XFS_INODE_MAGIC << 16 | S_IFDIR | 0755);
-                dir[5] = XFS_LOCAL;
-                memset(dir + 56, 0, 24);
-                memset(dir + XFS_INODE_CORE, 0, 256 - XFS_INODE_CORE);
-                recovery_test_be64(dir + 56, 6 + 3 + 3 + 4 + ftype);
-                dir[XFS_INODE_CORE] = 1;
-                recovery_test_be32(dir + XFS_INODE_CORE + 2, 128);
-                dir[XFS_INODE_CORE + 8] = 48;
-                dir[XFS_INODE_CORE + 6] = 3;
-                memcpy(dir + XFS_INODE_CORE + 9, "old", 3);
-                if (ftype)
-                        dir[XFS_INODE_CORE + 12] = 1;
-                recovery_test_be32(dir + XFS_INODE_CORE + 12 + ftype, 128);
+                ftype = create_test_base(xm, ss, base);
                 CHECK(create_test_state(base, base, ss, ftype) == 0);
 
                 for (unsigned fail = 0; fail == 0 || fail <= total; fail++) {
@@ -8567,14 +8585,14 @@ test_xfs_live_create(struct xfs_mount *xm)
                         for (unsigned s = 0; s < CREATE_TEST_STEPS && error == 0; s++) {
                                 uint64_t ino = 0;
 
-                                error = xfs_create_inode(dp, create_test_names[s], &va, &ino);
+                                error = xfs_create_inode(dp, create_test_names[s], va, &ino);
                                 if (fail != 0 || error != 0)
                                         continue;
                                 CHECK(create_test_state(media, base, ss, ftype) == (int)s + 1);
                                 CHECK(create_test_free(base, ss, (uint32_t)ino) == 1);
-                                CHECK(xfs_create_inode(dp, create_test_names[s], &va, &ino) ==
+                                CHECK(xfs_create_inode(dp, create_test_names[s], va, &ino) ==
                                     EEXIST);
-                                CHECK(xfs_create_inode(dp, "old", &va, &ino) == EEXIST);
+                                CHECK(xfs_create_inode(dp, "old", va, &ino) == EEXIST);
                         }
                         if (error == 0)
                                 error = xfs_log_close(xm, 1);
@@ -8620,6 +8638,218 @@ test_xfs_live_create(struct xfs_mount *xm)
         kmem_free(media, bytes);
 }
 
+/*
+ * Removal: from the create test's image with its three files made and
+ * gamma-file given three blocks and a bit, remove the names in the order
+ * below and free each inode, with a crash at every write.
+ */
+static const unsigned remove_test_order[CREATE_TEST_STEPS] = { 0, 2, 1 };
+
+struct remove_test {
+        uint64_t inos[CREATE_TEST_STEPS];       /* by name */
+        uint64_t blocks[CREATE_TEST_STEPS];
+        unsigned ftype;
+};
+
+/*
+ * How many names the image shows removed, or -1: the directory lists the
+ * rest in order, each removed inode is free (a free core, its free bit
+ * set) and on no unlinked list, the others are as made, and the AGI,
+ * superblock and free-space counts have taken back exactly what the
+ * removed files held.
+ */
+static int
+remove_test_state(const unsigned char *media, const unsigned char *base, unsigned ss,
+    const struct remove_test *rt)
+{
+        const unsigned char *dir = media + CREATE_TEST_DIR * 256, *fork = dir + XFS_INODE_CORE;
+        const unsigned char *agi = media + 2 * ss, *base_agi = base + 2 * ss;
+        const unsigned ftype = rt->ftype;
+        unsigned cursor = 6 + 3 + 3 + 4 + ftype;
+        uint64_t freed = 0;
+        struct alloc_test_walk w;
+        int k, removed[CREATE_TEST_STEPS] = { 0 }, ok;
+
+        if (fork[0] < 1 || fork[0] > 1 + CREATE_TEST_STEPS || memcmp(fork + 9, "old", 3) != 0)
+                return -1;
+        k = 1 + CREATE_TEST_STEPS - fork[0];
+        for (int s = 0; s < k; s++)
+                removed[remove_test_order[s]] = 1;
+        for (unsigned i = 0; i < CREATE_TEST_STEPS; i++) {
+                const unsigned char *inode = media + rt->inos[i] * 256;
+                const size_t len = strlen(create_test_names[i]);
+
+                if (removed[i]) {
+                        if (xfs_be16(inode) != XFS_INODE_MAGIC || xfs_be16(inode + 2) != 0 ||
+                            xfs_be32(inode + 16) != 0 || xfs_be64(inode + 64) != 0 ||
+                            xfs_be32(inode + 76) != 0 ||
+                            create_test_free(media, ss, (uint32_t)rt->inos[i]) != 1)
+                                return -1;
+                        freed += rt->blocks[i];
+                        continue;
+                }
+                if (fork[cursor] != len || memcmp(fork + cursor + 3, create_test_names[i], len) ||
+                    xfs_be32(fork + cursor + 3 + len + ftype) != rt->inos[i] ||
+                    xfs_be16(inode + 2) != (S_IFREG | 0640) || xfs_be32(inode + 16) != 1 ||
+                    xfs_be64(inode + 64) != rt->blocks[i] ||
+                    create_test_free(media, ss, (uint32_t)rt->inos[i]) != 0)
+                        return -1;
+                cursor += 3 + (unsigned)len + ftype + 4;
+        }
+        if (xfs_be64(dir + 56) != cursor)
+                return -1;
+        for (unsigned b = 0; b < 64; b++)
+                if (xfs_be32(agi + XFS_AGI_UNLINK + 4 * b) != UINT32_MAX)
+                        return -1;
+        if (xfs_be32(agi + 28) != xfs_be32(base_agi + 28) + (uint32_t)k ||
+            xfs_be64(media + 136) != xfs_be64(base + 136) + (uint64_t)k ||
+            xfs_be64(media + 144) != xfs_be64(base + 144) + freed)
+                return -1;
+        ok = alloc_test_check(media, ss, &w) >= 0;
+        kmem_free(w.recs, ALLOC_TEST_RECORDS * sizeof(w.recs[0]));
+        return ok ? k : -1;
+}
+
+static void
+test_xfs_live_remove(struct xfs_mount *xm)
+{
+        const uint64_t sectors = xm->dev->bd_nsectors;
+        const unsigned secsize = xm->dev->bd_secsize;
+        const unsigned sizes[] = { 512, 4096 };
+        const size_t bytes = ALLOC_TEST_BLOCKS * XFS_BLOCK_SIZE;
+        const size_t data = 3 * XFS_BLOCK_SIZE + 100;
+        unsigned char *media = kmem_alloc(bytes, KM_SLEEP);
+        unsigned char *durable = kmem_alloc(bytes, KM_SLEEP);
+        unsigned char *base = kmem_alloc(bytes, KM_SLEEP);
+        unsigned char *src = kmem_alloc(data, KM_SLEEP);
+
+        recovery_disk.large = media;
+        recovery_disk.large_durable = durable;
+        recovery_disk.large_size = bytes;
+        recovery_disk.track = 1;
+        recovery_disk.ndirty = 0;
+        memset(src, 'R', data);
+        for (unsigned n = 0; n < sizeof(sizes) / sizeof(sizes[0]); n++) {
+                const unsigned ss = sizes[n];
+                struct remove_test rt = { { 0 }, { 0 }, 0 };
+                struct xfs_inode *dp = NULL, *fp = NULL;
+                unsigned total = 0;
+                int last = 0;
+
+                xm->dev->bd_secsize = ss;
+                xm->dev->bd_nsectors = bytes / ss;
+                rt.ftype = create_test_base(xm, ss, base);
+
+                /* Make the files, with no crash, and take that as the base. */
+                memcpy(media, base, bytes);
+                memcpy(durable, base, bytes);
+                binval(xm->dev);
+                recovery_disk.fail = recovery_disk.step = 0;
+                CHECK(xfs_super(xm) == 0);
+                CHECK(xfs_log_open(xm) == 0);
+                if (xm->log == NULL)
+                        break;
+                CHECK(xfs_read_inode(xm, CREATE_TEST_DIR, &dp) == 0);
+                for (unsigned s = 0; dp != NULL && s < CREATE_TEST_STEPS; s++)
+                        CHECK(xfs_create_inode(dp, create_test_names[s], &create_test_va,
+                            &rt.inos[s]) == 0);
+                CHECK(xfs_read_inode(xm, rt.inos[2], &fp) == 0);
+                if (fp != NULL) {
+                        struct iovec iov = { src, data };
+                        struct uio uio = {
+                                &iov, 1, 0, (ssize_t)data, UIO_NOLIMIT, UIO_SYSSPACE, UIO_WRITE
+                        };
+
+                        CHECK(xfs_write_inode(fp, &uio, 0, kcred) == 0);
+                        rt.blocks[2] = (uint64_t)fp->attr.va_nblocks / (XFS_BLOCK_SIZE / 512);
+                        xfs_free_inode(fp);
+                }
+                if (dp != NULL)
+                        xfs_free_inode(dp);
+                CHECK(xfs_log_close(xm, 1) == 0);
+                CHECK(xfs_clean_log(xm) == 0);
+                CHECK(rt.blocks[2] == 4);
+                memcpy(base, media, bytes);
+                CHECK(remove_test_state(base, base, ss, &rt) == 0);
+
+                for (unsigned fail = 0; fail == 0 || fail <= total; fail++) {
+                        int error = 0, state;
+
+                        memcpy(media, base, bytes);
+                        memcpy(durable, base, bytes);
+                        binval(xm->dev);
+                        recovery_disk.fail = recovery_disk.step = 0;
+                        CHECK(xfs_super(xm) == 0);
+                        CHECK(xfs_log_open(xm) == 0);
+                        if (xm->log == NULL)
+                                break;
+                        dp = NULL;
+                        CHECK(xfs_read_inode(xm, CREATE_TEST_DIR, &dp) == 0);
+                        if (dp == NULL) {
+                                xfs_log_close(xm, 0);
+                                break;
+                        }
+                        recovery_disk.step = 0;
+                        recovery_disk.fail = fail;
+                        for (unsigned s = 0; s < CREATE_TEST_STEPS && error == 0; s++) {
+                                const unsigned i = remove_test_order[s];
+
+                                fp = NULL;
+                                error = xfs_read_inode(xm, rt.inos[i], &fp);
+                                if (error != 0)
+                                        break;
+                                if (fail == 0 && s == 0)
+                                        CHECK(xfs_remove_inode(dp, "missing", fp) == ENOENT);
+                                error = xfs_remove_inode(dp, create_test_names[i], fp);
+                                if (error == 0)
+                                        error = xfs_free_unlinked(fp);
+                                xfs_free_inode(fp);
+                                if (fail == 0 && error == 0)
+                                        CHECK(remove_test_state(media, base, ss, &rt) ==
+                                            (int)s + 1);
+                        }
+                        if (error == 0)
+                                error = xfs_log_close(xm, 1);
+                        else
+                                (void)xfs_log_close(xm, 0);
+                        xfs_free_inode(dp);
+                        if (fail == 0) {
+                                CHECK(error == 0);
+                                total = recovery_disk.step;
+                                CHECK(xfs_clean_log(xm) == 0);
+                                CHECK(remove_test_state(media, base, ss, &rt) ==
+                                    CREATE_TEST_STEPS);
+                                continue;
+                        }
+                        CHECK(error == EIO);
+                        /* The power failed: recovery reclaims what stays unlinked. */
+                        memcpy(media, durable, bytes);
+                        binval(xm->dev);
+                        recovery_disk.fail = recovery_disk.step = 0;
+                        CHECK(xfs_recover(xm) == 0);
+                        CHECK(xfs_clean_log(xm) == 0);
+                        state = remove_test_state(media, base, ss, &rt);
+                        CHECK(state >= last);
+                        if (state >= last)
+                                last = state;
+                }
+                CHECK(last == CREATE_TEST_STEPS);
+                CHECK(total >= 3 * CREATE_TEST_STEPS);
+        }
+        recovery_disk.track = 0;
+        recovery_disk.ndirty = 0;
+        recovery_disk.large = recovery_disk.large_durable = NULL;
+        recovery_disk.large_size = 0;
+        recovery_disk.fail = recovery_disk.step = 0;
+        xm->dev->bd_secsize = secsize;
+        xm->dev->bd_nsectors = sectors;
+        binval(xm->dev);
+        kmem_free(src, data);
+        kmem_free(base, bytes);
+        kmem_free(durable, bytes);
+        kmem_free(media, bytes);
+}
+
 static void
 test_xfs_recovery_io(void)
 {
@@ -8651,6 +8881,7 @@ test_xfs_recovery_io(void)
         test_xfs_live_free_space(xm);
         test_xfs_live_write(xm);
         test_xfs_live_create(xm);
+        test_xfs_live_remove(xm);
         test_xfs_orphan_extent_reclaim(xm, 0);
         test_xfs_orphan_extent_reclaim(xm, 1);
         test_xfs_orphan_attr_reclaim(xm);

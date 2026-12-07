@@ -220,6 +220,7 @@ int xfs_log_encode_full_buffer(unsigned char *, size_t, uint64_t, unsigned,
 int xfs_log_encode_cancel_buffer(unsigned char *, size_t, uint64_t, unsigned);
 int xfs_log_encode_buffer_chunks(unsigned char *, size_t, uint64_t, unsigned,
     unsigned, uint32_t);
+int xfs_log_encode_inode_link(unsigned char *, size_t, uint64_t, unsigned, unsigned);
 #define XFS_LOG_INODE_FORMAT 56
 int xfs_log_encode_inode(unsigned char *, size_t, uint64_t, uint64_t, unsigned,
     unsigned);

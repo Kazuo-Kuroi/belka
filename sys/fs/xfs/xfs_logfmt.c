@@ -583,3 +583,30 @@ xfs_log_encode_buffer_chunks(unsigned char *p, size_t capacity, uint64_t block,
         log_store_le32(p + 20, map);
         return (int)XFS_BUF_FORMAT_BYTES(sectors * XFS_LOG_BASIC);
 }
+
+/*
+ * An inode buffer item for one inode's next-unlinked pointer: the cluster
+ * of the given basic blocks, with the inode-unlink flag and only the chunk
+ * where the inode at byte offset starts marked. Replay takes the four
+ * pointer bytes from that chunk. The chunk follows as a second vector.
+ */
+int
+xfs_log_encode_inode_link(unsigned char *p, size_t capacity, uint64_t block,
+    unsigned sectors, unsigned offset)
+{
+        unsigned chunks = sectors * (XFS_LOG_BASIC / XFS_BUF_CHUNK);
+        unsigned words = (chunks + 31) / 32, bit = offset / XFS_BUF_CHUNK;
+        unsigned bytes = XFS_BUF_FORMAT_BYTES(sectors * XFS_LOG_BASIC);
+
+        if (sectors == 0 || sectors > XFS_BUF_MAX_BYTES / XFS_LOG_BASIC ||
+            offset % XFS_BUF_CHUNK != 0 || bit >= chunks || capacity < bytes)
+                return -1;
+        log_store_le32(p, XFS_LI_BUF | (2u << 16));
+        log_store_le32(p + 4, (sectors << 16) | XFS_BLF_INODE_BUF);
+        log_store_le32(p + 8, (uint32_t)block);
+        log_store_le32(p + 12, (uint32_t)(block >> 32));
+        log_store_le32(p + 16, words);
+        for (unsigned i = 0; i < words; i++)
+                log_store_le32(p + 20 + i * 4, i == bit / 32 ? UINT32_C(1) << (bit % 32) : 0);
+        return (int)bytes;
+}

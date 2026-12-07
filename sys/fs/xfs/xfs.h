@@ -122,6 +122,8 @@ int xfs_inode_home(struct xfs_mount *, uint64_t, struct xfs_inode_addr *);
 int xfs_setattr_inode(struct xfs_inode *, const struct vattr *);
 int xfs_write_inode(struct xfs_inode *, struct uio *, int, struct cred *);
 int xfs_create_inode(struct xfs_inode *, const char *, const struct vattr *, uint64_t *);
+int xfs_remove_inode(struct xfs_inode *, const char *, struct xfs_inode *);
+int xfs_free_unlinked(struct xfs_inode *);
 
 /*
  * Free-space changes inside one writer transaction, on one group: each
@@ -163,6 +165,9 @@ int xfs_alloc_log(struct xfs_alloc_trans *, struct xfs_log_vector *, size_t, siz
 int xfs_alloc_write_home(struct xfs_alloc_trans *);
 int xfs_ialloc_begin(struct xfs_alloc_trans *);
 int xfs_ialloc_take(struct xfs_alloc_trans *, uint32_t *);
+int xfs_ialloc_give(struct xfs_alloc_trans *, uint32_t);
+uint32_t xfs_iunlink_head(const struct xfs_alloc_trans *, uint32_t);
+void xfs_iunlink_set_head(struct xfs_alloc_trans *, uint32_t, uint32_t);
 /* One-transaction frees and allocations, for tests and later callers. */
 int xfs_free_extent(struct xfs_mount *, uint64_t, uint32_t);
 int xfs_alloc_extent(struct xfs_mount *, uint64_t, uint32_t, uint32_t, uint64_t *, uint32_t *);

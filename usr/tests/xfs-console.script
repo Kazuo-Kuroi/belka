@@ -168,6 +168,8 @@ expect Operation not supported
 expect \r\nbtree-1\r\n
 send echo created > /mnt/xfs/small/new && touch /mnt/xfs/small/new && echo again >> /mnt/xfs/small/new && cat /mnt/xfs/small/new && ls /mnt/xfs/small | tr '\\n' ' '; echo create-$?\r
 expect \r\ncreated\r\nagain\r\nhello local new remote create-0\r\n
+send echo temp > /mnt/xfs/small/temp && exec 3< /mnt/xfs/small/temp && rm /mnt/xfs/small/temp && cat <&3 && exec 3<&- && ls /mnt/xfs/small | tr '\\n' ' '; rm /mnt/xfs/small/temp 2>/dev/null; echo remove-$?\r
+expect \r\ntemp\r\nhello local new remote remove-1\r\n
 send echo more >> /mnt/xfs/small/hello; echo append-$?; cat /mnt/xfs/small/hello\r
 expect \r\nappend-0\r\nBelka XFS V4\r\nmore\r\n
 send printf 'appended\\n' >> /mnt/xfs/data/extents; wc -c < /mnt/xfs/data/extents; tail -c 9 /mnt/xfs/data/extents\r
@@ -178,7 +180,7 @@ send echo fresh > /mnt/xfs/data/prealloc; cat /mnt/xfs/data/prealloc\r
 expect \r\nfresh\r\n 30000
 send umount /mnt/xfs; mount -F xfs -o ro /dev/vd4 /mnt/xfs && stat -f '%Lp %u %g' /mnt/xfs/small/hello; cat /mnt/xfs/small/new; wc -c < /mnt/xfs/data/extents; tail -c 9 /mnt/xfs/data/extents | dd bs=4 count=1 2>/dev/null; echo; umount /mnt/xfs\r
 expect \r\n751 12 34\r\ncreated\r\nagain\r\n193849\r\nxxxx\r\n 30000
-send mount -F xfs -o writer /dev/nvd1 /mnt/xfs && chmod 640 /mnt/xfs/small/hello && chown 56:78 /mnt/xfs/small/hello && true > /mnt/xfs/data/extents && echo 4k >> /mnt/xfs/small/hello && echo four > /mnt/xfs/small/new4k; echo writer-4k-$?\r
+send mount -F xfs -o writer /dev/nvd1 /mnt/xfs && chmod 640 /mnt/xfs/small/hello && chown 56:78 /mnt/xfs/small/hello && true > /mnt/xfs/data/extents && echo 4k >> /mnt/xfs/small/hello && echo four > /mnt/xfs/small/new4k && echo gone > /mnt/xfs/small/gone && rm /mnt/xfs/small/gone && ! ls /mnt/xfs/small/gone 2>/dev/null; echo writer-4k-$?\r
 expect \r\nwriter-4k-0\r\n 30000
 send printf 'converted\\n' | dd of=/mnt/xfs/data/prealloc bs=4096 seek=3 conv=notrunc 2>/dev/null; for b in 3 4; do dd if=/mnt/xfs/data/prealloc bs=4096 skip=$b count=1 2>/dev/null | tr -d '\\000'; done; wc -c < /mnt/xfs/data/prealloc; umount /mnt/xfs; echo umount-4k-$?\r
 expect \r\nconverted\r\n16400\r\numount-4k-0\r\n 30000

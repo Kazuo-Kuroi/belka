@@ -1202,3 +1202,86 @@ out:
         kmem_free(p, XFS_BLOCK_SIZE);
         return error;
 }
+
+/*
+ * Give inode agino back: descend the keys to the leaf whose record holds
+ * it, set its free bit and raise the record's, the AGI's and the
+ * superblock's free counts. The chunk stays allocated even when all of it
+ * is free, which a stock volume allows.
+ */
+int
+xfs_ialloc_give(struct xfs_alloc_trans *t, uint32_t agino)
+{
+        unsigned char *p;
+        uint32_t agb = xfs_be32(t->agi.data + AGI_ROOT);
+        unsigned level = xfs_be32(t->agi.data + AGI_LEVEL);
+        uint64_t ifree = xfs_be64(t->sb.data + 136);
+        struct xfs_alloc_buf *b;
+        int error;
+
+        if (!t->has_agi)
+                return EINVAL;
+        if (t->iused == XFS_IALLOC_BLOCKS)
+                return EIO;
+        p = kmem_alloc(XFS_BLOCK_SIZE, KM_SLEEP);
+        while (level-- > 1) {
+                unsigned n, i = 0;
+
+                if ((error = peek_iblock(t, agb, level, p)) != 0)
+                        goto out;
+                n = xfs_be16(p + 6);
+                while (i + 1 < n && xfs_be32(p + HEADER + 4 * (i + 1)) <= agino)
+                        i++;
+                agb = xfs_be32(p + HEADER + INOBT_NODE_MAX * 4 + 4 * i);
+        }
+        b = &t->iblocks[t->iused];
+        if ((error = peek_iblock(t, agb, 0, p)) != 0 ||
+            (error = load(t->xm, b, (t->base + agb) * (XFS_BLOCK_SIZE / XFS_LOG_BASIC),
+            XFS_BLOCK_SIZE, XFS_BLFT_BTREE)) != 0)
+                goto out;
+        error = EIO;
+        if (memcmp(b->data, p, XFS_BLOCK_SIZE) != 0)
+                goto out;
+        for (unsigned i = 0; i < xfs_be16(p + 6); i++) {
+                const unsigned char *r = p + HEADER + 16 * i;
+                const uint32_t first = xfs_be32(r);
+                uint64_t mask = xfs_be64(r + 8);
+                const uint32_t free = xfs_be32(t->agi.data + AGI_FREECOUNT);
+
+                if (agino < first || agino - first >= 64)
+                        continue;
+                if (xfs_be32(r + 4) != popcount64(mask) ||
+                    ((mask >> (agino - first)) & 1) != 0 ||
+                    free >= xfs_be32(t->agi.data + AGI_COUNT))
+                        goto out;
+                b->agb = agb;
+                t->iused++;
+                mask |= UINT64_C(1) << (agino - first);
+                store_be32(b->data + HEADER + 16 * i + 8, (uint32_t)(mask >> 32));
+                store_be32(b->data + HEADER + 16 * i + 12, (uint32_t)mask);
+                set_field(b, HEADER + 16 * i + 4, xfs_be32(r + 4) + 1);
+                touch(b, HEADER + 16 * i + 8, 8);
+                set_field(&t->agi, AGI_FREECOUNT, free + 1);
+                ifree++;
+                set_field(&t->sb, 136, (uint32_t)(ifree >> 32));
+                set_field(&t->sb, 140, (uint32_t)ifree);
+                error = 0;
+                break;
+        }
+out:
+        kmem_free(p, XFS_BLOCK_SIZE);
+        return error;
+}
+
+/* The head of the AGI unlinked bucket that agino hashes to. */
+uint32_t
+xfs_iunlink_head(const struct xfs_alloc_trans *t, uint32_t agino)
+{
+        return xfs_be32(t->agi.data + XFS_AGI_UNLINK + 4 * (agino % 64));
+}
+
+void
+xfs_iunlink_set_head(struct xfs_alloc_trans *t, uint32_t agino, uint32_t head)
+{
+        set_field(&t->agi, XFS_AGI_UNLINK + 4 * (agino % 64), head);
+}

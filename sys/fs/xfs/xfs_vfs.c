@@ -460,10 +460,36 @@ xfs_readlink(struct vnode *vp, struct uio *uio, struct cred *cr __unused)
         return error;
 }
 
+/*
+ * The last reference to a file with no links: free it on disk, then drop
+ * it from core. Nothing can find it by name meanwhile.
+ */
 static int
-xfs_inactive(struct vnode *vp __unused, struct cred *cr __unused)
+xfs_inactive(struct vnode *vp, struct cred *cr __unused)
 {
-        return VN_INACTIVE_CACHE;
+        struct xfs_inode *ip = vp->v_data;
+        struct xfs_mount *xm = ip->mount;
+        struct xfs_inode **link;
+        int error;
+
+        if (vp->v_count != 0 || ip->attr.va_nlink != 0 || xm->log == NULL)
+                return VN_INACTIVE_CACHE;
+        if ((error = xfs_free_unlinked(ip)) != 0)
+                printf("xfs: %s: inode %ju stays on its unlinked list (error %d)\n",
+                    xm->dev->bd_name, (uintmax_t)ip->attr.va_nodeid, error);
+        mutex_lock(&xm->lock);
+        if (vp->v_count != 0) {
+                mutex_unlock(&xm->lock);
+                return VN_INACTIVE_CACHE;
+        }
+        for (link = &xm->inodes[inode_hash(ip->attr.va_nodeid)]; *link != ip;
+            link = &(*link)->next)
+                ;
+        *link = ip->next;
+        vp->v_data = NULL;
+        mutex_unlock(&xm->lock);
+        xfs_free_inode(ip);
+        return VN_INACTIVE_NOCACHE;
 }
 
 static int
@@ -522,8 +548,25 @@ xfs_create(struct vnode *dvp, const char *name, struct vattr *va, int excl,
 }
 
 static int
-xfs_remove(struct vnode *dvp, const char *name __unused,
-    struct cred *cr __unused)
+xfs_remove(struct vnode *dvp, const char *name, struct cred *cr)
+{
+        struct xfs_inode *dp = dvp->v_data;
+        struct vnode *vp;
+        int error;
+
+        if (dp->mount->log == NULL)
+                return EROFS;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+                return EINVAL;
+        if ((error = xfs_lookup(dvp, name, &vp, cr)) != 0)
+                return error;
+        error = xfs_remove_inode(dp, name, vp->v_data);
+        VN_RELE(vp);
+        return error;
+}
+
+static int
+xfs_rmdir(struct vnode *dvp, const char *name __unused, struct cred *cr __unused)
 {
         return unwritten(dvp);
 }
@@ -570,7 +613,7 @@ static const struct vnodeops xfs_vnodeops = {
         .vop_link = xfs_link,
         .vop_rename = xfs_rename,
         .vop_mkdir = xfs_mkdir,
-        .vop_rmdir = xfs_remove,
+        .vop_rmdir = xfs_rmdir,
         .vop_readdir = xfs_readdir,
         .vop_symlink = xfs_symlink,
         .vop_readlink = xfs_readlink,

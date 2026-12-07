@@ -1200,7 +1200,7 @@ takes nothing else, and an immutable one nothing at all.
 
 Not yet: holes and unwritten blocks that would need more extent records
 than the inode's list holds fail with `EOPNOTSUPP`, as does a B+tree data
-fork. Creation is described next; removal, directories and links come later.
+fork. Creation and removal are described next; directories and links come later.
 
 A kernel self-test writes to a two-block file on the grown fixture, in
 both sector sizes, with a crash at every write: an overwrite inside a
@@ -1267,3 +1267,52 @@ the console test creates `/small/new`, appends to it and lists the
 directory, reads the file back after a read-only remount, and creates
 `/small/new4k` on the 4 KiB copy. `xfs_repair -n` accepts both images
 and `xfs_db` reads the new files' mode, size, owner and block count.
+
+### Stage 3 writer: removal
+
+`VOP_REMOVE` looks the name up, then takes the directory's rwlock for
+update and the journal mutex, and checks again that the name still
+names the same file. One transaction logs the directory without the
+entry (the entries after it move up and keep their offsets) and the
+file's core with one link fewer and a new ctime. When that was the last
+link, the same transaction puts the inode at the head of its group's AGI
+unlinked bucket (agino modulo 64): the AGI as a partial buffer and the
+inode's old next-unlinked pointer as an inode buffer item. The item
+covers the inode's cluster with the inode-unlink flag and marks only the
+128-byte chunk where the inode starts; replay takes the four pointer
+bytes from it after the inode items.
+
+The file stays readable through references that are open. When the last
+one goes, `VOP_INACTIVE` frees it: its blocks one extent at a time, as a
+truncation to zero does, then one transaction that logs the free core
+(no mode, links, size, blocks or forks, as replay accepts for a free),
+sets its bit in the inode B+tree leaf, raises the record's, the AGI's
+and the superblock's free counts, and takes it off its list. The bucket
+takes its next pointer when it is the head; otherwise the chain is
+walked from the head through the homes, and the inode before it takes
+its next pointer, logged as another inode buffer item. Its own pointer
+becomes null the same way. The chunk stays allocated when it is all
+free, which a stock volume allows.
+
+A crash at any point leaves an orphan on its bucket at worst, with some
+of its blocks freed. Journal recovery reclaims it as it does Linux
+orphans (see "Mount-time recovery"). A free that fails
+on a live mount leaves the inode on its list and says so; a later clean
+unmount does not reclaim it.
+
+Not yet: directories (`VOP_RMDIR`), symbolic links and special files; a
+file with an attribute fork outside the inode or a B+tree data fork; a
+directory with eight-byte inode numbers. All fail with `EOPNOTSUPP`
+before any change. An immutable or append-only file gives `EPERM`.
+
+A kernel self-test starts from the creation test's image with its three
+files made, one of them given four blocks by a write, and removes the
+names and frees the inodes, in both sector sizes, with a crash at every
+write. After recovery the directory lists the names not yet removed in
+order; each removed inode has a free core and its free bit, every AGI
+bucket is empty, and the AGI, superblock and free-space counts have
+taken back exactly what the removed files held. A name not in the
+directory gives `ENOENT`. In `make test-xfs` the console test removes a
+file it holds open on the 512-byte copy, reads it through the open
+descriptor and lists the directory, and creates and removes a file on
+the 4 KiB copy; `xfs_repair -n` accepts both images.

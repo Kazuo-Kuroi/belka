@@ -6695,3 +6695,22 @@ Regular files take data on a writer mount. Details are in
 - **Padded local data.** A local data fork is logged at its exact length
   in the inode format, in a region padded to four bytes, as replay
   already read it.
+
+## XFS V4 writer: removal and inode free (2026-12-07)
+
+`VOP_REMOVE` removes regular files on a writer mount, and the last
+release of a file with no links frees it. Details are in
+[xfs-v4.md](xfs-v4.md#stage-3-writer-removal).
+
+- **Orphan first.** The last link goes in the transaction that puts the
+  inode on its AGI unlinked bucket, and the free comes later, at
+  `VOP_INACTIVE`. Open files stay readable after removal, and a crash in
+  between leaves an orphan for journal recovery's existing reclaim
+  rather than lost blocks or a free inode that a name still reaches.
+- **Inode buffer items for list pointers.** Next-unlinked pointers lie
+  outside the logged core, so they go in inode buffer items with the
+  inode-unlink flag over the inode's cluster, as replay already took
+  them from stock checkpoints.
+- **Chunks stay.** Freeing the last inode of a chunk leaves the chunk
+  allocated. Releasing chunks, as recovery already can, comes with chunk
+  allocation.
