@@ -6665,7 +6665,9 @@ Regular files take data on a writer mount. Details are in
 - **Trim before growing.** Blocks mapped past the end of file are freed
   before a write grows it, rather than written over, so preallocated or
   unwritten blocks past the end never become part of the file with
-  stale contents. Converting unwritten extents comes later.
+  stale contents. Unwritten extents inside the file are converted as
+  they are written, in transactions of the inode alone (added the same
+  day).
 - **Small runs.** At most 16 blocks are allocated per transaction, which
   keeps each one's journal record and free-space changes within the
   transaction limits whatever the tree shapes.

@@ -179,7 +179,9 @@ send echo fresh > /mnt/xfs/data/prealloc; cat /mnt/xfs/data/prealloc\r
 expect \r\nfresh\r\n 30000
 send umount /mnt/xfs; mount -F xfs -o ro /dev/vd4 /mnt/xfs && stat -f '%Lp %u %g' /mnt/xfs/small/hello; wc -c < /mnt/xfs/data/extents; tail -c 9 /mnt/xfs/data/extents | dd bs=4 count=1 2>/dev/null; echo; umount /mnt/xfs\r
 expect \r\n751 12 34\r\n193849\r\nxxxx\r\n 30000
-send mount -F xfs -o writer /dev/nvd1 /mnt/xfs && chmod 640 /mnt/xfs/small/hello && chown 56:78 /mnt/xfs/small/hello && true > /mnt/xfs/data/extents && echo 4k >> /mnt/xfs/small/hello && umount /mnt/xfs; echo writer-4k-$?\r
+send mount -F xfs -o writer /dev/nvd1 /mnt/xfs && chmod 640 /mnt/xfs/small/hello && chown 56:78 /mnt/xfs/small/hello && true > /mnt/xfs/data/extents && echo 4k >> /mnt/xfs/small/hello; echo writer-4k-$?\r
 expect \r\nwriter-4k-0\r\n 30000
+send printf 'converted\\n' | dd of=/mnt/xfs/data/prealloc bs=4096 seek=3 conv=notrunc 2>/dev/null; for b in 3 4; do dd if=/mnt/xfs/data/prealloc bs=4096 skip=$b count=1 2>/dev/null | tr -d '\\000'; done; wc -c < /mnt/xfs/data/prealloc; umount /mnt/xfs; echo umount-4k-$?\r
+expect \r\nconverted\r\n16400\r\numount-4k-0\r\n 30000
 send halt\r
 expect halted 30000

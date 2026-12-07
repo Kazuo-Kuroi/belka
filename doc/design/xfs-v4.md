@@ -1177,6 +1177,12 @@ of the file:
   logs the allocation, the extent list (the extent before or after grows
   when the new blocks continue it, or a record is inserted), the block
   count, the size reached and the times.
+- **Unwritten blocks.** Blocks inside an unwritten extent take the data
+  the same way (zeros where it does not reach, as the extent reads).
+  After a flush, one transaction of the inode alone marks them written:
+  the extent splits into up to three records, and pieces of the same
+  state that continue each other merge, so filling the blocks between
+  two written pieces leaves one written extent.
 - **Growing.** A write that ends past the end of file first frees any
   blocks mapped past it, as a grow by truncation does, so that every
   block the file gains holds data or zeros. A write that starts past the
@@ -1192,16 +1198,19 @@ short write. A write by anyone but root clears the set-user-ID and
 set-group-ID bits. `IO_APPEND` writes at the end; an append-only inode
 takes nothing else, and an immutable one nothing at all.
 
-Not yet: writes into unwritten extents, and holes that would need a new
-extent record when the inode's list is full, fail with `EOPNOTSUPP`, as
-does a B+tree data fork. File creation, directories and links come later.
+Not yet: holes and unwritten blocks that would need more extent records
+than the inode's list holds fail with `EOPNOTSUPP`, as does a B+tree data
+fork. File creation, directories and links come later.
 
-A kernel self-test writes four times to a two-block file on the grown
-fixture, in both sector sizes, with a crash at every write: an overwrite
-inside a block, an append that fills the last block and continues the
-extent into a new block, a write past a gap of holes into a block of its
-own, and an overwrite that runs from a mapped block on into two holes
-that the first extent then covers. After recovery the size, extents and
+A kernel self-test writes to a two-block file on the grown fixture, in
+both sector sizes, with a crash at every write: an overwrite inside a
+block, an append that fills the last block and continues the extent into
+a new block, a write past a gap of holes into a block of its own, and an
+overwrite that runs from a mapped block on into two holes that the first
+extent then covers. A second case writes into an eight-block unwritten
+extent whose blocks hold stale bytes: its first block, two in the
+middle (a three-way split), then those between, which merge into one
+written extent. After recovery the size, extents and
 times name a step no earlier than before, free space checks as in the
 allocation test, and every byte inside the size is the step's or, in an
 already mapped block, the next step's. The self-test's inode has no
@@ -1209,5 +1218,6 @@ vnode, so its writes go through a scratch page rather than the page
 cache. In `make test-xfs` the console test appends to `/small/hello` on
 both writer copies, appends a line and then 160 KiB to the
 holey `/data/extents`, and writes the emptied `/data/prealloc` afresh;
-`xfs_repair -n` accepts the images and `xfs_db` reads the new sizes and
-block counts.
+On the 4 KiB copy it writes into `/data/prealloc`'s unwritten
+extent. `xfs_repair -n` accepts the images and `xfs_db` reads the new
+sizes, block counts and extent counts.
