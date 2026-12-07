@@ -6463,6 +6463,35 @@ for it with `-o recover`. Details are in
 - **Inode flags in orphan reclaim.** Reclaim accepts every inode flag
   except realtime, and clears the flags of the inode it frees.
 
+## XFS V4 writer: an opt-in gate and synchronous commits (2026-12-06)
+
+Stage 3 starts behind an explicit mount option. Details are in
+[xfs-v4.md](xfs-v4.md#stage-3-writer-the-gate-and-live-commits).
+
+- **Gate.** `-o writer` (`XFS_MOUNT_WRITER` in `struct xfs_mount_data`)
+  mounts a stock V4 volume read-write with the unfinished writer. A
+  plain read-write mount still refuses and names the option, until the
+  Stage 3 exit gate passes and exported writes are enabled for the
+  whole supported profile. Operations not yet written fail with
+  `EOPNOTSUPP` on a writer mount and `EROFS` on a read-only one.
+- **Synchronous commits first.** Each transaction appends one
+  checkpoint whose tail is itself, flushes it, writes its home metadata
+  and flushes again before the next. No reservation or tail-pushing
+  machinery is needed yet, and every crash point leaves either the
+  previous state or a journal that replays to the new one. Batching and
+  delayed home writes are later optimizations measured against this.
+- **Inode items.** Inode cores are logged as Linux inode items naming
+  an 8 KiB inode cluster counted from the 64-inode chunk, rather than as
+  buffer items that could overlap differently shaped inode buffers. The
+  cluster shape is the one expected of stock V4 writers; a Linux replay
+  of a Belka commit, a manual check, confirms it. Counting from the
+  chunk needs the inode-alignment feature, which the writer mount
+  requires.
+- **Unpublished bodies.** A crash between a record's body flush and its
+  header write leaves new-cycle sectors past the head. The mount's
+  clean check and recovery's fallback accept them within one record's
+  span. A published record with a damaged body is still refused.
+
 ## S-PF at boot (2026-12-06)
 
 `/etc/rc.d/spf` loads the S-PF policy named by `spf_rules`

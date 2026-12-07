@@ -45,6 +45,37 @@ read_ag_block(struct xfs_mount *xm, uint64_t fsb, struct buf **bp)
             XFS_BLOCK_SIZE, bp);
 }
 
+/*
+ * Where inode ino lives: its block and offset, and the inode cluster that
+ * stock writers name in its log items. A cluster is 8 KiB of inodes
+ * counted from the start of their 64-inode chunk, which the inode
+ * alignment feature places on a 64-inode boundary.
+ */
+int
+xfs_inode_home(struct xfs_mount *xm, uint64_t ino, struct xfs_inode_addr *a)
+{
+        const unsigned ashift = xm->ag_shift + xm->inop_shift;
+        const uint64_t ag = ino >> ashift;
+        const uint32_t agino = (uint32_t)(ino & ((UINT64_C(1) << ashift) - 1));
+        const uint32_t per = XFS_INODE_CLUSTER / xm->inode_size;
+        const uint32_t chunk = agino & ~UINT32_C(63);
+        const uint32_t first = chunk + (agino - chunk) / per * per;
+        uint64_t start;
+        int error;
+
+        if (!xm->inode_align || per == 0 || (per & (per - 1)) != 0)
+                return EOPNOTSUPP;
+        a->offset = (agino & ((1u << xm->inop_shift) - 1)) * xm->inode_size;
+        if ((error = fsblock(xm, ino >> xm->inop_shift, 1, &a->bno)) != 0 ||
+            (error = fsblock(xm, (ag << xm->ag_shift) | (first >> xm->inop_shift),
+                XFS_INODE_CLUSTER / XFS_BLOCK_SIZE, &start)) != 0)
+                return error;
+        a->cluster = start * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
+        a->cluster_blocks = XFS_INODE_CLUSTER / XFS_LOG_BASIC;
+        a->cluster_offset = (agino - first) * xm->inode_size;
+        return 0;
+}
+
 int
 xfs_read_block(struct xfs_mount *xm, uint64_t fsb, void *dst)
 {
@@ -106,6 +137,7 @@ xfs_super(struct xfs_mount *xm)
         xm->dir_shift = p[192];
         xm->ftype = (features & XFS_V4_FTYPE) != 0;
         xm->lazy_counts = (features & XFS_V4_LAZYSB) != 0;
+        xm->inode_align = (version & XFS_V4_ALIGN) != 0;
         xm->blocks = xfs_be64(p + 8);
         xm->root = xfs_be64(p + 56);
         xm->agblocks = xfs_be32(p + 84);

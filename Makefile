@@ -735,6 +735,9 @@ test-xfs-log: $(XFS_LOGCHECK) $(XFS_LOG_FIXTURE) tools/test-xfs-log.sh
 # XFS_LOGPRINT to override. A dirty fixture is recovered on vd3 and checked
 # with xfs_repair -n, then tools/xfs-crash-test.sh cuts power at every write
 # of recovery on copies of both sector sizes.
+# The unfinished writer changes attributes on copies of both V4 images
+# (vd4 and the second NVMe namespace), which tools/xfs-writer-check.sh
+# then checks with xfs_repair -n, xfs_logprint and xfs_db.
 # maptest goes on the V4 images, so that running it there also execs from XFS.
 MKFS_XFS        ?= mkfs.xfs
 XFS_TEST_DIR    := $(BUILD)/xfs-test
@@ -748,6 +751,7 @@ test-xfs: test-xfs-log $(BOOT_ISO) $(ROOT_DEPS) $(CONDRIVE) \
           $(LIBC_DIR)/maptest $(XFS_LOGCHECK) \
           usr/tests/xfs-console.script usr/tests/xfs-cut.script \
           usr/tests/xfs-cut-check.script tools/xfs-crash-test.sh \
+          tools/xfs-writer-check.sh \
           tools/mkxfs-test.sh tools/console-test.sh
 	MKFS_XFS=$(MKFS_XFS) $(if $(XFS_DB),XFS_DB=$(XFS_DB)) \
 	    $(if $(XFS_REPAIR),XFS_REPAIR=$(XFS_REPAIR)) \
@@ -764,11 +768,21 @@ test-xfs: test-xfs-log $(BOOT_ISO) $(ROOT_DEPS) $(CONDRIVE) \
 	    -device virtio-blk-pci,drive=vd2,disable-legacy=on \
 	    -drive file=$(XFS_TEST_DIR)/recover.img,if=none,id=vd3,format=raw \
 	    -device virtio-blk-pci,drive=vd3,disable-legacy=on \
+	    -drive file=$(XFS_TEST_DIR)/writer.img,if=none,id=vd4,format=raw \
+	    -device virtio-blk-pci,drive=vd4,disable-legacy=on \
 	    -drive file=$(XFS_TEST_DIR)/v4-4k.img,if=none,id=xfs4k,format=raw \
 	    -device nvme,serial=belka-xfs,id=xfsnvme \
-	    -device nvme-ns,bus=xfsnvme,drive=xfs4k,logical_block_size=4096,physical_block_size=4096
+	    -device nvme-ns,bus=xfsnvme,drive=xfs4k,logical_block_size=4096,physical_block_size=4096 \
+	    -drive file=$(XFS_TEST_DIR)/writer-4k.img,if=none,id=writer4k,format=raw \
+	    -device nvme-ns,bus=xfsnvme,drive=writer4k,nsid=2,logical_block_size=4096,physical_block_size=4096
 	cd $(XFS_TEST_DIR) && sha256sum -c preboot.sha
 	$(XFS_REPAIR_CMD) -n -f $(XFS_TEST_DIR)/recover.img
+	XFS_DB=$(XFS_DB_CMD) XFS_REPAIR=$(XFS_REPAIR_CMD) XFS_LOGPRINT=$(XFS_LOGPRINT_CMD) \
+	    sh tools/xfs-writer-check.sh $(XFS_TEST_DIR)/writer.img \
+	    /small/hello 0100751 12 34 /node 040700 0 0
+	XFS_DB=$(XFS_DB_CMD) XFS_REPAIR=$(XFS_REPAIR_CMD) XFS_LOGPRINT=$(XFS_LOGPRINT_CMD) \
+	    sh tools/xfs-writer-check.sh $(XFS_TEST_DIR)/writer-4k.img \
+	    /small/hello 0100640 56 78
 	XFS_DB=$(XFS_DB_CMD) XFS_REPAIR=$(XFS_REPAIR_CMD) XFS_LOGPRINT=$(XFS_LOGPRINT_CMD) \
 	    sh tools/xfs-crash-test.sh $(CONDRIVE) $(XFS_TEST_DIR) $(QEMU) \
 	    $(call QEMU_ROOT_FLAGS,$(XFS_TEST_DIR)/root.img) -cdrom $(BOOT_ISO)

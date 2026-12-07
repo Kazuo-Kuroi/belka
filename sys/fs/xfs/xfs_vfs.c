@@ -10,6 +10,7 @@
 #include <sys/file.h>
 #include <sys/kmem.h>
 #include <sys/systm.h>
+#include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/vfs.h>
 
@@ -20,6 +21,18 @@
 #include "fs/xfs/xfs.h"
 
 static const struct vnodeops xfs_vnodeops;
+
+/*
+ * A mutation that the writer does not make yet: EROFS on a read-only
+ * mount, EOPNOTSUPP on a writer mount.
+ */
+static int
+unwritten(const struct vnode *vp)
+{
+        const struct xfs_inode *ip = vp->v_data;
+
+        return ip->mount->log == NULL ? EROFS : EOPNOTSUPP;
+}
 
 static unsigned
 inode_hash(uint64_t ino)
@@ -88,6 +101,34 @@ xfs_reclaim(struct vnode *vp, int flags)
         return error;
 }
 
+/*
+ * The writer is unfinished and only on request. It needs stock V4
+ * timestamps to hold the clock, and the inode alignment that its journal
+ * items assume.
+ */
+static int
+writer_allowed(struct xfs_mount *xm, const struct xfs_args *args)
+{
+        struct timespec now;
+
+        if (args->rdonly)
+                return EINVAL;
+        if (xm->dev->bd_readonly)
+                return EROFS;
+        gethrestime(&now);
+        if (now.tv_sec < INT32_MIN || now.tv_sec > INT32_MAX) {
+                printf("xfs: %s: the clock is outside XFS V4 timestamps\n",
+                    xm->dev->bd_name);
+                return EROFS;
+        }
+        if (!xm->inode_align) {
+                printf("xfs: %s: the writer needs aligned inode chunks\n",
+                    xm->dev->bd_name);
+                return EOPNOTSUPP;
+        }
+        return 0;
+}
+
 static int
 xfs_mountfs(struct vfs *vfsp, const void *data, struct cred *cr __unused)
 {
@@ -108,12 +149,14 @@ xfs_mountfs(struct vfs *vfsp, const void *data, struct cred *cr __unused)
         error = xfs_super(xm);
         if (error != 0)
                 goto fail;
-        if (!args->rdonly) {
-                printf("xfs: %s: XFS V4 requires a read-only mount\n",
-                    xm->dev->bd_name);
+        if (!args->rdonly && !args->writer) {
+                printf("xfs: %s: XFS V4 requires a read-only mount; mount -o "
+                    "writer enables the unfinished writer\n", xm->dev->bd_name);
                 error = EROFS;
                 goto fail;
         }
+        if (args->writer && (error = writer_allowed(xm, args)) != 0)
+                goto fail;
         error = xfs_clean_log(xm);
         if (error != 0 && args->recover) {
                 /*
@@ -154,11 +197,20 @@ xfs_mountfs(struct vfs *vfsp, const void *data, struct cred *cr __unused)
         xfs_free_inode(probe);
         if (error != 0)
                 goto fail;
+        if (args->writer && (error = xfs_log_open(xm)) != 0) {
+                printf("xfs: %s: could not open the journal for writing (error %d)\n",
+                    xm->dev->bd_name, error);
+                goto fail;
+        }
+        if (args->writer)
+                printf("xfs: %s: mounted with the unfinished XFS V4 writer\n",
+                    xm->dev->bd_name);
 
         mutex_init(&xm->lock, "xfs inodes");
         vfsp->vfs_bsize = XFS_BLOCK_SIZE;
         vfsp->vfs_data = xm;
-        vfsp->vfs_flag |= VFS_RDONLY;
+        if (xm->log == NULL)
+                vfsp->vfs_flag |= VFS_RDONLY;
         memcpy(vfsp->vfs_special, special, strlen(special) + 1);
         return 0;
 
@@ -172,6 +224,7 @@ static int
 xfs_unmount(struct vfs *vfsp, struct cred *cr __unused)
 {
         struct xfs_mount *xm = vfsp->vfs_data;
+        int error;
 
         /* The generic layer has purged the name cache and free vnodes. */
         mutex_lock(&xm->lock);
@@ -182,6 +235,10 @@ xfs_unmount(struct vfs *vfsp, struct cred *cr __unused)
                 }
         }
         mutex_unlock(&xm->lock);
+        /* Every commit is home already; the clean record closes the journal. */
+        if (xm->log != NULL && (error = xfs_log_close(xm, 1)) != 0)
+                printf("xfs: %s: could not write a clean journal record (error %d)\n",
+                    xm->dev->bd_name, error);
         vfsp->vfs_data = NULL;
         binval(xm->dev);
         kmem_free(xm, sizeof(*xm));
@@ -208,7 +265,7 @@ xfs_statvfs(struct vfs *vfsp, struct statvfs *sp)
         sp->f_files = xm->icount;
         sp->f_ffree = sp->f_favail = xm->ifree;
         sp->f_fsid = vfsp->vfs_fsid;
-        sp->f_flag = ST_RDONLY;
+        sp->f_flag = xm->log == NULL ? ST_RDONLY : 0;
         sp->f_namemax = 255;
         memcpy(sp->f_basetype, "xfs", 4);
         return 0;
@@ -233,7 +290,7 @@ xfs_open(struct vnode **vpp, int flags, struct cred *cr __unused)
          */
         if ((*vpp)->v_type == VCHR || (*vpp)->v_type == VBLK)
                 return ENXIO;
-        return flags & FWRITE ? EROFS : 0;
+        return flags & FWRITE ? unwritten(*vpp) : 0;
 }
 
 static int
@@ -248,9 +305,12 @@ xfs_access(struct vnode *vp, int mode, struct cred *cr)
 {
         const struct xfs_inode *ip = vp->v_data;
 
-        /* Writing a FIFO or device changes no file system state. */
-        if ((mode & VWRITE) != 0 && (vp->v_type == VREG ||
-            vp->v_type == VDIR || vp->v_type == VLNK))
+        /*
+         * Writing a FIFO or device changes no file system state. A writer
+         * mount refuses the unwritten mutations in their own operations.
+         */
+        if ((mode & VWRITE) != 0 && ip->mount->log == NULL &&
+            (vp->v_type == VREG || vp->v_type == VDIR || vp->v_type == VLNK))
                 return EROFS;
         return vaccess(vp->v_type, ip->attr.va_mode, ip->attr.va_uid,
             ip->attr.va_gid, mode, cr);
@@ -399,60 +459,59 @@ xfs_putpage(struct vnode *vp __unused, int flags __unused,
 }
 
 static int
-xfs_write(struct vnode *vp __unused, struct uio *uio __unused,
+xfs_write(struct vnode *vp, struct uio *uio __unused,
     int flags __unused, struct cred *cr __unused)
 {
-        return EROFS;
+        return unwritten(vp);
 }
 
 static int
-xfs_setattr(struct vnode *vp __unused, struct vattr *va __unused,
-    struct cred *cr __unused)
+xfs_setattr(struct vnode *vp, struct vattr *va, struct cred *cr __unused)
 {
-        return EROFS;
+        return xfs_setattr_inode(vp->v_data, va);
 }
 
 static int
-xfs_create(struct vnode *dvp __unused, const char *name __unused,
+xfs_create(struct vnode *dvp, const char *name __unused,
     struct vattr *va __unused, int excl __unused, struct vnode **vpp __unused,
     struct cred *cr __unused)
 {
-        return EROFS;
+        return unwritten(dvp);
 }
 
 static int
-xfs_remove(struct vnode *dvp __unused, const char *name __unused,
+xfs_remove(struct vnode *dvp, const char *name __unused,
     struct cred *cr __unused)
 {
-        return EROFS;
+        return unwritten(dvp);
 }
 
 static int
-xfs_link(struct vnode *dvp __unused, struct vnode *vp __unused,
+xfs_link(struct vnode *dvp, struct vnode *vp __unused,
     const char *name __unused, struct cred *cr __unused)
 {
-        return EROFS;
+        return unwritten(dvp);
 }
 
 static int
-xfs_rename(struct vnode *sdvp __unused, const char *snm __unused,
+xfs_rename(struct vnode *sdvp, const char *snm __unused,
     struct vnode *tdvp __unused, const char *tnm __unused, struct cred *cr __unused)
 {
-        return EROFS;
+        return unwritten(sdvp);
 }
 
 static int
-xfs_mkdir(struct vnode *dvp __unused, const char *name __unused,
+xfs_mkdir(struct vnode *dvp, const char *name __unused,
     struct vattr *va __unused, struct vnode **vpp __unused, struct cred *cr __unused)
 {
-        return EROFS;
+        return unwritten(dvp);
 }
 
 static int
-xfs_symlink(struct vnode *dvp __unused, const char *name __unused,
+xfs_symlink(struct vnode *dvp, const char *name __unused,
     struct vattr *va __unused, const char *target __unused, struct cred *cr __unused)
 {
-        return EROFS;
+        return unwritten(dvp);
 }
 
 static const struct vnodeops xfs_vnodeops = {

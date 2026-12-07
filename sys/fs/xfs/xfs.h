@@ -21,6 +21,20 @@ struct xfs_args {
         struct blkdev *dev;
         int rdonly;
         int recover;                    /* replay a dirty journal first */
+        int writer;                     /* the unfinished Stage 3 writer */
+};
+
+/* The journal of a writable mount. Commits are serialized by lock. */
+struct xfs_live_log {
+        struct mutex lock;
+        uint64_t head;                  /* next basic block, as cycle * ring + offset */
+        uint64_t last_lsn;              /* the newest record */
+        uint64_t log_first, log_sectors; /* the ring, in device sectors */
+        uint32_t ring, record_size, tid;
+        unsigned alignment;             /* log sector size in bytes */
+        unsigned last_blocks;           /* basic blocks of the newest record */
+        int failed;                     /* an append or home write failed */
+        unsigned char *record;
 };
 
 struct xfs_mount {
@@ -28,9 +42,10 @@ struct xfs_mount {
         struct vfs *vfs;
         struct mutex lock;
         struct xfs_inode *inodes[XFS_HASH_SIZE];
+        struct xfs_live_log *log;       /* NULL on a read-only mount */
         uint64_t blocks, root, log_start, icount, ifree, fdblocks;
         uint32_t agblocks, agcount, log_blocks, sector_size, inode_size;
-        uint8_t ag_shift, inop_shift, dir_shift, ftype, lazy_counts;
+        uint8_t ag_shift, inop_shift, dir_shift, ftype, lazy_counts, inode_align;
         uint8_t uuid[16];
 };
 
@@ -83,6 +98,27 @@ xfs_decode_extent(const unsigned char *p, struct xfs_extent *extent)
 
 int xfs_super(struct xfs_mount *);
 int xfs_clean_log(struct xfs_mount *);
+/*
+ * The writable mount's journal. Open requires a clean journal. Commit,
+ * under log->lock, appends one checkpoint whose home writes the caller
+ * makes durable before the next commit. Close appends a clean record when
+ * asked and frees the state.
+ */
+int xfs_log_open(struct xfs_mount *);
+int xfs_log_commit(struct xfs_mount *, const struct xfs_log_vector *, size_t);
+int xfs_log_close(struct xfs_mount *, int);
+/* Inode updates through the journal. */
+/* Bytes of inodes that stock V4 writers log together. */
+#define XFS_INODE_CLUSTER 8192
+struct xfs_inode_addr {
+        uint64_t bno;                   /* linear block holding the inode */
+        unsigned offset;                /* its byte offset in that block */
+        uint64_t cluster;               /* first basic block of its cluster */
+        unsigned cluster_blocks;        /* basic blocks in the cluster */
+        unsigned cluster_offset;        /* its byte offset in the cluster */
+};
+int xfs_inode_home(struct xfs_mount *, uint64_t, struct xfs_inode_addr *);
+int xfs_setattr_inode(struct xfs_inode *, const struct vattr *);
 
 static inline int
 xfs_valid_symlink_target(const unsigned char *p, size_t n)

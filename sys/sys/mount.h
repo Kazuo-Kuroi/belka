@@ -31,10 +31,12 @@
 /*
  * xfs's options. A read-only mount refuses a dirty journal unless
  * XFS_MOUNT_RECOVER asks for it to be replayed first, which writes to
- * the device.
+ * the device. XFS_MOUNT_WRITER mounts read-write with the unfinished
+ * Stage 3 writer, which journals only attribute changes so far.
  */
 #define XFS_MOUNT_VERSION       1
 #define XFS_MOUNT_RECOVER       0x01    /* replay a dirty journal */
+#define XFS_MOUNT_WRITER        0x02    /* the unfinished V4 writer */
 
 struct xfs_mount_data {
         unsigned int    xmd_version;    /* XFS_MOUNT_VERSION */

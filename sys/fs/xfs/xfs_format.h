@@ -188,6 +188,7 @@ struct xfs_log_extent_item {
 int xfs_log_extent_decode(const unsigned char *, size_t,
     struct xfs_log_extent_item *);
 void xfs_log_inode_core(unsigned char *, const unsigned char *);
+void xfs_log_swap_core(unsigned char *, const unsigned char *);
 uint32_t xfs_log_stamp(const unsigned char *);
 int xfs_log_decode(const unsigned char *, const unsigned char *,
     unsigned, uint32_t, uint32_t, struct xfs_log_record *);
@@ -217,6 +218,9 @@ struct xfs_log_recovery_records {
 int xfs_log_encode_full_buffer(unsigned char *, size_t, uint64_t, unsigned,
     unsigned);
 int xfs_log_encode_cancel_buffer(unsigned char *, size_t, uint64_t, unsigned);
+#define XFS_LOG_INODE_FORMAT 56
+int xfs_log_encode_inode(unsigned char *, size_t, uint64_t, uint64_t, unsigned,
+    unsigned);
 struct xfs_log_free_extent {
         uint64_t fsb;
         uint32_t blocks;

@@ -350,8 +350,12 @@ xfs_log_encode_recovery(unsigned char *checkpoint, size_t checkpoint_capacity,
         return 0;
 }
 
+/*
+ * Reverse each field of a V2 inode core between the big-endian home layout
+ * and the little-endian log layout. The swap is its own inverse.
+ */
 void
-xfs_log_inode_core(unsigned char *disk, const unsigned char *log)
+xfs_log_swap_core(unsigned char *dst, const unsigned char *src)
 {
         /* Field widths in byte order, including the V2 padding at 24. */
         static const unsigned char widths[] = {
@@ -364,9 +368,15 @@ xfs_log_inode_core(unsigned char *disk, const unsigned char *log)
                 unsigned width = widths[i];
 
                 for (unsigned j = 0; j < width; j++)
-                        disk[off + j] = log[off + width - 1 - j];
+                        dst[off + j] = src[off + width - 1 - j];
                 off += width;
         }
+}
+
+void
+xfs_log_inode_core(unsigned char *disk, const unsigned char *log)
+{
+        xfs_log_swap_core(disk, log);
         /* Recovery starts the home flush counter over. */
         disk[30] = disk[31] = 0;
 }
@@ -437,6 +447,31 @@ xfs_log_encode_cancel_buffer(unsigned char *p, size_t capacity, uint64_t block,
     unsigned sectors)
 {
         return encode_buffer_format(p, capacity, block, sectors, XFS_BLF_CANCEL, 1);
+}
+
+/*
+ * The 56-byte Linux 64-bit inode item format for a core-only update: the
+ * inode number and the buffer (basic blocks) and byte offset that hold it.
+ * The logged core follows as a second vector.
+ */
+int
+xfs_log_encode_inode(unsigned char *p, size_t capacity, uint64_t ino,
+    uint64_t block, unsigned blocks, unsigned offset)
+{
+        if (capacity < XFS_LOG_INODE_FORMAT || ino == 0 || blocks == 0 ||
+            offset >= blocks * XFS_LOG_BASIC)
+                return -1;
+        for (unsigned i = 0; i < XFS_LOG_INODE_FORMAT; i++)
+                p[i] = 0;
+        log_store_le32(p, XFS_LI_INODE | (2u << 16));
+        log_store_le32(p + 4, XFS_ILOG_CORE);
+        log_store_le32(p + 16, (uint32_t)ino);
+        log_store_le32(p + 20, (uint32_t)(ino >> 32));
+        log_store_le32(p + 40, (uint32_t)block);
+        log_store_le32(p + 44, (uint32_t)(block >> 32));
+        log_store_le32(p + 48, blocks);
+        log_store_le32(p + 52, offset);
+        return XFS_LOG_INODE_FORMAT;
 }
 
 /* Emit a Linux 64-bit intent for blocks detached by this checkpoint. */

@@ -11,6 +11,8 @@
 # unwritten extents, a socket, extended attributes and a damaged directory
 # index. Both are the user's installed host tools; nothing is downloaded.
 # xfs_repair -n checks the stock-shaped images before the deliberate damage.
+# Copies taken before the damage, writer.img and writer-4k.img, are for the
+# writer's tests.
 set -eu
 
 out=$1
@@ -164,6 +166,8 @@ for name in v4 v4-4k; do
                 echo "mkxfs-test: xfs_repair -n rejects $img" >&2
                 exit 1
         fi
+        # The writer's copies (writer.img, writer-4k.img) stay undamaged.
+        cp --sparse=always "$img" "$out/writer${name#v4}.img"
         damage "$img" > "$out/damage-$name"
         "$db" -x -f "$img" < "$out/damage-$name" > "$out/damage-$name.log"
 done

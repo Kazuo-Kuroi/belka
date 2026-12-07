@@ -16,6 +16,7 @@
 #include <stdint.h>
 
 #include <sys/blkdev.h>
+#include <sys/buf.h>
 #include <sys/errno.h>
 #include <sys/fbcons.h>
 #include <sys/kmem.h>
@@ -1920,6 +1921,123 @@ test_xfs_recover_driver(struct xfs_mount *xm)
         recovery_disk.large_size = 0;
         xm->dev->bd_secsize = secsize;
         xm->dev->bd_nsectors = sectors;
+        kmem_free(durable, bytes);
+        kmem_free(media, bytes);
+}
+
+/*
+ * The Stage 3 committer on the recovered mixed image: an attribute change
+ * through the live journal and unmount's clean record, with a crash at
+ * every write. Recovery then leaves either the old or the new inode, and
+ * the new one at every crash point after the first that kept it.
+ */
+static void
+test_xfs_live_commit(struct xfs_mount *xm)
+{
+        const uint64_t sectors = xm->dev->bd_nsectors;
+        const unsigned secsize = xm->dev->bd_secsize;
+        const unsigned sizes[] = { 512, 4096 };
+        const size_t bytes = RECOVERY_MIXED_BLOCKS * XFS_BLOCK_SIZE;
+        unsigned char *media = kmem_alloc(bytes, KM_SLEEP);
+        unsigned char *durable = kmem_alloc(bytes, KM_SLEEP);
+        unsigned char *base = kmem_alloc(bytes, KM_SLEEP);
+        const unsigned char *inode = media + 194 * 256;
+
+        recovery_disk.large = media;
+        recovery_disk.large_durable = durable;
+        recovery_disk.large_size = bytes;
+        for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+                unsigned ss = sizes[i], total = 0;
+                int seen_new = 0;
+
+                xm->dev->bd_secsize = ss;
+                xm->dev->bd_nsectors = bytes / ss;
+                recovery_test_mixed_reclaim_image(ss, 0, 20, 0);
+                media[101] |= XFS_V4_ALIGN;
+                memcpy(durable, media, bytes);
+                recovery_disk.fail = recovery_disk.step = 0;
+                CHECK(xfs_recover(xm) == 0);
+                memcpy(base, media, bytes);
+
+                for (unsigned fail = 0; fail == 0 || fail <= total; fail++) {
+                        struct xfs_inode *ip = NULL;
+                        struct vattr va;
+                        int error, set, fresh;
+
+                        memcpy(media, base, bytes);
+                        memcpy(durable, base, bytes);
+                        binval(xm->dev);
+                        recovery_disk.fail = recovery_disk.step = 0;
+                        CHECK(xfs_super(xm) == 0);
+                        CHECK(xfs_log_open(xm) == 0);
+                        if (xm->log == NULL)
+                                break;
+                        CHECK(xfs_read_inode(xm, 194, &ip) == 0);
+                        if (ip == NULL) {
+                                xfs_log_close(xm, 0);
+                                break;
+                        }
+                        memset(&va, 0, sizeof(va));
+                        va.va_mask = AT_MODE | AT_UID | AT_MTIME;
+                        va.va_mode = 0640;
+                        va.va_uid = 1234;
+                        va.va_mtime.tv_sec = 1000000000;
+                        va.va_mtime.tv_nsec = 5;
+                        recovery_disk.step = 0;
+                        recovery_disk.fail = fail;
+                        error = set = xfs_setattr_inode(ip, &va);
+                        if (set == 0)
+                                error = xfs_log_close(xm, 1);
+                        else
+                                (void)xfs_log_close(xm, 0);
+                        /* A failed change leaves the cached attributes alone. */
+                        CHECK(ip->attr.va_mode == (set == 0 ? 0640 : 0600));
+                        xfs_free_inode(ip);
+                        if (fail == 0) {
+                                CHECK(error == 0);
+                                total = recovery_disk.step;
+                                CHECK(total >= 6);
+                                CHECK(xfs_clean_log(xm) == 0);
+                                CHECK(xfs_be16(inode + 2) == (S_IFREG | 0640));
+                                CHECK(xfs_be32(inode + 8) == 1234);
+                                CHECK(xfs_be32(inode + 40) == 1000000000 &&
+                                    xfs_be32(inode + 44) == 5);
+                                CHECK(xfs_be32(inode + 48) != 0);
+                                /* Only the core changed, and the next commit opens cleanly. */
+                                CHECK(memcmp(inode + XFS_DINODE_CORE, base + 194 * 256 +
+                                    XFS_DINODE_CORE, 256 - XFS_DINODE_CORE) == 0);
+                                CHECK(xfs_log_open(xm) == 0);
+                                if (xm->log != NULL)
+                                        CHECK(xfs_log_close(xm, 1) == 0);
+                                CHECK(xfs_clean_log(xm) == 0);
+                                continue;
+                        }
+                        CHECK(error == EIO);
+                        /* The power failed: only flushed writes remain. */
+                        memcpy(media, durable, bytes);
+                        binval(xm->dev);
+                        recovery_disk.fail = recovery_disk.step = 0;
+                        CHECK(xfs_recover(xm) == 0);
+                        CHECK(xfs_clean_log(xm) == 0);
+                        fresh = xfs_be16(inode + 2) == (S_IFREG | 0640) &&
+                            xfs_be32(inode + 8) == 1234 &&
+                            xfs_be32(inode + 40) == 1000000000;
+                        CHECK(fresh || (xfs_be16(inode + 2) == (S_IFREG | 0600) &&
+                            xfs_be32(inode + 8) == xfs_be32(base + 194 * 256 + 8) &&
+                            xfs_be32(inode + 40) == xfs_be32(base + 194 * 256 + 40)));
+                        CHECK(fresh || !seen_new);
+                        seen_new |= fresh;
+                        recovery_test_mixed_done(ss, media);
+                }
+                CHECK(seen_new);
+        }
+        recovery_disk.large = recovery_disk.large_durable = NULL;
+        recovery_disk.large_size = 0;
+        recovery_disk.fail = recovery_disk.step = 0;
+        xm->dev->bd_secsize = secsize;
+        xm->dev->bd_nsectors = sectors;
+        binval(xm->dev);
+        kmem_free(base, bytes);
         kmem_free(durable, bytes);
         kmem_free(media, bytes);
 }
@@ -7324,6 +7442,7 @@ test_xfs_recovery_io(void)
         test_xfs_orphan_reclaim(xm);
         test_xfs_mixed_reclaim(xm);
         test_xfs_recover_driver(xm);
+        test_xfs_live_commit(xm);
         test_xfs_orphan_extent_reclaim(xm, 0);
         test_xfs_orphan_extent_reclaim(xm, 1);
         test_xfs_orphan_attr_reclaim(xm);

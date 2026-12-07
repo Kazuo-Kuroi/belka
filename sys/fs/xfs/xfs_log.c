@@ -706,30 +706,41 @@ xfs_recovery_walk(struct xfs_recovery *r, xfs_recovery_checkpoint_fn visit,
         return error;
 }
 
+/*
+ * Write a record of sectors at start in a ring of ring_sectors beginning
+ * at device sector first.
+ */
 static int
-publish_log_record(const struct xfs_recovery *r, uint64_t start,
-    const unsigned char *record, size_t sectors)
+write_log_record(struct blkdev *dev, uint64_t first_sector, uint64_t ring_sectors,
+    uint64_t start, const unsigned char *record, size_t sectors)
 {
-        struct blkdev *dev = r->dev;
         unsigned ss = dev->bd_secsize;
         size_t left = sectors - 1;
         int error;
 
         /* Keep the header out of the device until the body is durable. */
         if (left != 0) {
-                uint64_t offset = (start + 1) % r->log_sectors;
-                size_t first = r->log_sectors - offset < left ?
-                    (size_t)(r->log_sectors - offset) : left;
+                uint64_t offset = (start + 1) % ring_sectors;
+                size_t first = ring_sectors - offset < left ?
+                    (size_t)(ring_sectors - offset) : left;
 
-                error = blkdev_write(dev, r->log_first + offset, record + ss, first);
+                error = blkdev_write(dev, first_sector + offset, record + ss, first);
                 if (error == 0 && first < left)
-                        error = blkdev_write(dev, r->log_first,
+                        error = blkdev_write(dev, first_sector,
                             record + (1 + first) * ss, left - first);
                 if (error != 0 || (error = blkdev_flush(dev)) != 0)
                         return error;
         }
-        error = blkdev_write(dev, r->log_first + start, record, 1);
+        error = blkdev_write(dev, first_sector + start, record, 1);
         return error == 0 ? blkdev_flush(dev) : error;
+}
+
+static int
+publish_log_record(const struct xfs_recovery *r, uint64_t start,
+    const unsigned char *record, size_t sectors)
+{
+        return write_log_record(r->dev, r->log_first, r->log_sectors, start, record,
+            sectors);
 }
 
 #define CHECKPOINT_CAPACITY (XFS_LOG_MAXHDR + XFS_LOG_MAXDATA + XFS_BLOCK_SIZE)
@@ -941,4 +952,114 @@ xfs_recovery_write(struct xfs_recovery *r, const struct xfs_recovery_write *map,
         if ((error = blkdev_flush(r->dev)) != 0)
                 return error;
         return publish_log_record(r, r->marker_first, r->marker, r->marker_sectors);
+}
+
+/*
+ * The journal of a writable mount (Stage 3). Each commit appends one
+ * checkpoint whose tail is its own address: the caller writes the home
+ * metadata and flushes it before the next commit, so no older record is
+ * needed for recovery. The newest record stays intact while the next is
+ * appended, because a crash in between replays it again.
+ */
+int
+xfs_log_open(struct xfs_mount *xm)
+{
+        struct xfs_live_log *log;
+        struct xfs_log_record last;
+        const unsigned ss = xm->dev->bd_secsize, step = ss / XFS_LOG_BASIC;
+        uint32_t size, ring = xm->log_blocks * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
+        uint64_t head;
+        int clean, error;
+
+        error = read_log_end(xm, &last, &size, &clean, LOG_TOLERANT, NULL);
+        if (error != 0)
+                return error;
+        if (!clean)
+                return EIO;
+        if (last.format != XFS_LOG_LINUX_LE)
+                return EOPNOTSUPP;
+        head = (last.lsn >> 32) * ring + (uint32_t)last.lsn + last.disk_blocks;
+        if (head / ring >= XFS_LOG_MAGIC - 1 || head % (xm->sector_size / XFS_LOG_BASIC))
+                return EOPNOTSUPP;
+        /* Every commit is a durability boundary. */
+        if ((error = blkdev_flush(xm->dev)) != 0)
+                return error;
+        log = kmem_zalloc(sizeof(*log), KM_SLEEP);
+        log->record = kmem_alloc(CHECKPOINT_CAPACITY, KM_SLEEP);
+        mutex_init(&log->lock, "xfs log");
+        log->head = head;
+        log->last_lsn = last.lsn;
+        log->last_blocks = last.disk_blocks;
+        log->log_first = xm->log_start * (XFS_BLOCK_SIZE / ss);
+        log->log_sectors = ring / step;
+        log->ring = ring;
+        log->record_size = size;
+        log->alignment = xm->sector_size;
+        /* Tids only need to differ from those of the newest record. */
+        log->tid = (uint32_t)last.lsn ^ 0x42454c4bu;
+        xm->log = log;
+        return 0;
+}
+
+static int
+append_live(struct xfs_mount *xm, int count)
+{
+        struct xfs_live_log *log = xm->log;
+        const unsigned step = xm->dev->bd_secsize / XFS_LOG_BASIC;
+        int error;
+
+        if (count < 0)
+                return EINVAL;
+        if ((uint64_t)count + log->last_blocks > log->ring)
+                return ENOSPC;
+        error = write_log_record(xm->dev, log->log_first, log->log_sectors,
+            log->head % log->ring / step, log->record, (unsigned)count / step);
+        if (error != 0) {
+                log->failed = 1;
+                return error;
+        }
+        log->last_lsn = (log->head / log->ring << 32) | (log->head % log->ring);
+        log->last_blocks = (unsigned)count;
+        log->head += (unsigned)count;
+        return 0;
+}
+
+int
+xfs_log_commit(struct xfs_mount *xm, const struct xfs_log_vector *vectors, size_t count)
+{
+        struct xfs_live_log *log = xm->log;
+        const uint64_t lsn = (log->head / log->ring << 32) | (log->head % log->ring);
+        const struct xfs_log_emit emit = {
+                .uuid = xm->uuid, .lsn = lsn, .tail = lsn, .previous = log->last_lsn,
+                .ring_blocks = log->ring, .size = log->record_size,
+                .alignment = log->alignment
+        };
+
+        if (!mutex_owned(&log->lock))
+                panic("xfs_log_commit: log not locked");
+        if (log->failed)
+                return EIO;
+        if (++log->tid == 0)
+                log->tid = 1;
+        return append_live(xm, xfs_log_encode_checkpoint(log->record, CHECKPOINT_CAPACITY,
+            &emit, log->tid, vectors, count));
+}
+
+int
+xfs_log_close(struct xfs_mount *xm, int clean)
+{
+        struct xfs_live_log *log = xm->log;
+        int error = 0;
+
+        if (clean && log->failed)
+                error = EIO;
+        else if (clean)
+                error = append_live(xm, xfs_log_encode_clean(log->record,
+                    CHECKPOINT_CAPACITY, xm->uuid, log->alignment, log->ring,
+                    log->record_size, (log->head / log->ring << 32) |
+                    (log->head % log->ring), log->last_lsn));
+        kmem_free(log->record, CHECKPOINT_CAPACITY);
+        kmem_free(log, sizeof(*log));
+        xm->log = NULL;
+        return error;
 }

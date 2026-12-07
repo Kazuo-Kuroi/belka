@@ -783,6 +783,7 @@ sys_mount(const uint64_t *args, uint64_t *rv __unused)
                 xa.dev = bd;
                 xa.rdonly = ea.ea_rdonly;
                 xa.recover = 0;
+                xa.writer = 0;
                 if (fstype[0] == 'x' && (args[4] != 0 || (int)args[5] != 0)) {
                         struct xfs_mount_data xd;
 
@@ -792,9 +793,10 @@ sys_mount(const uint64_t *args, uint64_t *rv __unused)
                             sizeof(xd))) != 0)
                                 return error;
                         if (xd.xmd_version != XFS_MOUNT_VERSION ||
-                            (xd.xmd_flags & ~XFS_MOUNT_RECOVER) != 0)
+                            (xd.xmd_flags & ~(XFS_MOUNT_RECOVER | XFS_MOUNT_WRITER)) != 0)
                                 return EINVAL;
                         xa.recover = (xd.xmd_flags & XFS_MOUNT_RECOVER) != 0;
+                        xa.writer = (xd.xmd_flags & XFS_MOUNT_WRITER) != 0;
                 }
                 if (fstype[0] == 'x')
                         data = &xa;

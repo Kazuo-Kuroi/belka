@@ -957,3 +957,64 @@ on disposable images and run normal mount and syscall tests in QEMU.
 Validate the legacy path with explicitly pinned tools and a kernel
 that still supports V4.
 [Stock Linux V4 support and deprecation](https://www.kernel.org/doc/html/latest/admin-guide/xfs.html)
+
+### Stage 3 writer: the gate and live commits
+
+The writer is unfinished, so a read-write mount of a stock V4 volume
+still refuses by default and names the option that enables it:
+`mount -F xfs -o writer /dev/<device> /mountpoint`. The option travels as
+`XFS_MOUNT_WRITER` in `struct xfs_mount_data`, and `ro,writer` fails with
+`EINVAL`. The writer mount requires a clock inside the stock timestamp
+range and the superblock's inode-alignment feature, which stock
+`mkfs.xfs` sets. It opens the journal only when it is clean (after
+`recover` if asked) and the device reports a working cache flush.
+Until each operation is written, a writer mount fails it with
+`EOPNOTSUPP`, while a read-only mount keeps `EROFS`. So far only
+`VOP_SETATTR` is written, for mode, owner, group and times. A size
+change still fails.
+
+Each transaction commits synchronously, one at a time under the
+journal mutex:
+
+1. Encode one checkpoint at the head. Its tail is its own address and
+   its previous-record field names the newest record.
+2. Write the body, flush, write the header sector, flush. A crash
+   before the header leaves an unpublished body (see "Unpublished record
+   bodies").
+3. Write the home metadata through the buffer cache, then flush.
+
+The newest record stays intact while the next is appended, because a
+crash in between replays it again. The head only needs one record's
+room, so the ring never fills. Unmount appends a clean record after
+the last commit's home flush. A failed append or home write stops
+further commits on that mount and leaves the journal dirty for
+recovery. This is the serialized starting point that the journal
+compatibility section calls for. Batching, delayed home writes and
+reservations come later.
+
+An attribute change logs a Linux 64-bit inode item with only the core,
+little-endian, and writes the same core home. The item names the inode's
+8 KiB cluster, counted from the start of its 64-inode chunk, the shape
+expected of stock writers. A Linux replay of a cut commit would confirm
+it. The flush counter is logged as it stands at
+home, so replay never takes the core for an older one. Explicit times
+outside signed 32-bit seconds fail with `EOVERFLOW` before anything
+changes, and so does any change while the clock is out of range.
+
+A kernel self-test changes the attributes of an inode on the recovered
+mixed fixture and unmounts, in both sector sizes, with a crash at every
+write. After recovery the inode is either old or new, and new at every
+crash point after the first that kept it. A completed change leaves the
+fork bytes alone and the journal clean, and the journal reopens. In
+`make test-xfs` the console test refuses a plain read-write mount and
+`ro,writer`, then changes mode, owner and modification time of a file
+and the mode of a directory on a copy of the 512-byte stock image, and
+the owner and mode of a file on a copy of the 4 KiB image. The copies are
+taken after `xfs_repair -n` accepts the images and before the deliberate
+damage. It reads them
+back after a plain read-only remount and checks that creating a file and
+appending fail with `EOPNOTSUPP`. On the host,
+`tools/xfs-writer-check.sh` requires both copies to pass `xfs_repair -n`
+with a clean journal, and reads the new attributes back with `xfs_db`.
+A Linux V4 kernel reading these copies, or replaying a commit cut short,
+remains a manual check.
