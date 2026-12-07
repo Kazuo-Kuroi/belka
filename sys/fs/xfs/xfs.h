@@ -120,6 +120,7 @@ struct xfs_inode_addr {
 };
 int xfs_inode_home(struct xfs_mount *, uint64_t, struct xfs_inode_addr *);
 int xfs_setattr_inode(struct xfs_inode *, const struct vattr *);
+int xfs_write_inode(struct xfs_inode *, struct uio *, int, struct cred *);
 
 /*
  * Free-space changes inside one writer transaction, on one group: each
@@ -270,6 +271,7 @@ int xfs_attr_check(struct xfs_inode *);
 uint32_t xfs_da_hash(const unsigned char *, size_t);
 int xfs_da_node(const unsigned char *, unsigned, unsigned, uint32_t, uint32_t *);
 int xfs_read_block(struct xfs_mount *, uint64_t, void *);
+int xfs_write_block(struct xfs_mount *, uint64_t, const void *);
 int xfs_vget(struct xfs_mount *, uint64_t, struct vnode **);
 int xfs_lookup(struct vnode *, const char *, struct vnode **, struct cred *);
 int xfs_readdir(struct vnode *, struct uio *, int *, struct cred *);

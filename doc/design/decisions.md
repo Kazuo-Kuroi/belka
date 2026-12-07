@@ -6650,3 +6650,24 @@ in [xfs-v4.md](xfs-v4.md#stage-3-writer-free-space).
   transaction of its own, for tests. Callers that keep the blocks will
   log their mapping in the same transaction, so a crash never leaves
   blocks taken from free space with nothing pointing at them.
+
+## XFS V4 writer: synchronous writes (2026-12-07)
+
+Regular files take data on a writer mount. Details are in
+[xfs-v4.md](xfs-v4.md#stage-3-writer-writes).
+
+- **Write-through, data first.** Each `VOP_WRITE` writes its data to the
+  blocks and flushes before the transaction that maps new blocks or
+  raises the size, so a crash never exposes blocks of stale contents or
+  a size past the data. There is no delayed allocation and no dirty
+  page writeback yet; both come with the batching that replaces
+  synchronous commits.
+- **Trim before growing.** Blocks mapped past the end of file are freed
+  before a write grows it, rather than written over, so preallocated or
+  unwritten blocks past the end never become part of the file with
+  stale contents. Converting unwritten extents comes later.
+- **Small runs.** At most 16 blocks are allocated per transaction, which
+  keeps each one's journal record and free-space changes within the
+  transaction limits whatever the tree shapes.
+- **No-vnode writes.** `xfs_write_inode()` also takes an inode without a
+  vnode, writing through a scratch page, which the self-tests use.

@@ -1120,8 +1120,8 @@ minimum. When none does, it fails with `ENOSPC` and changes nothing.
 What remains of the extent on either side stays free, so a cut from the
 middle adds a record to each tree. The AGF and superblock counts drop by
 the length taken. `xfs_alloc_extent()` runs one allocation as its own
-transaction for the self-test. A caller that keeps the blocks will log
-the owner's mapping in the same transaction.
+transaction for the self-test. Writes log the file's new mapping in the
+same transaction as the allocation (see "Stage 3 writer: writes").
 
 An insert into a full block splits it in half. The new right block comes
 from the AGFL, the sibling links on both sides follow, and its first key
@@ -1157,3 +1157,57 @@ blocks that are neither free nor tree blocks, and the superblock count.
 The image shows a prefix of the changes, never a shorter one than a crash
 at an earlier write left. The test does not reach a node split, which
 takes about 87,000 free extents.
+
+### Stage 3 writer: writes
+
+`VOP_WRITE` on a regular file with an extent-list data fork writes
+synchronously, through the page cache, under the inode's rwlock for
+update and the journal mutex. Data is never journalled. It goes straight
+to its blocks, and is flushed before any transaction that makes it part
+of the file:
+
+- **Mapped blocks.** The page is read in if it is not cached (zeros past
+  the size), the bytes are copied in, and the whole page is written to
+  its block. A size that grows inside the last mapped block, and the
+  new times, are committed after a flush once the write is done.
+- **Holes.** A run of up to 16 blocks is allocated, preferring the block
+  after the extent that ends just before the hole, then near the inode,
+  then any group in turn. The data is written into the new blocks (the
+  rest of a partial block as zeros) and flushed. Then one transaction
+  logs the allocation, the extent list (the extent before or after grows
+  when the new blocks continue it, or a record is inserted), the block
+  count, the size reached and the times.
+- **Growing.** A write that ends past the end of file first frees any
+  blocks mapped past it, as a grow by truncation does, so that every
+  block the file gains holds data or zeros. A write that starts past the
+  end also zeroes the rest of the old last block; the gap between stays
+  a hole.
+
+A crash therefore leaves the file as one of the transactions left it.
+Overwritten bytes in blocks that were already mapped may be new before
+their times are, as on any stock writer. A failed data write or flush
+commits nothing more, and the cached pages from the write's start on are
+dropped. A copy fault, `ENOSPC` or the file size limit part way is a
+short write. A write by anyone but root clears the set-user-ID and
+set-group-ID bits. `IO_APPEND` writes at the end; an append-only inode
+takes nothing else, and an immutable one nothing at all.
+
+Not yet: writes into unwritten extents, and holes that would need a new
+extent record when the inode's list is full, fail with `EOPNOTSUPP`, as
+does a B+tree data fork. File creation, directories and links come later.
+
+A kernel self-test writes four times to a two-block file on the grown
+fixture, in both sector sizes, with a crash at every write: an overwrite
+inside a block, an append that fills the last block and continues the
+extent into a new block, a write past a gap of holes into a block of its
+own, and an overwrite that runs from a mapped block on into two holes
+that the first extent then covers. After recovery the size, extents and
+times name a step no earlier than before, free space checks as in the
+allocation test, and every byte inside the size is the step's or, in an
+already mapped block, the next step's. The self-test's inode has no
+vnode, so its writes go through a scratch page rather than the page
+cache. In `make test-xfs` the console test appends to `/small/hello` on
+both writer copies, appends a line and then 160 KiB to the
+holey `/data/extents`, and writes the emptied `/data/prealloc` afresh;
+`xfs_repair -n` accepts the images and `xfs_db` reads the new sizes and
+block counts.

@@ -781,13 +781,14 @@ test-xfs: test-xfs-log $(BOOT_ISO) $(ROOT_DEPS) $(CONDRIVE) \
 	    sh tools/xfs-writer-check.sh $(XFS_TEST_DIR)/writer.img \
 	    /small/hello core.mode 0100751 /small/hello core.uid 12 \
 	    /small/hello core.gid 34 /node core.mode 040700 \
-	    /data/extents core.size 30000 /data/prealloc core.size 0 \
-	    /data/prealloc core.nblocks 0 /data/prealloc core.nextents 0
+	    /small/hello core.size 18 /data/extents core.size 193849 \
+	    /data/prealloc core.size 6 /data/prealloc core.nblocks 1 \
+	    /data/prealloc core.nextents 1
 	XFS_DB=$(XFS_DB_CMD) XFS_REPAIR=$(XFS_REPAIR_CMD) XFS_LOGPRINT=$(XFS_LOGPRINT_CMD) \
 	    sh tools/xfs-writer-check.sh $(XFS_TEST_DIR)/writer-4k.img \
 	    /small/hello core.mode 0100640 /small/hello core.uid 56 \
-	    /small/hello core.gid 78 /data/extents core.size 0 \
-	    /data/extents core.nblocks 0
+	    /small/hello core.gid 78 /small/hello core.size 16 \
+	    /data/extents core.size 0 /data/extents core.nblocks 0
 	XFS_DB=$(XFS_DB_CMD) XFS_REPAIR=$(XFS_REPAIR_CMD) XFS_LOGPRINT=$(XFS_LOGPRINT_CMD) \
 	    sh tools/xfs-crash-test.sh $(CONDRIVE) $(XFS_TEST_DIR) $(QEMU) \
 	    $(call QEMU_ROOT_FLAGS,$(XFS_TEST_DIR)/root.img) -cdrom $(BOOT_ISO)

@@ -88,6 +88,23 @@ xfs_read_block(struct xfs_mount *xm, uint64_t fsb, void *dst)
         return blkdev_read(xm->dev, bno * sectors, dst, sectors);
 }
 
+/*
+ * Write a data block straight to the device, past the buffer cache, after
+ * dropping any cached copy of the block from its earlier life as metadata.
+ */
+int
+xfs_write_block(struct xfs_mount *xm, uint64_t fsb, const void *src)
+{
+        uint64_t bno;
+        uint32_t sectors = XFS_BLOCK_SIZE / xm->dev->bd_secsize;
+        int error = fsblock(xm, fsb, 1, &bno);
+
+        if (error != 0)
+                return error;
+        binvalblk(xm->dev, (daddr_t)(bno * sectors));
+        return blkdev_write(xm->dev, bno * sectors, src, sectors);
+}
+
 int
 xfs_super(struct xfs_mount *xm)
 {

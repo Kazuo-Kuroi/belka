@@ -12,6 +12,7 @@
  */
 #include <sys/blkdev.h>
 #include <sys/buf.h>
+#include <sys/cred.h>
 #include <sys/errno.h>
 #include <sys/kmem.h>
 #include <sys/stat.h>
@@ -224,6 +225,52 @@ xfs_alloc_extent(struct xfs_mount *xm, uint64_t hint, uint32_t minlen, uint32_t 
 }
 
 /*
+ * Log the inode image in t->disk, its core and extent list, with the
+ * free-space changes in t->alloc, then write all of it home. *durable is
+ * set once the checkpoint is in the journal; until then nothing has
+ * changed on disk and the caller may put t->disk back.
+ */
+static int
+commit_inode_alloc(struct xfs_mount *xm, uint64_t ino, const struct xfs_inode_addr *a,
+    struct free_trans *t, int *durable)
+{
+        const unsigned fs_basic = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
+        const unsigned nextents = xfs_be32(t->disk + 76);
+        struct xfs_log_vector *vectors = t->vectors;
+        size_t count = 0, payload;
+        int error, bytes;
+
+        *durable = 0;
+        bytes = xfs_log_encode_inode_extents(t->format, sizeof(t->format), ino,
+            a->cluster, a->cluster_blocks, a->cluster_offset, nextents * 16);
+        if (bytes < 0)
+                return EINVAL;
+        xfs_log_swap_core(t->core, t->disk);
+        vectors[count++] = (struct xfs_log_vector){ t->format, (size_t)bytes };
+        vectors[count++] = (struct xfs_log_vector){ t->core, XFS_DINODE_CORE };
+        payload = XFS_LOG_CHECKPOINT_OVERHEAD + 2 * XFS_LOG_OP_SIZE + (size_t)bytes +
+            XFS_DINODE_CORE;
+        if (nextents != 0) {
+                vectors[count++] = (struct xfs_log_vector){ t->disk + XFS_INODE_CORE,
+                        nextents * 16u };
+                payload += XFS_LOG_OP_SIZE + nextents * 16u;
+        }
+        if ((error = commit_alloc(xm, &t->alloc, vectors, count, payload)) != 0)
+                return error;
+        /* The checkpoint is durable; a failure from here on needs recovery. */
+        *durable = 1;
+        error = write_home(xm, a->bno * fs_basic, XFS_BLOCK_SIZE, a->offset, t->disk,
+            xm->inode_size);
+        if (error == 0)
+                error = xfs_alloc_write_home(&t->alloc);
+        if (error == 0)
+                error = blkdev_flush(xm->dev);
+        if (error != 0)
+                home_failed(xm, error);
+        return error;
+}
+
+/*
  * Free the last extent of the fork in t->disk past block keep, or its
  * part past keep, in one transaction. The home inode in t->disk is
  * updated to match only when it commits.
@@ -232,17 +279,14 @@ static int
 free_last_extent(struct xfs_mount *xm, uint64_t ino, const struct xfs_inode_addr *a,
     struct free_trans *t, uint64_t keep)
 {
-        const unsigned fs_basic = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
         unsigned char *disk = t->disk;
         unsigned nextents = xfs_be32(disk + 76);
         unsigned char *rec = disk + XFS_INODE_CORE + 16 * (nextents - 1);
-        struct xfs_log_vector *vectors = t->vectors;
         unsigned char saved[16];
         struct xfs_extent ex;
         uint64_t fsb, nblocks = xfs_be64(disk + 64);
         uint32_t ag, length;
-        size_t count = 0, payload;
-        int error, bytes;
+        int error, durable;
 
         xfs_decode_extent(rec, &ex);
         if (ex.count == 0 || ex.start + ex.count <= keep)
@@ -271,42 +315,17 @@ free_last_extent(struct xfs_mount *xm, uint64_t ino, const struct xfs_inode_addr
 
                 store_be32(rec + 12, (lo & ~UINT32_C(0x1fffff)) | (uint32_t)(keep - ex.start));
         }
-        bytes = xfs_log_encode_inode_extents(t->format, sizeof(t->format), ino,
-            a->cluster, a->cluster_blocks, a->cluster_offset, nextents * 16);
-        if (bytes < 0) {
-                memcpy(rec, saved, sizeof(saved));
-                return EINVAL;
-        }
         store_be32(disk + 76, nextents);
         store_be32(disk + 64, (uint32_t)((nblocks - length) >> 32));
         store_be32(disk + 68, (uint32_t)(nblocks - length));
-        xfs_log_swap_core(t->core, disk);
-        vectors[count++] = (struct xfs_log_vector){ t->format, (size_t)bytes };
-        vectors[count++] = (struct xfs_log_vector){ t->core, XFS_DINODE_CORE };
-        payload = XFS_LOG_CHECKPOINT_OVERHEAD + 2 * XFS_LOG_OP_SIZE + (size_t)bytes +
-            XFS_DINODE_CORE;
-        if (nextents != 0) {
-                vectors[count++] = (struct xfs_log_vector){ disk + XFS_INODE_CORE,
-                        nextents * 16u };
-                payload += XFS_LOG_OP_SIZE + nextents * 16u;
-        }
-        if ((error = commit_alloc(xm, &t->alloc, vectors, count, payload)) != 0) {
+        error = commit_inode_alloc(xm, ino, a, t, &durable);
+        if (error != 0 && !durable) {
                 /* Nothing was published: put the inode image back. */
                 store_be32(disk + 76, xfs_be32(disk + 76) + (ex.start >= keep));
                 store_be32(disk + 64, (uint32_t)(nblocks >> 32));
                 store_be32(disk + 68, (uint32_t)nblocks);
                 memcpy(rec, saved, sizeof(saved));
-                return error;
         }
-        /* The checkpoint is durable; a failure from here on needs recovery. */
-        error = write_home(xm, a->bno * fs_basic, XFS_BLOCK_SIZE, a->offset, disk,
-            xm->inode_size);
-        if (error == 0)
-                error = xfs_alloc_write_home(&t->alloc);
-        if (error == 0)
-                error = blkdev_flush(xm->dev);
-        if (error != 0)
-                home_failed(xm, error);
         return error;
 }
 
@@ -547,5 +566,458 @@ out:
                 mrunlock(&ip->rwlock);
         }
         kmem_free(disk, xm->inode_size);
+        return error;
+}
+
+/*
+ * Writes, synchronously and through the page cache. Data goes straight to
+ * its blocks and is flushed before any transaction that makes it part of
+ * the file: a new block's allocation and mapping, or a larger size. Data
+ * written over mapped blocks is not journalled, as on any stock writer. A
+ * hole gets up to WRITE_RUN blocks per transaction, which carries the
+ * allocation, the new extent record, the size and the times.
+ */
+#define WRITE_RUN 16
+#define EXTENT_MAX ((UINT32_C(1) << 21) - 1)
+
+static void
+encode_extent(unsigned char *p, uint64_t start, uint64_t disk, uint32_t count)
+{
+        const uint64_t hi = start << 9 | disk >> 43;
+        const uint64_t lo = (disk & ((UINT64_C(1) << 43) - 1)) << 21 | count;
+
+        store_be32(p, (uint32_t)(hi >> 32));
+        store_be32(p + 4, (uint32_t)hi);
+        store_be32(p + 8, (uint32_t)(lo >> 32));
+        store_be32(p + 12, (uint32_t)lo);
+}
+
+/*
+ * Map count blocks from fsb at file block lbn, a hole, in the inode image:
+ * the extent before or after grows when the blocks continue it, or a
+ * record is inserted. EOPNOTSUPP when the extent list is full.
+ */
+static int
+map_blocks(unsigned char *disk, unsigned capacity, uint64_t lbn, uint64_t fsb, uint32_t count)
+{
+        unsigned char *recs = disk + XFS_INODE_CORE;
+        unsigned n = xfs_be32(disk + 76), i = 0;
+        struct xfs_extent prev = { 0 }, next = { 0 };
+        int left, right;
+
+        while (i < n) {
+                struct xfs_extent ex;
+
+                xfs_decode_extent(recs + 16 * i, &ex);
+                if (ex.start > lbn)
+                        break;
+                if (ex.start + ex.count > lbn)
+                        return EIO;     /* not a hole */
+                prev = ex;
+                i++;
+        }
+        if (i < n) {
+                xfs_decode_extent(recs + 16 * i, &next);
+                if (next.start < lbn + count)
+                        return EIO;
+        }
+        left = i > 0 && !prev.unwritten && prev.start + prev.count == lbn &&
+            prev.disk + prev.count == fsb && prev.count + count <= EXTENT_MAX;
+        right = i < n && !next.unwritten && next.start == lbn + count &&
+            next.disk == fsb + count && next.count + count <= EXTENT_MAX;
+        if (left && right && prev.count + count + next.count <= EXTENT_MAX) {
+                encode_extent(recs + 16 * (i - 1), prev.start, prev.disk,
+                    prev.count + count + next.count);
+                memmove(recs + 16 * i, recs + 16 * (i + 1), 16 * (n - i - 1));
+                memset(recs + 16 * (n - 1), 0, 16);
+                store_be32(disk + 76, n - 1);
+        } else if (left) {
+                encode_extent(recs + 16 * (i - 1), prev.start, prev.disk, prev.count + count);
+        } else if (right) {
+                encode_extent(recs + 16 * i, lbn, fsb, next.count + count);
+        } else {
+                if (n >= capacity)
+                        return EOPNOTSUPP;
+                memmove(recs + 16 * (i + 1), recs + 16 * i, 16 * (n - i));
+                encode_extent(recs + 16 * i, lbn, fsb, count);
+                store_be32(disk + 76, n + 1);
+        }
+        return 0;
+}
+
+/* The file's mapping of block lbn in the inode image, or a hole up to next. */
+static int
+image_extent(struct xfs_inode *ip, const unsigned char *disk, uint64_t lbn,
+    struct xfs_extent *ex)
+{
+        const struct xfs_fork fork = {
+                disk + XFS_INODE_CORE, xfs_be32(disk + 76), ip->fork_size, XFS_EXTENTS
+        };
+
+        return xfs_fork_extent(ip->mount, &fork, lbn, ex);
+}
+
+/*
+ * Copy the next part of uio into the page for file block lbn and write
+ * the page to fsb. A page not yet cached starts as the file reads there:
+ * mapped data inside size, else zeros. The page is written whole even
+ * when the copy faults part way, so the cache and the block agree.
+ */
+static int
+write_page(struct xfs_inode *ip, struct uio *uio, uint64_t lbn, uint64_t fsb, int mapped,
+    uint64_t size)
+{
+        const size_t offset = (size_t)((uint64_t)uio->uio_offset % PAGESIZE);
+        size_t n = PAGESIZE - offset;
+        struct page *pp;
+        unsigned char *buf;
+        int isnew, error = 0;
+
+        if ((ssize_t)n > uio->uio_resid)
+                n = (size_t)uio->uio_resid;
+        if (ip->vp != NULL) {
+                pp = page_lookup_create(ip->vp, lbn, &isnew);
+                if (pp == NULL)
+                        return ENOMEM;
+                buf = page_to_kva(pp);
+        } else {
+                /* An inode with no vnode, as in the self-tests, has no pages. */
+                pp = NULL;
+                buf = kmem_alloc(PAGESIZE, KM_SLEEP);
+                isnew = 1;
+        }
+        if (isnew) {
+                if (mapped && lbn * PAGESIZE < size) {
+                        error = xfs_read_block(ip->mount, fsb, buf);
+                        if (error == 0 && size - lbn * PAGESIZE < PAGESIZE)
+                                memset(buf + (size - lbn * PAGESIZE), 0,
+                                    PAGESIZE - (size - lbn * PAGESIZE));
+                } else {
+                        memset(buf, 0, PAGESIZE);
+                }
+                if (error != 0) {
+                        if (pp != NULL)
+                                page_abort(pp);
+                        else
+                                kmem_free(buf, PAGESIZE);
+                        return error;
+                }
+                if (pp != NULL)
+                        page_unbusy(pp);
+        }
+        error = uiomove(buf + offset, n, UIO_WRITE, uio);
+        {
+                int werror = xfs_write_block(ip->mount, fsb, buf);
+
+                /* A failed write matters more than a short copy. */
+                if (werror != 0)
+                        error = werror;
+        }
+        if (pp != NULL)
+                page_rele(pp);
+        else
+                kmem_free(buf, PAGESIZE);
+        return error;
+}
+
+/*
+ * Allocate up to want blocks for file block lbn: after the extent that
+ * ends at lbn when there is one, else near the inode, trying each group
+ * from there in turn.
+ */
+static int
+alloc_blocks(struct xfs_inode *ip, const struct xfs_inode_addr *a, struct free_trans *t,
+    uint64_t lbn, uint32_t want, uint64_t *fsb, uint32_t *got)
+{
+        struct xfs_mount *xm = ip->mount;
+        const uint64_t mask = (UINT64_C(1) << xm->ag_shift) - 1;
+        struct xfs_extent ex = { 0 };
+        uint64_t hint;
+        uint32_t agb;
+        int error;
+
+        hint = (a->bno / xm->agblocks) << xm->ag_shift | a->bno % xm->agblocks;
+        if (lbn != 0 && (error = image_extent(ip, t->disk, lbn - 1, &ex)) != 0)
+                return error;
+        if (lbn != 0 && ex.count != 0 && ex.start + ex.count == lbn && !ex.unwritten)
+                hint = ex.disk + ex.count;
+        for (uint32_t i = 0; i < xm->agcount; i++) {
+                uint32_t ag = (uint32_t)(((hint >> xm->ag_shift) + i) % xm->agcount);
+
+                if ((error = xfs_alloc_begin(&t->alloc, xm, ag)) != 0)
+                        return error;
+                error = xfs_alloc_alloc(&t->alloc, i == 0 ? (uint32_t)(hint & mask) :
+                    UINT32_MAX, 1, want, &agb, got);
+                if (error == 0) {
+                        *fsb = (uint64_t)ag << xm->ag_shift | agb;
+                        return 0;
+                }
+                if (error != ENOSPC)
+                        return error;
+        }
+        return ENOSPC;
+}
+
+static void
+set_size_times(unsigned char *disk, uint64_t size, const struct timespec *now, int strip)
+{
+        store_be32(disk + 56, (uint32_t)(size >> 32));
+        store_be32(disk + 60, (uint32_t)size);
+        store_time(disk + 40, now);
+        store_time(disk + 48, now);
+        if (strip)
+                store_be16(disk + 2, xfs_be16(disk + 2) & (uint16_t)~(S_ISUID | S_ISGID));
+}
+
+/* The in-core inode follows a committed image; now, if given, set its times. */
+static void
+inode_from_image(struct xfs_inode *ip, const unsigned char *disk, const struct timespec *now)
+{
+        ip->nextents = xfs_be32(disk + 76);
+        memcpy(ip->fork, disk + XFS_INODE_CORE, ip->fork_size);
+        ip->attr.va_nblocks = xfs_be64(disk + 64) * (XFS_BLOCK_SIZE / 512);
+        ip->attr.va_size = (off_t)xfs_be64(disk + 56);
+        ip->attr.va_mode = xfs_be16(disk + 2) & 07777;
+        if (now != NULL)
+                ip->attr.va_mtime = ip->attr.va_ctime = *now;
+}
+
+/*
+ * Fill a hole at the uio's offset: allocate blocks, write the data into
+ * them (zeros past what the uio holds), flush, then commit the mapping
+ * with the size reached and the times.
+ */
+static int
+write_hole(struct xfs_inode *ip, const struct xfs_inode_addr *a, struct free_trans *t,
+    struct uio *uio, uint32_t want, uint64_t size, const struct timespec *now, int strip)
+{
+        struct xfs_mount *xm = ip->mount;
+        const uint64_t lbn = (uint64_t)uio->uio_offset / XFS_BLOCK_SIZE;
+        const unsigned capacity = ip->fork_size / 16u;
+        unsigned char *saved = kmem_alloc(xm->inode_size, KM_SLEEP);
+        uint64_t fsb, nblocks = xfs_be64(t->disk + 64);
+        uint32_t got;
+        int error, durable = 0;
+
+        memcpy(saved, t->disk, xm->inode_size);
+        error = alloc_blocks(ip, a, t, lbn, want, &fsb, &got);
+        if (error == 0)
+                error = map_blocks(t->disk, capacity, lbn, fsb, got);
+        for (uint32_t i = 0; error == 0 && i < got; i++) {
+                if (uio->uio_resid > 0) {
+                        error = write_page(ip, uio, lbn + i, fsb + i, 0, size);
+                        if ((uint64_t)uio->uio_offset > size)
+                                size = (uint64_t)uio->uio_offset;
+                } else {
+                        /* A block the data did not reach must not show stale bytes. */
+                        unsigned char *zero = kmem_zalloc(XFS_BLOCK_SIZE, KM_SLEEP);
+
+                        error = xfs_write_block(xm, fsb + i, zero);
+                        kmem_free(zero, XFS_BLOCK_SIZE);
+                }
+                if (error != 0 && error != EFAULT)
+                        break;
+                if (error == EFAULT) {
+                        /* Keep the blocks: zero the rest, then commit what was copied. */
+                        unsigned char *zero = kmem_zalloc(XFS_BLOCK_SIZE, KM_SLEEP);
+                        int e = 0;
+
+                        for (uint32_t j = i + 1; e == 0 && j < got; j++)
+                                e = xfs_write_block(xm, fsb + j, zero);
+                        kmem_free(zero, XFS_BLOCK_SIZE);
+                        if (e != 0)
+                                error = e;
+                        break;
+                }
+        }
+        if (error == 0 || error == EFAULT) {
+                int e = blkdev_flush(xm->dev);
+
+                if (e == 0) {
+                        store_be32(t->disk + 64, (uint32_t)((nblocks + got) >> 32));
+                        store_be32(t->disk + 68, (uint32_t)(nblocks + got));
+                        set_size_times(t->disk, size, now, strip);
+                        e = commit_inode_alloc(xm, ip->attr.va_nodeid, a, t, &durable);
+                }
+                if (e != 0)
+                        error = e;
+        }
+        if (durable)
+                inode_from_image(ip, t->disk, now);
+        else
+                memcpy(t->disk, saved, xm->inode_size);
+        kmem_free(saved, xm->inode_size);
+        return error;
+}
+
+/*
+ * Write uio to a regular file. The caller holds nothing. Running out of
+ * space or past the size limit part way is a short write. Writes into
+ * unwritten extents, and holes the extent list has no room to map, fail
+ * with EOPNOTSUPP for now.
+ */
+int
+xfs_write_inode(struct xfs_inode *ip, struct uio *uio, int ioflag, struct cred *cr)
+{
+        struct xfs_mount *xm = ip->mount;
+        const uint64_t ino = ip->attr.va_nodeid;
+        const ssize_t start = uio->uio_resid;
+        struct xfs_inode_addr a;
+        struct free_trans *t;
+        struct timespec now;
+        uint64_t old, size, first, last;
+        off_t first_offset = uio->uio_offset;
+        ssize_t excess = 0;
+        int error, strip, dirty = 0;
+
+        if (xm->log == NULL)
+                return EROFS;
+        if (ip->attr.va_type != VREG)
+                return EINVAL;
+        if (uio->uio_offset < 0)
+                return EINVAL;
+        gethrestime(&now);
+        if (!time_fits(&now))
+                return EOVERFLOW;
+        if ((error = xfs_inode_home(xm, ino, &a)) != 0)
+                return error;
+        t = kmem_alloc(sizeof(*t), KM_SLEEP);
+        mrupdate(&ip->rwlock);
+        mutex_lock(&xm->log->lock);
+        if ((error = read_home_inode(xm, &a, t->disk)) != 0)
+                goto out;
+        if (xfs_be16(t->disk) != XFS_INODE_MAGIC || t->disk[4] != 2 ||
+            (xfs_be16(t->disk + 2) & 07777) != ip->attr.va_mode ||
+            xfs_be64(t->disk + 56) != (uint64_t)ip->attr.va_size ||
+            xfs_be32(t->disk + 76) != ip->nextents) {
+                error = EIO;
+                goto out;
+        }
+        if ((ioflag & IO_APPEND) != 0)
+                uio->uio_offset = ip->attr.va_size;
+        first_offset = uio->uio_offset;
+        if ((xfs_be16(t->disk + 90) & DIFLAG_IMMUTABLE) != 0 ||
+            ((xfs_be16(t->disk + 90) & DIFLAG_APPEND) != 0 &&
+            uio->uio_offset != ip->attr.va_size)) {
+                error = EPERM;
+                goto out;
+        }
+        if (uio->uio_resid == 0)
+                goto out;
+        if (uio->uio_offset >= uio->uio_limit) {
+                error = EFBIG;
+                goto out;
+        }
+        if (uio->uio_resid > uio->uio_limit - uio->uio_offset) {
+                /* Write up to the limit; the rest goes back to the caller unwritten. */
+                excess = uio->uio_resid - (ssize_t)(uio->uio_limit - uio->uio_offset);
+                uio->uio_resid -= excess;
+        }
+        if (t->disk[5] != XFS_EXTENTS || ip->format != XFS_EXTENTS) {
+                error = EOPNOTSUPP;
+                goto out;
+        }
+        strip = (ip->attr.va_mode & (S_ISUID | S_ISGID)) != 0 && !CRED_ISROOT(cr);
+        old = size = (uint64_t)ip->attr.va_size;
+        first = (uint64_t)uio->uio_offset / XFS_BLOCK_SIZE;
+        last = ((uint64_t)uio->uio_offset + (uint64_t)uio->uio_resid - 1) / XFS_BLOCK_SIZE;
+
+        /*
+         * Growing: blocks past the end go first, so that every block the
+         * file gains holds data or zeros, and the old last block's tail is
+         * zeroed when the write starts past it.
+         */
+        if ((uint64_t)uio->uio_offset + (uint64_t)uio->uio_resid > old) {
+                const uint64_t keep = (old + XFS_BLOCK_SIZE - 1) / XFS_BLOCK_SIZE;
+
+                while (error == 0 && xfs_be32(t->disk + 76) != 0) {
+                        struct xfs_extent ex;
+
+                        xfs_decode_extent(t->disk + XFS_INODE_CORE +
+                            16 * (xfs_be32(t->disk + 76) - 1), &ex);
+                        if (ex.start + ex.count <= keep)
+                                break;
+                        error = free_last_extent(xm, ino, &a, t, keep);
+                        if (error == 0)
+                                inode_from_image(ip, t->disk, NULL);
+                }
+                if (error == 0 && (uint64_t)uio->uio_offset > old)
+                        error = zero_tail(xm, t->disk, ip->fork_size, old);
+                if (error != 0)
+                        goto out;
+        }
+        for (uint64_t lbn = first; lbn <= last; lbn++) {
+                struct xfs_extent ex;
+
+                if ((error = image_extent(ip, t->disk, lbn, &ex)) != 0)
+                        goto out;
+                if (ex.count != 0 && ex.start <= last && ex.unwritten) {
+                        error = EOPNOTSUPP;
+                        goto out;
+                }
+                if (ex.count == 0)
+                        break;
+                lbn = ex.start + ex.count - 1;
+        }
+
+        while (uio->uio_resid > 0) {
+                const uint64_t lbn = (uint64_t)uio->uio_offset / XFS_BLOCK_SIZE;
+                struct xfs_extent ex;
+
+                if ((error = image_extent(ip, t->disk, lbn, &ex)) != 0)
+                        break;
+                if (ex.count != 0 && ex.start <= lbn) {
+                        error = write_page(ip, uio, lbn, ex.disk + lbn - ex.start, 1, size);
+                        dirty = 1;
+                        if ((uint64_t)uio->uio_offset > size)
+                                size = (uint64_t)uio->uio_offset;
+                } else {
+                        uint64_t blocks = ((uint64_t)uio->uio_offset % XFS_BLOCK_SIZE +
+                            (uint64_t)uio->uio_resid + XFS_BLOCK_SIZE - 1) / XFS_BLOCK_SIZE;
+
+                        if (ex.count != 0 && ex.start - lbn < blocks)
+                                blocks = ex.start - lbn;
+                        if (blocks > WRITE_RUN)
+                                blocks = WRITE_RUN;
+                        if (dirty && (error = blkdev_flush(xm->dev)) != 0)
+                                break;
+                        error = write_hole(ip, &a, t, uio, (uint32_t)blocks, size, &now, strip);
+                        size = (uint64_t)ip->attr.va_size;
+                        dirty = 0;
+                }
+                if (error != 0)
+                        break;
+        }
+        /*
+         * Data over mapped blocks, or a larger size within them, still needs
+         * a commit, unless writing failed: then the data may not be there.
+         */
+        if (dirty && uio->uio_resid + excess != start &&
+            (error == 0 || error == ENOSPC || error == EFBIG || error == EFAULT)) {
+                int e = blkdev_flush(xm->dev);
+
+                if (e == 0) {
+                        set_size_times(t->disk, size, &now, strip);
+                        e = commit_inode_core(xm, ino, &a, t->disk);
+                }
+                if (e == 0)
+                        inode_from_image(ip, t->disk, &now);
+                else if (error == 0)
+                        error = e;
+        }
+        if (excess != 0 && error == 0)
+                error = EFBIG;
+        if (uio->uio_resid + excess != start &&
+            (error == ENOSPC || error == EFBIG || error == EFAULT))
+                error = 0;
+out:
+        mutex_unlock(&xm->log->lock);
+        uio->uio_resid += excess;
+        if (error != 0 && ip->vp != NULL && ip->vp->v_nmap == 0) {
+                /* Pages may hold data that never reached the file. */
+                (void)pvn_trunc(ip->vp, (uint64_t)first_offset / PAGESIZE);
+        }
+        mrunlock(&ip->rwlock);
+        kmem_free(t, sizeof(*t));
         return error;
 }

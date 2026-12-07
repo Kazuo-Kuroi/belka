@@ -169,11 +169,17 @@ expect \r\nbtree-1\r\n
 send touch /mnt/xfs/small/new; echo create-$?\r
 expect Operation not supported
 expect \r\ncreate-1\r\n
-send echo more >> /mnt/xfs/small/hello; echo append-$?\r
-expect \r\nappend-1\r\n
-send umount /mnt/xfs; mount -F xfs -o ro /dev/vd4 /mnt/xfs && stat -f '%Lp %u %g %m' /mnt/xfs/small/hello; wc -c < /mnt/xfs/data/extents; umount /mnt/xfs\r
-expect \r\n751 12 34 981173106\r\n30000\r\n 30000
-send mount -F xfs -o writer /dev/nvd1 /mnt/xfs && chmod 640 /mnt/xfs/small/hello && chown 56:78 /mnt/xfs/small/hello && true > /mnt/xfs/data/extents && umount /mnt/xfs; echo writer-4k-$?\r
+send echo more >> /mnt/xfs/small/hello; echo append-$?; cat /mnt/xfs/small/hello\r
+expect \r\nappend-0\r\nBelka XFS V4\r\nmore\r\n
+send printf 'appended\\n' >> /mnt/xfs/data/extents; wc -c < /mnt/xfs/data/extents; tail -c 9 /mnt/xfs/data/extents\r
+expect \r\n30009\r\nappended\r\n 30000
+send dd if=/dev/zero bs=4096 count=40 2>/dev/null | tr '\\000' x >> /mnt/xfs/data/extents; wc -c < /mnt/xfs/data/extents; tail -c 163840 /mnt/xfs/data/extents | tr -d x | wc -c\r
+expect \r\n193849\r\n0\r\n 30000
+send echo fresh > /mnt/xfs/data/prealloc; cat /mnt/xfs/data/prealloc\r
+expect \r\nfresh\r\n 30000
+send umount /mnt/xfs; mount -F xfs -o ro /dev/vd4 /mnt/xfs && stat -f '%Lp %u %g' /mnt/xfs/small/hello; wc -c < /mnt/xfs/data/extents; tail -c 9 /mnt/xfs/data/extents | dd bs=4 count=1 2>/dev/null; echo; umount /mnt/xfs\r
+expect \r\n751 12 34\r\n193849\r\nxxxx\r\n 30000
+send mount -F xfs -o writer /dev/nvd1 /mnt/xfs && chmod 640 /mnt/xfs/small/hello && chown 56:78 /mnt/xfs/small/hello && true > /mnt/xfs/data/extents && echo 4k >> /mnt/xfs/small/hello && umount /mnt/xfs; echo writer-4k-$?\r
 expect \r\nwriter-4k-0\r\n 30000
 send halt\r
 expect halted 30000

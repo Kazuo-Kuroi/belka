@@ -292,7 +292,6 @@ xfs_open(struct vnode **vpp, int flags, struct cred *cr __unused)
          */
         if ((*vpp)->v_type == VCHR || (*vpp)->v_type == VBLK)
                 return ENXIO;
-        /* The writer changes sizes; xfs_write still refuses data. */
         if ((flags & FWRITE) != 0 && ip->mount->log == NULL)
                 return EROFS;
         return 0;
@@ -481,10 +480,13 @@ xfs_putpage(struct vnode *vp __unused, int flags __unused,
 }
 
 static int
-xfs_write(struct vnode *vp, struct uio *uio __unused,
-    int flags __unused, struct cred *cr __unused)
+xfs_write(struct vnode *vp, struct uio *uio, int flags, struct cred *cr)
 {
-        return unwritten(vp);
+        if (vp->v_type == VDIR)
+                return EISDIR;
+        if (vp->v_type != VREG)
+                return EINVAL;
+        return xfs_write_inode(vp->v_data, uio, flags, cr);
 }
 
 static int

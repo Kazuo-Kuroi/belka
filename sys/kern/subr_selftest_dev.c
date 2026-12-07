@@ -16,6 +16,7 @@
 #include <stdint.h>
 
 #include <sys/blkdev.h>
+#include <sys/cred.h>
 #include <sys/buf.h>
 #include <sys/errno.h>
 #include <sys/fbcons.h>
@@ -8079,6 +8080,238 @@ test_xfs_live_free_space(struct xfs_mount *xm)
         kmem_free(durable, bytes);
         kmem_free(media, bytes);
 }
+
+/*
+ * Writes through the live journal, on inode 194 of the grown fixture: a
+ * file of two blocks at 45, 4196 bytes long. The steps overwrite mapped
+ * bytes, append across the last block into a new block that continues the
+ * extent, write past a gap of holes into a block of its own (a new
+ * record), and overwrite a mapped block on into two holes that the first
+ * extent grows over.
+ */
+#define WRITE_TEST_BYTES 32768
+
+static const struct {
+        off_t offset;
+        size_t length;
+        unsigned char fill;
+} write_test_steps[] = {
+        { 10, 20, 'A' }, { 4196, 5000, 'B' }, { 30000, 100, 'C' }, { 12000, 6000, 'D' }
+};
+#define WRITE_TEST_STEPS (sizeof(write_test_steps) / sizeof(write_test_steps[0]))
+
+/* The file's bytes and size after the first k steps. */
+static uint64_t
+write_test_expect(unsigned k, unsigned char *data)
+{
+        uint64_t size = 4196;
+
+        memset(data, 0, WRITE_TEST_BYTES);
+        memset(data, 0xaa, XFS_BLOCK_SIZE);
+        memset(data + XFS_BLOCK_SIZE, 0xbb, 100);
+        for (unsigned i = 0; i < k; i++) {
+                memset(data + write_test_steps[i].offset, write_test_steps[i].fill,
+                    write_test_steps[i].length);
+                if ((uint64_t)write_test_steps[i].offset + write_test_steps[i].length > size)
+                        size = (uint64_t)write_test_steps[i].offset + write_test_steps[i].length;
+        }
+        return size;
+}
+
+/*
+ * Which step the image shows, or -1: its size, extents and times name a
+ * step, free space is consistent and short by exactly the file's new
+ * blocks, and each byte is the step's, or the next step's in a block that
+ * was mapped already (overwrites are not journalled).
+ */
+static int
+write_test_state(const unsigned char *media, unsigned ss, uint64_t fdblocks)
+{
+        static const struct xfs_extent maps[WRITE_TEST_STEPS + 1][2] = {
+                { { 0, 45, 2, 0 } }, { { 0, 45, 2, 0 } }, { { 0, 45, 3, 0 } },
+                { { 0, 45, 3, 0 }, { 7, 51, 1, 0 } }, { { 0, 45, 5, 0 }, { 7, 51, 1, 0 } }
+        };
+        static const unsigned counts[] = { 1, 1, 1, 2, 2 };
+        const unsigned char *inode = media + 194 * 256;
+        const uint64_t size = xfs_be64(inode + 56), nblocks = xfs_be64(inode + 64);
+        const unsigned nextents = xfs_be32(inode + 76);
+        unsigned char *now = kmem_alloc(WRITE_TEST_BYTES, KM_SLEEP);
+        unsigned char *next = kmem_alloc(WRITE_TEST_BYTES, KM_SLEEP);
+        struct alloc_test_walk w;
+        int state = -1, walked = 0;
+
+        for (unsigned k = 0; k <= WRITE_TEST_STEPS && state < 0; k++) {
+                uint64_t blocks = 0;
+                int match = write_test_expect(k, now) == size && counts[k] == nextents &&
+                    (k == 1) == (xfs_be32(inode + 40) != 0 && size == 4196);
+
+                for (unsigned i = 0; match && i < nextents; i++) {
+                        struct xfs_extent ex;
+
+                        xfs_decode_extent(inode + XFS_INODE_CORE + 16 * i, &ex);
+                        match = ex.start == maps[k][i].start && ex.disk == maps[k][i].disk &&
+                            ex.count == maps[k][i].count && !ex.unwritten;
+                        blocks += ex.count;
+                }
+                if (match && blocks == nblocks)
+                        state = (int)k;
+        }
+        if (state >= 0) {
+                walked = 1;
+                if (alloc_test_check(media, ss, &w) < 0 ||
+                    xfs_be64(media + 144) != fdblocks - (nblocks - 2))
+                        state = -1;
+        }
+        if (state >= 0) {
+                (void)write_test_expect((unsigned)state, now);
+                (void)write_test_expect(state < (int)WRITE_TEST_STEPS ? (unsigned)state + 1 :
+                    (unsigned)state, next);
+        }
+        for (uint64_t i = 0; state >= 0 && i < size; i++) {
+                const uint64_t lbn = i / XFS_BLOCK_SIZE;
+                unsigned char byte = 0;
+
+                for (unsigned e = 0; e < nextents; e++) {
+                        struct xfs_extent ex;
+
+                        xfs_decode_extent(inode + XFS_INODE_CORE + 16 * e, &ex);
+                        if (ex.start <= lbn && lbn - ex.start < ex.count)
+                                byte = media[(ex.disk + lbn - ex.start) * XFS_BLOCK_SIZE +
+                                    i % XFS_BLOCK_SIZE];
+                }
+                if (byte != now[i] && byte != next[i])
+                        state = -1;
+        }
+        if (walked)
+                kmem_free(w.recs, ALLOC_TEST_RECORDS * sizeof(w.recs[0]));
+        kmem_free(next, WRITE_TEST_BYTES);
+        kmem_free(now, WRITE_TEST_BYTES);
+        return state;
+}
+
+static void
+test_xfs_live_write(struct xfs_mount *xm)
+{
+        static const struct xfs_alloc_rec recs[] = { { 47, 3 }, { 51, 1 }, { 200, 300 } };
+        const uint64_t sectors = xm->dev->bd_nsectors;
+        const unsigned secsize = xm->dev->bd_secsize;
+        const unsigned sizes[] = { 512, 4096 };
+        const size_t bytes = ALLOC_TEST_BLOCKS * XFS_BLOCK_SIZE;
+        unsigned char *media = kmem_alloc(bytes, KM_SLEEP);
+        unsigned char *durable = kmem_alloc(bytes, KM_SLEEP);
+        unsigned char *base = kmem_alloc(bytes, KM_SLEEP);
+        unsigned char *src = kmem_alloc(WRITE_TEST_BYTES, KM_SLEEP);
+        unsigned char *inode = base + 194 * 256;
+
+        recovery_disk.large = media;
+        recovery_disk.large_durable = durable;
+        recovery_disk.large_size = bytes;
+        recovery_disk.track = 1;
+        recovery_disk.ndirty = 0;
+        for (unsigned c = 0; c < sizeof(sizes) / sizeof(sizes[0]); c++) {
+                unsigned ss = sizes[c], total = 0;
+                int last = 0;
+                uint64_t fdblocks;
+
+                xm->dev->bd_secsize = ss;
+                xm->dev->bd_nsectors = bytes / ss;
+                recovery_test_mixed_reclaim_image(ss, 0, 20, 0);
+                media[101] |= XFS_V4_ALIGN;
+                memcpy(durable, media, bytes);
+                recovery_disk.fail = recovery_disk.step = 0;
+                CHECK(xfs_recover(xm) == 0);
+                memcpy(base, media, bytes);
+                alloc_test_image(base, ss, recs, 3);
+                recovery_test_be64(inode + 56, 4196);
+                recovery_test_be64(inode + 64, 2);
+                recovery_test_be32(inode + 76, 1);
+                recovery_test_be64(inode + 40, 0);
+                memset(inode + XFS_INODE_CORE, 0, 16 * 3);
+                recovery_test_extent_record(inode + XFS_INODE_CORE, 0, 45, 2, 0);
+                memset(base + 45 * XFS_BLOCK_SIZE, 0xaa, XFS_BLOCK_SIZE);
+                memset(base + 46 * XFS_BLOCK_SIZE, 0xbb, XFS_BLOCK_SIZE);
+                fdblocks = xfs_be64(base + 144);
+                CHECK(write_test_state(base, ss, fdblocks) == 0);
+
+                for (unsigned fail = 0; fail == 0 || fail <= total; fail++) {
+                        struct xfs_inode *ip = NULL;
+                        int error = 0, state;
+
+                        memcpy(media, base, bytes);
+                        memcpy(durable, base, bytes);
+                        binval(xm->dev);
+                        recovery_disk.fail = recovery_disk.step = 0;
+                        CHECK(xfs_super(xm) == 0);
+                        CHECK(xfs_log_open(xm) == 0);
+                        if (xm->log == NULL)
+                                break;
+                        CHECK(xfs_read_inode(xm, 194, &ip) == 0);
+                        if (ip == NULL) {
+                                xfs_log_close(xm, 0);
+                                break;
+                        }
+                        recovery_disk.step = 0;
+                        recovery_disk.fail = fail;
+                        for (unsigned s = 0; s < WRITE_TEST_STEPS && error == 0; s++) {
+                                struct iovec iov = { src, write_test_steps[s].length };
+                                struct uio uio = {
+                                        &iov, 1, write_test_steps[s].offset,
+                                        (ssize_t)write_test_steps[s].length, UIO_NOLIMIT,
+                                        UIO_SYSSPACE, UIO_WRITE
+                                };
+
+                                memset(src, write_test_steps[s].fill, write_test_steps[s].length);
+                                error = xfs_write_inode(ip, &uio, 0, kcred);
+                                if (error == 0)
+                                        CHECK(uio.uio_resid == 0);
+                                if (fail == 0 && error == 0)
+                                        CHECK(write_test_state(media, ss, fdblocks) ==
+                                            (int)s + 1);
+                        }
+                        if (error == 0)
+                                error = xfs_log_close(xm, 1);
+                        else
+                                (void)xfs_log_close(xm, 0);
+                        if (fail == 0) {
+                                CHECK(error == 0);
+                                CHECK(ip->attr.va_size == 30100 && ip->nextents == 2 &&
+                                    ip->attr.va_nblocks == 6 * (XFS_BLOCK_SIZE / 512));
+                                total = recovery_disk.step;
+                                CHECK(xfs_clean_log(xm) == 0);
+                                CHECK(write_test_state(media, ss, fdblocks) ==
+                                    (int)WRITE_TEST_STEPS);
+                                xfs_free_inode(ip);
+                                continue;
+                        }
+                        xfs_free_inode(ip);
+                        CHECK(error == EIO);
+                        /* The power failed: only flushed writes remain. */
+                        memcpy(media, durable, bytes);
+                        binval(xm->dev);
+                        recovery_disk.fail = recovery_disk.step = 0;
+                        CHECK(xfs_recover(xm) == 0);
+                        CHECK(xfs_clean_log(xm) == 0);
+                        state = write_test_state(media, ss, fdblocks);
+                        CHECK(state >= last);
+                        if (state >= last)
+                                last = state;
+                }
+                CHECK(last == (int)WRITE_TEST_STEPS);
+                CHECK(total >= 4 * WRITE_TEST_STEPS);
+        }
+        recovery_disk.track = 0;
+        recovery_disk.ndirty = 0;
+        recovery_disk.large = recovery_disk.large_durable = NULL;
+        recovery_disk.large_size = 0;
+        recovery_disk.fail = recovery_disk.step = 0;
+        xm->dev->bd_secsize = secsize;
+        xm->dev->bd_nsectors = sectors;
+        binval(xm->dev);
+        kmem_free(src, WRITE_TEST_BYTES);
+        kmem_free(base, bytes);
+        kmem_free(durable, bytes);
+        kmem_free(media, bytes);
+}
 static void
 test_xfs_recovery_io(void)
 {
@@ -8108,6 +8341,7 @@ test_xfs_recovery_io(void)
         test_xfs_live_commit(xm);
         test_xfs_live_truncate(xm);
         test_xfs_live_free_space(xm);
+        test_xfs_live_write(xm);
         test_xfs_orphan_extent_reclaim(xm, 0);
         test_xfs_orphan_extent_reclaim(xm, 1);
         test_xfs_orphan_attr_reclaim(xm);
