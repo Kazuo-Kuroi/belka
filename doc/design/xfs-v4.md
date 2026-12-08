@@ -1247,12 +1247,13 @@ padded to four bytes), the new inode's core, and the AGI, the leaf and
 the superblock as partial buffers. The homes are written and flushed
 after it, as with the other transactions.
 
-Not yet: a group with no free inode in an existing chunk (a new chunk is
-not allocated); a narrow short-form directory and an inode number past
+Not yet: a narrow short-form directory and an inode number past
 32 bits; and symbolic links and special files. All fail with
 `EOPNOTSUPP` before any change. Lookups and `readdir` now hold the
 directory's rwlock shared. Directories past short form, and `mkdir`,
-are described under "Stage 3 writer: directories".
+are described under "Stage 3 writer: directories". A volume with no
+free inode gets a new chunk first, as "Stage 3 writer: new inode
+chunks" describes.
 
 A kernel self-test turns inode 194 of the grown fixture into a
 short-form directory with one entry and creates three names in it, in
@@ -1622,3 +1623,54 @@ last pages again through the same mapping and unmaps without `fsync`.
 After the unmount the read-only mount shows the second lines. The same
 runs on `/data/prealloc` on the 4 KiB copy, which has written,
 unwritten and converted blocks. `xfs_repair -n` accepts both images.
+
+### Stage 3 writer: new inode chunks
+
+When no group has a free inode in an existing chunk, a create first
+gives the volume a new chunk of 64 inodes, in a transaction of its own,
+and then takes the chunk's lowest inode as before. A crash between the
+two leaves a chunk of free inodes, which a stock volume allows.
+
+The chunk's blocks (four for 256-byte inodes) start at a multiple of the
+superblock's inode alignment, `inoalignmt`, and the chunk's first inode
+is the first inode of its first block. The directory's own group is
+tried first, at or after the directory's inode; then each other group,
+at or after its AGI's newest chunk. In a group the allocation takes the
+aligned run at that place when it is free, else the first aligned run
+in the free extents taken shortest first from the by-count tree. Only
+groups whose inode numbers stay below 2^32 are used. When the inodes
+would pass the volume's share for inodes (`imax_pct`), or no group has
+room, the create fails with `ENOSPC`.
+
+The transaction allocates the blocks from free space as any allocation
+does, inserts the chunk's record in the leaf of the group's inode
+B+tree where it belongs (64 free, every free bit set), lowers the keys
+above it when it goes before every other record, and raises the AGI's
+count and free count by 64 and the superblock's likewise. The AGI's
+newest-chunk field names it. Each inode of the chunk is written free:
+the inode magic, version 2, a generation from the clock, a null
+unlinked pointer and zeros elsewhere, as stock chunks have them. The
+chunk's blocks are logged whole as inode buffers (`XFS_BLFT_DINO`),
+since the blocks held something else before; replay checks the magic
+and version at the start of every inode. Their homes are written after
+the checkpoint with the free-space and inode B+tree changes.
+
+Not yet: a chunk that does not fit one log record with the rest of the
+transaction (inodes larger than 256 bytes on a 32 KiB record), an inode
+B+tree leaf that is full (255 chunks), and freeing a chunk when all of
+it is free again. All fail with `EOPNOTSUPP` before any change, except
+the last, which leaves the chunk in place.
+
+A kernel self-test takes the create test's image, marks every inode in
+use and creates three files, in both sector sizes, with a crash at
+every write. The first create allocates the chunk at block 200 (inode
+3200), the first aligned run of four free blocks. After recovery the
+image shows either no chunk, or the chunk with the first k of the files:
+its record has exactly those inodes taken, the AGI and superblock count
+it, its blocks are no longer free, the taken inodes are the files the
+directory names, and the rest are free inodes with null unlinked
+pointers. In `make test-xfs` the console test creates 100 files in a
+new directory on the 512-byte writer copy and 91 files in seven
+short-form directories on the 4 KiB copy, more than either has free, and
+reads them back after a remount; `xfs_repair -n` accepts both images
+and the superblocks count one more chunk.

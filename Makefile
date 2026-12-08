@@ -791,18 +791,20 @@ test-xfs: test-xfs-log $(BOOT_ISO) $(ROOT_DEPS) $(CONDRIVE) \
 	    /small/tree/sub/moved core.size 14 \
 	    /small/big/f core.nlinkv2 39 /small/from-leaf core.size 5 \
 	    /data/btree core.format 3 /data/btree core.size 1228800 \
-	    /data/btree core.nextents 280 /data/btree core.nblocks 282
+	    /data/btree core.nextents 280 /data/btree core.nblocks 282 \
+	    /many core.nlinkv2 2 /many/f-99 core.size 3
 	XFS_DB=$(XFS_DB_CMD) XFS_REPAIR=$(XFS_REPAIR_CMD) XFS_LOGPRINT=$(XFS_LOGPRINT_CMD) \
 	    sh tools/xfs-writer-check.sh $(XFS_TEST_DIR)/writer-4k.img \
 	    /small/hello core.mode 0100640 /small/hello core.uid 56 \
 	    /small/hello core.gid 78 /small/hello core.size 16 \
 	    /data/extents core.size 0 /data/extents core.nblocks 0 \
-	    /data/prealloc core.nextents 1 /data/prealloc core.nblocks 5 \
+	    /data/prealloc core.nextents 3 /data/prealloc core.nblocks 5 \
 	    /small/new4k core.size 5 /small/new4k core.nblocks 1 \
 	    /small/e4k core.mode 040755 /small/e4k/x core.size 0 \
 	    /small/e4k core.nlinkv2 2 /small/y4k core.nlinkv2 2 \
 	    /data/btree core.format 2 /data/btree core.size 0 \
-	    /data/btree core.nblocks 0 /data/btree core.nextents 0
+	    /data/btree core.nblocks 0 /data/btree core.nextents 0 \
+	    /small/s7/f-12 core.size 3 /small/s7 core.nlinkv2 2
 	XFS_DB=$(XFS_DB_CMD) XFS_REPAIR=$(XFS_REPAIR_CMD) XFS_LOGPRINT=$(XFS_LOGPRINT_CMD) \
 	    sh tools/xfs-crash-test.sh $(CONDRIVE) $(XFS_TEST_DIR) $(QEMU) \
 	    $(call QEMU_ROOT_FLAGS,$(XFS_TEST_DIR)/root.img) -cdrom $(BOOT_ISO)

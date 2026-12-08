@@ -166,12 +166,15 @@ int xfs_alloc_begin(struct xfs_alloc_trans *, struct xfs_mount *, uint32_t);
 int xfs_alloc_free(struct xfs_alloc_trans *, uint32_t, uint32_t);
 int xfs_alloc_alloc(struct xfs_alloc_trans *, uint32_t, uint32_t, uint32_t, uint32_t *,
     uint32_t *);
+int xfs_alloc_aligned(struct xfs_alloc_trans *, uint32_t, uint32_t, uint32_t, uint32_t,
+    uint32_t *);
 int xfs_alloc_log(struct xfs_alloc_trans *, struct xfs_log_vector *, size_t, size_t *,
     size_t *);
 int xfs_alloc_write_home(struct xfs_alloc_trans *);
 int xfs_ialloc_begin(struct xfs_alloc_trans *);
 int xfs_ialloc_take(struct xfs_alloc_trans *, uint32_t *);
 int xfs_ialloc_give(struct xfs_alloc_trans *, uint32_t);
+int xfs_ialloc_add(struct xfs_alloc_trans *, uint32_t);
 uint32_t xfs_iunlink_head(const struct xfs_alloc_trans *, uint32_t);
 void xfs_iunlink_set_head(struct xfs_alloc_trans *, uint32_t, uint32_t);
 /* One-transaction frees and allocations, for tests and later callers. */

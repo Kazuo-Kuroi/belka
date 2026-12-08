@@ -883,6 +883,48 @@ containing(const struct tree *bno, uint32_t agb, struct xfs_alloc_rec *rec, int 
 }
 
 /*
+ * Take [start, start + n) out of free extent rec: what is left on either
+ * side stays free, and the free counts drop by n.
+ */
+static int
+carve(struct xfs_alloc_trans *t, const struct tree *bno, const struct tree *cnt,
+    struct xfs_alloc_rec rec, uint32_t start, uint32_t n)
+{
+        struct xfs_alloc_rec left, right;
+        uint64_t fdblocks;
+        int error;
+
+        left = (struct xfs_alloc_rec){ rec.start, start - rec.start };
+        right = (struct xfs_alloc_rec){ start + n, rec.start + rec.count - start - n };
+        if ((error = tree_delete(cnt, rec)) != 0)
+                return error;
+        if (left.count != 0)
+                error = tree_update(bno, rec, left);
+        else if (right.count != 0)
+                error = tree_update(bno, rec, right);
+        else
+                error = tree_delete(bno, rec);
+        if (error == 0 && left.count != 0 && right.count != 0)
+                error = tree_insert(bno, right);
+        if (error == 0 && left.count != 0)
+                error = tree_insert(cnt, left);
+        if (error == 0 && right.count != 0)
+                error = tree_insert(cnt, right);
+        if (error == 0)
+                error = update_longest(cnt);
+        if (error != 0)
+                return error;
+        fdblocks = xfs_be64(t->sb.data + 144);
+        if (fdblocks < n || agf_get(t, AGF_FREEBLKS) < n)
+                return EIO;
+        fdblocks -= n;
+        set_field(&t->sb, 144, (uint32_t)(fdblocks >> 32));
+        set_field(&t->sb, 148, (uint32_t)fdblocks);
+        set_field(&t->agf, AGF_FREEBLKS, agf_get(t, AGF_FREEBLKS) - n);
+        return 0;
+}
+
+/*
  * Allocate between minlen and maxlen blocks: at agb itself when the free
  * extent there is long enough, else from the start of the shortest extent
  * of maxlen blocks or more, else the longest extent of minlen or more.
@@ -894,9 +936,8 @@ xfs_alloc_alloc(struct xfs_alloc_trans *t, uint32_t agb, uint32_t minlen, uint32
     uint32_t *got, uint32_t *length)
 {
         const struct tree bno = { t, 0, ABTB_MAGIC }, cnt = { t, 1, ABTC_MAGIC };
-        struct xfs_alloc_rec rec, left, right;
+        struct xfs_alloc_rec rec;
         uint32_t start, n;
-        uint64_t fdblocks;
         int found, error;
 
         if (minlen == 0 || minlen > maxlen)
@@ -921,37 +962,69 @@ xfs_alloc_alloc(struct xfs_alloc_trans *t, uint32_t agb, uint32_t minlen, uint32
         }
         if (n > maxlen)
                 n = maxlen;
-
-        /* What is left on either side stays free. */
-        left = (struct xfs_alloc_rec){ rec.start, start - rec.start };
-        right = (struct xfs_alloc_rec){ start + n, rec.start + rec.count - start - n };
-        if ((error = tree_delete(&cnt, rec)) != 0)
+        if ((error = carve(t, &bno, &cnt, rec, start, n)) != 0)
                 return error;
-        if (left.count != 0)
-                error = tree_update(&bno, rec, left);
-        else if (right.count != 0)
-                error = tree_update(&bno, rec, right);
-        else
-                error = tree_delete(&bno, rec);
-        if (error == 0 && left.count != 0 && right.count != 0)
-                error = tree_insert(&bno, right);
-        if (error == 0 && left.count != 0)
-                error = tree_insert(&cnt, left);
-        if (error == 0 && right.count != 0)
-                error = tree_insert(&cnt, right);
-        if (error == 0)
-                error = update_longest(&cnt);
-        if (error != 0)
-                return error;
-        fdblocks = xfs_be64(t->sb.data + 144);
-        if (fdblocks < n || agf_get(t, AGF_FREEBLKS) < n)
-                return EIO;
-        fdblocks -= n;
-        set_field(&t->sb, 144, (uint32_t)(fdblocks >> 32));
-        set_field(&t->sb, 148, (uint32_t)fdblocks);
-        set_field(&t->agf, AGF_FREEBLKS, agf_get(t, AGF_FREEBLKS) - n);
         *got = start;
         *length = n;
+        return 0;
+}
+
+/*
+ * Allocate len blocks at a multiple of align, ending at or below limit:
+ * at near rounded up when that run is free, else in the shortest free
+ * extent that holds such a run. The by-count tree is walked in order
+ * from the extents of len blocks, as far as the transaction can hold its
+ * leaves (EOPNOTSUPP past that).
+ */
+int
+xfs_alloc_aligned(struct xfs_alloc_trans *t, uint32_t near, uint32_t len, uint32_t align,
+    uint32_t limit, uint32_t *got)
+{
+        const struct tree bno = { t, 0, ABTB_MAGIC }, cnt = { t, 1, ABTC_MAGIC };
+        struct xfs_alloc_rec rec;
+        struct xfs_alloc_buf *leaf;
+        struct path path;
+        uint64_t start;
+        unsigned slot;
+        int found, exact, error;
+
+        if (len == 0 || align == 0)
+                return EINVAL;
+        if (limit > t->length)
+                limit = t->length;
+        if ((error = refill(t, &bno, &cnt)) != 0)
+                return error;
+        start = ((uint64_t)near + align - 1) / align * align;
+        if (start + len <= limit) {
+                if ((error = containing(&bno, (uint32_t)start, &rec, &found)) != 0)
+                        return error;
+                if (found && start + len <= (uint64_t)rec.start + rec.count)
+                        goto take;
+        }
+        if ((error = lookup(&cnt, (struct xfs_alloc_rec){ 0, len }, &path, &exact)) != 0)
+                return error;
+        leaf = path.block[0];
+        slot = path.slot[0];
+        for (;;) {
+                if (slot == nrecs(leaf)) {
+                        if (xfs_be32(leaf->data + 12) == NULL_AGBLOCK)
+                                return ENOSPC;
+                        if ((error = get_block(&cnt, xfs_be32(leaf->data + 12), 0,
+                            &leaf)) != 0)
+                                return error;
+                        if (nrecs(leaf) == 0)
+                                return EIO;
+                        slot = 0;
+                }
+                rec = entry_rec(leaf, slot++);
+                start = ((uint64_t)rec.start + align - 1) / align * align;
+                if (start + len <= (uint64_t)rec.start + rec.count && start + len <= limit)
+                        break;
+        }
+take:
+        if ((error = carve(t, &bno, &cnt, rec, (uint32_t)start, len)) != 0)
+                return error;
+        *got = (uint32_t)start;
         return 0;
 }
 
@@ -1060,6 +1133,7 @@ xfs_alloc_write_home(struct xfs_alloc_trans *t)
 #define AGI_ROOT        20
 #define AGI_LEVEL       24
 #define AGI_FREECOUNT   28
+#define AGI_NEWINO      32
 #define INOBT_NODE_MAX  ((XFS_BLOCK_SIZE - HEADER) / 8)
 #define INOBT_LEAF_MAX  ((XFS_BLOCK_SIZE - HEADER) / 16)
 
@@ -1124,7 +1198,7 @@ peek_iblock(struct xfs_alloc_trans *t, uint32_t agb, unsigned level, unsigned ch
 /*
  * Take the lowest free inode of the first chunk that has one, walking the
  * leaves from the left. ENOSPC when the group has no free inode; the
- * caller then tries another group, as no new chunk is allocated yet.
+ * caller then tries another group, and then gives one a new chunk.
  */
 int
 xfs_ialloc_take(struct xfs_alloc_trans *t, uint32_t *agino)
@@ -1268,6 +1342,99 @@ xfs_ialloc_give(struct xfs_alloc_trans *t, uint32_t agino)
                 error = 0;
                 break;
         }
+out:
+        kmem_free(p, XFS_BLOCK_SIZE);
+        return error;
+}
+
+/*
+ * Record a new chunk of 64 free inodes from agino: descend the keys to
+ * the leaf where it belongs and insert its record, lowering the keys
+ * above when it goes first; then raise the AGI's and the superblock's
+ * counts and make it the AGI's newest chunk. A full leaf fails with
+ * EOPNOTSUPP: splits come later.
+ */
+int
+xfs_ialloc_add(struct xfs_alloc_trans *t, uint32_t agino)
+{
+        unsigned char *p;
+        uint32_t agb = xfs_be32(t->agi.data + AGI_ROOT), up[MAX_DEPTH];
+        const unsigned levels = xfs_be32(t->agi.data + AGI_LEVEL);
+        const uint32_t count = xfs_be32(t->agi.data + AGI_COUNT);
+        const uint32_t free = xfs_be32(t->agi.data + AGI_FREECOUNT);
+        uint64_t icount = xfs_be64(t->sb.data + 128), ifree = xfs_be64(t->sb.data + 136);
+        struct xfs_alloc_buf *b;
+        unsigned n, i;
+        int error;
+
+        if (!t->has_agi)
+                return EINVAL;
+        if (t->iused + levels > XFS_IALLOC_BLOCKS)
+                return EOPNOTSUPP;
+        if (count > UINT32_MAX - 64 || ifree > icount)
+                return EIO;
+        p = kmem_alloc(XFS_BLOCK_SIZE, KM_SLEEP);
+        for (unsigned level = levels; level-- > 1;) {
+                if ((error = peek_iblock(t, agb, level, p)) != 0)
+                        goto out;
+                n = xfs_be16(p + 6);
+                i = 0;
+                while (i + 1 < n && xfs_be32(p + HEADER + 4 * (i + 1)) <= agino)
+                        i++;
+                /* Only a chunk before every other lowers keys. */
+                up[level] = i == 0 && xfs_be32(p + HEADER) > agino ? agb : NULL_AGBLOCK;
+                agb = xfs_be32(p + HEADER + INOBT_NODE_MAX * 4 + 4 * i);
+        }
+        b = &t->iblocks[t->iused];
+        if ((error = peek_iblock(t, agb, 0, p)) != 0 ||
+            (error = load(t->xm, b, (t->base + agb) * (XFS_BLOCK_SIZE / XFS_LOG_BASIC),
+            XFS_BLOCK_SIZE, XFS_BLFT_BTREE)) != 0)
+                goto out;
+        error = EIO;
+        if (memcmp(b->data, p, XFS_BLOCK_SIZE) != 0)
+                goto out;
+        n = xfs_be16(p + 6);
+        for (i = 0; i < n && xfs_be32(p + HEADER + 16 * i) < agino; i++)
+                ;
+        /* Chunks cannot overlap. */
+        if ((i > 0 && xfs_be32(p + HEADER + 16 * (i - 1)) + 64 > agino) ||
+            (i < n && agino + 64 > xfs_be32(p + HEADER + 16 * i)))
+                goto out;
+        if (n == INOBT_LEAF_MAX) {
+                error = EOPNOTSUPP;
+                goto out;
+        }
+        b->agb = agb;
+        t->iused++;
+        memmove(b->data + HEADER + 16 * (i + 1), b->data + HEADER + 16 * i, 16 * (n - i));
+        store_be32(b->data + HEADER + 16 * i, agino);
+        store_be32(b->data + HEADER + 16 * i + 4, 64);
+        store_be32(b->data + HEADER + 16 * i + 8, UINT32_MAX);
+        store_be32(b->data + HEADER + 16 * i + 12, UINT32_MAX);
+        touch(b, HEADER + 16 * i, 16 * (n + 1 - i));
+        set_nrecs(b, n + 1);
+        for (unsigned level = 1; i == 0 && level < levels && up[level] != NULL_AGBLOCK;
+            level++) {
+                struct xfs_alloc_buf *node = &t->iblocks[t->iused];
+
+                if ((error = peek_iblock(t, up[level], level, p)) != 0 ||
+                    (error = load(t->xm, node, (t->base + up[level]) *
+                    (XFS_BLOCK_SIZE / XFS_LOG_BASIC), XFS_BLOCK_SIZE, XFS_BLFT_BTREE)) != 0)
+                        goto out;
+                node->agb = up[level];
+                t->iused++;
+                set_field(node, HEADER, agino);
+        }
+        set_field(&t->agi, AGI_COUNT, count + 64);
+        set_field(&t->agi, AGI_FREECOUNT, free + 64);
+        set_field(&t->agi, AGI_NEWINO, agino);
+        icount += 64;
+        ifree += 64;
+        set_field(&t->sb, 128, (uint32_t)(icount >> 32));
+        set_field(&t->sb, 132, (uint32_t)icount);
+        set_field(&t->sb, 136, (uint32_t)(ifree >> 32));
+        set_field(&t->sb, 140, (uint32_t)ifree);
+        error = 0;
 out:
         kmem_free(p, XFS_BLOCK_SIZE);
         return error;

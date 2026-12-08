@@ -2433,6 +2433,124 @@ unlock_dirs(struct xfs_inode *const *dirs, unsigned n)
                         mrunlock(&dirs[i]->rwlock);
 }
 
+/*
+ * Give the volume a new chunk of 64 free inodes, in a transaction of its
+ * own, for a directory dino that found none: blocks at the inode
+ * alignment, in dino's group near it, else in the others near their
+ * newest chunk, low enough that the inode numbers fit 32 bits; a record
+ * in the inode B+tree; and the chunk's inode blocks, each inode free
+ * (only its magic, version, generation and an empty unlinked pointer),
+ * logged whole. ENOSPC when no group has room or the inode share of the
+ * volume (imax_pct) is used up; EOPNOTSUPP when the chunk would not fit
+ * one log record, or a leaf of the inode B+tree is full.
+ */
+static int
+new_chunk(struct xfs_mount *xm, struct free_trans *t, uint64_t dino)
+{
+        const unsigned ishift = xm->ag_shift + xm->inop_shift;
+        const unsigned fs_basic = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
+        const uint32_t blocks = 64u >> xm->inop_shift;
+        const size_t fsize = XFS_BUF_FORMAT_BYTES(XFS_BLOCK_SIZE);
+        uint32_t ag = 0, agb = 0, align;
+        unsigned char *data, *formats;
+        size_t count = 0, payload = XFS_LOG_CHECKPOINT_OVERHEAD;
+        struct timespec now;
+        uint64_t icount, max;
+        int error = ENOSPC;
+
+        if (!xm->inode_align || blocks == 0 ||
+            64u * xm->inode_size + XFS_BLOCK_SIZE > xm->log->record_size ||
+            2 * blocks + 3 + (XFS_ALLOC_BLOCKS + 4 + XFS_IALLOC_BLOCKS) * 17 > FREE_VECTORS)
+                return EOPNOTSUPP;
+        for (uint32_t i = 0; i < xm->agcount && error == ENOSPC; i++) {
+                uint64_t first, limit;
+                uint32_t near;
+
+                ag = (uint32_t)(((dino >> ishift) + i) % xm->agcount);
+                first = (uint64_t)ag << ishift;
+                if (first > UINT32_MAX)
+                        continue;
+                if ((error = xfs_alloc_begin(&t->alloc, xm, ag)) != 0 ||
+                    (error = xfs_ialloc_begin(&t->alloc)) != 0)
+                        return error;
+                /* The share of the volume that inodes may take. */
+                icount = xfs_be64(t->alloc.sb.data + 128);
+                max = xm->blocks * t->alloc.sb.data[127] / 100;
+                if (t->alloc.sb.data[127] != 0 &&
+                    ((icount + 64) >> xm->inop_shift) > max)
+                        return ENOSPC;
+                align = xfs_be32(t->alloc.sb.data + 180);
+                if (align == 0)
+                        align = 1;
+                if (i == 0)
+                        near = (uint32_t)((dino & ((UINT64_C(1) << ishift) - 1)) >>
+                            xm->inop_shift);
+                else if ((near = xfs_be32(t->alloc.agi.data + 32)) != UINT32_MAX)
+                        near >>= xm->inop_shift;
+                else
+                        near = 0;
+                limit = ((UINT64_C(1) << 32) - first) >> xm->inop_shift;
+                error = xfs_alloc_aligned(&t->alloc, near, blocks, align,
+                    limit < t->alloc.length ? (uint32_t)limit : t->alloc.length, &agb);
+        }
+        if (error != 0)
+                return error;
+        if ((error = xfs_ialloc_add(&t->alloc, agb << xm->inop_shift)) != 0)
+                return error;
+
+        data = kmem_zalloc((size_t)blocks * XFS_BLOCK_SIZE, KM_SLEEP);
+        formats = kmem_alloc((size_t)blocks * fsize, KM_SLEEP);
+        gethrestime(&now);
+        for (unsigned i = 0; i < 64; i++) {
+                unsigned char *disk = data + (size_t)i * xm->inode_size;
+
+                store_be16(disk, XFS_INODE_MAGIC);
+                disk[4] = 2;
+                store_be32(disk + 92, (uint32_t)now.tv_nsec * 2654435761u + i);
+                store_be32(disk + XFS_DINODE_CORE, UINT32_MAX);
+        }
+        for (uint32_t i = 0; i < blocks; i++) {
+                uint64_t bno;
+                int bytes;
+
+                if ((error = xfs_fsblock(xm, ((uint64_t)ag << xm->ag_shift) | (agb + i), 1,
+                    &bno)) != 0)
+                        goto out;
+                bytes = xfs_log_encode_full_buffer(formats + i * fsize, fsize,
+                    bno * fs_basic, fs_basic, XFS_BLFT_DINO);
+                if (bytes < 0) {
+                        error = EINVAL;
+                        goto out;
+                }
+                t->vectors[count++] = (struct xfs_log_vector){ formats + i * fsize,
+                        (size_t)bytes };
+                t->vectors[count++] = (struct xfs_log_vector){ data +
+                        (size_t)i * XFS_BLOCK_SIZE, XFS_BLOCK_SIZE };
+                payload += 2 * XFS_LOG_OP_SIZE + (size_t)bytes + XFS_BLOCK_SIZE;
+        }
+        if ((error = commit_alloc(xm, &t->alloc, t->vectors, count, payload)) != 0)
+                goto out;
+        /* The checkpoint is durable; a failure from here on needs recovery. */
+        for (uint32_t i = 0; i < blocks && error == 0; i++) {
+                uint64_t bno;
+
+                if ((error = xfs_fsblock(xm, ((uint64_t)ag << xm->ag_shift) | (agb + i), 1,
+                    &bno)) == 0)
+                        error = write_home(xm, bno * fs_basic, XFS_BLOCK_SIZE, 0,
+                            data + (size_t)i * XFS_BLOCK_SIZE, XFS_BLOCK_SIZE);
+        }
+        if (error == 0)
+                error = xfs_alloc_write_home(&t->alloc);
+        if (error == 0)
+                error = blkdev_flush(xm->dev);
+        if (error != 0)
+                home_failed(xm, error);
+out:
+        kmem_free(formats, (size_t)blocks * fsize);
+        kmem_free(data, (size_t)blocks * XFS_BLOCK_SIZE);
+        return error;
+}
+
 struct create_trans {
         struct free_trans t;
         struct dir_edit dir;
@@ -2443,9 +2561,7 @@ struct create_trans {
  * Create name in directory dp as a new empty regular file or directory,
  * as va->va_type says, returning its inode number. The caller checked
  * that dp may be written and holds nothing. EEXIST if the name is taken.
- * A directory in leaf or node form, or a block that has no room, and a
- * volume with no free inode in an existing chunk, fail with EOPNOTSUPP
- * for now.
+ * A volume with no free inode gets a new chunk first (new_chunk()).
  */
 int
 xfs_create_inode(struct xfs_inode *dp, const char *name, const struct vattr *va,
@@ -2499,16 +2615,22 @@ xfs_create_inode(struct xfs_inode *dp, const char *name, const struct vattr *va,
         if (error != 0)
                 goto out;
 
-        /* An inode from the directory's group first, then the others. */
-        error = ENOSPC;
-        for (uint32_t i = 0; i < xm->agcount && error == ENOSPC; i++) {
-                ag = (uint32_t)(((dino >> ishift) + i) % xm->agcount);
-                if ((error = xfs_alloc_begin(&c->t.alloc, xm, ag)) == 0 &&
-                    (error = xfs_ialloc_begin(&c->t.alloc)) == 0)
-                        error = xfs_ialloc_take(&c->t.alloc, &agino);
+        /*
+         * An inode from the directory's group first, then the others;
+         * with none free, a new chunk and then one of its inodes.
+         */
+        for (int pass = 0; pass < 2; pass++) {
+                error = ENOSPC;
+                for (uint32_t i = 0; i < xm->agcount && error == ENOSPC; i++) {
+                        ag = (uint32_t)(((dino >> ishift) + i) % xm->agcount);
+                        if ((error = xfs_alloc_begin(&c->t.alloc, xm, ag)) == 0 &&
+                            (error = xfs_ialloc_begin(&c->t.alloc)) == 0)
+                                error = xfs_ialloc_take(&c->t.alloc, &agino);
+                }
+                if (error != ENOSPC || pass == 1 ||
+                    (error = new_chunk(xm, &c->t, dino)) != 0)
+                        break;
         }
-        if (error == ENOSPC)
-                error = EOPNOTSUPP;     /* new inode chunks come later */
         if (error != 0)
                 goto out;
         ino = (uint64_t)ag << ishift | agino;

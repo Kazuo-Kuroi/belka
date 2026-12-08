@@ -6830,3 +6830,31 @@ later. Details are in
   through the transactions a write uses, and the times follow in one
   more commit. A write or truncation writes dirty pages first, since
   both may drop pages.
+
+## XFS V4 writer: new inode chunks (2026-12-07)
+
+A create that finds no free inode in any group now gives the volume a
+new 64-inode chunk first. Details are in
+[xfs-v4.md](xfs-v4.md#stage-3-writer-new-inode-chunks).
+
+- **A transaction of its own.** The chunk is committed before the
+  create that needs it, like the directory conversions that make room
+  for a name. A chunk of free inodes is a valid state on its own, so a
+  crash between the two needs nothing undone, and the create's own
+  transaction stays as it was.
+- **Inode blocks logged whole.** The chunk's blocks are logged as full
+  inode buffers rather than written before the commit and ordered
+  against it. The blocks may have held metadata whose older log items
+  are still in the active log; logging the new images means replay
+  ends with them whatever it replays first. It costs 16 KiB of log per
+  chunk for 256-byte inodes, and larger inodes need a larger log
+  record than the tests have (`EOPNOTSUPP` for now).
+- **Stock placement rules, simple search.** Alignment comes from
+  `inoalignmt`, the share from `imax_pct`, and inode numbers stay
+  below 2^32 as an `inode32` mount would keep them. The search is near
+  the directory, then near each group's newest chunk, then the
+  shortest free extent that holds an aligned run; it does not try to
+  keep a chunk next to its neighbours.
+- **No inode B+tree split yet.** A full leaf holds 255 chunks (16,320
+  inodes) in a group, which the fixtures and test images do not reach.
+  Splitting it, and freeing chunks that become wholly free, come later.

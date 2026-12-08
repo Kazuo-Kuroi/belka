@@ -194,14 +194,21 @@ send echo fresh > /mnt/xfs/data/prealloc; cat /mnt/xfs/data/prealloc\r
 expect \r\nfresh\r\n 30000
 send dd if=/dev/zero of=/mnt/xfs/data/mapped bs=4096 count=1 2>/dev/null && dd if=/dev/null of=/mnt/xfs/data/mapped bs=4096 seek=6 2>/dev/null && /mnt/xfs/data/maptest -w /mnt/xfs/data/mapped; echo mapw-$?\r
 expect \r\nmaptest: ok\r\nmapw-0\r\n 30000
+# A hundred creates use up the free inodes and take a new chunk.
+send mkdir /mnt/xfs/many && cd /mnt/xfs/many && i=0 && while [ $i -lt 100 ]; do echo $i > f-$i || break; i=$((i + 1)); done; cd /; ls /mnt/xfs/many | wc -l; cat /mnt/xfs/many/f-99; echo many-$?\r
+expect \r\n100\r\n99\r\nmany-0\r\n 120000
 send umount /mnt/xfs; mount -F xfs -o ro /dev/vd4 /mnt/xfs && stat -f '%Lp %u %g' /mnt/xfs/small/hello; cat /mnt/xfs/small/new; cat /mnt/xfs/small/tree/sub/f; cat /mnt/xfs/small/tree/sub/moved; cat /mnt/xfs/small/from-leaf; ls /mnt/xfs/small/big | wc -l; cat /mnt/xfs/small/many-files-with-long-names-11; wc -c < /mnt/xfs/data/extents; tail -c 9 /mnt/xfs/data/extents | dd bs=4 count=1 2>/dev/null; echo; umount /mnt/xfs\r
 expect \r\n751 12 34\r\ncreated\r\nagain\r\ninner\r\ncreated\r\nagain\r\nleaf\r\n38\r\n12\r\n193849\r\nxxxx\r\n 30000
 send mount -F xfs -o ro /dev/vd4 /mnt/xfs && tr -d '\\000' < /mnt/xfs/data/mapped | tr '\\n' ' '; echo; umount /mnt/xfs\r
 expect \r\nsecond-000000 mapped-000001 mapped-000002 mapped-000003 mapped-000004 second-000005 \r\n 30000
+send mount -F xfs -o ro /dev/vd4 /mnt/xfs && ls /mnt/xfs/many | wc -l && cat /mnt/xfs/many/f-0 /mnt/xfs/many/f-99; umount /mnt/xfs\r
+expect \r\n100\r\n0\r\n99\r\n 30000
 send mount -F xfs -o writer /dev/nvd1 /mnt/xfs && chmod 640 /mnt/xfs/small/hello && chown 56:78 /mnt/xfs/small/hello && true > /mnt/xfs/data/extents && echo 4k >> /mnt/xfs/small/hello && echo four > /mnt/xfs/small/new4k && echo gone > /mnt/xfs/small/gone && rm /mnt/xfs/small/gone && ! ls /mnt/xfs/small/gone 2>/dev/null && mkdir /mnt/xfs/small/d4k && touch /mnt/xfs/small/d4k/x && ln /mnt/xfs/small/d4k/x /mnt/xfs/small/y4k && mv /mnt/xfs/small/d4k /mnt/xfs/small/e4k && mkdir /mnt/xfs/small/z4k && mv /mnt/xfs/small/z4k /mnt/xfs/small/e4k/z && rmdir /mnt/xfs/small/e4k/z; echo writer-4k-$?\r
 expect \r\nwriter-4k-0\r\n 30000
 send true > /mnt/xfs/data/btree; wc -c < /mnt/xfs/data/btree; echo btree-4k-$?\r
 expect \r\n0\r\nbtree-4k-0\r\n 120000
+send for d in 1 2 3 4 5 6 7; do mkdir /mnt/xfs/small/s$d || break; for i in 0 1 2 3 4 5 6 7 8 9 10 11 12; do echo $i > /mnt/xfs/small/s$d/f-$i || break 2; done; done; ls /mnt/xfs/small/s? | grep -c "^f-"; echo many-4k-$?\r
+expect \r\n91\r\nmany-4k-0\r\n 120000
 send printf 'converted\\n' | dd of=/mnt/xfs/data/prealloc bs=4096 seek=3 conv=notrunc 2>/dev/null; for b in 3 4; do dd if=/mnt/xfs/data/prealloc bs=4096 skip=$b count=1 2>/dev/null | tr -d '\\000'; done; wc -c < /mnt/xfs/data/prealloc; umount /mnt/xfs; echo umount-4k-$?\r
 expect \r\nconverted\r\n16400\r\numount-4k-0\r\n 30000
 send mount -F xfs -o writer /dev/nvd1 /mnt/xfs && /mnt/xfs/data/maptest -w /mnt/xfs/data/prealloc; umount /mnt/xfs; mount -F xfs -o ro /dev/nvd1 /mnt/xfs && tr -d '\\000' < /mnt/xfs/data/prealloc | tr '\\n' ' '; echo; umount /mnt/xfs\r
