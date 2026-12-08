@@ -16,7 +16,9 @@
  * - A vnode: get the page from the file (VOP_GETPAGE, which returns it
  *   held). A write to a private mapping copies it into a new anon; any
  *   other access maps the file page itself, read-only if private, and
- *   the mapping keeps the hold until it is unloaded.
+ *   the mapping keeps the hold until it is unloaded. A shared mapping
+ *   maps the page writable only on a write fault, which marks it dirty
+ *   for the file system to write back (VOP_PUTPAGE).
  * - Neither: a zero-filled anon.
  *
  * Paging: an anon's lock is held from finding its page (bringing it
@@ -108,9 +110,6 @@ segvn_create(struct seg *seg, void *argsp)
                 return EACCES;
         if (a->type != MAP_SHARED && a->type != MAP_PRIVATE)
                 return EINVAL;
-        if (a->vp != NULL && a->type == MAP_SHARED &&
-            (a->maxprot & PROT_WRITE) != 0)
-                return EOPNOTSUPP;
         svd = segvn_data_alloc();
         svd->svd_vp = a->vp;
         svd->svd_offset = a->offset;
@@ -412,7 +411,18 @@ segvn_fault1(struct seg *seg, vaddr_t va, enum seg_rw rw)
                             attr)) == FC_OK)
                                 anon_publish(nap);
                 } else {
-                        if (private)
+                        /*
+                         * A shared mapping is writable only once a write
+                         * fault has made the page dirty, so that the file
+                         * system writes it back; it unloads the page
+                         * before writing it, and the next write faults
+                         * again. Pages a vnode keeps are its storage.
+                         */
+                        if (!private && rw == S_WRITE &&
+                            (svd->svd_vp->v_pc.pc_flags & PC_KEEP) == 0)
+                                page_setdirty(pp);
+                        else if (private || (svd->svd_vp->v_pc.pc_flags &
+                            PC_KEEP) == 0)
                                 attr &= ~(unsigned int)HAT_WRITE;
                         /* The mapping takes over the hold. */
                         if ((fc = segvn_load(seg, va, pp, attr)) != FC_OK)

@@ -47,6 +47,7 @@ struct vfs {
 
 /* vfs_flag */
 #define VFS_RDONLY      0x0001          /* the file system set it */
+#define VFS_MAPWRITE    0x0002          /* writes back shared mappings (VOP_PUTPAGE) */
 
 struct vfsops {
         int     (*vfs_mount)(struct vfs *, const void *, struct cred *);

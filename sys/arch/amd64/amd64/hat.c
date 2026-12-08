@@ -884,10 +884,13 @@ hat_pagesync(struct page *pp)
  * one belongs to a soft-locked hat or one's hat is busy (the page is
  * then left with some, and the pager tries it again later). Each hat
  * is held while its translation is flushed, since its process may be
- * ending meanwhile.
+ * ending meanwhile. unloaded, if not NULL, is called with arg for each
+ * translation taken, after its flush and with no locks held, as
+ * hat_unload() calls it.
  */
 int
-hat_pageunload(struct page *pp)
+hat_pageunload(struct page *pp, void (*unloaded)(void *, vaddr_t, paddr_t),
+    void *arg)
 {
         struct spinlock *lk = pv_lock(pp);
         int result = 0;
@@ -926,6 +929,8 @@ hat_pageunload(struct page *pp)
 
                         hat_flush(hat, &took[i]->pv_va, 1);
                         hat_rele(hat);
+                        if (unloaded != NULL)
+                                unloaded(arg, took[i]->pv_va, page_to_pa(pp));
                         kmem_zone_free(hat_pv_zone, took[i]);
                 }
                 if (result != 0 || n < HAT_PAGEUNLOAD_BATCH)

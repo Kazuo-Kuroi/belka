@@ -6799,3 +6799,34 @@ the inode becomes one. Details are in
   out somewhere between 1,144 and 2,287 records, depending on how full
   the leaves are. A deeper tree, or a change that would need a second
   group's free space, fails with `EOPNOTSUPP` before anything changes.
+
+## Shared writable file mappings and XFS writeback (2026-12-07)
+
+A `MAP_SHARED` mapping of a regular file may now be writable when the
+descriptor is open for writing and the file system sets `VFS_MAPWRITE`,
+which only an XFS writer mount does so far. This lifts, for XFS, the
+item that [Swap and paging](#swap-and-paging-2026-11-29) left for
+later. Details are in
+[xfs-v4.md](xfs-v4.md#stage-3-writer-shared-mappings).
+
+- **Dirty on the first write fault.** segvn maps a shared file page
+  read-only until a write fault, which marks the page dirty
+  (`page_setdirty()`) and only then makes the translation writable. The
+  page joins the vnode's dirty list, so bdflush, sync and unmount write
+  it back through `VOP_PUTPAGE` as they already do for ext2 and dosfs.
+  No page-table dirty bits are read.
+- **Unload before writing.** Writeback removes every translation of a
+  page (`pvn_unmap()`, which drops the hold each translation has on the
+  page) before copying it, so a store after the copy faults and dirties
+  the page again rather than being lost. A page that
+  a soft-locked address space still maps is written and left dirty for
+  the next pass.
+- **Opt-in per file system.** ext2 and dosfs keep refusing writable
+  shared mappings with `EACCES` until their write-back paths are checked
+  against pages dirtied outside `VOP_WRITE`; tmpfs, whose pages are the
+  file, would need no write-back at all.
+- **XFS writes what a write would.** A dirty page over a written block
+  goes to it in place; one over a hole or an unwritten block goes
+  through the transactions a write uses, and the times follow in one
+  more commit. A write or truncation writes dirty pages first, since
+  both may drop pages.

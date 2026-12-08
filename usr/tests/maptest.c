@@ -9,8 +9,9 @@
  * what read() returns, whole and from a page offset, shared and private.
  * A private writable mapping must take the write without changing the
  * file, and a shared writable mapping of a read-only descriptor must be
- * refused. Prints "maptest: ok" and exits 0, or says what was wrong and
- * exits 1.
+ * refused. maptest -w FILE... writes through shared mappings instead;
+ * see shared_write(). Prints "maptest: ok" and exits 0, or says what was
+ * wrong and exits 1.
  */
 
 #define _XOPEN_SOURCE 600
@@ -127,12 +128,84 @@ check(const char *file)
         close(fd);
 }
 
+/*
+ * -w: write through a shared writable mapping. Every page gets
+ * "mapped-NNNNNN\n" (its page number) at its start, as much of it as the
+ * file holds; after fsync, read() must see each page and the rest of the
+ * file unchanged. The first and last pages then get "second-NNNNNN\n"
+ * through the same mapping, which the caller checks after an unmount.
+ */
+static void
+shared_write(const char *file)
+{
+        struct stat st;
+        unsigned char *want, *after, *map;
+        size_t size;
+        int fd = open(file, O_RDWR);
+
+        if (fd < 0 || fstat(fd, &st) != 0 || st.st_size <= 0) {
+                fail(file, "cannot open");
+                if (fd >= 0)
+                        close(fd);
+                return;
+        }
+        size = (size_t)st.st_size;
+        if ((want = slurp(fd, size)) == NULL) {
+                fail(file, "read");
+                close(fd);
+                return;
+        }
+        map = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (map == MAP_FAILED) {
+                fail(file, "shared writable mapping refused");
+                free(want);
+                close(fd);
+                return;
+        }
+        for (size_t off = 0; off < size; off += PAGE) {
+                char line[32];
+                size_t n = (size_t)snprintf(line, sizeof(line), "mapped-%06zu\n",
+                    off / PAGE);
+
+                if (n > size - off)
+                        n = size - off;
+                memcpy(map + off, line, n);
+                memcpy(want + off, line, n);
+        }
+        if (fsync(fd) != 0)
+                fail(file, "fsync");
+        after = slurp(fd, size);
+        if (after == NULL || memcmp(after, want, size) != 0)
+                fail(file, "shared write not in the file");
+        free(after);
+        for (size_t off = 0;; off = (size - 1) / PAGE * PAGE) {
+                char line[32];
+                size_t n = (size_t)snprintf(line, sizeof(line), "second-%06zu\n",
+                    off / PAGE);
+
+                if (n > size - off)
+                        n = size - off;
+                memcpy(map + off, line, n);
+                if (off == (size - 1) / PAGE * PAGE)
+                        break;
+        }
+        munmap(map, size);
+        free(want);
+        close(fd);
+}
+
 int
 main(int argc, char **argv)
 {
-        for (int i = 1; i < argc; i++)
-                check(argv[i]);
-        if (argc < 2 || failures != 0)
+        int writes = argc > 1 && strcmp(argv[1], "-w") == 0;
+
+        for (int i = 1 + writes; i < argc; i++) {
+                if (writes)
+                        shared_write(argv[i]);
+                else
+                        check(argv[i]);
+        }
+        if (argc < 2 + writes || failures != 0)
                 return 1;
         printf("maptest: ok\n");
         return 0;

@@ -797,7 +797,7 @@ test-xfs: test-xfs-log $(BOOT_ISO) $(ROOT_DEPS) $(CONDRIVE) \
 	    /small/hello core.mode 0100640 /small/hello core.uid 56 \
 	    /small/hello core.gid 78 /small/hello core.size 16 \
 	    /data/extents core.size 0 /data/extents core.nblocks 0 \
-	    /data/prealloc core.nextents 3 /data/prealloc core.nblocks 4 \
+	    /data/prealloc core.nextents 1 /data/prealloc core.nblocks 5 \
 	    /small/new4k core.size 5 /small/new4k core.nblocks 1 \
 	    /small/e4k core.mode 040755 /small/e4k/x core.size 0 \
 	    /small/e4k core.nlinkv2 2 /small/y4k core.nlinkv2 2 \

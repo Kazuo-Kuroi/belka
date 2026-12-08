@@ -1582,3 +1582,43 @@ it to 300 blocks and reads it back again, then empties it on the 4 KiB
 copy, which frees its leaves and takes it back to an empty extent list.
 `xfs_repair -n` accepts both images and `xfs_db` reads the new format,
 size and counts.
+
+### Stage 3 writer: shared mappings
+
+A writer mount sets `VFS_MAPWRITE`, so `mmap` gives a writable
+`MAP_SHARED` mapping of a regular file opened for writing (any other
+file system, and a descriptor opened read-only, still gets `EACCES`).
+The VM maps a shared page read-only until the first store faults; the
+fault marks the page dirty and makes the translation writable. Dirty
+pages are written back by `VOP_PUTPAGE`, which bdflush calls for pages
+dirty for a while, sync and unmount call for all, and `VOP_FSYNC`
+calls for the file. A write and a truncation write the file's dirty
+pages first, under the rwlock they hold, because both may drop pages.
+
+Writeback holds the file's rwlock for update and the journal mutex. It
+takes each dirty page busy, removes all its translations, copies it,
+zeroes the copy past the end of file, and writes the copy:
+
+- over a written block, in place and unjournalled, as an overwrite by
+  `VOP_WRITE` is;
+- over a hole, into a new block that one transaction maps, as a write
+  into a hole does (the allocation, the mapping, a B+tree leaf if the
+  fork needs one, and the times);
+- inside an unwritten extent, into its block, which one transaction
+  then marks written.
+
+Then a flush, and one commit of the modification and change times.
+The size never changes, since a mapping cannot reach past the end of
+file. A page that a mapping keeps (its address space is soft-locked
+for a read or write in progress) is written and stays dirty, to be
+written again later. A truncation still refuses with `ETXTBSY` while
+the file is mapped.
+
+In `make test-xfs`, `maptest -w` maps a six-page file on the 512-byte
+writer copy whose first block is written and the rest holes, writes a
+line at the start of every page through the mapping, calls `fsync`
+and compares the file through `read()`; it then writes the first and
+last pages again through the same mapping and unmaps without `fsync`.
+After the unmount the read-only mount shows the second lines. The same
+runs on `/data/prealloc` on the 4 KiB copy, which has written,
+unwritten and converted blocks. `xfs_repair -n` accepts both images.

@@ -190,7 +190,7 @@ anon_pageout(struct page *pp)
         if ((ap = pp->p_private) == NULL || !mutex_trylock(anon_mutex(ap)))
                 return 0;
         if ((pp->p_mflags & PM_ANON) == 0 || pp->p_private != ap ||
-            ap->an_page != pp || hat_pageunload(pp) != 0) {
+            ap->an_page != pp || hat_pageunload(pp, NULL, NULL) != 0) {
                 anon_unlock(ap);
                 return 0;
         }

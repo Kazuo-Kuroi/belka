@@ -113,6 +113,7 @@ commit_inode_core(struct xfs_mount *xm, uint64_t ino, const struct xfs_inode_add
 struct free_trans {
         struct xfs_alloc_trans alloc;
         struct xfs_bmap bmap;           /* the data fork under edit */
+        const unsigned char *block;     /* writeback: one block's data, not the uio's */
         struct xfs_log_vector vectors[FREE_VECTORS];
         unsigned char format[XFS_LOG_INODE_FORMAT], core[XFS_DINODE_CORE];
         unsigned char disk[XFS_BLOCK_SIZE];     /* the core and literal area */
@@ -536,8 +537,15 @@ xfs_setattr_inode(struct xfs_inode *ip, const struct vattr *va)
                 return error;
 
         disk = kmem_alloc(xm->inode_size, KM_SLEEP);
-        if (sizing)
+        if (sizing) {
                 mrupdate(&ip->rwlock);
+                /* Truncation drops pages, dirty or not: write them first. */
+                if ((error = xfs_flush_pages(ip)) != 0) {
+                        mrunlock(&ip->rwlock);
+                        kmem_free(disk, xm->inode_size);
+                        return error;
+                }
+        }
         mutex_lock(&xm->log->lock);
         if ((error = read_home_inode(xm, &a, disk)) != 0)
                 goto out;
@@ -780,7 +788,9 @@ write_hole(struct xfs_inode *ip, const struct xfs_inode_addr *a, struct free_tra
                 error = xfs_bmap_plan(&t->bmap, t->disk, &t->alloc, &begun, fsb);
         }
         for (uint32_t i = 0; error == 0 && i < got; i++) {
-                if (uio->uio_resid > 0) {
+                if (t->block != NULL) {
+                        error = xfs_write_block(xm, fsb + i, t->block);
+                } else if (uio->uio_resid > 0) {
                         error = write_page(ip, uio, lbn + i, fsb + i, 0, size);
                         if ((uint64_t)uio->uio_offset > size)
                                 size = (uint64_t)uio->uio_offset;
@@ -846,8 +856,9 @@ write_unwritten(struct xfs_inode *ip, const struct xfs_inode_addr *a, struct fre
         int error = 0, durable = 0, begun = 0;
 
         memcpy(saved, t->disk, xm->inode_size);
-        for (uint32_t i = 0; i < want && uio->uio_resid > 0; i++) {
-                error = write_page(ip, uio, lbn + i, fsb + i, 0, size);
+        for (uint32_t i = 0; i < want && (t->block != NULL || uio->uio_resid > 0); i++) {
+                error = t->block != NULL ? xfs_write_block(xm, fsb + i, t->block) :
+                    write_page(ip, uio, lbn + i, fsb + i, 0, size);
                 if ((uint64_t)uio->uio_offset > size)
                         size = (uint64_t)uio->uio_offset;
                 /* A copy fault still wrote the block whole. */
@@ -917,7 +928,14 @@ xfs_write_inode(struct xfs_inode *ip, struct uio *uio, int ioflag, struct cred *
         if ((error = xfs_inode_home(xm, ino, &a)) != 0)
                 return error;
         t = kmem_alloc(sizeof(*t), KM_SLEEP);
+        t->block = NULL;
         mrupdate(&ip->rwlock);
+        /* Pages that a mapping dirtied go first: a failed write drops pages. */
+        if ((error = xfs_flush_pages(ip)) != 0) {
+                mrunlock(&ip->rwlock);
+                kmem_free(t, sizeof(*t));
+                return error;
+        }
         mutex_lock(&xm->log->lock);
         if ((error = read_home_inode(xm, &a, t->disk)) != 0)
                 goto out;
@@ -1048,6 +1066,109 @@ out:
                 (void)pvn_trunc(ip->vp, (uint64_t)first_offset / PAGESIZE);
         }
         mrunlock(&ip->rwlock);
+        kmem_free(t, sizeof(*t));
+        return error;
+}
+
+/*
+ * Writeback of the pages that shared mappings dirtied (VOP_PUTPAGE, and
+ * before a write or truncation that may drop pages). Each dirty page is
+ * taken from every mapping first, so that a later store faults and
+ * dirties it again, and copied; the copy goes to the file's block. A
+ * written block takes it in place, as an overwrite does. A hole gets a
+ * new block, and a block inside an unwritten extent is marked written,
+ * each in a transaction as a write's is. The size never changes: a
+ * mapping ends at the end of file. A flush and one commit of the times
+ * follow the pages.
+ */
+static int
+writeback_block(struct xfs_inode *ip, const struct xfs_inode_addr *a, struct free_trans *t,
+    uint64_t lbn, const struct timespec *now, int *dirty)
+{
+        struct xfs_mount *xm = ip->mount;
+        const uint64_t size = (uint64_t)ip->attr.va_size;
+        struct uio uio = {
+                NULL, 0, (off_t)(lbn * XFS_BLOCK_SIZE), 0, UIO_NOLIMIT, UIO_SYSSPACE,
+                UIO_WRITE
+        };
+        struct xfs_extent ex;
+        int error;
+
+        if (lbn * XFS_BLOCK_SIZE >= size)
+                return 0;
+        if ((error = image_extent(ip, t->disk, lbn, &ex)) != 0)
+                return error;
+        if (ex.count != 0 && ex.start <= lbn && !ex.unwritten) {
+                *dirty = 1;
+                return xfs_write_block(xm, ex.disk + lbn - ex.start, t->block);
+        }
+        if (ex.count != 0 && ex.start <= lbn)
+                return write_unwritten(ip, a, t, &uio, &ex, 1, size, now, 0);
+        return write_hole(ip, a, t, &uio, 1, size, now, 0);
+}
+
+/* Write back ip's dirty pages. The caller holds ip's rwlock for update. */
+int
+xfs_flush_pages(struct xfs_inode *ip)
+{
+        struct xfs_mount *xm = ip->mount;
+        struct vnode *vp = ip->vp;
+        const uint64_t size = (uint64_t)ip->attr.va_size;
+        struct xfs_inode_addr a;
+        struct free_trans *t;
+        struct timespec now;
+        struct page *pp;
+        unsigned char *copy;
+        uint32_t n;
+        int error, wrote = 0, dirty = 0;
+
+        if (vp == NULL || (n = pvn_ndirty(vp)) == 0)
+                return 0;
+        if (xm->log == NULL)
+                return EROFS;
+        gethrestime(&now);
+        if (!time_fits(&now))
+                return EOVERFLOW;
+        if ((error = xfs_inode_home(xm, ip->attr.va_nodeid, &a)) != 0)
+                return error;
+        t = kmem_alloc(sizeof(*t), KM_SLEEP);
+        copy = kmem_alloc(XFS_BLOCK_SIZE, KM_SLEEP);
+        t->block = copy;
+        mutex_lock(&xm->log->lock);
+        if ((error = read_home_inode(xm, &a, t->disk)) == 0 &&
+            (xfs_be16(t->disk) != XFS_INODE_MAGIC || t->disk[4] != 2 ||
+            xfs_be64(t->disk + 56) != size || xfs_be32(t->disk + 76) != ip->nextents ||
+            t->disk[5] != ip->format))
+                error = EIO;
+        while (error == 0 && n-- != 0 && (pp = pvn_getdirty(vp)) != NULL) {
+                /* A page some mapping keeps is written now and again later. */
+                const int kept = pvn_unmap(pp) != 0;
+                const uint64_t lbn = pp->p_index;
+
+                memcpy(copy, page_to_kva(pp), PAGESIZE);
+                if (lbn * PAGESIZE < size && size - lbn * PAGESIZE < PAGESIZE)
+                        memset(copy + (size - lbn * PAGESIZE), 0,
+                            PAGESIZE - (size - lbn * PAGESIZE));
+                error = writeback_block(ip, &a, t, lbn, &now, &dirty);
+                if (error == 0) {
+                        wrote = 1;
+                        if (kept)
+                                page_setdirty(pp);
+                }
+                page_write_done(pp, error);
+        }
+        if (wrote && error == 0) {
+                if (dirty)
+                        error = blkdev_flush(xm->dev);
+                if (error == 0) {
+                        set_size_times(t->disk, size, &now, 0);
+                        error = commit_inode_core(xm, ip->attr.va_nodeid, &a, t->disk);
+                }
+                if (error == 0)
+                        inode_from_image(ip, t->disk, &now);
+        }
+        mutex_unlock(&xm->log->lock);
+        kmem_free(copy, XFS_BLOCK_SIZE);
         kmem_free(t, sizeof(*t));
         return error;
 }

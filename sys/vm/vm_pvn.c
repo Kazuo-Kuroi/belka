@@ -27,6 +27,7 @@
 #include <machine/cpufunc.h>
 #include <machine/param.h>
 
+#include <vm/hat.h>
 #include <vm/page.h>
 #include <vm/pvn.h>
 
@@ -378,6 +379,27 @@ page_setdirty(struct page *pp)
         if ((pp->p_vflags & P_DIRTY) == 0)
                 pc_dirty_push(vp, pp);
         spin_unlock(&vp->v_pc.pc_lock, s);
+}
+
+/*
+ * Each translation of a file page holds it (seg_vn.c); drop that hold
+ * as the translation goes.
+ */
+static void
+pvn_unmapped(void *arg __unused, vaddr_t va __unused, paddr_t pa)
+{
+        page_rele(pa_to_page(pa));
+}
+
+/*
+ * Take away every translation of a held file page, so that a write
+ * through a mapping faults and dirties the page again: 0, or -1 if some
+ * translation could not be taken (hat_pageunload()).
+ */
+int
+pvn_unmap(struct page *pp)
+{
+        return hat_pageunload(pp, pvn_unmapped, NULL);
 }
 
 /*

@@ -211,6 +211,8 @@ xfs_mountfs(struct vfs *vfsp, const void *data, struct cred *cr __unused)
         vfsp->vfs_data = xm;
         if (xm->log == NULL)
                 vfsp->vfs_flag |= VFS_RDONLY;
+        else
+                vfsp->vfs_flag |= VFS_MAPWRITE;
         memcpy(vfsp->vfs_special, special, strlen(special) + 1);
         return 0;
 
@@ -492,17 +494,28 @@ xfs_inactive(struct vnode *vp, struct cred *cr __unused)
         return VN_INACTIVE_NOCACHE;
 }
 
+/*
+ * Write back the pages shared mappings dirtied. Every other change is
+ * durable when its call returns.
+ */
 static int
-xfs_fsync(struct vnode *vp __unused, struct cred *cr __unused)
+xfs_putpage(struct vnode *vp, int flags __unused, struct cred *cr __unused)
 {
-        return 0;
+        struct xfs_inode *ip = vp->v_data;
+        int error;
+
+        if (vp->v_type != VREG || ip == NULL)
+                return 0;
+        mrupdate(&ip->rwlock);
+        error = xfs_flush_pages(ip);
+        mrunlock(&ip->rwlock);
+        return error;
 }
 
 static int
-xfs_putpage(struct vnode *vp __unused, int flags __unused,
-    struct cred *cr __unused)
+xfs_fsync(struct vnode *vp, struct cred *cr)
 {
-        return 0;
+        return xfs_putpage(vp, 0, cr);
 }
 
 static int

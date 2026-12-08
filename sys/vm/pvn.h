@@ -80,6 +80,7 @@ void page_unbusy(struct page *);
 void page_abort(struct page *);
 void page_rele(struct page *);
 void page_setdirty(struct page *);
+int pvn_unmap(struct page *);
 
 uint64_t pvn_trunc(struct vnode *, uint64_t);
 struct page *pvn_getdirty(struct vnode *);

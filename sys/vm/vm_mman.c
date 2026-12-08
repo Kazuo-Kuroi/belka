@@ -21,6 +21,7 @@
 #include <sys/proc.h>
 #include <sys/sysent.h>
 #include <sys/systm.h>
+#include <sys/vfs.h>
 #include <sys/vnode.h>
 
 #include <machine/param.h>
@@ -149,7 +150,14 @@ sys_mmap(const uint64_t *args, uint64_t *rv)
                         return EACCES;
                 }
                 a.vp = fp->f_vnode;
-                if (type == MAP_SHARED)
+                /*
+                 * A shared mapping writes the file: it needs a descriptor
+                 * open for writing and a file system that writes dirty
+                 * pages back.
+                 */
+                if (type == MAP_SHARED && ((fp->f_flag & FWRITE) == 0 ||
+                    a.vp->v_vfsp == NULL ||
+                    (a.vp->v_vfsp->vfs_flag & VFS_MAPWRITE) == 0))
                         a.maxprot &= ~(unsigned int)PROT_WRITE;
         }
         if ((flags & MAP_FIXED) != 0) {

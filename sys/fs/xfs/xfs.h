@@ -122,6 +122,7 @@ struct xfs_inode_addr {
 int xfs_inode_home(struct xfs_mount *, uint64_t, struct xfs_inode_addr *);
 int xfs_setattr_inode(struct xfs_inode *, const struct vattr *);
 int xfs_write_inode(struct xfs_inode *, struct uio *, int, struct cred *);
+int xfs_flush_pages(struct xfs_inode *);
 int xfs_create_inode(struct xfs_inode *, const char *, const struct vattr *, uint64_t *);
 int xfs_remove_inode(struct xfs_inode *, const char *, struct xfs_inode *);
 int xfs_rmdir_inode(struct xfs_inode *, const char *, struct xfs_inode *);

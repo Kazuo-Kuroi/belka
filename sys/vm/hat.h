@@ -73,6 +73,6 @@ int hat_probe(struct hat *, vaddr_t, paddr_t *, unsigned int *);
 void hat_softlock(struct hat *, int);
 int hat_page_mapped(const struct page *);
 int hat_pagesync(struct page *);
-int hat_pageunload(struct page *);
+int hat_pageunload(struct page *, void (*)(void *, vaddr_t, paddr_t), void *);
 
 #endif /* _VM_HAT_H_ */
