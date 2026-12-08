@@ -1808,11 +1808,10 @@ little-endian unmount item and the normal V2 operation header. Stock
 V4 superblocks and native journal tags cannot be combined, and a native
 superblock cannot use a stock journal record.
 
-This slice mounts clean native volumes read-only and reads all three
-packed timestamps. Native writes and recovery require the private
-inode log-item codec and are refused. The normal legacy replay path
-does not interpret native items. The standalone stock journal checker
-also rejects the native tag on a stock V4 image.
+The initial reader mounted clean native volumes read-only and read all
+three packed timestamps. The [native writer](#stage-4-native-writes-and-recovery)
+now supplies the corresponding journal codec. The standalone stock
+journal checker rejects native journal records.
 
 The kernel tests cover the epoch, pre-1970 times, the V4 boundary, the
 first second past that boundary, the full unsigned endpoint and
@@ -1827,3 +1826,34 @@ magic erased. It found no stock secondary superblock.
 Belka mounted both disposable images in QEMU and returned mtime
 `2147483648` through `stat`. The read-only mounts and rejected write
 and recovery requests left both image hashes unchanged.
+
+### Stage 4 native writes and recovery
+
+Native volumes use the Stage 3 writer's geometry and operation limits.
+On disk, the V2 inode core stores each timestamp as one big-endian
+64-bit value. In a `BLT1` inode log item, each timestamp uses one
+little-endian 64-bit value in the same slot. This preserves all
+nanosecond bits across journal replay. The stock inode core and log
+item retain their separate 32-bit seconds and nanoseconds fields.
+Belka checks timestamps against the selected codec before committing
+changes.
+
+Live checkpoints, recovery checkpoints and clean markers use the
+volume's journal format. Recovery validates each active record against
+that format and retains the native magic when validating the replayed
+superblock. Use `mount -F xfs -o recover` to replay a dirty native journal
+and mount read-write, or `-o ro,recover` to replay and then mount read-only.
+
+Kernel self-tests cut power at every I/O step of an inode update and
+clean unmount on both sector sizes. They exercise a timestamp beyond
+2038, the last representable nanosecond and rejection of an overflow
+before any truncation or metadata write.
+
+On disposable 512-byte and 4 KiB sector images in QEMU, a writable
+mount created a directory and file, appended to the file, renamed it,
+created links and removed the hard link. A read-only remount verified
+the resulting names, file contents through the symlink and the file's
+2040 modification time.
+
+The standalone native formatter, checker and migration verification
+remain Stage 4 work.

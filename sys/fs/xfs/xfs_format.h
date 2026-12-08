@@ -222,8 +222,8 @@ struct xfs_log_extent_item {
 
 int xfs_log_extent_decode(const unsigned char *, size_t,
     struct xfs_log_extent_item *);
-void xfs_log_inode_core(unsigned char *, const unsigned char *);
-void xfs_log_swap_core(unsigned char *, const unsigned char *);
+void xfs_log_inode_core(unsigned char *, const unsigned char *, int);
+void xfs_log_swap_core(unsigned char *, const unsigned char *, int);
 uint32_t xfs_log_stamp(const unsigned char *);
 int xfs_log_decode(const unsigned char *, const unsigned char *,
     unsigned, uint32_t, uint32_t, struct xfs_log_record *);
@@ -233,7 +233,7 @@ int xfs_log_next(const unsigned char *, size_t, size_t *, struct xfs_log_op *);
 struct xfs_log_emit {
         const unsigned char *uuid;
         uint64_t lsn, tail, previous;
-        uint32_t ring_blocks, size;
+        uint32_t ring_blocks, size, format; /* zero selects the stock encoder */
         unsigned alignment;
 };
 
@@ -277,6 +277,8 @@ int xfs_log_encode_recovery(unsigned char *, size_t, unsigned char *, size_t,
     struct xfs_log_recovery_records *);
 int xfs_log_encode_clean(unsigned char *, size_t, const unsigned char *,
     unsigned, uint32_t, uint32_t, uint64_t, uint64_t);
+int xfs_log_encode_clean_format(unsigned char *, size_t, const unsigned char *,
+    unsigned, uint32_t, uint32_t, uint64_t, uint64_t, uint32_t);
 int xfs_log_encode_native_clean(unsigned char *, size_t, const unsigned char *,
     unsigned, uint32_t, uint32_t);
 int xfs_log_unmount(const unsigned char *, size_t, uint32_t);

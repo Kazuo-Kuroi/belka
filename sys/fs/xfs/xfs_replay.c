@@ -16,7 +16,6 @@
 #define REPLAY_BUCKETS 128
 #define NULL_AGINO UINT32_MAX
 #define AGF_MAGIC 0x58414746u
-#define SB_MAGIC 0x58465342u
 #define BMAP_MAGIC 0x424d4150u
 #define BMAP_LONG_HEADER 24
 #define BMAP_ROOT_HEADER 4
@@ -513,8 +512,8 @@ stage_inode(struct buffer_scan *s, const struct xfs_log_region **cursor)
             split > capacity ||
             (d[82] && (split == capacity || d[83] < XFS_LOCAL || d[83] > XFS_BTREE)) ||
             (!d[82] && (af || xfs_le16(d + 80))) ||
-            xfs_le32(d + 36) >= 1000000000 || xfs_le32(d + 44) >= 1000000000 ||
-            xfs_le32(d + 52) >= 1000000000 ||
+            (r->format != XFS_LOG_BELKA_LE && (xfs_le32(d + 36) >= 1000000000 ||
+                xfs_le32(d + 44) >= 1000000000 || xfs_le32(d + 52) >= 1000000000)) ||
             (size == 0 && (mode == S_IFDIR || mode == S_IFLNK) && xfs_le32(d + 16) != 0) ||
             (d[5] == XFS_LOCAL && (mode == S_IFREG || size > split || xfs_le32(d + 76))) ||
             (df == XFS_ILOG_DDATA && ibytes != size) ||
@@ -567,7 +566,7 @@ stage_inode(struct buffer_scan *s, const struct xfs_log_region **cursor)
 
         if (logged < flushed && !(flushed == UINT16_MAX && logged < UINT16_MAX / 2))
                 return 0;
-        xfs_log_inode_core(home, d);
+        xfs_log_inode_core(home, d, r->format == XFS_LOG_BELKA_LE);
         if (mode == 0) {
                 unsigned step = r->log_sector_step * (r->dev->bd_secsize / XFS_LOG_BASIC);
                 struct replay_sector *sector = find_sector(s, home_sector - home_sector % step);
@@ -2420,8 +2419,9 @@ finish_scan(struct buffer_scan *s, int deferred, struct xfs_replay_orphans *plan
         if (error != 0)
                 goto out;
         uint32_t features = xfs_be32(sb + 200) | xfs_be32(sb + 204);
+        uint32_t magic = r->format == XFS_LOG_BELKA_LE ? XFS_SB_BELKA : XFS_SB_MAGIC;
 
-        if (xfs_be32(sb) != SB_MAGIC || (xfs_be16(sb + 100) & 15u) != 4 ||
+        if (xfs_be32(sb) != magic || (xfs_be16(sb + 100) & 15u) != 4 ||
             xfs_be64(sb + 8) != volume_basic_blocks(r) / (XFS_BLOCK_SIZE / XFS_LOG_BASIC) ||
             xfs_be32(sb + 84) != r->ag_blocks || xfs_be32(sb + 88) != r->ag_count ||
             !!(features & XFS_V4_LAZYSB) != r->lazy_counts) {

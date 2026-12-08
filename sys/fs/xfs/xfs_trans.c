@@ -25,14 +25,6 @@
 
 #include "fs/xfs/xfs.h"
 
-/* A stock V4 timestamp holds signed 32-bit seconds. */
-static int
-time_fits(const struct timespec *ts)
-{
-        return ts->tv_sec >= INT32_MIN && ts->tv_sec <= INT32_MAX &&
-            ts->tv_nsec >= 0 && ts->tv_nsec < 1000000000;
-}
-
 static void
 store_be16(unsigned char *p, uint16_t value)
 {
@@ -48,8 +40,17 @@ store_be32(unsigned char *p, uint32_t value)
 }
 
 static void
-store_time(unsigned char *p, const struct timespec *ts)
+store_time(const struct xfs_mount *xm, unsigned char *p, const struct timespec *ts)
 {
+        uint64_t raw;
+
+        if (xm->native) {
+                if (xfs_native_time_pack(ts->tv_sec, ts->tv_nsec, &raw) != 0)
+                        panic("xfs: unvalidated native timestamp");
+                store_be32(p, (uint32_t)(raw >> 32));
+                store_be32(p + 4, (uint32_t)raw);
+                return;
+        }
         store_be32(p, (uint32_t)(int32_t)ts->tv_sec);
         store_be32(p + 4, (uint32_t)ts->tv_nsec);
 }
@@ -74,7 +75,7 @@ commit_inode_core(struct xfs_mount *xm, uint64_t ino, const struct xfs_inode_add
         if (xfs_log_encode_inode(format, sizeof(format), ino, a->cluster,
             a->cluster_blocks, a->cluster_offset) < 0)
                 return EINVAL;
-        xfs_log_swap_core(core, disk);
+        xfs_log_swap_core(core, disk, xm->native);
         if ((error = xfs_log_commit(xm, vectors, 2)) != 0)
                 return error;
         /* The checkpoint is durable; a failure from here on needs recovery. */
@@ -258,7 +259,7 @@ commit_inode_alloc(struct xfs_mount *xm, uint64_t ino, const struct xfs_inode_ad
             fork_bytes);
         if (bytes < 0)
                 return EINVAL;
-        xfs_log_swap_core(t->core, t->disk);
+        xfs_log_swap_core(t->core, t->disk, xm->native);
         vectors[count++] = (struct xfs_log_vector){ t->format, (size_t)bytes };
         vectors[count++] = (struct xfs_log_vector){ t->core, XFS_DINODE_CORE };
         payload = XFS_LOG_CHECKPOINT_OVERHEAD + 2 * XFS_LOG_OP_SIZE + (size_t)bytes +
@@ -450,8 +451,8 @@ truncate_inode(struct xfs_inode *ip, const struct xfs_inode_addr *a, unsigned ch
         if (error == 0 && size < old) {
                 store_be32(t->disk + 56, (uint32_t)(size >> 32));
                 store_be32(t->disk + 60, (uint32_t)size);
-                store_time(t->disk + 40, now);
-                store_time(t->disk + 48, now);
+                store_time(xm, t->disk + 40, now);
+                store_time(xm, t->disk + 48, now);
                 error = commit_inode_core(xm, ino, a, t->disk);
                 if (error == 0) {
                         ip->attr.va_size = (off_t)size;
@@ -483,8 +484,8 @@ truncate_inode(struct xfs_inode *ip, const struct xfs_inode_addr *a, unsigned ch
                 if (error == 0) {
                         store_be32(t->disk + 56, (uint32_t)(size >> 32));
                         store_be32(t->disk + 60, (uint32_t)size);
-                        store_time(t->disk + 40, now);
-                        store_time(t->disk + 48, now);
+                        store_time(xm, t->disk + 40, now);
+                        store_time(xm, t->disk + 48, now);
                         error = commit_inode_core(xm, ino, a, t->disk);
                 }
                 if (error == 0) {
@@ -529,9 +530,9 @@ xfs_setattr_inode(struct xfs_inode *ip, const struct vattr *va)
                         return ETXTBSY;
         }
         gethrestime(&now);
-        if (!time_fits(&now) ||
-            ((va->va_mask & AT_ATIME) != 0 && !time_fits(&va->va_atime)) ||
-            ((va->va_mask & AT_MTIME) != 0 && !time_fits(&va->va_mtime)))
+        if (!xfs_time_fits(xm, &now) ||
+            ((va->va_mask & AT_ATIME) != 0 && !xfs_time_fits(xm, &va->va_atime)) ||
+            ((va->va_mask & AT_MTIME) != 0 && !xfs_time_fits(xm, &va->va_mtime)))
                 return EOVERFLOW;
         if ((error = xfs_inode_home(xm, ino, &a)) != 0)
                 return error;
@@ -570,10 +571,10 @@ xfs_setattr_inode(struct xfs_inode *ip, const struct vattr *va)
         if ((va->va_mask & AT_GID) != 0)
                 store_be32(disk + 12, (uint32_t)va->va_gid);
         if ((va->va_mask & AT_ATIME) != 0)
-                store_time(disk + 32, &va->va_atime);
+                store_time(xm, disk + 32, &va->va_atime);
         if ((va->va_mask & AT_MTIME) != 0)
-                store_time(disk + 40, &va->va_mtime);
-        store_time(disk + 48, &now);
+                store_time(xm, disk + 40, &va->va_mtime);
+        store_time(xm, disk + 48, &now);
         error = commit_inode_core(xm, ino, &a, disk);
         if (error == 0) {
                 if ((va->va_mask & AT_MODE) != 0)
@@ -735,12 +736,12 @@ alloc_blocks(struct xfs_inode *ip, const struct xfs_inode_addr *a, struct free_t
 }
 
 static void
-set_size_times(unsigned char *disk, uint64_t size, const struct timespec *now, int strip)
+set_size_times(const struct xfs_mount *xm, unsigned char *disk, uint64_t size, const struct timespec *now, int strip)
 {
         store_be32(disk + 56, (uint32_t)(size >> 32));
         store_be32(disk + 60, (uint32_t)size);
-        store_time(disk + 40, now);
-        store_time(disk + 48, now);
+        store_time(xm, disk + 40, now);
+        store_time(xm, disk + 48, now);
         if (strip)
                 store_be16(disk + 2, xfs_be16(disk + 2) & (uint16_t)~(S_ISUID | S_ISGID));
 }
@@ -820,7 +821,7 @@ write_hole(struct xfs_inode *ip, const struct xfs_inode_addr *a, struct free_tra
                 int e = blkdev_flush(xm->dev);
 
                 if (e == 0) {
-                        set_size_times(t->disk, size, now, strip);
+                        set_size_times(xm, t->disk, size, now, strip);
                         e = commit_inode_alloc(xm, ip->attr.va_nodeid, a, t, &t->bmap, 1,
                             &durable);
                 }
@@ -881,7 +882,7 @@ write_unwritten(struct xfs_inode *ip, const struct xfs_inode_addr *a, struct fre
                         e = xfs_bmap_plan(&t->bmap, t->disk, &t->alloc, &begun, near);
                 }
                 if (e == 0) {
-                        set_size_times(t->disk, size, now, strip);
+                        set_size_times(xm, t->disk, size, now, strip);
                         e = commit_inode_alloc(xm, ip->attr.va_nodeid, a, t, &t->bmap, begun,
                             &durable);
                 }
@@ -923,7 +924,7 @@ xfs_write_inode(struct xfs_inode *ip, struct uio *uio, int ioflag, struct cred *
         if (uio->uio_offset < 0)
                 return EINVAL;
         gethrestime(&now);
-        if (!time_fits(&now))
+        if (!xfs_time_fits(xm, &now))
                 return EOVERFLOW;
         if ((error = xfs_inode_home(xm, ino, &a)) != 0)
                 return error;
@@ -1045,7 +1046,7 @@ xfs_write_inode(struct xfs_inode *ip, struct uio *uio, int ioflag, struct cred *
                 int e = blkdev_flush(xm->dev);
 
                 if (e == 0) {
-                        set_size_times(t->disk, size, &now, strip);
+                        set_size_times(xm, t->disk, size, &now, strip);
                         e = commit_inode_core(xm, ino, &a, t->disk);
                 }
                 if (e == 0)
@@ -1127,7 +1128,7 @@ xfs_flush_pages(struct xfs_inode *ip)
         if (xm->log == NULL)
                 return EROFS;
         gethrestime(&now);
-        if (!time_fits(&now))
+        if (!xfs_time_fits(xm, &now))
                 return EOVERFLOW;
         if ((error = xfs_inode_home(xm, ip->attr.va_nodeid, &a)) != 0)
                 return error;
@@ -1161,7 +1162,7 @@ xfs_flush_pages(struct xfs_inode *ip)
                 if (dirty)
                         error = blkdev_flush(xm->dev);
                 if (error == 0) {
-                        set_size_times(t->disk, size, &now, 0);
+                        set_size_times(xm, t->disk, size, &now, 0);
                         error = commit_inode_core(xm, ip->attr.va_nodeid, &a, t->disk);
                 }
                 if (error == 0)
@@ -1364,9 +1365,10 @@ short_dir_find(const unsigned char *p, unsigned ftype, const char *name, size_t 
  * whose parent is parent.
  */
 static int
-init_inode(unsigned char *disk, unsigned inode_size, const struct vattr *va,
+init_inode(const struct xfs_mount *xm, unsigned char *disk, const struct vattr *va,
     const struct timespec *now, uint64_t parent)
 {
+        const unsigned inode_size = xm->inode_size;
         const int dir = va->va_type == VDIR;
         const unsigned type = dir ? S_IFDIR : va->va_type == VLNK ? S_IFLNK : S_IFREG;
         uint32_t gen;
@@ -1383,9 +1385,9 @@ init_inode(unsigned char *disk, unsigned inode_size, const struct vattr *va,
         store_be32(disk + 8, (uint32_t)va->va_uid);
         store_be32(disk + 12, (uint32_t)va->va_gid);
         store_be32(disk + 16, dir ? 2 : 1);
-        store_time(disk + 32, now);
-        store_time(disk + 40, now);
-        store_time(disk + 48, now);
+        store_time(xm, disk + 32, now);
+        store_time(xm, disk + 40, now);
+        store_time(xm, disk + 48, now);
         disk[83] = XFS_EXTENTS;
         store_be32(disk + 92, gen);
         if (dir) {
@@ -1887,7 +1889,7 @@ dir_convert(struct dir_edit *d, struct free_trans *t)
             fs_basic, XFS_BLFT_DIR_BLOCK);
         if (bytes < 0 || fbytes < 0)
                 return EINVAL;
-        xfs_log_swap_core(d->core, d->disk);
+        xfs_log_swap_core(d->core, d->disk, d->dp->mount->native);
         t->vectors[count++] = (struct xfs_log_vector){ d->format, (size_t)bytes };
         t->vectors[count++] = (struct xfs_log_vector){ d->core, XFS_DINODE_CORE };
         t->vectors[count++] = (struct xfs_log_vector){ fork, 16 };
@@ -2020,7 +2022,7 @@ dir_commit_mappings(struct dir_edit *d, struct free_trans *t,
                 error = EINVAL;
                 goto out;
         }
-        xfs_log_swap_core(d->core, d->disk);
+        xfs_log_swap_core(d->core, d->disk, d->dp->mount->native);
         t->vectors[count++] = (struct xfs_log_vector){ d->format, (size_t)bytes };
         t->vectors[count++] = (struct xfs_log_vector){ d->core, XFS_DINODE_CORE };
         t->vectors[count++] = (struct xfs_log_vector){ fork, fork_bytes };
@@ -2556,8 +2558,8 @@ static void
 dir_touch(struct dir_edit *d, const struct timespec *now, int links)
 {
         store_be32(d->disk + 16, xfs_be32(d->disk + 16) + (uint32_t)links);
-        store_time(d->disk + 40, now);
-        store_time(d->disk + 48, now);
+        store_time(d->dp->mount, d->disk + 40, now);
+        store_time(d->dp->mount, d->disk + 48, now);
 }
 
 /* Log the changed directory buffers, including a node's free index. */
@@ -2599,7 +2601,7 @@ dir_log(struct dir_edit *d, struct xfs_log_vector *v, size_t *count, size_t *pay
         }
         if (bytes < 0)
                 return EINVAL;
-        xfs_log_swap_core(d->core, d->disk);
+        xfs_log_swap_core(d->core, d->disk, d->dp->mount->native);
         v[(*count)++] = (struct xfs_log_vector){ d->format, XFS_LOG_INODE_FORMAT };
         v[(*count)++] = (struct xfs_log_vector){ d->core, XFS_DINODE_CORE };
         *payload += 2 * XFS_LOG_OP_SIZE + XFS_LOG_INODE_FORMAT + XFS_DINODE_CORE;
@@ -2652,10 +2654,8 @@ dir_cache(struct dir_edit *d)
         memcpy(dp->fork, dir_fork(d), dp->fork_size);
         dp->attr.va_size = (off_t)dir_size(d);
         dp->attr.va_nlink = xfs_be32(d->disk + 16);
-        dp->attr.va_mtime.tv_sec = (int32_t)xfs_be32(d->disk + 40);
-        dp->attr.va_mtime.tv_nsec = xfs_be32(d->disk + 44);
-        dp->attr.va_ctime.tv_sec = (int32_t)xfs_be32(d->disk + 48);
-        dp->attr.va_ctime.tv_nsec = xfs_be32(d->disk + 52);
+        (void)xfs_inode_time(dp->mount, d->disk + 40, &dp->attr.va_mtime);
+        (void)xfs_inode_time(dp->mount, d->disk + 48, &dp->attr.va_ctime);
 }
 
 /* Read inode ino into e and check that it is live. */
@@ -2703,7 +2703,8 @@ inode_unlink(struct inode_edit *e, struct free_trans *t, struct xfs_mount *xm)
 }
 
 static int
-inode_log(struct inode_edit *e, struct xfs_log_vector *v, size_t *count, size_t *payload)
+inode_log(const struct xfs_mount *xm, struct inode_edit *e, struct xfs_log_vector *v,
+    size_t *count, size_t *payload)
 {
         const unsigned padded = (e->ddata + 3) & ~3u;
         const unsigned field = e->disk[5] == XFS_LOCAL ? XFS_ILOG_DDATA : XFS_ILOG_DEXT;
@@ -2715,7 +2716,7 @@ inode_log(struct inode_edit *e, struct xfs_log_vector *v, size_t *count, size_t 
 
         if (bytes < 0)
                 return EINVAL;
-        xfs_log_swap_core(e->core, e->disk);
+        xfs_log_swap_core(e->core, e->disk, xm->native);
         v[(*count)++] = (struct xfs_log_vector){ e->format, XFS_LOG_INODE_FORMAT };
         v[(*count)++] = (struct xfs_log_vector){ e->core, XFS_DINODE_CORE };
         *payload += 2 * XFS_LOG_OP_SIZE + XFS_LOG_INODE_FORMAT + XFS_DINODE_CORE;
@@ -2749,7 +2750,7 @@ commit_names(struct xfs_mount *xm, struct free_trans *t, struct dir_edit **dirs,
         for (unsigned i = 0; i < ndirs && error == 0; i++)
                 error = dir_log(dirs[i], t->vectors, &count, &payload);
         for (unsigned i = 0; i < ninodes && error == 0; i++)
-                error = inode_log(inodes[i], t->vectors, &count, &payload);
+                error = inode_log(xm, inodes[i], t->vectors, &count, &payload);
         if (error != 0)
                 return error;
         if (alloc)
@@ -2979,7 +2980,7 @@ create_inode(struct xfs_inode *dp, const char *name, const struct vattr *va,
         if (mkdir && dino > UINT32_MAX)
                 return EOPNOTSUPP;
         gethrestime(&now);
-        if (!time_fits(&now))
+        if (!xfs_time_fits(xm, &now))
                 return EOVERFLOW;
         c = kmem_zalloc(sizeof(*c), KM_SLEEP);
         d = &c->dir;
@@ -3028,7 +3029,7 @@ create_inode(struct xfs_inode *dp, const char *name, const struct vattr *va,
         }
         if ((error = xfs_inode_home(xm, ino, &n->a)) != 0 ||
             (error = read_home_inode(xm, &n->a, n->disk)) != 0 ||
-            (error = init_inode(n->disk, xm->inode_size, va, &now, dino)) != 0 ||
+            (error = init_inode(xm, n->disk, va, &now, dino)) != 0 ||
             (error = dir_add(d, name, len, ino, entry_type(xfs_be16(n->disk + 2)))) != 0)
                 goto out;
         if (va->va_type == VLNK) {
@@ -3145,7 +3146,7 @@ drop_link(struct inode_edit *e, struct free_trans *t, struct xfs_mount *xm,
                         return error;
         }
         store_be32(e->disk + 16, nlink);
-        store_time(e->disk + 48, now);
+        store_time(xm, e->disk + 48, now);
         return nlink == 0 ? inode_unlink(e, t, xm) : 0;
 }
 
@@ -3189,7 +3190,7 @@ remove_name(struct xfs_inode *dp, const char *name, struct xfs_inode *ip, int rm
         if (ip == dp)
                 return EINVAL;
         gethrestime(&now);
-        if (!time_fits(&now))
+        if (!xfs_time_fits(xm, &now))
                 return EOVERFLOW;
         c = kmem_zalloc(sizeof(*c), KM_SLEEP);
         lock_dirs(locks, 2);
@@ -3289,7 +3290,7 @@ xfs_link_inode(struct xfs_inode *dp, const char *name, struct xfs_inode *ip)
         if (ip->attr.va_type != VREG && ip->attr.va_type != VLNK)
                 return EOPNOTSUPP;
         gethrestime(&now);
-        if (!time_fits(&now))
+        if (!xfs_time_fits(xm, &now))
                 return EOVERFLOW;
         c = kmem_zalloc(sizeof(*c), KM_SLEEP);
         mrupdate(&dp->rwlock);
@@ -3315,7 +3316,7 @@ xfs_link_inode(struct xfs_inode *dp, const char *name, struct xfs_inode *ip)
         if (error != 0)
                 goto out;
         store_be32(c->inode.disk + 16, xfs_be32(c->inode.disk + 16) + 1);
-        store_time(c->inode.disk + 48, &now);
+        store_time(xm, c->inode.disk + 48, &now);
         dir_touch(&c->dir, &now, 0);
         dirs[0] = &c->dir;
         inodes[0] = &c->inode;
@@ -3415,7 +3416,7 @@ xfs_rename_inode(struct xfs_inode *sdp, const char *sname, struct xfs_inode *sip
         if (tip != NULL && !isdir && tip->attr.va_type != VREG && tip->attr.va_type != VLNK)
                 return EOPNOTSUPP;
         gethrestime(&now);
-        if (!time_fits(&now))
+        if (!xfs_time_fits(xm, &now))
                 return EOVERFLOW;
         c = kmem_zalloc(sizeof(*c), KM_SLEEP);
         sd = &c->sdir;
@@ -3507,10 +3508,10 @@ xfs_rename_inode(struct xfs_inode *sdp, const char *sname, struct xfs_inode *sip
         if (td != sd)
                 dirs[ndirs++] = td;
         if (moving) {
-                store_time(c->moved.disk + 48, &now);
+                store_time(xm, c->moved.disk + 48, &now);
                 dirs[ndirs++] = &c->moved;
         } else {
-                store_time(c->source.disk + 48, &now);
+                store_time(xm, c->source.disk + 48, &now);
                 inodes[ninodes++] = &c->source;
         }
         if (tip != NULL)
@@ -3633,7 +3634,7 @@ free_metadata_fork(struct xfs_mount *xm, uint64_t ino, const struct xfs_inode_ad
         if ((error = xfs_bmap_plan(b, disk, &t->alloc, &begun, 0)) != 0 ||
             (error = xfs_bmap_log(b, t->vectors, &count, &payload)) != 0)
                 goto out;
-        xfs_log_swap_core(t->core, disk);
+        xfs_log_swap_core(t->core, disk, xm->native);
         if ((error = commit_alloc(xm, &t->alloc, t->vectors, count, payload)) != 0)
                 goto out;
         error = write_home(xm, a->bno * fs_basic, XFS_BLOCK_SIZE, a->offset, disk,
@@ -3703,6 +3704,10 @@ xfs_free_unlinked(struct xfs_inode *ip)
                 error = EIO;
                 goto out;
         }
+        /* Finish an accepted unlink even if the clock has since gone out of range. */
+        if (!xfs_time_fits(xm, &now) &&
+            (error = xfs_inode_time(xm, t->disk + 48, &now)) != 0)
+                goto out;
         if (dir) {
                 if ((t->disk[5] == XFS_EXTENTS || t->disk[5] == XFS_BTREE) &&
                     xfs_be32(t->disk + 76) != 0)
@@ -3808,10 +3813,10 @@ xfs_free_unlinked(struct xfs_inode *ip)
         t->disk[82] = 0;
         t->disk[83] = XFS_EXTENTS;
         memset(t->disk + 84, 0, 8);
-        store_time(t->disk + 48, &now);
+        store_time(xm, t->disk + 48, &now);
         store_be32(t->disk + DI_NEXT, NULL_AGINO);
         memset(t->disk + XFS_INODE_CORE, 0, xm->inode_size - XFS_INODE_CORE);
-        xfs_log_swap_core(t->core, t->disk);
+        xfs_log_swap_core(t->core, t->disk, xm->native);
         if ((error = log_link(&c->links[0], &a, t->disk, t->vectors, &count, &payload)) != 0 ||
             (error = commit_alloc(xm, &t->alloc, t->vectors, count, payload)) != 0)
                 goto out;

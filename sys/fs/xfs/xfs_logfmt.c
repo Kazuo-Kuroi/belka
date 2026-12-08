@@ -189,7 +189,8 @@ init_record(unsigned char *p, size_t capacity, const struct xfs_log_emit *emit,
         unsigned alignment = emit->alignment, size = emit->size;
         unsigned headers, bytes, length;
 
-        if ((alignment != 512 && alignment != 4096) || size < 16384 ||
+        if ((format != XFS_LOG_LINUX_LE && format != XFS_LOG_BELKA_LE) ||
+            (alignment != 512 && alignment != 4096) || size < 16384 ||
             size > XFS_LOG_MAXDATA || (size & (size - 1)) != 0 ||
             payload > size || cycle == 0 || cycle >= XFS_LOG_MAGIC ||
             block >= emit->ring_blocks || block % (alignment / XFS_LOG_BASIC) != 0)
@@ -243,8 +244,8 @@ pack_record(unsigned char *p, unsigned char *data, const struct xfs_log_record *
         return (int)rec->disk_blocks;
 }
 
-static int
-encode_clean(unsigned char *p, size_t capacity, const unsigned char *uuid,
+int
+xfs_log_encode_clean_format(unsigned char *p, size_t capacity, const unsigned char *uuid,
     unsigned alignment, uint32_t ring_blocks, uint32_t size, uint64_t lsn,
     uint64_t previous, uint32_t format)
 {
@@ -271,7 +272,7 @@ xfs_log_encode_clean(unsigned char *p, size_t capacity, const unsigned char *uui
     unsigned alignment, uint32_t ring_blocks, uint32_t size, uint64_t lsn,
     uint64_t previous)
 {
-        return encode_clean(p, capacity, uuid, alignment, ring_blocks, size, lsn,
+        return xfs_log_encode_clean_format(p, capacity, uuid, alignment, ring_blocks, size, lsn,
             previous, XFS_LOG_LINUX_LE);
 }
 
@@ -281,7 +282,7 @@ xfs_log_encode_native_clean(unsigned char *p, size_t capacity, const unsigned ch
 {
         const uint64_t first = UINT64_C(1) << 32;
 
-        return encode_clean(p, capacity, uuid, alignment, ring_blocks, size, first, first,
+        return xfs_log_encode_clean_format(p, capacity, uuid, alignment, ring_blocks, size, first, first,
             XFS_LOG_BELKA_LE);
 }
 
@@ -300,6 +301,7 @@ xfs_log_encode_checkpoint(unsigned char *p, size_t capacity, const struct xfs_lo
     uint32_t tid, const struct xfs_log_vector *vectors, size_t count)
 {
         struct xfs_log_record rec;
+        uint32_t format = emit->format != 0 ? emit->format : XFS_LOG_LINUX_LE;
         unsigned payload = XFS_LOG_CHECKPOINT_OVERHEAD, remaining = 0;
         unsigned char *data, *op;
 
@@ -327,7 +329,7 @@ xfs_log_encode_checkpoint(unsigned char *p, size_t capacity, const struct xfs_lo
                 remaining--;
                 payload += XFS_LOG_OP_SIZE + (unsigned)length;
         }
-        data = init_record(p, capacity, emit, payload, (unsigned)count + 3, XFS_LOG_LINUX_LE, &rec);
+        data = init_record(p, capacity, emit, payload, (unsigned)count + 3, format, &rec);
         if (data == NULL)
                 return -1;
         op = checkpoint_op(data, tid, XFS_LOG_START, 0);
@@ -366,8 +368,9 @@ xfs_log_encode_recovery(unsigned char *checkpoint, size_t checkpoint_capacity,
                 return XFS_LOG_RESERVE_NOSPC;
         at = head + (unsigned)redo;
         clean_lsn = (at / ring << 32) | (at % ring);
-        marker = xfs_log_encode_clean(clean, clean_capacity, emit->uuid, emit->alignment,
-            ring, emit->size, clean_lsn, emit->lsn);
+        marker = xfs_log_encode_clean_format(clean, clean_capacity, emit->uuid, emit->alignment,
+            ring, emit->size, clean_lsn, emit->lsn,
+            emit->format != 0 ? emit->format : XFS_LOG_LINUX_LE);
         /* The checkpoint and clean marker must leave the original active log intact. */
         if (marker < 0)
                 return -1;
@@ -384,7 +387,7 @@ xfs_log_encode_recovery(unsigned char *checkpoint, size_t checkpoint_capacity,
  * and the little-endian log layout. The swap is its own inverse.
  */
 void
-xfs_log_swap_core(unsigned char *dst, const unsigned char *src)
+xfs_log_swap_core(unsigned char *dst, const unsigned char *src, int native)
 {
         /* Field widths in byte order, including the V2 padding at 24. */
         static const unsigned char widths[] = {
@@ -396,6 +399,9 @@ xfs_log_swap_core(unsigned char *dst, const unsigned char *src)
         for (unsigned i = 0, off = 0; i < sizeof(widths); i++) {
                 unsigned width = widths[i];
 
+                /* A native time occupies one eight-byte field, at the same offset. */
+                if (native && off >= 32 && off < 56)
+                        width += widths[++i];
                 for (unsigned j = 0; j < width; j++)
                         dst[off + j] = src[off + width - 1 - j];
                 off += width;
@@ -403,9 +409,9 @@ xfs_log_swap_core(unsigned char *dst, const unsigned char *src)
 }
 
 void
-xfs_log_inode_core(unsigned char *disk, const unsigned char *log)
+xfs_log_inode_core(unsigned char *disk, const unsigned char *log, int native)
 {
-        xfs_log_swap_core(disk, log);
+        xfs_log_swap_core(disk, log, native);
         /* Recovery starts the home flush counter over. */
         disk[30] = disk[31] = 0;
 }

@@ -6927,4 +6927,15 @@ and `BLT1` in the V2 journal format word. Packed timestamps use the
 existing V2 inode's timestamp slots. Belka initially accepts the native
 format on clean read-only mounts. The stock codecs remain available
 under their existing identifiers. See the
-[native read path](xfs-v4.md#stage-4-native-read-path).
+[native read path](xfs-v4.md#stage-4-native-read-path) and the subsequent
+[native writer decision](#belka-native-writer-and-recovery-2026-12-08).
+
+
+## Belka native writer and recovery (2026-12-08)
+
+The Stage 3 writer can modify native volumes within its supported
+profile. The native journal uses a little-endian 64-bit value for each
+packed inode timestamp, matching the width of the big-endian inode
+field. Live commits, recovery commits and clean markers share the
+volume's format identity. See
+[native writes and recovery](xfs-v4.md#stage-4-native-writes-and-recovery).

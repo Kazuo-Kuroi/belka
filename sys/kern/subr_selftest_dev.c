@@ -1968,7 +1968,7 @@ test_xfs_recover_driver(struct xfs_mount *xm)
 }
 
 /*
- * The Stage 3 committer on the recovered mixed image: an attribute change
+ * The live committer on stock and native images: an attribute change
  * through the live journal and unmount's clean record, with a crash at
  * every write. Recovery then leaves either the old or the new inode, and
  * the new one at every crash point after the first that kept it.
@@ -1978,7 +1978,7 @@ test_xfs_live_commit(struct xfs_mount *xm)
 {
         const uint64_t sectors = xm->dev->bd_nsectors;
         const unsigned secsize = xm->dev->bd_secsize;
-        const unsigned sizes[] = { 512, 4096 };
+        const unsigned sizes[] = { 512, 4096, 512, 4096 };
         const size_t bytes = RECOVERY_MIXED_BLOCKS * XFS_BLOCK_SIZE;
         unsigned char *media = kmem_alloc(bytes, KM_SLEEP);
         unsigned char *durable = kmem_alloc(bytes, KM_SLEEP);
@@ -1989,6 +1989,10 @@ test_xfs_live_commit(struct xfs_mount *xm)
         recovery_disk.large_durable = durable;
         recovery_disk.large_size = bytes;
         for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+                const int native = i >= 2;
+                const uint64_t atime = native ? UINT64_C(0x3b9aca0000000005) :
+                    (uint64_t)(uint32_t)INT32_MIN << 32;
+                const uint64_t mtime = native ? UINT64_MAX : (uint64_t)INT32_MAX << 32 | 5;
                 unsigned ss = sizes[i], total = 0;
                 int seen_new = 0;
 
@@ -1999,6 +2003,17 @@ test_xfs_live_commit(struct xfs_mount *xm)
                 memcpy(durable, media, bytes);
                 recovery_disk.fail = recovery_disk.step = 0;
                 CHECK(xfs_recover(xm) == 0);
+                if (native) {
+                        unsigned char *log = media + RECOVERY_MIXED_LOG * XFS_BLOCK_SIZE;
+
+                        recovery_test_be32(media, XFS_SB_BELKA);
+                        /* The live test inodes start at the native epoch. */
+                        memset(media + 128 * 256 + 32, 0, 24);
+                        memset(media + 194 * 256 + 32, 0, 24);
+                        memset(log, 0, 20 * XFS_BLOCK_SIZE);
+                        CHECK(xfs_log_encode_native_clean(log, XFS_BLOCK_SIZE, media + 32, ss,
+                            20 * (XFS_BLOCK_SIZE / XFS_LOG_BASIC), 32768) > 0);
+                }
                 memcpy(base, media, bytes);
 
                 for (unsigned fail = 0; fail == 0 || fail <= total; fail++) {
@@ -2023,9 +2038,10 @@ test_xfs_live_commit(struct xfs_mount *xm)
                         va.va_mask = AT_MODE | AT_UID | AT_ATIME | AT_MTIME;
                         va.va_mode = 0640;
                         va.va_uid = 1234;
-                        va.va_atime.tv_sec = INT32_MIN;
-                        va.va_mtime.tv_sec = INT32_MAX;
-                        va.va_mtime.tv_nsec = 5;
+                        va.va_atime.tv_sec = native ? INT64_C(2147483648) : INT32_MIN;
+                        va.va_atime.tv_nsec = native ? 5 : 0;
+                        va.va_mtime.tv_sec = native ? INT64_C(16299260425) : INT32_MAX;
+                        va.va_mtime.tv_nsec = native ? 709551615 : 5;
                         recovery_disk.step = 0;
                         recovery_disk.fail = fail;
                         if (fail == 0) {
@@ -2038,7 +2054,12 @@ test_xfs_live_commit(struct xfs_mount *xm)
                                 outside.va_atime.tv_sec = (time_t)INT32_MIN - 1;
                                 CHECK(xfs_setattr_inode(ip, &outside) == EOVERFLOW);
                                 outside.va_atime = va.va_atime;
-                                outside.va_mtime.tv_sec = (time_t)INT32_MAX + 1;
+                                if (native) {
+                                        outside.va_mtime = va.va_mtime;
+                                        outside.va_mtime.tv_nsec++;
+                                } else {
+                                        outside.va_mtime.tv_sec = (time_t)INT32_MAX + 1;
+                                }
                                 CHECK(xfs_setattr_inode(ip, &outside) == EOVERFLOW);
                                 CHECK(recovery_disk.step == 0 && ip->attr.va_size == old_size);
                                 CHECK(memcmp(inode, base + 194 * 256, 256) == 0);
@@ -2058,9 +2079,8 @@ test_xfs_live_commit(struct xfs_mount *xm)
                                 CHECK(xfs_clean_log(xm) == 0);
                                 CHECK(xfs_be16(inode + 2) == (S_IFREG | 0640));
                                 CHECK(xfs_be32(inode + 8) == 1234);
-                                CHECK((int32_t)xfs_be32(inode + 32) == INT32_MIN);
-                                CHECK(xfs_be32(inode + 40) == INT32_MAX &&
-                                    xfs_be32(inode + 44) == 5);
+                                CHECK(xfs_be64(inode + 32) == atime);
+                                CHECK(xfs_be64(inode + 40) == mtime);
                                 CHECK(xfs_be32(inode + 48) != 0);
                                 /* Only the core changed, and the next commit opens cleanly. */
                                 CHECK(memcmp(inode + XFS_DINODE_CORE, base + 194 * 256 +
@@ -2080,12 +2100,22 @@ test_xfs_live_commit(struct xfs_mount *xm)
                         CHECK(xfs_clean_log(xm) == 0);
                         fresh = xfs_be16(inode + 2) == (S_IFREG | 0640) &&
                             xfs_be32(inode + 8) == 1234 &&
-                            (int32_t)xfs_be32(inode + 32) == INT32_MIN &&
-                            xfs_be32(inode + 40) == INT32_MAX;
+                            xfs_be64(inode + 32) == atime && xfs_be64(inode + 40) == mtime;
+                        if (fresh && native) {
+                                ip = NULL;
+                                CHECK(xfs_read_inode(xm, 194, &ip) == 0);
+                                if (ip != NULL) {
+                                        CHECK(ip->attr.va_atime.tv_sec == va.va_atime.tv_sec &&
+                                            ip->attr.va_atime.tv_nsec == va.va_atime.tv_nsec);
+                                        CHECK(ip->attr.va_mtime.tv_sec == va.va_mtime.tv_sec &&
+                                            ip->attr.va_mtime.tv_nsec == va.va_mtime.tv_nsec);
+                                        xfs_free_inode(ip);
+                                }
+                        }
                         CHECK(fresh || (xfs_be16(inode + 2) == (S_IFREG | 0600) &&
                             xfs_be32(inode + 8) == xfs_be32(base + 194 * 256 + 8) &&
-                            xfs_be32(inode + 32) == xfs_be32(base + 194 * 256 + 32) &&
-                            xfs_be32(inode + 40) == xfs_be32(base + 194 * 256 + 40)));
+                            xfs_be64(inode + 32) == xfs_be64(base + 194 * 256 + 32) &&
+                            xfs_be64(inode + 40) == xfs_be64(base + 194 * 256 + 40)));
                         CHECK(fresh || !seen_new);
                         seen_new |= fresh;
                         recovery_test_mixed_done(ss, media);
@@ -10768,8 +10798,7 @@ test_xfs_native_reader(struct xfs_mount *xm)
                             ip->attr.va_ctime.tv_nsec == times[5].nsec);
                         xfs_free_inode(ip);
                 }
-                CHECK(xfs_log_open(xm) == EOPNOTSUPP && xm->log == NULL);
-                CHECK(xfs_recovery_begin(xm, &recovery) == EOPNOTSUPP && recovery == NULL);
+                CHECK(xfs_recovery_begin(xm, &recovery) == EALREADY && recovery == NULL);
 
                 log[32] ^= 1;
                 CHECK(xfs_clean_log(xm) == EIO);
@@ -10794,6 +10823,7 @@ test_xfs_native_reader(struct xfs_mount *xm)
                 binval(dev);
                 CHECK(xfs_super(xm) == 0 && xm->native);
                 CHECK(xfs_clean_log(xm) == EOPNOTSUPP);
+                CHECK(xfs_recovery_begin(xm, &recovery) == EOPNOTSUPP && recovery == NULL);
                 CHECK(recovery_disk.step == 0);
         }
         binval(dev);

@@ -101,6 +101,8 @@ xfs_decode_extent(const unsigned char *p, struct xfs_extent *extent)
 }
 
 int xfs_super(struct xfs_mount *);
+int xfs_time_fits(const struct xfs_mount *, const struct timespec *);
+int xfs_inode_time(const struct xfs_mount *, const unsigned char *, struct timespec *);
 int xfs_clean_log(struct xfs_mount *);
 /*
  * The writable mount's journal. Open requires a clean journal. Commit,
@@ -238,7 +240,7 @@ struct xfs_recovery {
         uint64_t head, tail, last_lsn;
         unsigned char uuid[16];
         unsigned log_sector_step, inode_size, inop_shift, ag_shift, dir_shift, ftype;
-        uint32_t ag_blocks, ag_count, record_size, checkpoint_tid;
+        uint32_t ag_blocks, ag_count, record_size, checkpoint_tid, format;
         size_t marker_sectors;
         int walked, attempted, needs_staging, tentative, pending_deferred;
         int lazy_counts, counts_staged, pending_orphans;

@@ -282,8 +282,19 @@ inode_allocated(struct xfs_mount *xm, uint64_t ag, uint32_t agino)
         return EIO;
 }
 
-static int
-inode_time(const struct xfs_mount *xm, const unsigned char *p, struct timespec *ts)
+int
+xfs_time_fits(const struct xfs_mount *xm, const struct timespec *ts)
+{
+        uint64_t raw;
+
+        if (xm->native)
+                return xfs_native_time_pack(ts->tv_sec, ts->tv_nsec, &raw) == 0;
+        return ts->tv_sec >= INT32_MIN && ts->tv_sec <= INT32_MAX &&
+            ts->tv_nsec >= 0 && ts->tv_nsec < 1000000000;
+}
+
+int
+xfs_inode_time(const struct xfs_mount *xm, const unsigned char *p, struct timespec *ts)
 {
         uint32_t sec;
 
@@ -419,9 +430,9 @@ xfs_read_inode(struct xfs_mount *xm, uint64_t ino, struct xfs_inode **ipp)
 
                 ip->attr.va_rdev = makedev(dev >> 18, dev & 0x3ffff);
         }
-        if (inode_time(xm, p + 32, &ip->attr.va_atime) != 0 ||
-            inode_time(xm, p + 40, &ip->attr.va_mtime) != 0 ||
-            inode_time(xm, p + 48, &ip->attr.va_ctime) != 0) {
+        if (xfs_inode_time(xm, p + 32, &ip->attr.va_atime) != 0 ||
+            xfs_inode_time(xm, p + 40, &ip->attr.va_mtime) != 0 ||
+            xfs_inode_time(xm, p + 48, &ip->attr.va_ctime) != 0) {
                 xfs_free_inode(ip);
                 goto out;
         }

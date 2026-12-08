@@ -363,6 +363,12 @@ xfs_clean_log(struct xfs_mount *xm)
         return error != 0 ? error : clean ? 0 : EIO;
 }
 
+static uint32_t
+write_format(const struct xfs_mount *xm)
+{
+        return xm->native ? XFS_LOG_BELKA_LE : XFS_LOG_LINUX_LE;
+}
+
 static int
 prepare_clean_record(struct xfs_mount *xm, struct xfs_recovery *r,
     const struct xfs_log_record *last, uint32_t size)
@@ -372,7 +378,7 @@ prepare_clean_record(struct xfs_mount *xm, struct xfs_recovery *r,
         int count;
         unsigned step = xm->dev->bd_secsize / XFS_LOG_BASIC;
 
-        if (last->format != XFS_LOG_LINUX_LE)
+        if (last->format != write_format(xm))
                 return EOPNOTSUPP;
         ring = xm->log_blocks * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
         head = (last->lsn >> 32) * ring + (uint32_t)last->lsn + last->disk_blocks;
@@ -381,8 +387,8 @@ prepare_clean_record(struct xfs_mount *xm, struct xfs_recovery *r,
         offset = head % ring;
         if (cycle >= XFS_LOG_MAGIC || head - tail > ring)
                 return EIO;
-        count = xfs_log_encode_clean(r->marker, sizeof(r->marker), xm->uuid,
-            xm->sector_size, ring, size, (cycle << 32) | offset, last->lsn);
+        count = xfs_log_encode_clean_format(r->marker, sizeof(r->marker), xm->uuid,
+            xm->sector_size, ring, size, (cycle << 32) | offset, last->lsn, last->format);
         if (count < 0)
                 return EIO;
         /* Until the new marker is durable the original active log is needed. */
@@ -393,6 +399,7 @@ prepare_clean_record(struct xfs_mount *xm, struct xfs_recovery *r,
         r->tail = tail;
         r->last_lsn = last->lsn;
         r->record_size = size;
+        r->format = last->format;
         memcpy(r->uuid, xm->uuid, sizeof(r->uuid));
         r->blocks = xm->blocks * (XFS_BLOCK_SIZE / r->dev->bd_secsize);
         r->log_first = xm->log_start * (XFS_BLOCK_SIZE / r->dev->bd_secsize);
@@ -497,8 +504,6 @@ claim_recovery(struct xfs_mount *xm, struct xfs_recovery **out)
         r->dev = dev;
         /* The superblock probe is the only cached I/O in this path. */
         error = xfs_super(xm);
-        if (error == 0 && xm->native)
-                error = EOPNOTSUPP;
         binval(dev);
         if (error != 0) {
                 xfs_recovery_end(r);
@@ -737,7 +742,7 @@ xfs_recovery_walk(struct xfs_recovery *r, xfs_recovery_checkpoint_fn visit,
                         error = EIO;
                         break;
                 }
-                if (rec.format != XFS_LOG_LINUX_LE) {
+                if (rec.format != r->format) {
                         error = EOPNOTSUPP;
                         break;
                 }
@@ -836,6 +841,7 @@ prepare_checkpoint(const struct xfs_recovery *r, uint64_t head, uint64_t previou
                 .previous = previous,
                 .ring_blocks = ring,
                 .size = r->record_size,
+                .format = r->format,
                 .alignment = r->log_sector_step * ss
         };
         int error;
@@ -1048,14 +1054,12 @@ xfs_log_open_min(struct xfs_mount *xm, unsigned minimum)
         uint64_t head;
         int clean, error;
 
-        if (xm->native)
-                return EOPNOTSUPP;
         error = read_log_end(xm, &last, &size, &clean, LOG_TOLERANT, NULL);
         if (error != 0)
                 return error;
         if (!clean)
                 return EIO;
-        if (last.format != XFS_LOG_LINUX_LE || size < minimum)
+        if (last.format != write_format(xm) || size < minimum)
                 return EOPNOTSUPP;
         head = (last.lsn >> 32) * ring + (uint32_t)last.lsn + last.disk_blocks;
         if (head / ring >= XFS_LOG_MAGIC - 1 || head % (xm->sector_size / XFS_LOG_BASIC))
@@ -1112,7 +1116,7 @@ xfs_log_commit(struct xfs_mount *xm, const struct xfs_log_vector *vectors, size_
         const uint64_t lsn = (log->head / log->ring << 32) | (log->head % log->ring);
         const struct xfs_log_emit emit = {
                 .uuid = xm->uuid, .lsn = lsn, .tail = lsn, .previous = log->last_lsn,
-                .ring_blocks = log->ring, .size = log->record_size,
+                .ring_blocks = log->ring, .size = log->record_size, .format = write_format(xm),
                 .alignment = log->alignment
         };
 
@@ -1135,10 +1139,10 @@ xfs_log_close(struct xfs_mount *xm, int clean)
         if (clean && log->failed)
                 error = EIO;
         else if (clean)
-                error = append_live(xm, xfs_log_encode_clean(log->record,
+                error = append_live(xm, xfs_log_encode_clean_format(log->record,
                     CHECKPOINT_CAPACITY, xm->uuid, log->alignment, log->ring,
                     log->record_size, (log->head / log->ring << 32) |
-                    (log->head % log->ring), log->last_lsn));
+                    (log->head % log->ring), log->last_lsn, write_format(xm)));
         kmem_free(log->record, CHECKPOINT_CAPACITY);
         kmem_free(log, sizeof(*log));
         xm->log = NULL;

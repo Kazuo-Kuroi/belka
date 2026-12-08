@@ -384,7 +384,7 @@ decode_inode(const struct xfs_replay *rp, uint32_t tid,
         item->payload.inode.offset = offset;
         item->payload.inode.split = split;
         item->payload.inode.flushiter = xfs_le16(d + 30);
-        xfs_log_inode_core(item->data, d);
+        xfs_log_inode_core(item->data, d, 0);
 
         *region = core->next;
         if (df != 0)

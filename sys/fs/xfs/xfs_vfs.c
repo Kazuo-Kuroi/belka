@@ -92,7 +92,7 @@ xfs_reclaim(struct vnode *vp, int flags)
 /*
  * Ordinary writes use the verified V4 geometry. The experimental mount
  * option can use the writer's operations on other readable geometries.
- * Both need stock timestamps and aligned inode chunks for the journal.
+ * Both need a clock that fits their timestamp codec and aligned inode chunks.
  */
 static int
 writer_allowed(struct xfs_mount *xm, const struct xfs_args *args)
@@ -105,9 +105,9 @@ writer_allowed(struct xfs_mount *xm, const struct xfs_args *args)
         if (xm->dev->bd_readonly)
                 return EROFS;
         gethrestime(&now);
-        if (now.tv_sec < INT32_MIN || now.tv_sec > INT32_MAX) {
-                printf("xfs: %s: the clock is outside XFS V4 timestamps\n",
-                    xm->dev->bd_name);
+        if (!xfs_time_fits(xm, &now)) {
+                printf("xfs: %s: the clock is outside the %s timestamp range\n",
+                    xm->dev->bd_name, xm->native ? "Belka native" : "XFS V4");
                 return EROFS;
         }
         if (!xm->inode_align) {
@@ -145,12 +145,6 @@ xfs_mountfs(struct vfs *vfsp, const void *data, struct cred *cr __unused)
         error = xfs_super(xm);
         if (error != 0)
                 goto fail;
-        if (xm->native && (!args->rdonly || args->writer || args->recover)) {
-                printf("xfs: %s: Belka native format currently supports clean read-only mounts\n",
-                    xm->dev->bd_name);
-                error = EOPNOTSUPP;
-                goto fail;
-        }
         if ((!args->rdonly || args->writer) && (error = writer_allowed(xm, args)) != 0)
                 goto fail;
         error = xfs_clean_log(xm);
@@ -160,7 +154,8 @@ xfs_mountfs(struct vfs *vfsp, const void *data, struct cred *cr __unused)
                  * The mount's claim is dropped for that and taken again
                  * before anything is read for the mount.
                  */
-                printf("xfs: %s: replaying the XFS V4 journal\n", xm->dev->bd_name);
+                printf("xfs: %s: replaying the %s journal\n", xm->dev->bd_name,
+                    xm->native ? "Belka native" : "XFS V4");
                 blkdev_unclaim(xm->dev, BLKDEV_IN_USE);
                 binval(xm->dev);
                 error = xfs_recover(xm);
@@ -183,7 +178,7 @@ xfs_mountfs(struct vfs *vfsp, const void *data, struct cred *cr __unused)
         if (error != 0) {
                 printf("xfs: %s: could not verify a clean %s journal%s\n",
                     xm->dev->bd_name, xm->native ? "Belka native" : "XFS V4",
-                    args->recover || xm->native ? "" :
+                    args->recover ? "" :
                     "; mount -o recover replays a dirty one");
                 goto fail;
         }
@@ -201,8 +196,8 @@ xfs_mountfs(struct vfs *vfsp, const void *data, struct cred *cr __unused)
                             xm->dev->bd_name, error);
                         goto fail;
                 }
-                printf("xfs: %s: mounted with the %sXFS V4 writer\n", xm->dev->bd_name,
-                    args->writer ? "experimental " : "");
+                printf("xfs: %s: mounted with the %s%s writer\n", xm->dev->bd_name,
+                    args->writer ? "experimental " : "", xm->native ? "Belka native" : "XFS V4");
         }
 
         mutex_init(&xm->lock, "xfs inodes");
