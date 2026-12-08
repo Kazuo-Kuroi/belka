@@ -4,8 +4,9 @@
  * SPDX-License-Identifier: MIT
  */
 
-/* Inspect the active V2 journal of an offline stock V4 image. */
+/* Inspect offline stock V4 journals and Belka native images. */
 #define _POSIX_C_SOURCE 200809L
+#define _FILE_OFFSET_BITS 64
 
 #include <err.h>
 #include <fcntl.h>
@@ -27,6 +28,7 @@ struct journal {
         const unsigned char *log, *uuid;
         uint32_t blocks;
         unsigned alignment;
+        int native;
         unsigned char headers[XFS_LOG_MAXHDR], data[XFS_LOG_MAXDATA];
 };
 
@@ -90,9 +92,10 @@ read_geometry(struct journal *j, struct xfs_replay *replay,
         uint64_t logblocks = xfs_be32(sb + 96);
         uint64_t ag, agb, disk;
 
-        if (xfs_be32(sb) != 0x58465342u || (version & 15) != 4 ||
-            (version & 0x0400) == 0 || sb[126] != 0)
-                errx(1, "expected a stock XFS V4 image with a V2 log");
+        if (xfs_be32(sb) != (j->native ? XFS_SB_BELKA : XFS_SB_MAGIC) ||
+            (version & 15) != 4 || !(version & XFS_V4_LOGV2) || sb[126] != 0)
+                errx(1, "expected %s with a V2 journal",
+                    j->native ? "a Belka native image" : "a stock XFS V4 image");
         if (xfs_be32(sb + 4) != XFS_BLOCK_SIZE ||
             (alignment != 512 && alignment != 4096) ||
             (xfs_be32(sb + 196) > 1 && xfs_be32(sb + 196) != alignment) ||
@@ -112,6 +115,31 @@ read_geometry(struct journal *j, struct xfs_replay *replay,
         disk = ag * agblocks + agb;
         if (disk >= blocks || logblocks > blocks - disk)
                 errx(1, "internal log extends beyond the image");
+        if (j->native) {
+                unsigned required = XFS_V4_ALIGN | XFS_V4_NLINK | XFS_V4_DIRV2;
+                uint32_t features = xfs_be32(sb + 200) | xfs_be32(sb + 204);
+
+                if ((version & required) != required || (version & ~(XFS_V4_MASK | 15)) ||
+                    (features & ~XFS_V4_F2_MASK) ||
+                    (features && !(version & XFS_V4_MOREBITS)) ||
+                    xfs_be64(sb + 16) != 0 || xfs_be16(sb + 176) != 0 ||
+                    sb[120] != 12 || sb[121] != (alignment == 512 ? 9 : 12) ||
+                    sb[122] != 8 || sb[123] != 4 || sb[192] != 0 ||
+                    xfs_be16(sb + 104) != 256 || xfs_be16(sb + 106) != 16 ||
+                    agblocks <= (UINT64_C(1) << (shift - 1)) ||
+                    shift > 28 || (uint64_t)agcount > (UINT64_C(1) << (32 - shift - 4)))
+                        errx(1, "unsupported Belka native metadata geometry");
+                for (uint32_t i = 1; i < agcount; i++) {
+                        const unsigned char *p = sb + (uint64_t)i * agblocks * XFS_BLOCK_SIZE;
+
+                        if (xfs_be32(p) != XFS_SB_BELKA || memcmp(p + 4, sb + 4, 12) != 0 ||
+                            memcmp(p + 32, sb + 32, 24) != 0 ||
+                            memcmp(p + 84, sb + 84, 24) != 0 ||
+                            memcmp(p + 120, sb + 120, 5) != 0 || p[192] != sb[192] ||
+                            memcmp(p + 194, sb + 194, 14) != 0)
+                                errx(1, "inconsistent native superblock in AG %u", i);
+                }
+        }
         j->log = sb + disk * XFS_BLOCK_SIZE;
         j->uuid = sb + 32;
         j->blocks = (uint32_t)(logblocks * (XFS_BLOCK_SIZE / XFS_LOG_BASIC));
@@ -161,8 +189,10 @@ log_head(const struct journal *j, struct xfs_log_record *last)
             j->blocks, (uint32_t)(latest % j->blocks), last) != 0 ||
             latest + last->disk_blocks != frontier)
                 errx(1, "cannot identify a complete final journal record");
-        if (last->format == XFS_LOG_BELKA_LE)
+        if (!j->native && last->format == XFS_LOG_BELKA_LE)
                 errx(1, "Belka native journal tag on a stock V4 volume");
+        if (j->native && last->format != XFS_LOG_BELKA_LE)
+                errx(1, "stock journal tag on a Belka native volume");
         return frontier;
 }
 
@@ -470,7 +500,7 @@ transaction_op(struct scan *scan, const struct xfs_log_op *op)
                 finish_region(tx, save);
 }
 
-static void
+static int
 inspect(struct journal *j, struct xfs_replay *replay,
     const struct xfs_replay *geometry, struct extent_intents *intents)
 {
@@ -486,7 +516,7 @@ inspect(struct journal *j, struct xfs_replay *replay,
             xfs_log_unmount(j->data, last.data_bytes, last.format)) {
                 printf("clean: head=%" PRIu64 ":%" PRIu64 "\n",
                     head / j->blocks, head % j->blocks);
-                return;
+                return 0;
         }
         if (at > position(j, last.lsn) || head - at > j->blocks)
                 errx(1, "invalid active journal window");
@@ -503,7 +533,7 @@ inspect(struct journal *j, struct xfs_replay *replay,
                     rec.disk_blocks > head - at ||
                     (previous != UINT32_MAX && rec.previous != previous))
                         errx(1, "invalid record in active journal at block %u", block);
-                if (rec.format != XFS_LOG_LINUX_LE)
+                if (rec.format != (j->native ? XFS_LOG_BELKA_LE : XFS_LOG_LINUX_LE))
                         errx(1, "dirty log ABI %u is unsupported", rec.format);
                 unpack(j, at, &rec);
                 for (uint32_t i = 0; i < rec.operations; i++) {
@@ -526,6 +556,7 @@ inspect(struct journal *j, struct xfs_replay *replay,
         printf("committed=%" PRIu64 " incomplete=%u buffers=%" PRIu64
             " inodes=%" PRIu64 "\n", scan.committed, incomplete,
             scan.buffers, scan.inodes);
+        return 1;
 }
 
 static void
@@ -646,6 +677,11 @@ main(int argc, char **argv)
         unsigned char uuid[16];
         int finalize = 0, reclaim = 0, check_unlinked = 0, check_intents = 0, apply_intents = 0;
 
+        if (argc == 3 && strcmp(argv[1], "--native") == 0) {
+                j.native = 1;
+                argc--;
+                argv++;
+        }
         if (argc == 6 && strcmp(argv[1], "--inject-crash") == 0) {
                 char *end;
                 uint64_t ino = strtoull(argv[2], &end, 0);
@@ -696,6 +732,7 @@ main(int argc, char **argv)
                 path = argv[1];
         } else {
                 errx(1, "usage: xfs-logcheck --inject-crash inode fsb blocks image\n"
+                    "       xfs-logcheck --native image\n"
                     "       xfs-logcheck [--check-unlinked] [--check-intents] "
                     "[[--apply-intents] [--reclaim-unlinked] [--finalize] --replay output-image] image");
         }
@@ -709,10 +746,17 @@ main(int argc, char **argv)
         if (image == MAP_FAILED)
                 err(1, "%s", path);
         close(fd);
-        read_geometry(&j, (check_unlinked || check_intents) ? &replay : rp, image,
+        read_geometry(&j, (j.native || check_unlinked || check_intents) ? &replay : rp, image,
             (uint64_t)st.st_size);
         memcpy(uuid, image + 32, sizeof(uuid));
-        inspect(&j, rp, &replay, (rp != NULL || check_intents) ? &intents : NULL);
+        int dirty = inspect(&j, rp, &replay, (rp != NULL || check_intents) ? &intents : NULL);
+
+        if (j.native) {
+                if (dirty)
+                        errx(2, "native journal requires recovery before checking allocation");
+                xfs_check_native(&replay, image);
+                return 0;
+        }
         if (check_intents)
                 report_intents(&intents);
         if (rp != NULL && !apply_intents && intents.pending != 0)

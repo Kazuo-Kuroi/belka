@@ -713,13 +713,23 @@ test-console: $(BOOT_ISO) $(ROOT_DEPS) $(CONDRIVE) usr/tests/console.script \
 # Host-only journal format regressions and an offline image inspector.
 XFS_LOGCHECK    := build/tools/xfs-logcheck
 XFS_LOG_FIXTURE := build/tools/xfs-log-fixture
+XFS_MKFS_NATIVE := build/tools/mkfs-blkx
 XFS_FORMAT_HDR  := sys/fs/xfs/xfs_format.h
 
 $(XFS_LOGCHECK): tools/xfs-logcheck.c tools/xfs-log-replay.c tools/xfs-log-free.c \
+                 tools/xfs-native-check.c \
                  tools/xfs-log-replay.h sys/fs/xfs/xfs_logfmt.c $(XFS_FORMAT_HDR)
 	@mkdir -p $(dir $@)
 	$(HOSTCC) -std=c99 -O2 -Wall -Wextra -Werror -iquote sys \
 	    -o $@ $(filter %.c,$^)
+
+$(XFS_MKFS_NATIVE): tools/mkfs-blkx.c sys/fs/xfs/xfs_logfmt.c $(XFS_FORMAT_HDR)
+	@mkdir -p $(dir $@)
+	$(HOSTCC) -std=c99 -O2 -Wall -Wextra -Werror -iquote sys \
+	    -o $@ $(filter %.c,$^)
+
+.PHONY: xfs-native-tools
+xfs-native-tools: $(XFS_MKFS_NATIVE) $(XFS_LOGCHECK)
 
 $(XFS_LOG_FIXTURE): tools/xfs-log-fixture.c sys/fs/xfs/xfs_logfmt.c $(XFS_FORMAT_HDR)
 	@mkdir -p $(dir $@)
@@ -729,6 +739,10 @@ $(XFS_LOG_FIXTURE): tools/xfs-log-fixture.c sys/fs/xfs/xfs_logfmt.c $(XFS_FORMAT
 .PHONY: test-xfs-log
 test-xfs-log: $(XFS_LOGCHECK) $(XFS_LOG_FIXTURE) tools/test-xfs-log.sh
 	sh tools/test-xfs-log.sh $(XFS_LOGCHECK) $(XFS_LOG_FIXTURE)
+
+.PHONY: test-xfs-native
+test-xfs-native: xfs-native-tools $(XFS_LOG_FIXTURE) tools/test-xfs-native.sh
+	sh tools/test-xfs-native.sh $(XFS_MKFS_NATIVE) $(XFS_LOGCHECK) $(XFS_LOG_FIXTURE)
 
 # XFS fixtures need a host mkfs.xfs with V4 support. xfs_db, xfs_repair and
 # xfs_logprint default to the same directory; set XFS_DB, XFS_REPAIR and

@@ -52,6 +52,10 @@ void xfs_replay_free_extent(const struct xfs_replay *, unsigned char *,
 int xfs_valid_extent(const struct xfs_replay *, uint64_t, uint32_t);
 void xfs_replay_unlinked(const struct xfs_replay *, unsigned char *, int);
 void xfs_replay_final_counts(const struct xfs_replay *, unsigned char *);
+void xfs_check_claim(unsigned char *, uint32_t, uint32_t, uint32_t, uint32_t);
+uint64_t xfs_check_free_group(const struct xfs_replay *, unsigned char *, uint32_t,
+    unsigned char *);
+void xfs_check_native(const struct xfs_replay *, unsigned char *);
 void xfs_replay_save(const char *, const unsigned char *, size_t);
 
 #endif

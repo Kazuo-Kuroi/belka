@@ -994,6 +994,7 @@ encoded_checkpoint_image(const char *kind)
         struct xfs_log_recovery_records reservation;
         int extended = strcmp(kind, "encoded-extended") == 0;
         int publish = strcmp(kind, "encoded-clean") == 0;
+        int native = strcmp(kind, "native-dirty") == 0;
         unsigned slots = extended ? 128 : RING_BLOCKS;
         unsigned ss = extended ? 4096 : 512, sectors = extended ? 72 : 1;
         unsigned volume = extended ? 40 : IMAGE_BLOCKS;
@@ -1003,7 +1004,8 @@ encoded_checkpoint_image(const char *kind)
         uint64_t tail = head - (extended ? 8 : 2);
         struct xfs_log_emit emit = {
                 .uuid = uuid, .lsn = tail, .tail = tail, .previous = UINT64_MAX,
-                .ring_blocks = slots, .alignment = ss, .size = extended ? 65536 : 32768
+                .ring_blocks = slots, .alignment = ss, .size = extended ? 65536 : 32768,
+                .format = native ? XFS_LOG_BELKA_LE : 0
         };
         struct xfs_log_vector before = { efi, sizeof(efi) };
         struct xfs_log_vector vectors[] = {
@@ -1015,6 +1017,20 @@ encoded_checkpoint_image(const char *kind)
         image[102] = (unsigned char)(ss >> 8);
         image[103] = (unsigned char)ss;
         image[124] = extended ? 6 : 3;
+        if (native) {
+                put32(image, XFS_SB_BELKA);
+                unsigned version = 4 | XFS_V4_LOGV2 | XFS_V4_DIRV2 |
+                    XFS_V4_NLINK | XFS_V4_ALIGN;
+
+                image[100] = (unsigned char)(version >> 8);
+                image[101] = (unsigned char)version;
+                image[104] = 1;
+                image[107] = 16;
+                image[120] = 12;
+                image[121] = 9;
+                image[122] = 8;
+                image[123] = 4;
+        }
         for (unsigned i = 0; i < slots; i++)
                 put32(ring + i * XFS_LOG_BASIC, 1);
 
@@ -1075,6 +1091,7 @@ main(int argc, char **argv)
 
         if (strcmp(argv[2], "encoded-checkpoint") == 0 ||
             strcmp(argv[2], "encoded-extended") == 0 ||
+            strcmp(argv[2], "native-dirty") == 0 ||
             strcmp(argv[2], "encoded-clean") == 0) {
                 image_blocks = encoded_checkpoint_image(argv[2]);
         } else if (strcmp(argv[2], "clean") == 0) {

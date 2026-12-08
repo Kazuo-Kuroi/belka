@@ -6939,3 +6939,13 @@ packed inode timestamp, matching the width of the big-endian inode
 field. Live commits, recovery commits and clean markers share the
 volume's format identity. See
 [native writes and recovery](xfs-v4.md#stage-4-native-writes-and-recovery).
+
+
+## Belka native image tools (2026-12-08)
+
+The initial formatter creates offline regular-file images with four
+allocation groups and eager counters. It uses the shared native
+journal encoder and publishes a complete image under a new pathname.
+The journal inspector's explicit native mode verifies the offline
+allocation metadata and reports when kernel recovery is needed. See
+[native image tools](xfs-v4.md#stage-4-native-image-tools).

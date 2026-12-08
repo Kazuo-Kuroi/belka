@@ -544,6 +544,100 @@ update_free_blocks(const struct xfs_replay *rp, unsigned char *image, uint32_t b
         store_be32(image + 148, (uint32_t)free_blocks);
 }
 
+static unsigned char *
+free_group(struct free_ag *ag, unsigned char *image, struct ag_freelist *fl)
+{
+        const struct xfs_replay *rp = ag->rp;
+        unsigned sectors = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
+        unsigned sector_size = rp->sector_step * XFS_LOG_BASIC;
+        unsigned char *base, *agf;
+        const unsigned char *agi;
+        uint64_t remaining, base_sector;
+
+        ag->base = (uint64_t)ag->number * rp->ag_blocks;
+        base_sector = ag->base * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
+        if (base_sector < rp->log_sector + rp->log_sectors &&
+            base_sector + 4 * rp->sector_step > rp->log_sector)
+                errx(1, "AG %u headers overlap the internal log", ag->number);
+        remaining = rp->fs_sectors / (XFS_BLOCK_SIZE / XFS_LOG_BASIC) - ag->base;
+        ag->blocks = remaining < rp->ag_blocks ? (uint32_t)remaining : rp->ag_blocks;
+        base = image + ag->base * XFS_BLOCK_SIZE;
+        agf = base + sector_size;
+        if ((uint64_t)ag->blocks * sectors < 4 * rp->sector_step)
+                errx(1, "truncated headers in AG %u", ag->number);
+        agi = agf + sector_size;
+        fl->data = agf + 2 * sector_size;
+        if (xfs_be32(agf) != XFS_AGF_MAGIC || xfs_be32(agf + 4) != 1 ||
+            xfs_be32(agf + 8) != ag->number || xfs_be32(agf + 12) != ag->blocks ||
+            xfs_be32(agi) != XFS_AGI_MAGIC || xfs_be32(agi + 4) != 1 ||
+            xfs_be32(agi + 8) != ag->number || xfs_be32(agi + 12) != ag->blocks)
+                errx(1, "invalid allocation group headers during extent free in AG %u",
+                    ag->number);
+        reserve_block(ag, xfs_be32(agi + 20));
+
+        fl->first = xfs_be32(agf + 40);
+        fl->last = xfs_be32(agf + 44);
+        fl->count = xfs_be32(agf + 48);
+        if (fl->first >= fl->slots || fl->last >= fl->slots || fl->count > fl->slots ||
+            (fl->first + fl->count + fl->slots - 1) % fl->slots != fl->last)
+                errx(1, "invalid AGFL bounds in AG %u", ag->number);
+        for (unsigned i = 0; i < fl->count; i++)
+                reserve_block(ag, xfs_be32(fl->data + ((fl->first + i) % fl->slots) * 4));
+        return base;
+}
+
+void
+xfs_check_claim(unsigned char *map, uint32_t limit, uint32_t agno,
+    uint32_t first, uint32_t count)
+{
+        if (first >= limit || count > limit - first)
+                errx(1, "invalid block range %u+%u in AG %u", first, count, agno);
+        for (uint32_t b = first; b - first < count; b++) {
+                unsigned char mask = (unsigned char)(1u << (b % 8));
+
+                if (map[b / 8] & mask)
+                        errx(1, "block %u claimed twice in AG %u", b, agno);
+                map[b / 8] |= mask;
+        }
+}
+
+uint64_t
+xfs_check_free_group(const struct xfs_replay *rp, unsigned char *image,
+    uint32_t agno, unsigned char *map)
+{
+        struct free_ag ag = { .rp = rp, .number = agno };
+        struct ag_freelist fl = { .slots = rp->sector_step * XFS_LOG_BASIC / 4 };
+        struct alloc_tree bno = { .magic = XFS_ABTB_MAGIC };
+        struct alloc_tree cnt = { .magic = XFS_ABTC_MAGIC };
+        unsigned char *base = free_group(&ag, image, &fl);
+        const unsigned char *agf = base + 4 * fl.slots;
+        const struct alloc_tree *trees[] = { &bno, &cnt };
+        uint64_t total;
+
+        read_tree(&ag, &bno, base, xfs_be32(agf + 16), xfs_be32(agf + 28));
+        read_tree(&ag, &cnt, base, xfs_be32(agf + 20), xfs_be32(agf + 32));
+        check_free_trees(&ag, agf, &bno, &cnt, (struct free_range){ 0, 0 });
+        if (bno.nodes_used + cnt.nodes_used - 2 != xfs_be32(agf + 60))
+                errx(1, "incorrect free-space tree block count in AG %u", agno);
+        for (unsigned t = 0; t < 2; t++)
+                for (unsigned level = 0; level < trees[t]->depth; level++) {
+                        const struct alloc_level *nodes = &trees[t]->levels[level];
+
+                        for (size_t i = 0; i < nodes->used; i++)
+                                xfs_check_claim(map, ag.blocks, agno, nodes->nodes[i].agb, 1);
+                }
+        /* Entry zero is the inode-tree root, checked by the inode walker. */
+        for (unsigned i = 1; i < ag.reserve_count; i++)
+                xfs_check_claim(map, ag.blocks, agno, ag.reserved[i], 1);
+        for (size_t i = 0; i < bno.records_used; i++)
+                xfs_check_claim(map, ag.blocks, agno, bno.records[i].start,
+                    bno.records[i].blocks);
+        total = (uint64_t)xfs_be32(agf + 52) + fl.count + xfs_be32(agf + 60);
+        free_tree(&bno);
+        free_tree(&cnt);
+        return total;
+}
+
 void
 xfs_replay_free_extent(const struct xfs_replay *rp, unsigned char *image,
     uint64_t fsb, uint32_t blocks)
@@ -555,40 +649,12 @@ xfs_replay_free_extent(const struct xfs_replay *rp, unsigned char *image,
         struct alloc_tree cnt = { .magic = XFS_ABTC_MAGIC };
         unsigned sector_size = rp->sector_step * XFS_LOG_BASIC;
         unsigned char *base, *agf;
-        const unsigned char *agi;
         struct ag_freelist fl = { .slots = sector_size / 4 };
-        uint64_t remaining, base_sector;
         unsigned refilled;
         size_t count, old_tree_blocks, new_tree_blocks;
 
-        /* The log scanner has checked the extent against the image geometry. */
-        ag.base = (uint64_t)ag.number * rp->ag_blocks;
-        base_sector = ag.base * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
-        if (base_sector < rp->log_sector + rp->log_sectors &&
-            base_sector + 4 * rp->sector_step > rp->log_sector)
-                errx(1, "AG %u headers overlap the internal log", ag.number);
-        remaining = rp->fs_sectors / (XFS_BLOCK_SIZE / XFS_LOG_BASIC) - ag.base;
-        ag.blocks = remaining < rp->ag_blocks ? (uint32_t)remaining : rp->ag_blocks;
-        base = image + ag.base * XFS_BLOCK_SIZE;
+        base = free_group(&ag, image, &fl);
         agf = base + sector_size;
-        agi = agf + sector_size;
-        fl.data = agf + 2 * sector_size;
-        if (xfs_be32(agf) != XFS_AGF_MAGIC || xfs_be32(agf + 4) != 1 ||
-            xfs_be32(agf + 8) != ag.number || xfs_be32(agf + 12) != ag.blocks ||
-            xfs_be32(agi) != XFS_AGI_MAGIC || xfs_be32(agi + 4) != 1 ||
-            xfs_be32(agi + 8) != ag.number || xfs_be32(agi + 12) != ag.blocks)
-                errx(1, "invalid allocation group headers during extent free in AG %u",
-                    ag.number);
-        reserve_block(&ag, xfs_be32(agi + 20));
-
-        fl.first = xfs_be32(agf + 40);
-        fl.last = xfs_be32(agf + 44);
-        fl.count = xfs_be32(agf + 48);
-        if (fl.first >= fl.slots || fl.last >= fl.slots || fl.count > fl.slots ||
-            (fl.first + fl.count + fl.slots - 1) % fl.slots != fl.last)
-                errx(1, "invalid AGFL bounds in AG %u", ag.number);
-        for (unsigned i = 0; i < fl.count; i++)
-                reserve_block(&ag, xfs_be32(fl.data + ((fl.first + i) % fl.slots) * 4));
         if (!free_range_valid(&ag, range))
                 errx(1, "pending extent touches reserved space in AG %u", ag.number);
 

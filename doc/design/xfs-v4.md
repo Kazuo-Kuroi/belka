@@ -1855,5 +1855,32 @@ created links and removed the hard link. A read-only remount verified
 the resulting names, file contents through the symlink and the file's
 2040 modification time.
 
-The standalone native formatter, checker and migration verification
-remain Stage 4 work.
+### Stage 4 native image tools
+
+Build the host tools with `make xfs-native-tools`.
+
+```sh
+build/tools/mkfs-blkx -s 4096 -m 256 native.img
+build/tools/xfs-logcheck --native native.img
+```
+
+`mkfs-blkx` creates a new sparse regular file with four allocation
+groups, 4 KiB filesystem blocks, 256-byte V2 inodes and an 8 MiB
+internal journal. The default is 256 MiB with 512-byte sectors.
+`-m` accepts multiples of 4 MiB between 64 MiB and 1 TiB.
+Expose the same sector size to Belka when attaching the file.
+The formatter creates all metadata directly and publishes the
+completed image through an exclusive link to the requested path.
+
+Run the checker with the image offline. It opens the image read-only
+and validates native superblocks, the active journal, both free-space
+indexes, the AG freelists, the inode allocation trees and chunks,
+the root inode, and eager counters. A recognized dirty journal returns
+status 2 and defers the allocation checks until Belka replays it.
+Invalid or unsupported metadata returns status 1. The checker verifies
+allocation metadata. Full file extent ownership, directory
+connectivity and offline repair are additional work.
+
+`make test-xfs-native` covers both sector sizes, protection of existing
+files, rejection of damaged metadata and classification of a dirty
+native journal. Migration verification remains Stage 4 work.
