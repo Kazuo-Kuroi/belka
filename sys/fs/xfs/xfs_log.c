@@ -1028,6 +1028,12 @@ xfs_recovery_write(struct xfs_recovery *r, const struct xfs_recovery_write *map,
 int
 xfs_log_open(struct xfs_mount *xm)
 {
+        return xfs_log_open_min(xm, 0);
+}
+
+int
+xfs_log_open_min(struct xfs_mount *xm, unsigned minimum)
+{
         struct xfs_live_log *log;
         struct xfs_log_record last;
         const unsigned ss = xm->dev->bd_secsize, step = ss / XFS_LOG_BASIC;
@@ -1040,7 +1046,7 @@ xfs_log_open(struct xfs_mount *xm)
                 return error;
         if (!clean)
                 return EIO;
-        if (last.format != XFS_LOG_LINUX_LE)
+        if (last.format != XFS_LOG_LINUX_LE || size < minimum)
                 return EOPNOTSUPP;
         head = (last.lsn >> 32) * ring + (uint32_t)last.lsn + last.disk_blocks;
         if (head / ring >= XFS_LOG_MAGIC - 1 || head % (xm->sector_size / XFS_LOG_BASIC))

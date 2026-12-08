@@ -220,6 +220,12 @@ for sector in 512 4096; do
         sh tools/xfs-writer-check.sh "$image"
 done
 
+belka_boot write-split "$work/split-512.img" "$work/split-4096.img" "$@"
+for sector in 512 4096; do
+        sh tools/xfs-writer-check.sh "$work/split-$sector.img" \
+            /create-here/after core.size 12 /create-here/after core.nlinkv2 1
+done
+
 # The stock-format dirty fixtures carry an extent-free intent and an
 # orphan. Cut Belka's recovery after its completion is in the journal.
 cp --sparse=always "$dir/dirty.img" "$work/recovery-512.img"

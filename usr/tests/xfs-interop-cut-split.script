@@ -5,7 +5,7 @@
 expect login:\x20 60000
 send root\r
 expect #\x20 15000
-send mkdir -p /mnt/cut; for d in /dev/nvd0 /dev/nvd1; do mount -F xfs -o writer "$d" /mnt/cut && touch /mnt/cut/create-here/new; echo write-$?; umount /mnt/cut; done\r
+send mkdir -p /mnt/cut; for d in /dev/nvd0 /dev/nvd1; do mount -F xfs "$d" /mnt/cut && touch /mnt/cut/create-here/new; echo write-$?; umount /mnt/cut; done\r
 expect \r\nwrite-1\r\n 30000
 expect \r\nwrite-1\r\n 30000
 send halt\r

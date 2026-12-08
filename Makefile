@@ -735,7 +735,7 @@ test-xfs-log: $(XFS_LOGCHECK) $(XFS_LOG_FIXTURE) tools/test-xfs-log.sh
 # XFS_LOGPRINT to override. A dirty fixture is recovered on vd3 and checked
 # with xfs_repair -n, then tools/xfs-crash-test.sh cuts power at every write
 # of recovery on copies of both sector sizes.
-# The unfinished writer changes attributes and sizes on copies of both V4
+# The writer changes attributes, sizes and names on copies of both V4
 # images (vd4 and the second NVMe namespace), which tools/xfs-writer-check.sh
 # then checks with xfs_repair -n, xfs_logprint and xfs_db.
 # maptest goes on the V4 images, so that running it there also execs from XFS.

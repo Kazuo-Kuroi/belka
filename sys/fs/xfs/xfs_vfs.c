@@ -90,13 +90,14 @@ xfs_reclaim(struct vnode *vp, int flags)
 }
 
 /*
- * The writer is unfinished and only on request. It needs stock V4
- * timestamps to hold the clock, and the inode alignment that its journal
- * items assume.
+ * Ordinary writes use the verified V4 geometry. The experimental mount
+ * option can use the writer's operations on other readable geometries.
+ * Both need stock timestamps and aligned inode chunks for the journal.
  */
 static int
 writer_allowed(struct xfs_mount *xm, const struct xfs_args *args)
 {
+        const unsigned ishift = xm->ag_shift + xm->inop_shift;
         struct timespec now;
 
         if (args->rdonly)
@@ -112,6 +113,13 @@ writer_allowed(struct xfs_mount *xm, const struct xfs_args *args)
         if (!xm->inode_align) {
                 printf("xfs: %s: the writer needs aligned inode chunks\n",
                     xm->dev->bd_name);
+                return EOPNOTSUPP;
+        }
+        if (!args->writer && (xm->sector_size != xm->dev->bd_secsize ||
+            xm->dir_shift != 0 || xm->inode_size != 256 ||
+            xm->agcount > ((UINT64_C(1) << 32) >> ishift))) {
+                printf("xfs: %s: geometry is outside the XFS V4 write profile; "
+                    "use -o ro or -o writer\n", xm->dev->bd_name);
                 return EOPNOTSUPP;
         }
         return 0;
@@ -137,13 +145,7 @@ xfs_mountfs(struct vfs *vfsp, const void *data, struct cred *cr __unused)
         error = xfs_super(xm);
         if (error != 0)
                 goto fail;
-        if (!args->rdonly && !args->writer) {
-                printf("xfs: %s: XFS V4 requires a read-only mount; mount -o "
-                    "writer enables the unfinished writer\n", xm->dev->bd_name);
-                error = EROFS;
-                goto fail;
-        }
-        if (args->writer && (error = writer_allowed(xm, args)) != 0)
+        if ((!args->rdonly || args->writer) && (error = writer_allowed(xm, args)) != 0)
                 goto fail;
         error = xfs_clean_log(xm);
         if (error != 0 && args->recover) {
@@ -185,14 +187,16 @@ xfs_mountfs(struct vfs *vfsp, const void *data, struct cred *cr __unused)
         xfs_free_inode(probe);
         if (error != 0)
                 goto fail;
-        if (args->writer && (error = xfs_log_open(xm)) != 0) {
-                printf("xfs: %s: could not open the journal for writing (error %d)\n",
-                    xm->dev->bd_name, error);
-                goto fail;
+        if (!args->rdonly) {
+                error = xfs_log_open_min(xm, args->writer ? 0 : 32768);
+                if (error != 0) {
+                        printf("xfs: %s: could not open the journal for writing (error %d)\n",
+                            xm->dev->bd_name, error);
+                        goto fail;
+                }
+                printf("xfs: %s: mounted with the %sXFS V4 writer\n", xm->dev->bd_name,
+                    args->writer ? "experimental " : "");
         }
-        if (args->writer)
-                printf("xfs: %s: mounted with the unfinished XFS V4 writer\n",
-                    xm->dev->bd_name);
 
         mutex_init(&xm->lock, "xfs inodes");
         vfsp->vfs_bsize = XFS_BLOCK_SIZE;

@@ -1,0 +1,12 @@
+# Copyright (c) 2026 Setsuna Software L.C.
+# Created: 2026-12-08
+# SPDX-License-Identifier: MIT
+
+expect login:\x20 60000
+send root\r
+expect #\x20 15000
+send mkdir -p /mnt/xfs; for d in /dev/nvd0 /dev/nvd1; do mount -F xfs "$d" /mnt/xfs && echo ordinary-rw >/mnt/xfs/create-here/after && cat /mnt/xfs/create-here/after && umount /mnt/xfs && echo BELKA-RW-OK; done\r
+expect \r\nordinary-rw\r\nBELKA-RW-OK\r\n 30000
+expect \r\nordinary-rw\r\nBELKA-RW-OK\r\n 30000
+send halt\r
+expect halted 30000

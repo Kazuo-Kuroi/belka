@@ -21,7 +21,7 @@ struct xfs_args {
         struct blkdev *dev;
         int rdonly;
         int recover;                    /* replay a dirty journal first */
-        int writer;                     /* the unfinished Stage 3 writer */
+        int writer;                     /* opt into the experimental geometry */
 };
 
 /* The journal of a writable mount. Commits are serialized by lock. */
@@ -108,6 +108,7 @@ int xfs_clean_log(struct xfs_mount *);
  * asked and frees the state.
  */
 int xfs_log_open(struct xfs_mount *);
+int xfs_log_open_min(struct xfs_mount *, unsigned);
 int xfs_log_commit(struct xfs_mount *, const struct xfs_log_vector *, size_t);
 int xfs_log_close(struct xfs_mount *, int);
 /* Inode updates through the journal. */

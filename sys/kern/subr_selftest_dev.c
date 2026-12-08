@@ -8970,6 +8970,31 @@ test_xfs_live_create(struct xfs_mount *xm)
                         }
                         recovery_disk.step = 0;
                         recovery_disk.fail = fail;
+                        if (fail == 0) {
+                                static const char name[] = "SGI_ACL_DEFAULT";
+                                const unsigned fork_size = dp->fork_size;
+                                const unsigned format = dp->aformat;
+                                unsigned char *attr = dp->fork + 64;
+                                uint64_t ino = 0;
+
+                                /* A local default ACL must stop an ordinary create. */
+                                dp->fork_size = 64;
+                                dp->afork_size = fork_size - dp->fork_size;
+                                dp->aformat = XFS_LOCAL;
+                                memset(attr, 0, 7 + sizeof(name));
+                                attr[1] = 7 + sizeof(name);
+                                attr[2] = 1;
+                                attr[4] = sizeof(name) - 1;
+                                attr[5] = 1;
+                                attr[6] = XFS_ATTR_ROOT;
+                                memcpy(attr + 7, name, sizeof(name) - 1);
+                                CHECK(xfs_create_inode(dp, "acl", va, &ino) == EOPNOTSUPP);
+                                CHECK(ino == 0 && recovery_disk.step == 0);
+                                memset(attr, 0, 7 + sizeof(name));
+                                dp->fork_size = fork_size;
+                                dp->afork_size = 0;
+                                dp->aformat = format;
+                        }
                         for (unsigned s = 0; s < CREATE_TEST_STEPS && error == 0; s++) {
                                 uint64_t ino = 0;
 

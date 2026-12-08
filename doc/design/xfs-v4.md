@@ -965,13 +965,12 @@ that still supports V4.
 
 ### Stage 3 writer: the gate and live commits
 
-The writer is unfinished, so a read-write mount of a stock V4 volume
-still refuses by default and names the option that enables it:
+During development, the writer was enabled by
 `mount -F xfs -o writer /dev/<device> /mountpoint`. The option travels as
 `XFS_MOUNT_WRITER` in `struct xfs_mount_data`, and `ro,writer` fails with
-`EINVAL`. The writer mount requires a clock inside the stock timestamp
-range and the superblock's inode-alignment feature, which stock
-`mkfs.xfs` sets. It opens the journal only when it is clean (after
+`EINVAL`. The writer requires a clock inside the stock timestamp range
+and the superblock's inode-alignment feature. See the
+[ordinary write profile](#stage-3-ordinary-write-profile) below. It opens the journal only when it is clean (after
 `recover` if asked) and the device reports a working cache flush.
 Until each operation is written, a writer mount fails it with
 `EOPNOTSUPP`, while a read-only mount keeps `EROFS`. So far only
@@ -1749,7 +1748,7 @@ target block. The host checks that each journal is dirty and the
 name absent before replay. Either kernel can then read the target and
 unmount cleanly, with one allocated target block on disk. The suite
 checks `xfs_repair -n` on all replayed images. These checks passed with
-Linux `7.0.2-6-pve`. The writer remains opt-in.
+Linux `7.0.2-6-pve`.
 
 The test also starts with 255 full inode chunks in the root leaf
 of an allocation group. A cut leaves Belka's committed chunk and root
@@ -1763,3 +1762,29 @@ The live-commit power-cut self-test also exercises the signed 32-bit
 timestamp endpoints on both sector sizes. Explicit times one second
 past either endpoint fail with `EOVERFLOW` before any disk write,
 including when the same request asks to truncate the file.
+
+
+### Stage 3 ordinary write profile
+
+An ordinary read-write V4 mount supports 4 KiB filesystem and directory
+blocks, 256-byte aligned inodes, a volume entirely addressable by
+32-bit inode numbers, and 512-byte or 4 KiB sectors that match the
+device. The Linux little-endian internal V2 journal needs records of
+at least 32 KiB and working cache flushes. The clock must fit the V4
+timestamp range. Read-only mounting and explicit recovery retain the
+reader's larger geometry. `-o writer` still opts into experimental
+writes outside the ordinary profile.
+
+The implementation limits for individual data and directory forks
+still apply. New inode creation in a directory with a default ACL
+returns `EOPNOTSUPP` because Belka cannot yet inherit that ACL. Reading
+the directory and operations that add a name for an existing inode
+do not require ACL inheritance.
+
+The console suite exercises a plain read-write mount on the 512-byte
+writer fixture and refusal of a plain read-write mount on the 4 KiB
+sector fixture with 16 KiB directory blocks. The stock inode-tree
+split fixtures use 4 KiB directory blocks on both sector sizes. After
+Linux replays the split, Belka mounts both normally for writing,
+creates a file and unmounts. The host checks those files and both
+filesystems again.

@@ -6465,6 +6465,9 @@ for it with `-o recover`. Details are in
 
 ## XFS V4 writer: an opt-in gate and synchronous commits (2026-12-06)
 
+The [ordinary V4 write profile](#ordinary-xfs-v4-writes-2026-12-08)
+supersedes the mount gate below.
+
 Stage 3 starts behind an explicit mount option. Details are in
 [xfs-v4.md](xfs-v4.md#stage-3-writer-the-gate-and-live-commits).
 
@@ -6833,6 +6836,9 @@ later. Details are in
 
 ## XFS V4 writer: new inode chunks (2026-12-07)
 
+The [inode tree growth decision](#xfs-v4-writer-inode-tree-growth-and-deferred-orphan-cleanup-2026-12-08)
+supersedes the full-leaf limitation below.
+
 A create that finds no free inode in any group now gives the volume a
 new 64-inode chunk first. Details are in
 [xfs-v4.md](xfs-v4.md#stage-3-writer-new-inode-chunks).
@@ -6903,3 +6909,12 @@ A failed last-reference cleanup leaves a replayable unmount. A clean
 record would hide the orphan chain from ordinary mount-time recovery.
 This applies to the supported B+tree data forks, whose last link can
 now be removed, as well as to the other inode types the writer removes.
+
+
+## Ordinary XFS V4 writes (2026-12-08)
+
+The Stage 3 writer opens on ordinary read-write mounts in the
+[tested V4 profile](xfs-v4.md#stage-3-ordinary-write-profile). The
+`writer` mount flag keeps its number and permits experimental writes
+outside that profile. Creation refuses a parent directory with a default
+ACL until the kernel can inherit it.

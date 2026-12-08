@@ -2957,6 +2957,14 @@ create_inode(struct xfs_inode *dp, const char *name, const struct vattr *va,
                 return EROFS;
         if (dp->attr.va_type != VDIR)
                 return ENOTDIR;
+        if (dp->afork_size != 0) {
+                size_t acl_size;
+
+                /* A default ACL must be inherited when a new inode is created. */
+                error = xfs_attr_get(dp, XFS_ATTR_ROOT, "SGI_ACL_DEFAULT", NULL, 0, &acl_size);
+                if (error != ENOENT)
+                        return error == 0 ? EOPNOTSUPP : error;
+        }
         if (va->va_type == VLNK) {
                 if (target_len == 0)
                         return EINVAL;
