@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-/* Check native allocation metadata after the journal has been verified clean. */
+/* Cross-check native allocation and inode ownership after journal verification. */
 #include <err.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -12,20 +12,51 @@
 #include <string.h>
 
 #include "xfs-log-replay.h"
+#include "xfs-native-check.h"
 
 #define INODE_BYTES 256
 #define INODES_PER_BLOCK (XFS_BLOCK_SIZE / INODE_BYTES)
 #define INOBT_DEPTH 8
 
+struct allocation_group {
+        unsigned char *space;
+        uint32_t length;
+};
+
 struct inode_scan {
+        struct native_catalog *catalog;
         const unsigned char *base;
         unsigned char *space;
-        uint64_t ino_base, root, next_ino;
+        uint64_t ino_base, next_ino;
         uint64_t inodes, free_inodes;
-        uint32_t agno, blocks;
+        uint32_t agno, blocks, align;
         uint32_t prev[INOBT_DEPTH], next[INOBT_DEPTH];
-        int found_root;
+
 };
+
+void *
+xfs_check_grow(void *p, size_t *capacity, size_t width)
+{
+        size_t n = *capacity == 0 ? 32 : *capacity * 2;
+
+        if (n <= *capacity || n > SIZE_MAX / width)
+                errx(1, "native metadata is too large to check");
+        p = realloc(p, n * width);
+        if (p == NULL)
+                err(1, "allocate native metadata");
+        *capacity = n;
+        return p;
+}
+
+static void
+record_inode(struct native_catalog *catalog, const unsigned char *p, uint64_t ino)
+{
+        /* The allocation groups and inode trees are scanned in inode order. */
+        if (catalog->count == catalog->capacity)
+                catalog->files = xfs_check_grow(catalog->files, &catalog->capacity,
+                    sizeof(*catalog->files));
+        catalog->files[catalog->count++] = (struct native_file){ .inode = p, .ino = ino };
+}
 
 static void
 check_chunk(struct inode_scan *s, const unsigned char *rec)
@@ -35,7 +66,7 @@ check_chunk(struct inode_scan *s, const unsigned char *rec)
         unsigned free_count = 0;
         const unsigned char *p;
 
-        if (start % 64 != 0 || start < s->next_ino)
+        if (start % INODES_PER_BLOCK != 0 || block % s->align != 0 || start < s->next_ino)
                 errx(1, "misaligned or unordered inode chunk in AG %u", s->agno);
         xfs_check_claim(s->space, s->blocks, s->agno, block, 64 / INODES_PER_BLOCK);
         s->next_ino = (uint64_t)start + 64;
@@ -49,11 +80,8 @@ check_chunk(struct inode_scan *s, const unsigned char *rec)
                     available != (mode == 0) || xfs_be32(p + XFS_DINODE_CORE) != UINT32_MAX ||
                     (!available && (xfs_be32(p + 16) == 0 || p[5] > 4)))
                         errx(1, "invalid inode %" PRIu64 " in inode chunk", ino);
-                if (ino == s->root) {
-                        if ((mode & 0170000) != 0040000 || p[5] < 1 || p[5] > 3)
-                                errx(1, "root inode is not an allocated directory");
-                        s->found_root = 1;
-                }
+                if (!available)
+                        record_inode(s->catalog, p, ino);
                 free_count += (unsigned)available;
         }
         if (xfs_be32(rec + 4) != free_count)
@@ -116,6 +144,71 @@ check_inode_group(struct inode_scan *s, unsigned sector)
                 errx(1, "incorrect inode counters in AG %u", s->agno);
 }
 
+struct ownership {
+        const struct xfs_replay *rp;
+        const unsigned char *image;
+        struct allocation_group *groups;
+        struct native_dir_block *dir;
+        size_t count, capacity;
+        int directory;
+};
+
+static void
+claim_fork(void *arg, uint64_t fsb, uint32_t count, uint64_t logical,
+    enum xfs_fork_block kind)
+{
+        struct ownership *o = arg;
+        const struct xfs_replay *rp = o->rp;
+        uint32_t agno = (uint32_t)(fsb >> rp->ag_shift);
+        uint32_t agb = (uint32_t)(fsb & ((UINT64_C(1) << rp->ag_shift) - 1));
+        struct allocation_group *ag = &o->groups[agno];
+
+        xfs_check_claim(ag->space, ag->length, agno, agb, count);
+        if (!o->directory || kind == XFS_FORK_METADATA)
+                return;
+        if (kind == XFS_FORK_UNWRITTEN)
+                errx(1, "unwritten directory extent");
+        const unsigned char *data = o->image +
+            ((uint64_t)agno * rp->ag_blocks + agb) * XFS_BLOCK_SIZE;
+
+        for (uint32_t i = 0; i < count; i++) {
+                if (o->count == o->capacity)
+                        o->dir = xfs_check_grow(o->dir, &o->capacity, sizeof(*o->dir));
+                o->dir[o->count++] = (struct native_dir_block){
+                        .data = data + (uint64_t)i * XFS_BLOCK_SIZE,
+                        .logical = logical + i
+                };
+        }
+}
+
+static void
+check_ownership(const struct xfs_replay *rp, const unsigned char *image,
+    struct allocation_group *groups, struct native_catalog *catalog)
+{
+        struct ownership o = { .rp = rp, .image = image, .groups = groups };
+
+        for (size_t i = 0; i < catalog->count; i++) {
+                struct native_file *file = &catalog->files[i];
+
+                o.count = 0;
+                o.directory = native_type(file) == NATIVE_DIR_TYPE;
+                xfs_walk_inode_forks(rp, image, file->inode, claim_fork, &o);
+                if (o.directory)
+                        xfs_check_directory(catalog, file, o.dir, o.count);
+        }
+        free(o.dir);
+        for (uint32_t g = 0; g < rp->ag_count; g++) {
+                const struct allocation_group *ag = &groups[g];
+
+                for (uint32_t b = 0; b < ag->length; b++)
+                        if ((ag->space[b / 8] & (1u << (b % 8))) == 0)
+                                errx(1, "block %u has no owner in AG %u", b, g);
+                free(groups[g].space);
+        }
+        free(groups);
+        xfs_check_connectivity(catalog);
+}
+
 void
 xfs_check_native(const struct xfs_replay *rp, unsigned char *image)
 {
@@ -124,8 +217,18 @@ xfs_check_native(const struct xfs_replay *rp, unsigned char *image)
         const unsigned header_blocks = (4 * sector + XFS_BLOCK_SIZE - 1) / XFS_BLOCK_SIZE;
         const uint64_t blocks = rp->fs_sectors / basic;
         const uint64_t log = rp->log_sector / basic;
+        const uint32_t align = xfs_be32(image + 180);
         uint64_t inodes = 0, free_inodes = 0, free_blocks = 0;
-        int root_found = 0;
+        struct allocation_group *groups = calloc(rp->ag_count, sizeof(*groups));
+        struct native_catalog catalog = {
+                .root = xfs_be64(image + 56),
+                .internal = { xfs_be64(image + 64), xfs_be64(image + 72),
+                    xfs_be64(image + 160), xfs_be64(image + 168) },
+                .ftype = ((xfs_be32(image + 200) | xfs_be32(image + 204)) & XFS_V4_FTYPE) != 0
+        };
+
+        if (groups == NULL)
+                err(1, "allocate native allocation groups");
 
         for (uint32_t ag = 0; ag < rp->ag_count; ag++) {
                 uint64_t first = (uint64_t)ag * rp->ag_blocks;
@@ -133,7 +236,7 @@ xfs_check_native(const struct xfs_replay *rp, unsigned char *image)
                     (uint32_t)(blocks - first) : rp->ag_blocks;
                 struct inode_scan s = {
                         .base = image + first * XFS_BLOCK_SIZE, .agno = ag,
-                        .blocks = length, .root = xfs_be64(image + 56),
+                        .blocks = length, .align = align == 0 ? 1 : align, .catalog = &catalog,
                         .ino_base = (uint64_t)ag << (rp->ag_shift + rp->inop_shift)
                 };
 
@@ -146,16 +249,15 @@ xfs_check_native(const struct xfs_replay *rp, unsigned char *image)
                             (uint32_t)(rp->log_sectors / basic));
                 free_blocks += xfs_check_free_group(rp, image, ag, s.space);
                 check_inode_group(&s, sector);
-                free(s.space);
+                groups[ag] = (struct allocation_group){ s.space, length };
                 inodes += s.inodes;
                 free_inodes += s.free_inodes;
-                root_found |= s.found_root;
         }
-        if (!root_found)
-                errx(1, "root inode is outside the allocated inode chunks");
         if (!xfs_lazy_counts(image) && (inodes != xfs_be64(image + 128) ||
             free_inodes != xfs_be64(image + 136) || free_blocks != xfs_be64(image + 144)))
                 errx(1, "superblock counters disagree with allocation groups");
+        check_ownership(rp, image, groups, &catalog);
+        free(catalog.files);
         printf("native allocation: groups=%u inodes=%" PRIu64 " free-inodes=%" PRIu64
             " free-blocks=%" PRIu64 "\n", rp->ag_count, inodes, free_inodes, free_blocks);
 }

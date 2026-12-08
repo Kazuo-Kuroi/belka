@@ -1877,10 +1877,22 @@ and validates native superblocks, the active journal, both free-space
 indexes, the AG freelists, the inode allocation trees and chunks,
 the root inode, and eager counters. A recognized dirty journal returns
 status 2 and defers the allocation checks until Belka replays it.
-Invalid or unsupported metadata returns status 1. The checker verifies
-allocation metadata. Full file extent ownership, directory
-connectivity and offline repair are additional work.
+Invalid or unsupported metadata returns status 1.
+
+On clean images, the checker walks each allocated inode's data and
+attribute forks, including unwritten extents and extent B+tree blocks.
+It compares the walk with the inode's block count and accounts for each
+filesystem block against the free-space indexes, allocation metadata,
+journal and inode forks. It reports duplicate or missing ownership.
+
+The directory check covers short-form, block, leaf and node
+directories. It verifies live entries against the lookup indexes,
+validates inode references and link counts, and checks that every
+directory has one parent chain to the root. Checks are read-only.
+Offline repair and full validation of attribute contents are outside
+this checker.
 
 `make test-xfs-native` covers both sector sizes, protection of existing
-files, rejection of damaged metadata and classification of a dirty
-native journal. Migration verification remains Stage 4 work.
+files, rejection of damaged metadata, ownership conflicts, broken
+directory indexes, disconnected ancestry cycles and classification of
+a dirty native journal. Migration verification remains Stage 4 work.

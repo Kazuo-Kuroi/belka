@@ -6949,3 +6949,8 @@ journal encoder and publishes a complete image under a new pathname.
 The journal inspector's explicit native mode verifies the offline
 allocation metadata and reports when kernel recovery is needed. See
 [native image tools](xfs-v4.md#stage-4-native-image-tools).
+
+The checker uses the same extent and B+tree decoder as the host orphan
+reclaim path. It checks block ownership across allocation metadata and
+both inode forks, then tests namespace connectivity and lookup index
+coverage on the clean image.

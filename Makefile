@@ -717,7 +717,7 @@ XFS_MKFS_NATIVE := build/tools/mkfs-blkx
 XFS_FORMAT_HDR  := sys/fs/xfs/xfs_format.h
 
 $(XFS_LOGCHECK): tools/xfs-logcheck.c tools/xfs-log-replay.c tools/xfs-log-free.c \
-                 tools/xfs-native-check.c \
+                 tools/xfs-native-check.c tools/xfs-native-dir.c tools/xfs-native-check.h \
                  tools/xfs-log-replay.h sys/fs/xfs/xfs_logfmt.c $(XFS_FORMAT_HDR)
 	@mkdir -p $(dir $@)
 	$(HOSTCC) -std=c99 -O2 -Wall -Wextra -Werror -iquote sys \

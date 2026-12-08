@@ -52,6 +52,24 @@ void xfs_replay_free_extent(const struct xfs_replay *, unsigned char *,
 int xfs_valid_extent(const struct xfs_replay *, uint64_t, uint32_t);
 void xfs_replay_unlinked(const struct xfs_replay *, unsigned char *, int);
 void xfs_replay_final_counts(const struct xfs_replay *, unsigned char *);
+
+#define XFS_FORK_DEV     0
+#define XFS_FORK_LOCAL   1
+#define XFS_FORK_EXTENTS 2
+#define XFS_FORK_BTREE   3
+
+enum xfs_fork_block {
+        XFS_FORK_DATA,
+        XFS_FORK_UNWRITTEN,
+        XFS_FORK_METADATA
+};
+
+typedef void (*xfs_fork_visit)(void *, uint64_t, uint32_t, uint64_t,
+    enum xfs_fork_block);
+
+void xfs_walk_inode_forks(const struct xfs_replay *, const unsigned char *,
+    const unsigned char *, xfs_fork_visit, void *);
+
 void xfs_check_claim(unsigned char *, uint32_t, uint32_t, uint32_t, uint32_t);
 uint64_t xfs_check_free_group(const struct xfs_replay *, unsigned char *, uint32_t,
     unsigned char *);
