@@ -9048,19 +9048,47 @@ chunk_test_state(const unsigned char *media, const unsigned char *base, unsigned
 {
         const unsigned char *dir = media + CREATE_TEST_DIR * 256, *fork = dir + XFS_INODE_CORE;
         const unsigned char *agi = media + 2 * ss, *base_agi = base + 2 * ss;
-        const unsigned char *leaf = media + (size_t)xfs_be32(agi + 20) * XFS_BLOCK_SIZE;
+        const uint32_t root_agb = xfs_be32(agi + 20), old_agb = xfs_be32(base_agi + 20);
+        const unsigned levels = xfs_be32(agi + 24);
+        const unsigned char *root, *leaf, *right = NULL, *added = NULL;
         const unsigned char *base_leaf = base + (size_t)xfs_be32(base_agi + 20) *
             XFS_BLOCK_SIZE;
-        const unsigned n = xfs_be16(leaf + 6), base_n = xfs_be16(base_leaf + 6);
+        const unsigned base_n = xfs_be16(base_leaf + 6);
+        unsigned n, left;
+        uint32_t right_agb = 0;
         const uint32_t first = CHUNK_TEST_AGINO;
-        unsigned cursor = 6 + 3 + 3 + 4 + ftype, i;
+        unsigned cursor = 6 + 3 + 3 + 4 + ftype;
         struct alloc_test_walk w;
-        uint64_t mask;
         int k = fork[0] - 1, ok;
 
-        if (xfs_be32(agi + 24) != 1 || k < 0 || k > CREATE_TEST_STEPS || fork[1] != 0 ||
-            memcmp(fork + 9, "old", 3) != 0)
+        if (root_agb >= ALLOC_TEST_BLOCKS || k < 0 || k > CREATE_TEST_STEPS ||
+            fork[1] != 0 || memcmp(fork + 9, "old", 3) != 0)
                 return -1;
+        root = media + (size_t)root_agb * XFS_BLOCK_SIZE;
+        leaf = media + (size_t)old_agb * XFS_BLOCK_SIZE;
+        left = xfs_be16(leaf + 6);
+        n = left;
+        if (levels == 2) {
+                right_agb = xfs_be32(root + 16 + 4 * 510 + 4);
+                if (base_n != 255 || root_agb == old_agb || right_agb >= ALLOC_TEST_BLOCKS ||
+                    right_agb == root_agb || right_agb == old_agb)
+                        return -1;
+                right = media + (size_t)right_agb * XFS_BLOCK_SIZE;
+                if (memcmp(root, "IABT", 4) != 0 || xfs_be16(root + 4) != 1 ||
+                    xfs_be16(root + 6) != 2 || xfs_be64(root + 8) != UINT64_MAX ||
+                    xfs_be32(root + 16 + 4 * 510) != old_agb ||
+                    xfs_be32(root + 16) != xfs_be32(leaf + 16) ||
+                    xfs_be32(root + 20) != xfs_be32(right + 16) ||
+                    xfs_be32(leaf + 8) != UINT32_MAX || xfs_be32(leaf + 12) != right_agb ||
+                    memcmp(right, "IABT", 4) != 0 || xfs_be16(right + 4) != 0 ||
+                    xfs_be32(right + 8) != old_agb || xfs_be32(right + 12) != UINT32_MAX ||
+                    left < 127 || left > 129 ||
+                    xfs_be16(right + 6) < 127 || xfs_be16(right + 6) > 129)
+                        return -1;
+                n += xfs_be16(right + 6);
+        } else if (levels != 1 || root_agb != old_agb) {
+                return -1;
+        }
         if (n == base_n) {
                 if (k != 0 || memcmp(leaf, base_leaf, XFS_BLOCK_SIZE) != 0 ||
                     memcmp(agi, base_agi, 40) != 0 ||
@@ -9071,20 +9099,23 @@ chunk_test_state(const unsigned char *media, const unsigned char *base, unsigned
         }
         if (n != base_n + 1)
                 return -1;
-        for (i = 0; i < base_n && xfs_be32(leaf + 16 + 16 * i) == xfs_be32(base_leaf + 16 + 16 * i);
-            i++)
-                ;
-        mask = xfs_be64(leaf + 16 + 16 * i + 8);
-        if (xfs_be32(leaf + 16 + 16 * i) != first ||
-            xfs_be32(leaf + 16 + 16 * i + 4) != 64u - (unsigned)k ||
-            mask != UINT64_MAX << k ||
-            memcmp(leaf + 16 + 16 * (i + 1), base_leaf + 16 + 16 * i, 16 * (base_n - i)) != 0 ||
-            memcmp(leaf + 16, base_leaf + 16, 16 * i) != 0 ||
+        for (unsigned i = 0, j = 0; i < n; i++) {
+                const unsigned char *r = i < left ? leaf + 16 + 16 * i :
+                    right + 16 + 16 * (i - left);
+
+                if (xfs_be32(r) == first && added == NULL)
+                        added = r;
+                else if (j >= base_n || memcmp(r, base_leaf + 16 + 16 * j++, 16) != 0)
+                        return -1;
+        }
+        if (added == NULL ||
+            xfs_be32(added + 4) != 64u - (unsigned)k ||
+            xfs_be64(added + 8) != UINT64_MAX << k ||
             xfs_be32(agi + 16) != xfs_be32(base_agi + 16) + 64 ||
             xfs_be32(agi + 28) != 64u - (unsigned)k || xfs_be32(agi + 32) != first ||
             xfs_be64(media + 128) != xfs_be64(base + 128) + 64 ||
             xfs_be64(media + 136) != 64u - (unsigned)k ||
-            xfs_be64(media + 144) != xfs_be64(base + 144) - 4)
+            xfs_be64(media + 144) != xfs_be64(base + 144) - (levels == 2 ? 6 : 4))
                 return -1;
         for (unsigned j = 0; j < 64; j++) {
                 const unsigned char *inode = media + (size_t)(first + j) * 256;
@@ -9112,8 +9143,10 @@ chunk_test_state(const unsigned char *media, const unsigned char *base, unsigned
                 return -1;
         ok = alloc_test_check(media, ss, &w) >= 0;
         for (unsigned r = 0; ok && r < w.nrecs; r++)
-                if (w.recs[r].start < first / 16 + 4 && first / 16 < w.recs[r].start +
-                    w.recs[r].count)
+                if ((w.recs[r].start < first / 16 + 4 && first / 16 < w.recs[r].start +
+                    w.recs[r].count) || (levels == 2 &&
+                    ((root_agb >= w.recs[r].start && root_agb - w.recs[r].start < w.recs[r].count) ||
+                    (right_agb >= w.recs[r].start && right_agb - w.recs[r].start < w.recs[r].count))))
                         ok = 0;
         kmem_free(w.recs, ALLOC_TEST_RECORDS * sizeof(w.recs[0]));
         return ok ? 1 + k : -1;
@@ -9136,8 +9169,9 @@ test_xfs_live_chunk(struct xfs_mount *xm)
         recovery_disk.large_size = bytes;
         recovery_disk.track = 1;
         recovery_disk.ndirty = 0;
-        for (unsigned n = 0; n < sizeof(sizes) / sizeof(sizes[0]); n++) {
-                const unsigned ss = sizes[n];
+        for (unsigned n = 0; n < 2 * (sizeof(sizes) / sizeof(sizes[0])); n++) {
+                const unsigned ss = sizes[n % 2];
+                const int split = n >= 2;
                 unsigned char *agi, *leaf;
                 unsigned total = 0, ftype;
                 int last = 0;
@@ -9148,6 +9182,20 @@ test_xfs_live_chunk(struct xfs_mount *xm)
                 /* Every inode in use, a two-block inode alignment, no inode cap. */
                 agi = base + 2 * ss;
                 leaf = base + (size_t)xfs_be32(agi + 20) * XFS_BLOCK_SIZE;
+                if (split) {
+                        static const struct xfs_alloc_rec recs[] = {
+                                { 47, 3 }, { 51, 1 }, { 200, 24 }
+                        };
+                        const unsigned before = xfs_be16(leaf + 6);
+
+                        /* Model full chunks beyond the free arena in the root leaf. */
+                        alloc_test_image(base, ss, recs, sizeof(recs) / sizeof(recs[0]));
+                        for (unsigned i = before; i < 255; i++)
+                                recovery_test_be32(leaf + 16 + 16 * i, (224 + 4 * (i - before)) * 16);
+                        leaf[7] = 255;
+                        recovery_test_be32(agi + 16, 255 * 64);
+                        recovery_test_be64(base + 128, 255 * 64);
+                }
                 for (unsigned i = 0; i < xfs_be16(leaf + 6); i++) {
                         recovery_test_be32(leaf + 16 + 16 * i + 4, 0);
                         recovery_test_be64(leaf + 16 + 16 * i + 8, 0);
@@ -9157,6 +9205,31 @@ test_xfs_live_chunk(struct xfs_mount *xm)
                 recovery_test_be32(base + 180, 2);
                 base[127] = 0;
                 CHECK(chunk_test_state(base, base, ss, ftype) == 0);
+
+                if (split) {
+                        static const struct xfs_alloc_rec fragments[] = {
+                                { 47, 3 }, { 51, 1 }, { 200, 2 }, { 204, 1 }
+                        };
+                        struct xfs_inode *dp = NULL;
+                        uint64_t ino = 0;
+
+                        memcpy(media, base, bytes);
+                        alloc_test_image(media, ss, fragments, sizeof(fragments) / sizeof(fragments[0]));
+                        binval(xm->dev);
+                        CHECK(xfs_super(xm) == 0);
+                        CHECK(xfs_log_open(xm) == 0);
+                        if (xm->log != NULL) {
+                                CHECK(xfs_read_inode(xm, CREATE_TEST_DIR, &dp) == 0);
+                                if (dp != NULL) {
+                                        recovery_disk.step = 0;
+                                        /* No aligned run holds the chunk, even before a split. */
+                                        CHECK(xfs_create_inode(dp, "no-space", va, &ino) == ENOSPC);
+                                        CHECK(ino == 0 && recovery_disk.step == 0);
+                                        xfs_free_inode(dp);
+                                }
+                                CHECK(xfs_log_close(xm, 1) == 0);
+                        }
+                }
 
                 for (unsigned fail = 0; fail == 0 || fail <= total; fail++) {
                         struct xfs_inode *dp = NULL;

@@ -789,9 +789,9 @@ Reclaim now refuses only the realtime flag, whose extents are not on the
 data device. It clears the flags of an inode it frees, as it already
 clears the mode, size and fork fields.
 
-The other direction of the Stage 2 gate, a Linux V4 kernel replaying a
-journal that an interrupted Belka recovery extended, needs such a kernel
-and remains a manual check.
+The [stock-kernel exchange](#stage-3-stock-kernel-exchange) also cuts
+Belka's recovery after it has logged an extent-free completion. Stock
+Linux finishes recovery on both sector sizes.
 
 ### Unpublished record bodies
 
@@ -1298,11 +1298,12 @@ free, which a stock volume allows.
 A crash at any point leaves an orphan on its bucket at worst, with some
 of its blocks freed. Journal recovery reclaims it as it does Linux
 orphans (see "Mount-time recovery"). A free that fails
-on a live mount leaves the inode on its list and says so; a later clean
-unmount does not reclaim it.
+on a live mount leaves the inode on its list. Unmount leaves the journal
+dirty so a later recovery can finish reclamation.
 
 Not yet: special files; a file with an attribute
-fork outside the inode or a B+tree data fork; a short-form directory
+fork outside the inode or a data B+tree deeper than the writer supports;
+a short-form directory
 with eight-byte inode numbers. All fail with `EOPNOTSUPP` before any
 change. An immutable or append-only file gives `EPERM`. Removal from a
 block-form directory, and `VOP_RMDIR`, are described below.
@@ -1654,11 +1655,19 @@ since the blocks held something else before; replay checks the magic
 and version at the start of every inode. Their homes are written after
 the checkpoint with the free-space and inode B+tree changes.
 
-Not yet: a chunk that does not fit one log record with the rest of the
-transaction (inodes larger than 256 bytes on a 32 KiB record), an inode
-B+tree leaf that is full (255 chunks), and freeing a chunk when all of
-it is free again. All fail with `EOPNOTSUPP` before any change, except
-the last, which leaves the chunk in place.
+A full inode B+tree block splits. Its new sibling and any new root
+come from the same allocation group's free-space trees. The checkpoint
+includes those blocks, changed sibling pointers, parent keys and the
+AGI's root and level when they change. It can allocate the first chunk
+of an empty root leaf as well. A chunk transaction that exceeds the log
+record size returns `EOPNOTSUPP`, including on a 32 KiB record with
+inodes larger than 256 bytes. Entirely free chunks stay allocated.
+
+The power-cut test also fills the root leaf so the next chunk must
+split it. It checks both children, their sibling pointers, the new
+root's keys and that all six blocks were removed from free space. A
+fragmented fixture with no aligned four-block run fails a create with
+`ENOSPC` without publishing a transaction.
 
 A kernel self-test takes the create test's image, marks every inode in
 use and creates three files, in both sector sizes, with a crash at
@@ -1734,12 +1743,21 @@ directory's `interop` subdirectory.
 3. Linux changes the same mode on separate copies, fsyncs the inodes,
    and resets without unmounting. Belka replays the pending changes.
 
-The host checks that the journals are dirty and the home inode modes
-are old before replay. Afterward it checks the new modes, clean journals
-and `xfs_repair -n` on all four images. The first run passed with Linux
-`7.0.2-6-pve`. This covers clean volume exchange and stock inode-core
-replay; allocation, namespace and Belka recovery-checkpoint replay
-still need stock-kernel cut fixtures. The writer remains opt-in.
+The same exchange creates a remote symlink on each side. Its committed
+journal covers the new directory entry, inode and allocation of its
+target block. The host checks that each journal is dirty and the
+name absent before replay. Either kernel can then read the target and
+unmount cleanly, with one allocated target block on disk. The suite
+checks `xfs_repair -n` on all replayed images. These checks passed with
+Linux `7.0.2-6-pve`. The writer remains opt-in.
+
+The test also starts with 255 full inode chunks in the root leaf
+of an allocation group. A cut leaves Belka's committed chunk and root
+split in the log. Linux replays it, and the host checks the two-level
+tree, 64 additional free inodes and a clean repair check. A separate
+cut during Belka's recovery leaves an extent-free completion in each
+journal. Linux finishes both recoveries and both images pass
+`xfs_repair -n`.
 
 The live-commit power-cut self-test also exercises the signed 32-bit
 timestamp endpoints on both sector sizes. Explicit times one second

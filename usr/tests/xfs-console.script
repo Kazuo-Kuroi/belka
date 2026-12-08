@@ -197,6 +197,9 @@ expect \r\nmaptest: ok\r\nmapw-0\r\n 30000
 # A hundred creates use up the free inodes and take a new chunk.
 send mkdir /mnt/xfs/many && cd /mnt/xfs/many && i=0 && while [ $i -lt 100 ]; do echo $i > f-$i || break; i=$((i + 1)); done; cd /; ls /mnt/xfs/many | wc -l; cat /mnt/xfs/many/f-99; echo many-$?\r
 expect \r\n100\r\n99\r\nmany-0\r\n 120000
+# An open file with a B+tree fork keeps its data after the last unlink.
+send cd /mnt/xfs/many && i=0 && while [ $i -lt 20 ]; do printf x | dd of=drop-tree bs=4096 seek=$i conv=notrunc 2>/dev/null || break; i=$((i + 2)); done; test "$i" = 20 && test "$(stat -f '%b' drop-tree)" = 88 && exec 3<drop-tree && rm drop-tree && dd bs=4096 skip=18 count=1 <&3 2>/dev/null && exec 3<&- && echo tree-unlink-ok; cd /\r
+expect \r\nxtree-unlink-ok\r\n 30000
 # Add and remove names in the stock node directory, whose fork is already a B+tree.
 send cd /mnt/xfs/node && ln entry-0000-with-a-long-name node-hard && mv node-hard node-moved && mv node-moved entry-0001-with-a-long-name && rm entry-0001-with-a-long-name && mkdir node-sub && rmdir node-sub && echo node-stock-ok; cd /\r
 expect \r\nnode-stock-ok\r\n 30000

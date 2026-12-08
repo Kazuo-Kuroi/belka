@@ -104,10 +104,10 @@ commit_inode_core(struct xfs_mount *xm, uint64_t ino, const struct xfs_inode_add
 #define DIFLAG_IMMUTABLE 0x0008
 #define DIFLAG_APPEND 0x0010
 /*
- * The inode's three vectors, and a format and up to 16 runs per buffer
- * of the free space and of the data fork's B+tree leaves.
+ * A format and up to 16 runs per metadata buffer. An inode chunk also
+ * contributes a format and one full-buffer vector per cluster block.
  */
-#define FREE_VECTORS (3 + (XFS_ALLOC_BLOCKS + 3 + XFS_BMAP_BUFS) * 17)
+#define FREE_VECTORS (3 + (XFS_ALLOC_BLOCKS + 4 + XFS_IALLOC_BLOCKS + XFS_BMAP_BUFS) * 17)
 
 /* One free: the inode and the group's free space. */
 struct free_trans {
@@ -2812,7 +2812,7 @@ unlock_dirs(struct xfs_inode *const *dirs, unsigned n)
  * (only its magic, version, generation and an empty unlinked pointer),
  * logged whole. ENOSPC when no group has room or the inode share of the
  * volume (imax_pct) is used up; EOPNOTSUPP when the chunk would not fit
- * one log record, or a leaf of the inode B+tree is full.
+ * one log record, including any inode-tree splits.
  */
 static int
 new_chunk(struct xfs_mount *xm, struct free_trans *t, uint64_t dino)
@@ -2862,10 +2862,10 @@ new_chunk(struct xfs_mount *xm, struct free_trans *t, uint64_t dino)
                 limit = ((UINT64_C(1) << 32) - first) >> xm->inop_shift;
                 error = xfs_alloc_aligned(&t->alloc, near, blocks, align,
                     limit < t->alloc.length ? (uint32_t)limit : t->alloc.length, &agb);
+                if (error == 0)
+                        error = xfs_ialloc_add(&t->alloc, agb << xm->inop_shift);
         }
         if (error != 0)
-                return error;
-        if ((error = xfs_ialloc_add(&t->alloc, agb << xm->inop_shift)) != 0)
                 return error;
 
         data = kmem_zalloc((size_t)blocks * XFS_BLOCK_SIZE, KM_SLEEP);
@@ -3098,9 +3098,11 @@ plain_file(const struct inode_edit *e, const struct xfs_inode *ip)
                 return EIO;
         if ((xfs_be16(e->disk + 90) & (DIFLAG_IMMUTABLE | DIFLAG_APPEND)) != 0)
                 return EPERM;
-        /* Inactivation frees extent lists and attributes inside the inode. */
-        if ((e->disk[5] != XFS_EXTENTS && !(symlink && e->disk[5] == XFS_LOCAL)) ||
-            (e->disk[82] != 0 && e->disk[83] != XFS_LOCAL))
+        if (e->disk[82] != 0 && e->disk[83] != XFS_LOCAL)
+                return EOPNOTSUPP;
+        if (e->disk[5] != XFS_EXTENTS &&
+            (symlink ? e->disk[5] != XFS_LOCAL : e->disk[5] != XFS_BTREE ||
+            xfs_be16(e->disk + XFS_INODE_CORE) != 1))
                 return EOPNOTSUPP;
         return 0;
 }

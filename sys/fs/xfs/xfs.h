@@ -35,6 +35,7 @@ struct xfs_live_log {
         unsigned alignment;             /* log sector size in bytes */
         unsigned last_blocks;           /* basic blocks of the newest record */
         int failed;                     /* an append or home write failed */
+        int orphaned;                   /* inactivation left an inode for recovery */
         unsigned char *record;
 };
 
@@ -138,7 +139,7 @@ int xfs_free_unlinked(struct xfs_inode *);
  * block is read once and logged as the 128-byte chunks that changed.
  */
 #define XFS_ALLOC_BLOCKS 24             /* tree blocks one transaction may touch */
-#define XFS_IALLOC_BLOCKS 4             /* inode B+tree blocks one transaction may touch */
+#define XFS_IALLOC_BLOCKS 12             /* inode B+tree blocks one transaction may touch */
 struct xfs_alloc_rec {
         uint32_t start, count;
 };

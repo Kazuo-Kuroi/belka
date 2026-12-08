@@ -1171,12 +1171,22 @@ xfs_ialloc_begin(struct xfs_alloc_trans *t)
         return 0;
 }
 
+static int
+valid_iblock(const struct xfs_alloc_trans *t, const unsigned char *p, uint32_t agb,
+    unsigned level)
+{
+        const unsigned n = xfs_be16(p + 6);
+
+        return xfs_be32(p) == IABT_MAGIC && xfs_be16(p + 4) == level &&
+            n <= (level == 0 ? INOBT_LEAF_MAX : INOBT_NODE_MAX) &&
+            (n != 0 || (level == 0 && agb == xfs_be32(t->agi.data + AGI_ROOT)));
+}
+
 /* Read inode B+tree block agb at level, without keeping it. */
 static int
 peek_iblock(struct xfs_alloc_trans *t, uint32_t agb, unsigned level, unsigned char *p)
 {
         struct xfs_mount *xm = t->xm;
-        unsigned n;
         struct buf *bp;
         int error;
 
@@ -1188,11 +1198,7 @@ peek_iblock(struct xfs_alloc_trans *t, uint32_t agb, unsigned level, unsigned ch
                 return error;
         memcpy(p, bp->b_data, XFS_BLOCK_SIZE);
         brelse(bp);
-        n = xfs_be16(p + 6);
-        if (xfs_be32(p) != IABT_MAGIC || xfs_be16(p + 4) != level || n == 0 ||
-            n > (level == 0 ? INOBT_LEAF_MAX : INOBT_NODE_MAX))
-                return EIO;
-        return 0;
+        return valid_iblock(t, p, agb, level) ? 0 : EIO;
 }
 
 /*
@@ -1347,84 +1353,229 @@ out:
         return error;
 }
 
-/*
- * Record a new chunk of 64 free inodes from agino: descend the keys to
- * the leaf where it belongs and insert its record, lowering the keys
- * above when it goes first; then raise the AGI's and the superblock's
- * counts and make it the AGI's newest chunk. A full leaf fails with
- * EOPNOTSUPP: splits come later.
- */
+/* Load an inode tree block into the edit set once. */
+static int
+get_iblock(struct xfs_alloc_trans *t, uint32_t agb, unsigned level, struct xfs_alloc_buf **out)
+{
+        struct xfs_alloc_buf *b;
+        int error;
+
+        if (!valid_agb(t, agb))
+                return EIO;
+        for (unsigned i = 0; i < t->iused; i++)
+                if (t->iblocks[i].agb == agb) {
+                        *out = &t->iblocks[i];
+                        return valid_iblock(t, (*out)->data, agb, level) ? 0 : EIO;
+                }
+        if (t->iused == XFS_IALLOC_BLOCKS)
+                return EOPNOTSUPP;
+        b = &t->iblocks[t->iused];
+        error = load(t->xm, b, (t->base + agb) * (XFS_BLOCK_SIZE / XFS_LOG_BASIC),
+            XFS_BLOCK_SIZE, XFS_BLFT_BTREE);
+        if (error != 0)
+                return error;
+        if (!valid_iblock(t, b->data, agb, level))
+                return EIO;
+        b->agb = agb;
+        t->iused++;
+        *out = b;
+        return 0;
+}
+
+/* Inode tree blocks belong to the inode tree, outside the AGFL reserve. */
+static int
+new_iblock(struct xfs_alloc_trans *t, uint32_t near, unsigned level, struct xfs_alloc_buf **out)
+{
+        struct xfs_alloc_buf *b;
+        uint32_t agb, got;
+        int error;
+
+        if (t->iused == XFS_IALLOC_BLOCKS)
+                return EOPNOTSUPP;
+        if ((error = xfs_alloc_alloc(t, near, 1, 1, &agb, &got)) != 0)
+                return error;
+        b = &t->iblocks[t->iused++];
+        b->daddr = (t->base + agb) * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
+        b->size = XFS_BLOCK_SIZE;
+        b->type = XFS_BLFT_BTREE;
+        b->agb = agb;
+        memset(b->data, 0, XFS_BLOCK_SIZE);
+        store_be32(b->data, IABT_MAGIC);
+        store_be16(b->data + 4, (uint16_t)level);
+        store_be32(b->data + 8, NULL_AGBLOCK);
+        store_be32(b->data + 12, NULL_AGBLOCK);
+        b->dirty = UINT32_MAX;
+        *out = b;
+        return 0;
+}
+
+#define INOBT_PTRS (HEADER + INOBT_NODE_MAX * 4)
+
+/* Insert a record into a block with room for it, shifting only live entries. */
+static void
+put_irecord(struct xfs_alloc_buf *b, unsigned level, unsigned slot,
+    const unsigned char *record, uint32_t child)
+{
+        const unsigned width = level == 0 ? 16 : 4;
+        const unsigned n = nrecs(b);
+        unsigned char *at = b->data + HEADER + width * slot;
+
+        memmove(at + width, at, width * (n - slot));
+        memcpy(at, record, width);
+        touch(b, HEADER + width * slot, width * (n - slot + 1));
+        if (level != 0) {
+                at = b->data + INOBT_PTRS + 4 * slot;
+                memmove(at + 4, at, 4 * (n - slot));
+                store_be32(at, child);
+                touch(b, INOBT_PTRS + 4 * slot, 4 * (n - slot + 1));
+        }
+        set_nrecs(b, n + 1);
+}
+
+static void
+fix_ikeys(struct path *path, unsigned level, unsigned levels)
+{
+        for (unsigned up = level + 1; up < levels; up++) {
+                struct xfs_alloc_buf *parent = path->block[up];
+                unsigned slot = path->slot[up];
+                uint32_t first = xfs_be32(path->block[up - 1]->data + HEADER);
+
+                if (first == xfs_be32(parent->data + HEADER + 4 * slot))
+                        return;
+                set_field(parent, HEADER + 4 * slot, first);
+                if (slot != 0)
+                        return;
+        }
+}
+
+/* Split a full block and splice its new sibling into the level's chain. */
+static int
+split_iblock(struct xfs_alloc_trans *t, struct xfs_alloc_buf *b, unsigned level,
+    struct xfs_alloc_buf **rightp)
+{
+        const unsigned n = nrecs(b), left = n / 2, width = level == 0 ? 16 : 4;
+        const uint32_t next_agb = xfs_be32(b->data + 12);
+        struct xfs_alloc_buf *right, *next;
+        unsigned offset = HEADER + width * left, bytes = width * (n - left);
+        int error;
+
+        if ((error = new_iblock(t, b->agb, level, &right)) != 0)
+                return error;
+        if (next_agb != NULL_AGBLOCK) {
+                if ((error = get_iblock(t, next_agb, level, &next)) != 0)
+                        return error;
+                if (next == b || xfs_be32(next->data + 8) != b->agb)
+                        return EIO;
+                set_field(next, 8, right->agb);
+        }
+        memcpy(right->data + HEADER, b->data + offset, bytes);
+        if (level != 0)
+                memcpy(right->data + INOBT_PTRS, b->data + INOBT_PTRS + 4 * left,
+                    4 * (n - left));
+        /*
+         * Bytes beyond the old block's new count are unused. Leaving them
+         * alone avoids logging half an otherwise unchanged full block.
+         */
+        set_nrecs(b, left);
+        set_nrecs(right, n - left);
+        set_field(right, 8, b->agb);
+        set_field(right, 12, next_agb);
+        set_field(b, 12, right->agb);
+        *rightp = right;
+        return 0;
+}
+
+static int
+insert_ichunk(struct xfs_alloc_trans *t, struct path *path, unsigned levels, uint32_t agino)
+{
+        unsigned char record[16];
+        uint32_t child = 0;
+
+        store_be32(record, agino);
+        store_be32(record + 4, 64);
+        store_be32(record + 8, UINT32_MAX);
+        store_be32(record + 12, UINT32_MAX);
+        for (unsigned level = 0; level < levels; level++) {
+                struct xfs_alloc_buf *b = path->block[level], *right;
+                const unsigned slot = path->slot[level];
+                int error;
+
+                if (nrecs(b) < (level == 0 ? INOBT_LEAF_MAX : INOBT_NODE_MAX)) {
+                        put_irecord(b, level, slot, record, child);
+                        fix_ikeys(path, level, levels);
+                        return 0;
+                }
+                if (level + 1 == levels && levels == MAX_DEPTH)
+                        return EOPNOTSUPP;
+                if ((error = split_iblock(t, b, level, &right)) != 0)
+                        return error;
+                if (slot < nrecs(b))
+                        put_irecord(b, level, slot, record, child);
+                else
+                        put_irecord(right, level, slot - nrecs(b), record, child);
+                fix_ikeys(path, level, levels);
+                memcpy(record, right->data + HEADER, 4);
+                child = right->agb;
+                if (level + 1 < levels) {
+                        path->slot[level + 1]++;
+                        continue;
+                }
+
+                struct xfs_alloc_buf *root;
+
+                if ((error = new_iblock(t, b->agb, level + 1, &root)) != 0)
+                        return error;
+                put_irecord(root, level + 1, 0, b->data + HEADER, b->agb);
+                put_irecord(root, level + 1, 1, record, child);
+                set_field(&t->agi, AGI_ROOT, root->agb);
+                set_field(&t->agi, AGI_LEVEL, levels + 1);
+                return 0;
+        }
+        return EIO;
+}
+
+/* Record a new chunk of 64 free inodes and update the allocation counters. */
 int
 xfs_ialloc_add(struct xfs_alloc_trans *t, uint32_t agino)
 {
-        unsigned char *p;
-        uint32_t agb = xfs_be32(t->agi.data + AGI_ROOT), up[MAX_DEPTH];
+        uint32_t agb = xfs_be32(t->agi.data + AGI_ROOT);
         const unsigned levels = xfs_be32(t->agi.data + AGI_LEVEL);
         const uint32_t count = xfs_be32(t->agi.data + AGI_COUNT);
         const uint32_t free = xfs_be32(t->agi.data + AGI_FREECOUNT);
         uint64_t icount = xfs_be64(t->sb.data + 128), ifree = xfs_be64(t->sb.data + 136);
-        struct xfs_alloc_buf *b;
+        struct path path;
         unsigned n, i;
         int error;
 
         if (!t->has_agi)
                 return EINVAL;
-        if (t->iused + levels > XFS_IALLOC_BLOCKS)
-                return EOPNOTSUPP;
-        if (count > UINT32_MAX - 64 || ifree > icount)
+        if (count > UINT32_MAX - 64 || agino > UINT32_MAX - 63 || ifree > icount ||
+            icount > UINT64_MAX - 64)
                 return EIO;
-        p = kmem_alloc(XFS_BLOCK_SIZE, KM_SLEEP);
-        for (unsigned level = levels; level-- > 1;) {
-                if ((error = peek_iblock(t, agb, level, p)) != 0)
-                        goto out;
-                n = xfs_be16(p + 6);
-                i = 0;
-                while (i + 1 < n && xfs_be32(p + HEADER + 4 * (i + 1)) <= agino)
-                        i++;
-                /* Only a chunk before every other lowers keys. */
-                up[level] = i == 0 && xfs_be32(p + HEADER) > agino ? agb : NULL_AGBLOCK;
-                agb = xfs_be32(p + HEADER + INOBT_NODE_MAX * 4 + 4 * i);
-        }
-        b = &t->iblocks[t->iused];
-        if ((error = peek_iblock(t, agb, 0, p)) != 0 ||
-            (error = load(t->xm, b, (t->base + agb) * (XFS_BLOCK_SIZE / XFS_LOG_BASIC),
-            XFS_BLOCK_SIZE, XFS_BLFT_BTREE)) != 0)
-                goto out;
-        error = EIO;
-        if (memcmp(b->data, p, XFS_BLOCK_SIZE) != 0)
-                goto out;
-        n = xfs_be16(p + 6);
-        for (i = 0; i < n && xfs_be32(p + HEADER + 16 * i) < agino; i++)
-                ;
-        /* Chunks cannot overlap. */
-        if ((i > 0 && xfs_be32(p + HEADER + 16 * (i - 1)) + 64 > agino) ||
-            (i < n && agino + 64 > xfs_be32(p + HEADER + 16 * i)))
-                goto out;
-        if (n == INOBT_LEAF_MAX) {
-                error = EOPNOTSUPP;
-                goto out;
-        }
-        b->agb = agb;
-        t->iused++;
-        memmove(b->data + HEADER + 16 * (i + 1), b->data + HEADER + 16 * i, 16 * (n - i));
-        store_be32(b->data + HEADER + 16 * i, agino);
-        store_be32(b->data + HEADER + 16 * i + 4, 64);
-        store_be32(b->data + HEADER + 16 * i + 8, UINT32_MAX);
-        store_be32(b->data + HEADER + 16 * i + 12, UINT32_MAX);
-        touch(b, HEADER + 16 * i, 16 * (n + 1 - i));
-        set_nrecs(b, n + 1);
-        for (unsigned level = 1; i == 0 && level < levels && up[level] != NULL_AGBLOCK;
-            level++) {
-                struct xfs_alloc_buf *node = &t->iblocks[t->iused];
+        for (unsigned level = levels; level-- > 0;) {
+                struct xfs_alloc_buf *b;
+                unsigned width = level == 0 ? 16 : 4;
 
-                if ((error = peek_iblock(t, up[level], level, p)) != 0 ||
-                    (error = load(t->xm, node, (t->base + up[level]) *
-                    (XFS_BLOCK_SIZE / XFS_LOG_BASIC), XFS_BLOCK_SIZE, XFS_BLFT_BTREE)) != 0)
-                        goto out;
-                node->agb = up[level];
-                t->iused++;
-                set_field(node, HEADER, agino);
+                if ((error = get_iblock(t, agb, level, &b)) != 0)
+                        return error;
+                n = nrecs(b);
+                path.block[level] = b;
+                if (level == 0) {
+                        for (i = 0; i < n && xfs_be32(b->data + HEADER + width * i) < agino; i++)
+                                ;
+                        if ((i != 0 && agino - xfs_be32(b->data + HEADER + 16 * (i - 1)) < 64) ||
+                            (i != n && xfs_be32(b->data + HEADER + 16 * i) - agino < 64))
+                                return EIO;
+                        path.slot[level] = i;
+                        break;
+                }
+                for (i = 0; i + 1 < n && xfs_be32(b->data + HEADER + width * (i + 1)) <= agino; i++)
+                        ;
+                path.slot[level] = i;
+                agb = xfs_be32(b->data + INOBT_PTRS + 4 * i);
         }
+        if ((error = insert_ichunk(t, &path, levels, agino)) != 0)
+                return error;
         set_field(&t->agi, AGI_COUNT, count + 64);
         set_field(&t->agi, AGI_FREECOUNT, free + 64);
         set_field(&t->agi, AGI_NEWINO, agino);
@@ -1434,10 +1585,7 @@ xfs_ialloc_add(struct xfs_alloc_trans *t, uint32_t agino)
         set_field(&t->sb, 132, (uint32_t)icount);
         set_field(&t->sb, 136, (uint32_t)(ifree >> 32));
         set_field(&t->sb, 140, (uint32_t)ifree);
-        error = 0;
-out:
-        kmem_free(p, XFS_BLOCK_SIZE);
-        return error;
+        return 0;
 }
 
 /* The head of the AGI unlinked bucket that agino hashes to. */

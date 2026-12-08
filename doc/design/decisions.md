@@ -6889,3 +6889,17 @@ writer handles 4 KiB directory blocks, one free-index block and a
 level-one directory index. Directory mappings may use inode extents or
 the writer's supported B+tree fork. See
 [node directories](xfs-v4.md#stage-3-writer-for-node-directories).
+
+
+## XFS V4 writer inode tree growth and deferred orphan cleanup (2026-12-08)
+
+New inode chunks can split a full inode tree and raise the root. New
+tree blocks come from the same group's free space. The chunk and tree
+changes share a checkpoint, subject to the volume's journal record size.
+This updates the earlier
+[inode chunk decision](#xfs-v4-writer-new-inode-chunks-2026-12-07).
+
+A failed last-reference cleanup leaves a replayable unmount. A clean
+record would hide the orphan chain from ordinary mount-time recovery.
+This applies to the supported B+tree data forks, whose last link can
+now be removed, as well as to the other inode types the writer removes.

@@ -225,10 +225,18 @@ xfs_unmount(struct vfs *vfsp, struct cred *cr __unused)
                 }
         }
         mutex_unlock(&xm->lock);
-        /* Every commit is home already; the clean record closes the journal. */
-        if (xm->log != NULL && (error = xfs_log_close(xm, 1)) != 0)
-                printf("xfs: %s: could not write a clean journal record (error %d)\n",
-                    xm->dev->bd_name, error);
+        if (xm->log != NULL) {
+                const int orphaned = xm->log->orphaned;
+
+                /* Leave the log dirty when recovery still needs to reclaim an inode. */
+                error = xfs_log_close(xm, !orphaned);
+                if (error != 0)
+                        printf("xfs: %s: could not write a clean journal record (error %d)\n",
+                            xm->dev->bd_name, error);
+                else if (orphaned)
+                        printf("xfs: %s: journal left dirty for orphan recovery\n",
+                            xm->dev->bd_name);
+        }
         vfsp->vfs_data = NULL;
         binval(xm->dev);
         kmem_free(xm, sizeof(*xm));
@@ -464,9 +472,13 @@ xfs_inactive(struct vnode *vp, struct cred *cr __unused)
 
         if (vp->v_count != 0 || ip->attr.va_nlink != 0 || xm->log == NULL)
                 return VN_INACTIVE_CACHE;
-        if ((error = xfs_free_unlinked(ip)) != 0)
+        if ((error = xfs_free_unlinked(ip)) != 0) {
+                mutex_lock(&xm->log->lock);
+                xm->log->orphaned = 1;
+                mutex_unlock(&xm->log->lock);
                 printf("xfs: %s: inode %ju stays on its unlinked list (error %d)\n",
                     xm->dev->bd_name, (uintmax_t)ip->attr.va_nodeid, error);
+        }
         mutex_lock(&xm->lock);
         if (vp->v_count != 0) {
                 mutex_unlock(&xm->lock);

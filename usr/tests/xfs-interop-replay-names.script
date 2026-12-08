@@ -1,0 +1,12 @@
+# Copyright (c) 2026 Setsuna Software L.C.
+# Created: 2026-12-08
+# SPDX-License-Identifier: MIT
+
+expect login:\x20 60000
+send root\r
+expect #\x20 15000
+send mkdir -p /mnt/xfs; for d in /dev/nvd0 /dev/nvd1; do mount -F xfs -o ro,recover "$d" /mnt/xfs && test -h /mnt/xfs/interop/link && grep -q 'Belka XFS V4' /mnt/xfs/interop/link && umount /mnt/xfs && echo BELKA-NAMES-OK; done\r
+expect \r\nBELKA-NAMES-OK\r\n 30000
+expect \r\nBELKA-NAMES-OK\r\n 30000
+send halt\r
+expect halted 30000
