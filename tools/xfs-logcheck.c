@@ -161,6 +161,8 @@ log_head(const struct journal *j, struct xfs_log_record *last)
             j->blocks, (uint32_t)(latest % j->blocks), last) != 0 ||
             latest + last->disk_blocks != frontier)
                 errx(1, "cannot identify a complete final journal record");
+        if (last->format == XFS_LOG_BELKA_LE)
+                errx(1, "Belka native journal tag on a stock V4 volume");
         return frontier;
 }
 

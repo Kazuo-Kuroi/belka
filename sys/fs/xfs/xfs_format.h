@@ -10,6 +10,8 @@
 #include <stdint.h>
 
 #define XFS_BLOCK_SIZE  4096
+#define XFS_SB_MAGIC    0x58465342u /* XFSB */
+#define XFS_SB_BELKA    0x424c4b58u /* BLKX */
 #define XFS_DINODE_CORE 96
 #define XFS_INODE_CORE  100
 /* Old superblock feature words, limited to features this reader understands. */
@@ -43,6 +45,7 @@
 #define XFS_LOG_LINUX_LE 1
 #define XFS_LOG_LINUX_BE 2
 #define XFS_LOG_IRIX_BE  3
+#define XFS_LOG_BELKA_LE 0x424c5431u /* BLT1, revision 1 */
 #define XFS_LOG_TRANS    0x69
 #define XFS_LOG_CLIENT   0xaa
 #define XFS_LOG_START    0x01
@@ -107,6 +110,32 @@ static inline uint64_t
 xfs_be64(const unsigned char *p)
 {
         return (uint64_t)xfs_be32(p) << 32 | xfs_be32(p + 4);
+}
+
+/* Nanoseconds since the earliest stock V4 timestamp. */
+#define XFS_NATIVE_EPOCH INT64_C(-2147483648)
+#define XFS_NSEC_PER_SEC UINT64_C(1000000000)
+
+static inline int
+xfs_native_time_pack(int64_t sec, int64_t nsec, uint64_t *raw)
+{
+        uint64_t seconds;
+
+        if (sec < XFS_NATIVE_EPOCH || nsec < 0 || (uint64_t)nsec >= XFS_NSEC_PER_SEC)
+                return -1;
+        /* Use unsigned subtraction after checking the epoch to avoid signed overflow. */
+        seconds = (uint64_t)sec - (uint64_t)XFS_NATIVE_EPOCH;
+        if (seconds > (UINT64_MAX - (uint64_t)nsec) / XFS_NSEC_PER_SEC)
+                return -1;
+        *raw = seconds * XFS_NSEC_PER_SEC + (uint64_t)nsec;
+        return 0;
+}
+
+static inline void
+xfs_native_time_unpack(uint64_t raw, int64_t *sec, uint32_t *nsec)
+{
+        *sec = (int64_t)(raw / XFS_NSEC_PER_SEC) + XFS_NATIVE_EPOCH;
+        *nsec = (uint32_t)(raw % XFS_NSEC_PER_SEC);
 }
 
 enum xfs_inobt_result {
@@ -248,6 +277,8 @@ int xfs_log_encode_recovery(unsigned char *, size_t, unsigned char *, size_t,
     struct xfs_log_recovery_records *);
 int xfs_log_encode_clean(unsigned char *, size_t, const unsigned char *,
     unsigned, uint32_t, uint32_t, uint64_t, uint64_t);
+int xfs_log_encode_native_clean(unsigned char *, size_t, const unsigned char *,
+    unsigned, uint32_t, uint32_t);
 int xfs_log_unmount(const unsigned char *, size_t, uint32_t);
 
 #endif

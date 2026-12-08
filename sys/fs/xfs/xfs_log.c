@@ -319,6 +319,11 @@ read_log_end(struct xfs_mount *xm, struct xfs_log_record *rec, uint32_t *size,
                 (uint32_t)(end.at / XFS_LOG_BASIC), rec) != 0)
                 goto out;
 
+        if (xm->native != (rec->format == XFS_LOG_BELKA_LE)) {
+                error = EOPNOTSUPP;
+                goto out;
+        }
+
         record_bytes = (size_t)rec->disk_blocks * XFS_LOG_BASIC;
         if (mode != LOG_FIND_HEADER && end.at + record_bytes != end.frontier)
                 goto out;
@@ -492,6 +497,8 @@ claim_recovery(struct xfs_mount *xm, struct xfs_recovery **out)
         r->dev = dev;
         /* The superblock probe is the only cached I/O in this path. */
         error = xfs_super(xm);
+        if (error == 0 && xm->native)
+                error = EOPNOTSUPP;
         binval(dev);
         if (error != 0) {
                 xfs_recovery_end(r);
@@ -1041,6 +1048,8 @@ xfs_log_open_min(struct xfs_mount *xm, unsigned minimum)
         uint64_t head;
         int clean, error;
 
+        if (xm->native)
+                return EOPNOTSUPP;
         error = read_log_end(xm, &last, &size, &clean, LOG_TOLERANT, NULL);
         if (error != 0)
                 return error;

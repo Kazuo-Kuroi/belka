@@ -2,8 +2,9 @@
 
 Design proposal, 2026-12-02. This develops the
 [filesystem direction](decisions.md#file-systems) in Belka's design record.
-It specifies a format direction and integration stages. Numeric assignments
-for the native format remain provisional until the format review.
+It specifies a format direction and integration stages. The first
+[native format revision](#stage-4-native-read-path) records the
+superblock and journal identifiers.
 
 ## Two disk formats, one filesystem implementation
 
@@ -95,8 +96,8 @@ unix_seconds = raw / 1000000000 - 2147483648
 nanoseconds = raw % 1000000000
 ```
 
-Before encoding, check the signed seconds range and require nanoseconds
-from 0 through 999999999. Check that the epoch-relative seconds fit
+Before encoding, require seconds at or after the native epoch and
+nanoseconds from 0 through 999999999. Check that the epoch-relative seconds fit
 `(UINT64_MAX - nanoseconds) / 1000000000` before multiplication. Decode
 the quotient into signed 64-bit arithmetic before subtracting the epoch
 offset. Use explicit endian loads and stores. Keep `struct timespec`
@@ -1788,3 +1789,41 @@ split fixtures use 4 KiB directory blocks on both sector sizes. After
 Linux replays the split, Belka mounts both normally for writing,
 creates a file and unmounts. The host checks those files and both
 filesystems again.
+
+
+### Stage 4 native read path
+
+The revision 1 superblock magic is `BLKX` (big-endian `0x424c4b58`).
+It replaces `XFSB` at offset 0 in every allocation group. The version
+and feature words retain the V4 layout and the version nibble remains
+4. With a native primary, the reader checks every secondary for the
+same magic, UUID and geometry before using the journal or inode data.
+The stock V4 reader retains its existing geometry and timestamp codec.
+
+A native V2 journal uses `BLT1` (big-endian `0x424c5431`) in the format
+word at offset 300 of every record header. Native records use the
+checksum computed with 328 bytes of the primary header. The initial
+clean record begins at log block 0 in cycle 1. It has an eight-byte
+little-endian unmount item and the normal V2 operation header. Stock
+V4 superblocks and native journal tags cannot be combined, and a native
+superblock cannot use a stock journal record.
+
+This slice mounts clean native volumes read-only and reads all three
+packed timestamps. Native writes and recovery require the private
+inode log-item codec and are refused. The normal legacy replay path
+does not interpret native items. The standalone stock journal checker
+also rejects the native tag on a stock V4 image.
+
+The kernel tests cover the epoch, pre-1970 times, the V4 boundary, the
+first second past that boundary, the full unsigned endpoint and
+one-nanosecond overflow. Both 512-byte and 4 KiB sector fixtures exercise
+the native inode reader, missing or mismatched format identity, and
+rejection of a damaged log checksum. In separate disposable
+`native-512` and `native-4096` fixtures, stock `xfs_repair -n` accepted
+the fresh V4 scaffolds. After writing native identifiers and inode
+timestamps it rejected both images, including copies with the primary
+magic erased. It found no stock secondary superblock.
+
+Belka mounted both disposable images in QEMU and returned mtime
+`2147483648` through `stat`. The read-only mounts and rejected write
+and recovery requests left both image hashes unchanged.

@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: MIT
  */
 
-/* Stock V4 geometry, inodes and mappings. See doc/design/xfs-v4.md. */
+/* XFS V4 and Belka native geometry, inodes and mappings. */
 #include <sys/blkdev.h>
 #include <sys/buf.h>
 #include <sys/errno.h>
@@ -15,7 +15,6 @@
 
 #include "fs/xfs/xfs.h"
 
-#define XFS_SB_MAGIC    0x58465342
 #define XFS_BMAP_MAGIC  0x424d4150
 
 static int
@@ -112,6 +111,40 @@ xfs_write_block(struct xfs_mount *xm, uint64_t fsb, const void *src)
         return blkdev_write(xm->dev, bno * sectors, src, sectors);
 }
 
+/* Native superblocks carry the same format, identity and geometry in every AG. */
+static int
+native_ag_superblocks(struct xfs_mount *xm, const unsigned char *primary)
+{
+        struct blkdev *dev = xm->dev;
+        const unsigned sectors = XFS_BLOCK_SIZE / dev->bd_secsize;
+
+        for (uint32_t ag = 1; ag < xm->agcount; ag++) {
+                struct buf *bp;
+                const unsigned char *p;
+                int error;
+
+                error = bread(dev, (uint64_t)ag * xm->agblocks * sectors, dev->bd_secsize,
+                    &bp);
+                if (error != 0)
+                        return error;
+                p = bp->b_data;
+                if (xfs_be32(p) != XFS_SB_BELKA || memcmp(p + 32, xm->uuid, 16) != 0 ||
+                    xfs_be32(p + 4) != XFS_BLOCK_SIZE || xfs_be64(p + 8) != xm->blocks ||
+                    memcmp(p + 48, primary + 48, 8) != 0 ||
+                    memcmp(p + 84, primary + 84, 16) != 0 ||
+                    memcmp(p + 100, primary + 100, 8) != 0 ||
+                    p[192] != primary[192])
+                        error = EINVAL;
+                brelse(bp);
+                if (error != 0) {
+                        printf("xfs: %s: inconsistent Belka native superblock in AG %u\n",
+                            dev->bd_name, ag);
+                        return error;
+                }
+        }
+        return 0;
+}
+
 int
 xfs_super(struct xfs_mount *xm)
 {
@@ -119,7 +152,7 @@ xfs_super(struct xfs_mount *xm)
         struct buf *bp;
         const unsigned char *p;
         unsigned version;
-        uint32_t features;
+        uint32_t features, magic;
         uint64_t log_block;
         int error;
 
@@ -129,10 +162,12 @@ xfs_super(struct xfs_mount *xm)
                 return error;
         p = bp->b_data;
         error = EINVAL;
-        if (xfs_be32(p) != XFS_SB_MAGIC)
+        magic = xfs_be32(p);
+        xm->native = magic == XFS_SB_BELKA;
+        if (!xm->native && magic != XFS_SB_MAGIC)
                 goto out;
         version = xfs_be16(p + 100);
-        if ((version & 15) == 5) {
+        if (magic == XFS_SB_MAGIC && (version & 15) == 5) {
                 printf("xfs: %s: unsupported XFS on-disk format version 5\n",
                     dev->bd_name);
                 error = EOPNOTSUPP;
@@ -187,8 +222,11 @@ xfs_super(struct xfs_mount *xm)
             xm->ifree > xm->icount || xm->fdblocks > xm->blocks)
                 goto out;
         error = fsblock(xm, xfs_be64(p + 48), xm->log_blocks, &log_block);
-        if (error == 0)
+        if (error == 0) {
                 xm->log_start = log_block;
+                if (xm->native)
+                        error = native_ag_superblocks(xm, p);
+        }
 out:
         brelse(bp);
         return error;
@@ -245,10 +283,20 @@ inode_allocated(struct xfs_mount *xm, uint64_t ag, uint32_t agino)
 }
 
 static int
-inode_time(const unsigned char *p, struct timespec *ts)
+inode_time(const struct xfs_mount *xm, const unsigned char *p, struct timespec *ts)
 {
-        uint32_t sec = xfs_be32(p);
+        uint32_t sec;
 
+        if (xm->native) {
+                int64_t seconds;
+                uint32_t nanoseconds;
+
+                xfs_native_time_unpack(xfs_be64(p), &seconds, &nanoseconds);
+                ts->tv_sec = seconds;
+                ts->tv_nsec = nanoseconds;
+                return 0;
+        }
+        sec = xfs_be32(p);
         ts->tv_sec = sec <= INT32_MAX ? (int64_t)sec :
             (int64_t)sec - (INT64_C(1) << 32);
         ts->tv_nsec = xfs_be32(p + 4);
@@ -371,9 +419,9 @@ xfs_read_inode(struct xfs_mount *xm, uint64_t ino, struct xfs_inode **ipp)
 
                 ip->attr.va_rdev = makedev(dev >> 18, dev & 0x3ffff);
         }
-        if (inode_time(p + 32, &ip->attr.va_atime) != 0 ||
-            inode_time(p + 40, &ip->attr.va_mtime) != 0 ||
-            inode_time(p + 48, &ip->attr.va_ctime) != 0) {
+        if (inode_time(xm, p + 32, &ip->attr.va_atime) != 0 ||
+            inode_time(xm, p + 40, &ip->attr.va_mtime) != 0 ||
+            inode_time(xm, p + 48, &ip->attr.va_ctime) != 0) {
                 xfs_free_inode(ip);
                 goto out;
         }

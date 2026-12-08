@@ -1081,6 +1081,10 @@ main(int argc, char **argv)
                 unsigned char payload[20] = { [8] = XFS_LOG_CLIENT,
                         [9] = XFS_LOG_UNMOUNT, [12] = 0x6e, [13] = 0x55 };
                 record(0, 1, 0, 1, payload, sizeof(payload), 1);
+        } else if (strcmp(argv[2], "native-tag-on-stock") == 0) {
+                if (xfs_log_encode_native_clean(ring, XFS_BLOCK_SIZE, uuid, XFS_LOG_BASIC,
+                    RING_BLOCKS, 32768) < 0)
+                        abort();
         } else if (strcmp(argv[2], "wrap") == 0) {
                 for (unsigned i = 0; i < RING_BLOCKS; i++)
                         put32(ring + i * XFS_LOG_BASIC, 1);

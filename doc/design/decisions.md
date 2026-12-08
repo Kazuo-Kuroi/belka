@@ -6918,3 +6918,13 @@ The Stage 3 writer opens on ordinary read-write mounts in the
 `writer` mount flag keeps its number and permits experimental writes
 outside that profile. Creation refuses a parent directory with a default
 ACL until the kernel can inherit it.
+
+
+## Belka native volume and journal identity (2026-12-08)
+
+The first V4-derived native revision uses `BLKX` in all superblocks
+and `BLT1` in the V2 journal format word. Packed timestamps use the
+existing V2 inode's timestamp slots. Belka initially accepts the native
+format on clean read-only mounts. The stock codecs remain available
+under their existing identifiers. See the
+[native read path](xfs-v4.md#stage-4-native-read-path).

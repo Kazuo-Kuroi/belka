@@ -145,6 +145,12 @@ xfs_mountfs(struct vfs *vfsp, const void *data, struct cred *cr __unused)
         error = xfs_super(xm);
         if (error != 0)
                 goto fail;
+        if (xm->native && (!args->rdonly || args->writer || args->recover)) {
+                printf("xfs: %s: Belka native format currently supports clean read-only mounts\n",
+                    xm->dev->bd_name);
+                error = EOPNOTSUPP;
+                goto fail;
+        }
         if ((!args->rdonly || args->writer) && (error = writer_allowed(xm, args)) != 0)
                 goto fail;
         error = xfs_clean_log(xm);
@@ -175,8 +181,9 @@ xfs_mountfs(struct vfs *vfsp, const void *data, struct cred *cr __unused)
                 error = xfs_clean_log(xm);
         }
         if (error != 0) {
-                printf("xfs: %s: could not verify a clean XFS V4 journal%s\n",
-                    xm->dev->bd_name, args->recover ? "" :
+                printf("xfs: %s: could not verify a clean %s journal%s\n",
+                    xm->dev->bd_name, xm->native ? "Belka native" : "XFS V4",
+                    args->recover || xm->native ? "" :
                     "; mount -o recover replays a dirty one");
                 goto fail;
         }

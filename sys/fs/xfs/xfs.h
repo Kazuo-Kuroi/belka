@@ -49,6 +49,7 @@ struct xfs_mount {
         uint32_t agblocks, agcount, log_blocks, sector_size, inode_size;
         uint8_t ag_shift, inop_shift, dir_shift, ftype, lazy_counts, inode_align;
         uint8_t uuid[16];
+        int native;                     /* private BLKX format */
 };
 
 enum xfs_fork_format {

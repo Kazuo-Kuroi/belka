@@ -10688,6 +10688,120 @@ test_xfs_live_names(struct xfs_mount *xm)
         kmem_free(media, bytes);
 }
 static void
+test_xfs_native_reader(struct xfs_mount *xm)
+{
+        static const struct {
+                int64_t sec, nsec;
+                uint64_t raw;
+        } times[] = {
+                { INT32_MIN, 0, 0 },
+                { -1, 999999999, UINT64_C(0x1dcd64ffffffffff) },
+                { 0, 0, UINT64_C(0x1dcd650000000000) },
+                { INT32_MAX, 999999999, UINT64_C(0x3b9ac9ffffffffff) },
+                { INT64_C(2147483648), 0, UINT64_C(0x3b9aca0000000000) },
+                { INT64_C(16299260425), 709551615, UINT64_MAX }
+        };
+        const unsigned sizes[] = { 512, 4096 };
+        const uint32_t ring = RECOVERY_LOG_BLOCKS * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
+        const uint64_t first = UINT64_C(1) << 32;
+        unsigned char *media = recovery_disk.volatile_data;
+        unsigned char *secondary = media + RECOVERY_BLOCKS * XFS_BLOCK_SIZE;
+        unsigned char *log = media + RECOVERY_LOG_FIRST * XFS_BLOCK_SIZE;
+        struct blkdev *dev = xm->dev;
+        uint64_t saved_sectors = dev->bd_nsectors, raw = 0;
+        unsigned saved_secsize = dev->bd_secsize;
+
+        for (unsigned i = 0; i < sizeof(times) / sizeof(times[0]); i++) {
+                int64_t sec;
+                uint32_t nsec;
+
+                CHECK(xfs_native_time_pack(times[i].sec, times[i].nsec, &raw) == 0);
+                CHECK(raw == times[i].raw);
+                xfs_native_time_unpack(times[i].raw, &sec, &nsec);
+                CHECK(sec == times[i].sec && nsec == times[i].nsec);
+        }
+        CHECK(xfs_native_time_pack((int64_t)INT32_MIN - 1, 999999999, &raw) != 0);
+        CHECK(xfs_native_time_pack(INT64_C(16299260425), 709551616, &raw) != 0);
+        CHECK(xfs_native_time_pack(INT64_MAX, 0, &raw) != 0);
+        CHECK(xfs_native_time_pack(0, 1000000000, &raw) != 0);
+        CHECK(xfs_native_time_pack(0, -1, &raw) != 0);
+
+        for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+                struct xfs_inode *ip = NULL;
+                struct xfs_recovery *recovery = NULL;
+                unsigned ss = sizes[i];
+                unsigned char *agi = media + 2 * ss;
+                unsigned char *tree = media + 9 * XFS_BLOCK_SIZE;
+                unsigned char *inode;
+
+                dev->bd_secsize = ss;
+                dev->bd_nsectors = sizeof(recovery_disk.volatile_data) / ss;
+                recovery_test_image(ss, 0, 0);
+                recovery_test_be32(media, XFS_SB_BELKA);
+                recovery_test_be64(media + 8, RECOVERY_MULTI_BLOCKS);
+                recovery_test_be32(media + 88, 2);
+                media[32] = 0x71;
+                memcpy(secondary, media, ss);
+                recovery_test_be32(agi + 20, 9);
+                recovery_test_be32(agi + 24, 1);
+                recovery_test_inode_tree(tree, 1);
+                recovery_test_inode_record(tree + 16, 128, 62, UINT64_MAX - 3);
+                inode = recovery_test_inode_core(media, 129, UINT32_MAX);
+                recovery_test_be32(inode + 16, 1);
+                recovery_test_be64(inode + 32, times[0].raw);
+                recovery_test_be64(inode + 40, times[4].raw);
+                recovery_test_be64(inode + 48, times[5].raw);
+
+                memset(log, 0, RECOVERY_LOG_BLOCKS * XFS_BLOCK_SIZE);
+                CHECK(xfs_log_encode_native_clean(log, XFS_BLOCK_SIZE, media + 32,
+                    ss, ring, 32768) > 0);
+                binval(dev);
+                CHECK(xfs_super(xm) == 0 && xm->native);
+                CHECK(xfs_clean_log(xm) == 0);
+                CHECK(xfs_read_inode(xm, 129, &ip) == 0);
+                if (ip != NULL) {
+                        CHECK(ip->attr.va_atime.tv_sec == times[0].sec &&
+                            ip->attr.va_atime.tv_nsec == times[0].nsec);
+                        CHECK(ip->attr.va_mtime.tv_sec == times[4].sec &&
+                            ip->attr.va_mtime.tv_nsec == times[4].nsec);
+                        CHECK(ip->attr.va_ctime.tv_sec == times[5].sec &&
+                            ip->attr.va_ctime.tv_nsec == times[5].nsec);
+                        xfs_free_inode(ip);
+                }
+                CHECK(xfs_log_open(xm) == EOPNOTSUPP && xm->log == NULL);
+                CHECK(xfs_recovery_begin(xm, &recovery) == EOPNOTSUPP && recovery == NULL);
+
+                log[32] ^= 1;
+                CHECK(xfs_clean_log(xm) == EIO);
+                log[32] ^= 1;
+                recovery_test_be32(secondary, XFS_SB_MAGIC);
+                binval(dev);
+                CHECK(xfs_super(xm) == EINVAL);
+                recovery_test_be32(secondary, XFS_SB_BELKA);
+                secondary[32] ^= 1;
+                binval(dev);
+                CHECK(xfs_super(xm) == EINVAL);
+                secondary[32] ^= 1;
+                recovery_test_be32(media, XFS_SB_MAGIC);
+                binval(dev);
+                CHECK(xfs_super(xm) == 0 && !xm->native);
+                CHECK(xfs_clean_log(xm) == EOPNOTSUPP);
+
+                recovery_test_be32(media, XFS_SB_BELKA);
+                memset(log, 0, RECOVERY_LOG_BLOCKS * XFS_BLOCK_SIZE);
+                CHECK(xfs_log_encode_clean(log, XFS_BLOCK_SIZE, media + 32, ss,
+                    ring, 32768, first, first) > 0);
+                binval(dev);
+                CHECK(xfs_super(xm) == 0 && xm->native);
+                CHECK(xfs_clean_log(xm) == EOPNOTSUPP);
+                CHECK(recovery_disk.step == 0);
+        }
+        binval(dev);
+        dev->bd_secsize = saved_secsize;
+        dev->bd_nsectors = saved_sectors;
+}
+
+static void
 test_xfs_recovery_io(void)
 {
         static const struct blkdev_ops ops = {
@@ -10704,6 +10818,7 @@ test_xfs_recovery_io(void)
         testdev.bd_nsectors = RECOVERY_BLOCKS * XFS_BLOCK_SIZE / 512;
         xm->dev = &testdev;
         CHECK(blkdev_register_name(&testdev) == 0);
+        test_xfs_native_reader(xm);
         test_xfs_log_walk(xm);
         test_xfs_unpublished_head(xm);
         test_xfs_buffer_replay(xm);

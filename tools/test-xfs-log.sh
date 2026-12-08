@@ -14,6 +14,14 @@ for kind in clean dirty wrap crc sequence; do
         "$fixture" "$tmp/$kind.img" "$kind"
 done
 
+"$fixture" "$tmp/native-tag-on-stock.img" native-tag-on-stock
+if "$check" --replay "$tmp/rejected.img" "$tmp/native-tag-on-stock.img" >"$tmp/out" 2>"$tmp/err"; then
+        echo "stock replay accepted a native journal" >&2
+        exit 1
+fi
+grep -F 'Belka native journal tag on a stock V4 volume' "$tmp/err"
+test ! -e "$tmp/rejected.img"
+
 for kind in efi-matched efi-done-only efi-pending efi-reuse; do
         "$fixture" "$tmp/$kind.img" "$kind"
         "$check" --check-intents "$tmp/$kind.img" > "$tmp/out"
