@@ -16,6 +16,14 @@
 #define IP6_BINDPROTO   (('I' << 8) | 15)       /* int32_t, ICMPv6, UDP or TCP. */
 #define IP6_IFAUTO      (('I' << 8) | 16)       /* int32_t muxid, link-local. */
 
+#define IP6_IFNAME      (('I' << 8) | 17)
+#define IP6_NAMELEN     16
+
+struct ip6_ifname {
+        int32_t         in_muxid;
+        char            in_name[IP6_NAMELEN];
+};
+
 struct ip6_ifattach {
         int32_t         ia_muxid;
         uint8_t         ia_addr[16];

@@ -200,7 +200,7 @@ $(SYS_OBJ)/mount.o: usr/sbin/mount/mount.c $(MLIBC)
 $(SYS_DIR)/mount: $(SYS_OBJ)/mount.o $(SYS_DEPS)
 	$(call SYS_LINK,$(SYS_OBJ)/mount.o)
 
-$(SYS_OBJ)/netcfg.o: usr/sbin/netcfg/netcfg.c $(MLIBC)
+$(SYS_OBJ)/netcfg.o: usr/sbin/netcfg/netcfg.c sys/netinet/ip6_var.h $(MLIBC)
 	@mkdir -p $(dir $@)
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
 $(SYS_DIR)/netcfg: $(SYS_OBJ)/netcfg.o $(SYS_DEPS)

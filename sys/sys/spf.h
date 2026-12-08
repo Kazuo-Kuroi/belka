@@ -64,4 +64,63 @@ struct spf_status {
         uint64_t        ss_fallback;    /* Evaluations decided by the fallback. */
         uint64_t        ss_matches[SPF_MAX_RULES]; /* Final verdicts by rule. */
 };
+
+#define SPF_REPLACE2    (('F' << 8) | 3)
+#define SPF_STATUS2     (('F' << 8) | 4)
+#define SPF_VERSION2    2
+#define SPF2_MAX_RULES  1024
+#define SPF2_MAX_TERMS  4096
+#define SPF2_MAX_SET    32
+#define SPF_IFNAMELEN   16
+#define SPF_LOG         0x40
+#define SPF2_STATE_MIN  512
+#define SPF2_STATE_MAX  16384
+#define SPF2_STATE_DEFAULT 4096
+
+enum spf_operand { SPF_SRC_ADDR, SPF_DST_ADDR, SPF_SRC_PORT, SPF_DST_PORT,
+        SPF_NOPERANDS };
+
+struct spf_set {
+        uint16_t        ss_first;
+        uint16_t        ss_count;
+        uint8_t         ss_negate;
+        uint8_t         ss_pad[3];
+};
+
+struct spf_term {
+        uint8_t         st_addr[16];
+        uint16_t        st_low;         /* Inclusive port interval. */
+        uint16_t        st_high;
+        uint8_t         st_bits;        /* Address prefix. */
+        uint8_t         st_pad[3];
+};
+
+struct spf_rule2 {
+        struct spf_rule sr_base;
+        char            sr_ifname[SPF_IFNAMELEN];
+        struct spf_set  sr_set[SPF_NOPERANDS];
+};
+
+struct spf_config2 {
+        uint32_t        sc_version;
+        uint32_t        sc_states;      /* Per family, power of two. */
+        uint16_t        sc_count;
+        uint16_t        sc_terms;
+        uint8_t         sc_default;
+        uint8_t         sc_syn_evict;
+        uint8_t         sc_pad[2];
+        struct spf_rule2 sc_rules[SPF2_MAX_RULES];
+        struct spf_term sc_pool[SPF2_MAX_TERMS];
+};
+
+struct spf_status2 {
+        uint32_t        ss_version;
+        uint32_t        ss_states;
+        uint16_t        ss_count;
+        uint8_t         ss_default;
+        uint8_t         ss_syn_evict;
+        uint32_t        ss_pad;
+        uint64_t        ss_fallback;
+        uint64_t        ss_matches[SPF2_MAX_RULES];
+};
 #endif /* _SYS_SPF_H_ */

@@ -35,6 +35,7 @@
 #include <sys/poll.h>
 #include <sys/proc.h>
 #include <sys/signal.h>
+#include <sys/spf.h>
 #include <sys/specvn.h>
 #include <sys/stream.h>
 #include <sys/stropts.h>
@@ -1571,14 +1572,22 @@ str_istr(struct stdata *sd, uint64_t arg, int flag, struct cred *cr,
         struct strioctl sio;
         struct iocblk *ioc;
         mblk_t *dp = NULL, *reply;
-        size_t n, done = 0;
+        size_t n, done = 0, limit = STRIOCSZ;
         int error;
 
         if ((error = copyin((const void *)(uintptr_t)arg, &sio,
             sizeof(sio))) != 0)
                 return error;
-        if (sio.ic_len < 0 || sio.ic_len > STRIOCSZ ||
-            sio.ic_timout < INFTIM)
+        /* The expanded S-PF messages are available only to privileged callers. */
+        if (cr != NULL && CRED_ISROOT(cr)) {
+                if (sio.ic_cmd == SPF_REPLACE2)
+                        limit = sizeof(struct spf_config2);
+                else if (sio.ic_cmd == SPF_STATUS2)
+                        limit = sizeof(struct spf_status2);
+        } else if (sio.ic_cmd == SPF_REPLACE2 || sio.ic_cmd == SPF_STATUS2) {
+                return EPERM;
+        }
+        if (sio.ic_len < 0 || (size_t)sio.ic_len > limit || sio.ic_timout < INFTIM)
                 return EINVAL;
         if (sio.ic_len > 0) {
                 dp = allocb_wait((size_t)sio.ic_len);
@@ -1595,8 +1604,10 @@ str_istr(struct stdata *sd, uint64_t arg, int flag, struct cred *cr,
                 return error;
         ioc = (struct iocblk *)reply->b_rptr;
         n = ioc->ioc_count;
-        if (n > STRIOCSZ)
-                n = STRIOCSZ;
+        if (limit != STRIOCSZ && limit > (size_t)sio.ic_len)
+                limit = sio.ic_len;
+        if (n > limit)
+                n = limit;
         for (mblk_t *bp = reply->b_cont; bp != NULL && done < n &&
             error == 0; bp = bp->b_cont) {
                 size_t k = MBLKL(bp);

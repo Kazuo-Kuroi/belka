@@ -124,28 +124,38 @@ test_reset_window(void)
 
 /* Fill a key's set with live entries, then see which one is offered. */
 static void
+test_log_budget(void)
+{
+        volatile uint64_t budget = 0;
+
+        for (unsigned int i = 0; i < 8; i++)
+                CHECK(spf_log_take(&budget, 10));
+        CHECK(!spf_log_take(&budget, 10));
+        CHECK(spf_log_take(&budget, 11));
+        CHECK(!spf_log_take(&budget, 10));       /* A delayed CPU. */
+        for (unsigned int i = 1; i < 8; i++)
+                CHECK(spf_log_take(&budget, 11));
+        CHECK(!spf_log_take(&budget, 11));
+}
+
+static void
 test_eviction(void)
 {
-        struct spf_flows *table = kmem_zalloc(sizeof(*table), KM_SLEEP);
-        struct spf_flow *slot, *set;
+        struct spf_flow set[SPF_FLOW_WAYS] = { 0 };
+        struct spf_flows table = { .st_bucket = &set, .st_sets = 1, .st_evict = 1 };
+        struct spf_flow *slot;
         struct spf_key k;
         int rev;
 
         make_key(&k, IPPROTO_TCP, 80);
-        CHECK(spf_flow_find(table, secret, &k, 10, &slot, &rev) == NULL &&
+        CHECK(spf_flow_find(&table, secret, &k, 10, &slot, &rev) == NULL &&
             slot != NULL);
-        if (slot == NULL) {
-                kmem_free(table, sizeof(*table));
-                return;
-        }
-        set = &table->st_bucket[(slot - &table->st_bucket[0][0]) /
-            SPF_FLOW_WAYS][0];
         for (unsigned int i = 0; i < SPF_FLOW_WAYS; i++) {
                 make_key(&set[i].sf_key, IPPROTO_TCP, (uint16_t)(2000 + i));
                 set[i].sf_until = 1000;
                 set[i].sf_phase = 2;            /* established */
         }
-        CHECK(spf_flow_find(table, secret, &k, 10, &slot, &rev) == NULL &&
+        CHECK(spf_flow_find(&table, secret, &k, 10, &slot, &rev) == NULL &&
             slot == NULL);
 
         /* Two half-open: the one expiring first goes. */
@@ -153,21 +163,25 @@ test_eviction(void)
         set[1].sf_until = 500;
         set[3].sf_phase = 1;
         set[3].sf_until = 400;
-        CHECK(spf_flow_find(table, secret, &k, 10, &slot, &rev) == NULL &&
+        CHECK(spf_flow_find(&table, secret, &k, 10, &slot, &rev) == NULL &&
             slot == &set[3]);
+
+        table.st_evict = 0;
+        CHECK(spf_flow_find(&table, secret, &k, 10, &slot, &rev) == NULL &&
+            slot == NULL);
+        table.st_evict = 1;
 
         /* UDP entries (phase 0 too) are never taken. */
         set[1].sf_key.sk_proto = IPPROTO_UDP;
         set[3].sf_key.sk_proto = IPPROTO_UDP;
-        CHECK(spf_flow_find(table, secret, &k, 10, &slot, &rev) == NULL &&
+        CHECK(spf_flow_find(&table, secret, &k, 10, &slot, &rev) == NULL &&
             slot == NULL);
 
         /* An expired entry is still preferred to a half-open one. */
         set[3].sf_key.sk_proto = IPPROTO_TCP;
         set[0].sf_until = 5;
-        CHECK(spf_flow_find(table, secret, &k, 10, &slot, &rev) == NULL &&
+        CHECK(spf_flow_find(&table, secret, &k, 10, &slot, &rev) == NULL &&
             slot == &set[0]);
-        kmem_free(table, sizeof(*table));
 }
 
 static struct spf_rule
@@ -188,53 +202,59 @@ rule(uint8_t action, uint8_t dir, uint16_t dport, uint8_t flags)
 static void
 test_carry(void)
 {
-        struct spf_config cfg = { .sc_version = SPF_VERSION,
-            .sc_default = SPF_BLOCK };
+        struct spf_config2 *cfg = kmem_zalloc(sizeof(*cfg), KM_SLEEP);
         struct spf_flow f = { 0 }, out;
 
+        cfg->sc_default = SPF_BLOCK;
         make_key(&f.sf_key, IPPROTO_TCP, 80);
         f.sf_until = 1000;
         f.sf_phase = 2;
         f.sf_rule[1] = 1;
 
         /* The same policy: kept, under the same rule. */
-        cfg.sc_rules[0] = rule(SPF_PASS, SPF_OUT, 80, SPF_KEEP_STATE);
-        cfg.sc_count = 1;
-        CHECK(spf_flow_carry(&cfg, 4, &f, &out) && out.sf_rule[0] == 0 &&
+        cfg->sc_rules[0].sr_base = rule(SPF_PASS, SPF_OUT, 80, SPF_KEEP_STATE);
+        cfg->sc_count = 1;
+        CHECK(spf_flow_carry(cfg, 4, &f, &out) && out.sf_rule[0] == 0 &&
             out.sf_rule[1] == 1 && out.sf_until == 1000 && out.sf_phase == 2);
 
         /* The rule moved: kept under its new number. */
-        cfg.sc_rules[0] = rule(SPF_BLOCK, SPF_OUT, 22, 0);
-        cfg.sc_rules[1] = rule(SPF_PASS, SPF_IN, 0, 0);
-        cfg.sc_rules[2] = rule(SPF_PASS, SPF_OUT, 0, SPF_KEEP_STATE);
-        cfg.sc_count = 3;
-        CHECK(spf_flow_carry(&cfg, 4, &f, &out) && out.sf_rule[1] == 3);
+        cfg->sc_rules[0].sr_base = rule(SPF_BLOCK, SPF_OUT, 22, 0);
+        cfg->sc_rules[1].sr_base = rule(SPF_PASS, SPF_IN, 0, 0);
+        cfg->sc_rules[2].sr_base = rule(SPF_PASS, SPF_OUT, 0, SPF_KEEP_STATE);
+        cfg->sc_count = 3;
+        CHECK(spf_flow_carry(cfg, 4, &f, &out) && out.sf_rule[1] == 3);
 
         /* A later block of that port: ended. */
-        cfg.sc_rules[3] = rule(SPF_BLOCK, SPF_OUT, 80, 0);
-        cfg.sc_count = 4;
-        CHECK(!spf_flow_carry(&cfg, 4, &f, &out));
+        cfg->sc_rules[3].sr_base = rule(SPF_BLOCK, SPF_OUT, 80, 0);
+        cfg->sc_count = 4;
+        CHECK(!spf_flow_carry(cfg, 4, &f, &out));
 
         /* Passed, but without "keep state": ended. */
-        cfg.sc_rules[3] = rule(SPF_PASS, SPF_OUT, 80, 0);
-        CHECK(!spf_flow_carry(&cfg, 4, &f, &out));
+        cfg->sc_rules[3].sr_base = rule(SPF_PASS, SPF_OUT, 80, 0);
+        CHECK(!spf_flow_carry(cfg, 4, &f, &out));
 
         /* No rule, a pass fallback: no hook keeps it, so ended. */
-        cfg.sc_count = 0;
-        cfg.sc_default = SPF_PASS;
-        CHECK(!spf_flow_carry(&cfg, 4, &f, &out));
+        cfg->sc_count = 0;
+        cfg->sc_default = SPF_PASS;
+        CHECK(!spf_flow_carry(cfg, 4, &f, &out));
 
         /* Another family's rules do not apply. */
-        cfg.sc_rules[0] = rule(SPF_PASS, SPF_OUT, 80, SPF_KEEP_STATE);
-        cfg.sc_count = 1;
-        CHECK(!spf_flow_carry(&cfg, 6, &f, &out));
+        cfg->sc_rules[0].sr_base = rule(SPF_PASS, SPF_OUT, 80, SPF_KEEP_STATE);
+        cfg->sc_count = 1;
+        CHECK(!spf_flow_carry(cfg, 6, &f, &out));
 
         /* A loopback state is not matched by an external rule. */
         f.sf_key.sk_end[0].se_link = 0;
         f.sf_key.sk_end[1].se_link = 0;
-        CHECK(!spf_flow_carry(&cfg, 4, &f, &out));
-        cfg.sc_rules[0].sr_link = 0;
-        CHECK(spf_flow_carry(&cfg, 4, &f, &out) && out.sf_rule[1] == 1);
+        CHECK(!spf_flow_carry(cfg, 4, &f, &out));
+        cfg->sc_rules[0].sr_base.sr_link = 0;
+        CHECK(spf_flow_carry(cfg, 4, &f, &out) && out.sf_rule[1] == 1);
+
+        /* Rules above the old one-byte state index survive reloads. */
+        cfg->sc_rules[300] = cfg->sc_rules[0];
+        cfg->sc_count = 301;
+        CHECK(spf_flow_carry(cfg, 4, &f, &out) && out.sf_rule[1] == 301);
+        kmem_free(cfg, sizeof(*cfg));
 }
 
 /*
@@ -333,6 +353,7 @@ selftest_spf(void)
         failures = 0;
         test_reset_window();
         test_eviction();
+        test_log_budget();
         test_carry();
         test_checksum_scope();
         return failures;

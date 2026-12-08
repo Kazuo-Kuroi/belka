@@ -853,6 +853,66 @@ check_spf(int ipfd)
 }
 
 static void
+check_spf_extended(int ipfd)
+{
+        static struct spf_config2 cfg = { .sc_version = SPF_VERSION2,
+            .sc_default = SPF_PASS, .sc_count = 301, .sc_terms = 5,
+            .sc_states = 8192 };
+        static struct spf_status2 st;
+        struct spf_rule2 *rule = &cfg.sc_rules[300];
+        int fwd, icmp;
+
+        for (unsigned int i = 0; i < 300; i++) {
+                cfg.sc_rules[i].sr_base.sr_action = SPF_PASS;
+                cfg.sc_rules[i].sr_base.sr_proto = IPPROTO_TCP;
+        }
+        rule->sr_base = (struct spf_rule){ .sr_action = SPF_BLOCK,
+            .sr_family = 4, .sr_direction = SPF_IN, .sr_proto = IPPROTO_UDP,
+            .sr_flags = SPF_DPORT };
+        strcpy(rule->sr_ifname, "vionet1");
+        rule->sr_set[SPF_SRC_ADDR] = (struct spf_set){ .ss_count = 2 };
+        rule->sr_set[SPF_DST_ADDR] = (struct spf_set){
+            .ss_first = 2, .ss_count = 1, .ss_negate = 1 };
+        rule->sr_set[SPF_DST_PORT] = (struct spf_set){ .ss_first = 3, .ss_count = 2 };
+        put32(cfg.sc_pool[0].st_addr, SENDER);
+        put32(cfg.sc_pool[1].st_addr, UINT32_C(0xc0000200));
+        put32(cfg.sc_pool[2].st_addr, SENDER);
+        cfg.sc_pool[0].st_bits = cfg.sc_pool[2].st_bits = 32;
+        cfg.sc_pool[1].st_bits = 24;
+        cfg.sc_pool[3].st_low = cfg.sc_pool[3].st_high = 53;
+        cfg.sc_pool[4].st_low = 4000;
+        cfg.sc_pool[4].st_high = 4002;
+
+        CHECK(istr(ipfd, SPF_REPLACE2, &cfg, sizeof(cfg)) == 0);
+        host_send(ifmac, SENDER, FAR, 5);
+        watch(150, FAR, &fwd, 5, &icmp);
+        CHECK(fwd == 0 && icmp == 0);
+        CHECK(istr(ipfd, SPF_STATUS2, &st, sizeof(st)) == 0 &&
+            st.ss_version == SPF_VERSION2 && st.ss_count == 301 &&
+            st.ss_states == 8192 && st.ss_syn_evict == 0 && st.ss_matches[300] == 1);
+
+        /* A port outside the list is admitted. */
+        host_send_ip(ifmac, SENDER, FAR, 5, 0, 4000, 4003);
+        watch(150, FAR, &fwd, 5, &icmp);
+        CHECK(fwd == 1);
+        cfg.sc_pool[4].st_high = 3999;
+        CHECK(istr(ipfd, SPF_REPLACE2, &cfg, sizeof(cfg)) == -1 && errno == EINVAL);
+        CHECK(istr(ipfd, SPF_STATUS2, &st, sizeof(st)) == 0 && st.ss_matches[300] == 1);
+        cfg.sc_pool[4].st_high = 4002;
+
+        strcpy(rule->sr_ifname, "vionet2");
+        CHECK(istr(ipfd, SPF_REPLACE2, &cfg, sizeof(cfg)) == 0);
+        host_send(ifmac, SENDER, FAR, 5);
+        watch(150, FAR, &fwd, 5, &icmp);
+        CHECK(fwd == 1);
+        CHECK(istr(ipfd, SPF_STATUS2, &st, sizeof(st)) == 0 && st.ss_matches[300] == 0);
+
+        cfg.sc_count = cfg.sc_terms = 0;
+        cfg.sc_default = SPF_DISABLED;
+        CHECK(istr(ipfd, SPF_REPLACE2, &cfg, sizeof(cfg)) == 0);
+}
+
+static void
 check_spf_state(int ipfd)
 {
         struct spf_config cfg = { .sc_version = SPF_VERSION,
@@ -1001,6 +1061,7 @@ main(void)
         }
         CHECK(fwd == 1 && icmp == 1);
         check_spf(ipfd);
+        check_spf_extended(ipfd);
         check_spf_state(ipfd);
 
         /* A TTL of 1: time exceeded, and not forwarded. */

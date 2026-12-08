@@ -490,7 +490,7 @@ ip_output(mblk_t *mp)
         int ours = ip_ours(dst);
 
         if (ours == 1) {
-                if (!spf_ip4(mp, SPF_OUT, 0)) {
+                if (!spf_ip4(mp, SPF_OUT, 0, NULL)) {
                         freemsg(mp);
                         return;
                 }
@@ -516,7 +516,7 @@ ip_output(mblk_t *mp)
                 }
                 ifp = rt->rt_if;
                 if ((ifp->if_flags & IPIF_LOOPBACK) != 0) {
-                        if (spf_ip4(mp, SPF_OUT, 0))
+                        if (spf_ip4(mp, SPF_OUT, 0, NULL))
                                 ip_local(mp, 0);
                         else
                                 freemsg(mp);
@@ -525,7 +525,8 @@ ip_output(mblk_t *mp)
                 if (rt->rt_gateway != 0)
                         hop = rt->rt_gateway;
         }
-        if (!spf_ip4(mp, SPF_OUT, ours == 2 ? -1 : ifp->if_ip->il_muxid)) {
+        if (!spf_ip4(mp, SPF_OUT, ours == 2 ? -1 : ifp->if_ip->il_muxid,
+            ifp->if_name)) {
                 ifp->if_drops++;
                 freemsg(mp);
                 return;
@@ -843,7 +844,7 @@ ip_forward(struct ip_if *inif, mblk_t *mp, int group)
                 return;
         }
         if (ip->ip_ttl <= 1) {
-                if (spf_ip4(mp, SPF_IN, -1))
+                if (spf_ip4(mp, SPF_IN, -1, inif->if_name))
                         icmp_error(mp, ICMP_TIMXCEED, ICMP_TIMXCEED_INTRANS, 0);
                 else
                         goto blocked;
@@ -851,7 +852,7 @@ ip_forward(struct ip_if *inif, mblk_t *mp, int group)
         }
         if ((rt = ip_route(dst)) == NULL ||
             (rt->rt_if->if_flags & IPIF_LOOPBACK) != 0) {
-                if (spf_ip4(mp, SPF_IN, -1))
+                if (spf_ip4(mp, SPF_IN, -1, inif->if_name))
                         icmp_error(mp, ICMP_UNREACH, ICMP_UNREACH_HOST, 0);
                 else
                         goto blocked;
@@ -861,8 +862,8 @@ ip_forward(struct ip_if *inif, mblk_t *mp, int group)
         hop = rt->rt_gateway != 0 ? rt->rt_gateway : dst;
         needfrag = msgdsize(mp) > out->if_mtu &&
             (ntohs(ip->ip_off) & IP_DF) != 0;
-        if (!spf_ip4_forward(mp, inif->if_ip->il_muxid, out->if_ip->il_muxid,
-            !needfrag))
+        if (!spf_ip4_forward(mp, inif->if_ip->il_muxid, inif->if_name,
+            out->if_ip->il_muxid, out->if_name, !needfrag))
                 goto blocked;
         if (needfrag) {
                 icmp_error(mp, ICMP_UNREACH, ICMP_UNREACH_NEEDFRAG,
@@ -927,7 +928,8 @@ ip_input(struct ip_if *ifp, mblk_t *mp, int group)
         if ((ntohs(ip->ip_off) & (IP_MF | IP_OFFMASK)) != 0 &&
             (mp = ip_reass(ifp, mp, &bcast)) == NULL)
                 return;         /* held, or dropped */
-        if (spf_ip4(mp, SPF_IN, bcast || group ? -1 : ifp->if_ip->il_muxid))
+        if (spf_ip4(mp, SPF_IN, bcast || group ? -1 : ifp->if_ip->il_muxid,
+            ifp->if_name))
                 ip_local(mp, bcast);
         else {
                 ifp->if_drops++;
@@ -1375,6 +1377,27 @@ ip_ioctl(queue_t *q, mblk_t *mp)
                 return;
         }
         switch (ioc->ioc_cmd) {
+        case SPF_REPLACE2:
+                if (!root)
+                        error = EPERM;
+                else if (ioc->ioc_count != sizeof(struct spf_config2) ||
+                    (data = ip_iocdata(mp, sizeof(struct spf_config2))) == NULL)
+                        error = EINVAL;
+                else
+                        error = spf_replace2(data);
+                break;
+        case SPF_STATUS2:
+                if (!root) {
+                        error = EPERM;
+                } else if (ioc->ioc_count != sizeof(struct spf_status2) ||
+                    (data = ip_iocdata(mp, sizeof(struct spf_status2))) == NULL) {
+                        error = EINVAL;
+                } else {
+                        spf_status2(data);
+                        miocack(q, mp, sizeof(struct spf_status2), 0);
+                        return;
+                }
+                break;
         case SPF_REPLACE:
                 if (!root)
                         error = EPERM;
@@ -1391,9 +1414,11 @@ ip_ioctl(queue_t *q, mblk_t *mp)
                     (data = ip_iocdata(mp, sizeof(struct spf_status))) == NULL) {
                         error = EINVAL;
                 } else {
-                        spf_status(data);
-                        miocack(q, mp, sizeof(struct spf_status), 0);
-                        return;
+                        error = spf_status(data);
+                        if (error == 0) {
+                                miocack(q, mp, sizeof(struct spf_status), 0);
+                                return;
+                        }
                 }
                 break;
         case I_LINK:

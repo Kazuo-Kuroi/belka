@@ -24,6 +24,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -32,6 +33,8 @@
 #include <stropts.h>
 #include <sys/ipconf.h>
 #include <unistd.h>
+
+#include "../../../sys/netinet/ip6_var.h"
 
 static const char *prog = "netcfg";
 
@@ -45,7 +48,8 @@ usage(void)
             "       %s route add destination gateway\n"
             "       %s route delete destination [gateway]\n"
             "       %s forwarding [on | off]\n"
-            "       %s show\n", prog, prog, prog, prog, prog, prog, prog);
+            "       %s name6 muxid interface\n"
+            "       %s show\n", prog, prog, prog, prog, prog, prog, prog, prog);
         exit(2);
 }
 
@@ -73,6 +77,31 @@ istr(int fd, int cmd, void *data, int len)
         struct strioctl sio = { cmd, 0, len, data };
 
         return ioctl(fd, I_STR, &sio);
+}
+
+static int
+cmd_name6(const char *id, const char *name)
+{
+        struct ip6_ifname req = { 0 };
+        char *end;
+        long muxid;
+        int fd, rc;
+
+        errno = 0;
+        muxid = strtol(id, &end, 10);
+        if (errno != 0 || end == id || *end != '\0' ||
+            muxid <= 0 || muxid > INT32_MAX ||
+            *name == '\0' || strlen(name) >= sizeof(req.in_name))
+                usage();
+        req.in_muxid = (int32_t)muxid;
+        strcpy(req.in_name, name);
+        if ((fd = open_dev("ip6")) < 0)
+                return 1;
+        rc = istr(fd, IP6_IFNAME, &req, sizeof(req));
+        if (rc < 0)
+                warnerr("IP6_IFNAME", errno);
+        close(fd);
+        return rc < 0;
 }
 
 /* "a.b.c.d/len", or "default" (with defok); network order. */
@@ -409,6 +438,8 @@ main(int argc, char **argv)
                 if (strcmp(argv[2], "off") == 0)
                         return cmd_forwarding(0);
         }
+        if (strcmp(argv[1], "name6") == 0 && argc == 4)
+                return cmd_name6(argv[2], argv[3]);
         if (strcmp(argv[1], "show") == 0 && argc == 2)
                 return cmd_show();
         usage();

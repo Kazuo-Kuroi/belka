@@ -28,6 +28,12 @@
 
 enum spf_tcp_phase { SPF_SYN_SENT, SPF_SYN_REPLIED, SPF_ESTABLISHED };
 
+int
+spf_flow_half_open(const struct spf_flow *f)
+{
+        return f->sf_key.sk_proto == IPPROTO_TCP && f->sf_phase != SPF_ESTABLISHED;
+}
+
 /*
  * Both directions hash to the same set. Ports and link IDs participate
  * in the keyed hash along with the addresses. With no expired entry in
@@ -43,7 +49,7 @@ spf_flow_find(struct spf_flows *table, const uint8_t *secret,
         uint64_t h = siphash24(secret, &key->sk_end[0], sizeof(key->sk_end[0])) ^
             siphash24(secret, &key->sk_end[1], sizeof(key->sk_end[1]));
         struct spf_flow *set =
-            table->st_bucket[(h ^ key->sk_proto) % SPF_FLOW_BUCKETS];
+            table->st_bucket[(h ^ key->sk_proto) % table->st_sets];
         struct spf_flow *victim = NULL;
 
         *free_slot = NULL;
@@ -55,8 +61,7 @@ spf_flow_find(struct spf_flows *table, const uint8_t *secret,
                                 *free_slot = f;
                         continue;
                 }
-                if (f->sf_key.sk_proto == IPPROTO_TCP &&
-                    f->sf_phase != SPF_ESTABLISHED &&
+                if (table->st_evict && spf_flow_half_open(f) &&
                     (victim == NULL || f->sf_until < victim->sf_until))
                         victim = f;
                 if (f->sf_key.sk_proto != key->sk_proto)

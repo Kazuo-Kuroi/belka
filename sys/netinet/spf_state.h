@@ -10,9 +10,9 @@
 #include <stdint.h>
 
 #include <sys/siphash.h>
+#include <sys/spf.h>
 #include <sys/stream.h>
 
-#define SPF_FLOW_BUCKETS        128
 #define SPF_FLOW_WAYS           4
 
 struct spf_endpoint {
@@ -52,13 +52,17 @@ struct spf_flow {
         uint64_t        sf_until;
         struct spf_peer sf_peer[2];
         uint8_t         sf_phase;
-        uint8_t         sf_rule[2];    /* One-based ingress and egress rules. */
+        uint16_t        sf_rule[2];    /* One-based ingress and egress rules. */
+        char            sf_ifname[2][SPF_IFNAMELEN];
 };
 
 struct spf_flows {
-        struct spf_flow st_bucket[SPF_FLOW_BUCKETS][SPF_FLOW_WAYS];
+        struct spf_flow (*st_bucket)[SPF_FLOW_WAYS];
+        unsigned int    st_sets;
+        int             st_evict;
 };
 
+int spf_flow_half_open(const struct spf_flow *);
 struct spf_flow *spf_flow_find(struct spf_flows *, const uint8_t *,
     const struct spf_key *, uint64_t, struct spf_flow **, int *);
 int spf_read_bytes(const mblk_t *, size_t, void *, size_t);

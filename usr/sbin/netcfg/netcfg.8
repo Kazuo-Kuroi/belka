@@ -33,6 +33,9 @@
 .Cm forwarding
 .Op Cm on | off
 .Nm
+.Cm name6
+.Ar muxid interface
+.Nm
 .Cm show
 .Sh DESCRIPTION
 Belka's network stack is a set of STREAMS multiplexing drivers:
@@ -93,6 +96,12 @@ A forwarded datagram goes on with its time to live one less, or an
 ICMP error goes back to its sender: time exceeded, host unreachable,
 or fragmentation needed; one that leaves by the interface it came in
 on also brings the sender an ICMP redirect.
+.It Cm name6 Ar muxid interface
+Assign a name to an IPv6 link for
+.Xr spfctl 8 .
+Use the multiplexor ID from linking it beneath
+.Pa /dev/ip6 .
+Set the name before attaching an address or starting autoconfiguration.
 .It Cm show
 List the interfaces, whether IP forwards, the routes and the ARP
 cache.

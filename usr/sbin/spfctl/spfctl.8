@@ -1,7 +1,7 @@
 .\" Copyright (c) 2026 Setsuna Software L.C.
 .\" Created: 2026-12-02
 .\" SPDX-License-Identifier: MIT
-.Dd December 2, 2026
+.Dd December 8, 2026
 .Dt SPFCTL 8
 .Os Belka
 .Sh NAME
@@ -43,15 +43,20 @@ The first directive must be
 .Ic default pass
 or
 .Ic default block .
-The file can then list up to 128 rules.
+Optional
+.Ic state-limit
+and
+.Ic syn-evict
+settings precede the rules.
+The file can contain up to 1,024 rules.
 The last matching rule decides, except that a matching
 .Ic quick
 rule decides immediately.
 Clauses appear in this order:
 .Bd -literal -offset indent
-pass|block [in|out] [quick] [on lo0|external] [inet|inet6]
-           [proto protocol] [from address [port number]]
-           [to address [port number]] [icmp-type number] [fragment]
+pass|block [in|out] [log] [quick] [on interface] [inet|inet6]
+           [proto protocol] [from addresses [port ports]]
+           [to addresses [port ports]] [icmp-type number] [fragment]
            [keep state]
 .Ed
 .Pp
@@ -63,6 +68,13 @@ interface addresses.
 Both the outbound and inbound verdict must pass.
 .Ic on external
 matches traffic through any physical or virtual network interface.
+A name such as
+.Ic on vionet0
+matches only that interface.
+For IPv6, use
+.Nm netcfg
+.Ic name6
+on the link before attaching it.
 IPv4 transit traffic must pass ingress and egress.
 IPv6 filtering covers the host path.
 ARP and raw link-layer traffic are outside the IP filter.
@@ -77,6 +89,14 @@ Use
 .Ic proto icmp6 ,
 or an IP protocol number.
 Port matches require TCP or UDP.
+Addresses and ports can be comma-separated in braces.
+Port intervals use a hyphen or colon and include both endpoints.
+Prefix an address or port selector, including a list, with
+.Sq !
+to match outside it.
+Each list can hold up to 32 entries and the file has room for 4,096
+address and port selectors in total.
+All addresses in a rule use the same address family.
 An ICMP type match requires the corresponding IP family and ICMP protocol.
 .Pp
 Host ingress checks fragments after IP reassembly.
@@ -90,6 +110,12 @@ even with
 Such rules can only match IP fields.
 Egress checks locally generated datagrams before source fragmentation.
 Packets already queued for neighbor resolution retain their prior verdict.
+.Sh LOGGING
+.Ic log
+sends the deciding rule's verdict to syslog as
+.Dv kern.notice .
+The filter emits at most eight entries per second across both families.
+An existing state's packets continue to count against the opening rule.
 .Sh CONNECTION STATE
 Add
 .Ic keep state
@@ -116,10 +142,19 @@ once established, 15 minutes after one FIN, and two minutes after both.
 A reset is valid anywhere between the last acknowledged sequence number
 and the end of the data its sender has sent, and expires the entry
 immediately.
-The state table has bounded capacity.
-When a new flow's set has no free entry, the half-open TCP entry nearest
-expiry gives way to it; with none, the new flow is dropped.
-Established and UDP entries are never displaced.
+The
+.Ic state-limit
+setting accepts powers of two from 512 to 16,384 entries per address
+family and defaults to 4,096.
+Each hash set has four entries.
+With
+.Ic syn-evict on ,
+the default, a full set can replace its half-open TCP entry nearest expiry.
+With
+.Ic syn-evict off ,
+a full set refuses a new state until a slot expires.
+Established TCP and UDP entries are never eviction candidates.
+A smaller table can retain fewer states on reload.
 .Pp
 A successful load carries each state into the new policy if the new
 policy still passes the state's opening packet with

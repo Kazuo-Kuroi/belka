@@ -6980,6 +6980,28 @@ a dirty journal before a read-write mount. A `rootro` XFS boot requires
 a clean journal. Shutdown flushes mapped pages and appends an XFS
 clean record only after checking that no orphan chain remains.
 
+
+## S-PF extended rules and state settings (2026-12-08)
+
+The version 2 S-PF ioctls carry up to 1,024 logical rules and a pool
+of bounded address or port selectors. Lists and ranges stay in one
+rule, with one counter, and negation applies to the whole selector.
+Existing version 1 load and status request layouts retain their ABI.
+Version 1 status returns `EOVERFLOW` for a policy with more than 128
+rules.
+
+Each IP hook supplies its own interface name. IPv4 uses its attach
+name and IPv6 can name the link before attach with `IP6_IFNAME`.
+State carry rechecks those names at the original hooks. The default
+table is 4,096 states per family. The loader can resize the reserved
+slot and turn half-open eviction on or off. The set lookup stays
+four ways. Reloads retain the hash key and carry established TCP and
+UDP before half-open TCP.
+
+Decisive rules with `log` send a kernel notice through STREAMS to
+syslog. An atomic budget limits logging across both families and
+policy reloads. See the [S-PF guide](../stateful-packet-filter.md).
+
 ## Belka 0.2-CURRENT (2026-12-08)
 
 Belka's boot banner now shows `Belka 0.2-CURRENT`. The shared kernel

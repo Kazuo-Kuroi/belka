@@ -92,6 +92,17 @@ send spfctl disable && spfctl status\r
 expect \r\ndisabled\r\n
 expect #\x20
 
+# Exercise the expanded parser and send a blocked verdict to syslog.
+send { printf '%s\\n' 'default pass' 'state-limit 8192' 'syn-evict off'; for i in $(seq 1 140); do echo 'pass out on vionet0 inet proto udp from !{192.0.2.0/24,198.51.100.1} to any port {53,8000-8080}'; done; echo 'block in log quick on lo0 inet proto icmp from {127.0.0.1,127.0.0.2} to !{192.0.2.1} icmp-type 8'; } > /tmp/spf.conf; spfctl check /tmp/spf.conf && spfctl load /tmp/spf.conf && spfctl status | head -n 2\r
+expect default pass, 141 rules,
+expect state-limit\x208192\x20per\x20family,\x20syn-evict\x20off
+send ping -c 1 -w 2 127.0.0.1 > /dev/null 2>&1; sleep 1; grep 'spf: rule 141 block in on lo0' /var/adm/messages\r
+expect spf:\x20rule\x20141\x20block\x20in\x20on\x20lo0\x20proto\x201\x20127.0.0.1\x20->\x20127.0.0.1
+send echo 'pass proto udp to any port {8080-8000}' >> /tmp/spf.conf; spfctl check /tmp/spf.conf\r
+expect /tmp/spf.conf:145: invalid rule
+send spfctl disable && spfctl status\r
+expect \r\ndisabled\r\n
+
 # stty saves and restores System V termios and reports the window size.
 send saved=$(stty -g)\r
 send stty -echo\r

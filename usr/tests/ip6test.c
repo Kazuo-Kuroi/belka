@@ -1723,10 +1723,39 @@ check_spf(int fd, const uint8_t *pkt, int control, struct spf_config *cfg)
         echo.sr_direction = SPF_OUT;
         echo.sr_icmp_type = 129;
         cfg->sc_rules[cfg->sc_count++] = echo;
-        load.ic_len = sizeof(*cfg);
+
+        /*
+         * Use named ingress and egress on the final echo. A later block
+         * on the peer's interface must not override the ingress pass.
+         */
+        static struct spf_config2 named = { .sc_version = SPF_VERSION2,
+            .sc_states = SPF2_STATE_DEFAULT, .sc_syn_evict = 1 };
+        static struct spf_status2 counts;
+        unsigned int ingress = cfg->sc_count - 2, egress = cfg->sc_count - 1;
+        unsigned int wrong = cfg->sc_count;
+
+        named.sc_default = cfg->sc_default;
+        named.sc_count = wrong + 1;
+        for (unsigned int i = 0; i < cfg->sc_count; i++)
+                named.sc_rules[i].sr_base = cfg->sc_rules[i];
+        for (unsigned int i = ingress; i <= egress; i++) {
+                named.sc_rules[i].sr_base.sr_link = 0;
+                strcpy(named.sc_rules[i].sr_ifname, "vionet1");
+        }
+        named.sc_rules[wrong] = named.sc_rules[ingress];
+        named.sc_rules[wrong].sr_base.sr_action = SPF_BLOCK;
+        strcpy(named.sc_rules[wrong].sr_ifname, "vionet2");
+        load = (struct strioctl){ SPF_REPLACE2, 0, sizeof(named), (char *)&named };
         CHECK(ioctl(control, I_STR, &load) == 0);
         CHECK(send_packet(fd, learned_mac, pkt, PKTLEN) == 0);
-        check_reply(fd, pkt, peer_mac);
+        CHECK(check_reply(fd, pkt, peer_mac) > 0);
+
+        status = (struct strioctl){ SPF_STATUS2, 0, sizeof(counts), (char *)&counts };
+        CHECK(ioctl(control, I_STR, &status) == 0);
+        CHECK(counts.ss_matches[ingress] == 1 && counts.ss_matches[egress] == 1 &&
+            counts.ss_matches[wrong] == 0);
+        load = (struct strioctl){ SPF_REPLACE, 0, sizeof(*cfg), (char *)cfg };
+        CHECK(ioctl(control, I_STR, &load) == 0);
 }
 
 int
@@ -1788,6 +1817,10 @@ main(void)
         CHECK(join_multicast(rsfd, allrouters_mac) == 0);
         ia.ia_muxid = ioctl(ipfd, I_LINK, lower);
         CHECK(ia.ia_muxid > 0);
+        struct ip6_ifname name = { .in_muxid = ia.ia_muxid, .in_name = "vionet1" };
+        struct strioctl naming = { IP6_IFNAME, 0, sizeof(name), (char *)&name };
+
+        CHECK(ioctl(ipfd, I_STR, &naming) == 0);
         close(lower);
         CHECK(ioctl(ipfd, I_STR, &sio) == -1 && errno == EINVAL);
         memcpy(ia.ia_addr, local, sizeof(local));

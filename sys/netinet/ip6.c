@@ -22,6 +22,7 @@
 #include <netinet/ip6_pmtu.h>
 #include <netinet/ip6_var.h>
 #include <netinet/spf_var.h>
+#include <netinet/spf_rules.h>
 
 #define ETHERTYPE_IPV6  0x86dd
 #define IP6_ETHERMTU    1500
@@ -124,6 +125,7 @@ struct ip6_link {
         struct ip6_link *il_next;
         queue_t         *il_wq;
         int              il_muxid;
+        char             il_name[IP6_NAMELEN];
         enum ip6_state   il_state;
         uint8_t          il_addr[16];
         unsigned int     il_prefixlen;
@@ -308,7 +310,7 @@ ip6_send_icmp(struct ip6_link *il, const uint8_t *mac, const uint8_t *src,
 
         if (mp == NULL)
                 return ENOMEM;
-        if (!spf_ip6(mp, SPF_OUT, il->il_muxid, IP6_BASELEN, MBLKL(mp),
+        if (!spf_ip6(mp, SPF_OUT, il->il_muxid, il->il_name, IP6_BASELEN, MBLKL(mp),
             IP6_NH_ICMP)) {
                 freemsg(mp);
                 return EACCES;
@@ -762,7 +764,7 @@ nd6_output(struct ip6_link *il, const uint8_t *hop, mblk_t *mp,
 {
         struct nd6_entry *ne;
 
-        if (!spf_ip6(mp, SPF_OUT, il->il_muxid, IP6_BASELEN, MBLKL(mp),
+        if (!spf_ip6(mp, SPF_OUT, il->il_muxid, il->il_name, IP6_BASELEN, MBLKL(mp),
             mp->b_rptr[6])) {
                 freemsg(mp);
                 return;
@@ -1403,7 +1405,7 @@ ip6_transport_output(int proto, mblk_t *ctl, struct ip6_datagram info)
         if (loop || local != NULL) {
                 info.id_scope = local != NULL ? local->il_muxid : 0;
                 info.id_local = 1;
-                if (spf_ip6(mp, SPF_OUT, 0, IP6_BASELEN, end, proto))
+                if (spf_ip6(mp, SPF_OUT, 0, NULL, IP6_BASELEN, end, proto))
                         ip6_transport_deliver(mp, end, proto, &info);
                 freemsg(mp);
         } else {
@@ -1452,7 +1454,7 @@ ip6_loopback(queue_t *q, mblk_t *mp)
         if (icmp[1] != 0 || memcmp(ip + 8, ip6_loopaddr, 16) != 0 ||
             memcmp(ip + 24, ip6_loopaddr, 16) != 0)
                 goto drop;
-        if (!spf_ip6(mp, SPF_OUT, 0, walk.iw_upper, end,
+        if (!spf_ip6(mp, SPF_OUT, 0, NULL, walk.iw_upper, end,
             IP6_NH_ICMP))
                 goto drop;
         switch (icmp[0]) {
@@ -1466,7 +1468,7 @@ ip6_loopback(queue_t *q, mblk_t *mp)
         }
         ip6_local_deliver(mp, walk.iw_proto);
         if (reply != NULL) {
-                if (spf_ip6(reply, SPF_OUT, 0, IP6_BASELEN,
+                if (spf_ip6(reply, SPF_OUT, 0, NULL, IP6_BASELEN,
                     MBLKL(reply), IP6_NH_ICMP))
                         ip6_local_deliver(reply, IP6_NH_ICMP);
                 else
@@ -1717,7 +1719,7 @@ ip6_input(struct ip6_link *il, mblk_t *mp)
                 if (walk.iw_proto == IP6_NH_ICMP && end > walk.iw_upper &&
                     ip[walk.iw_upper] >= 128 &&
                     !(fragmented && ip6_nd_type(ip[walk.iw_upper])) &&
-                    spf_ip6(dp, SPF_IN, il->il_muxid, walk.iw_upper, end,
+                    spf_ip6(dp, SPF_IN, il->il_muxid, il->il_name, walk.iw_upper, end,
                     walk.iw_proto))
                         ip6_input_error(il, ip, end, IP6_PARAM_PROBLEM,
                             walk.iw_code, walk.iw_pointer, walk.iw_multicast);
@@ -1744,7 +1746,7 @@ ip6_input(struct ip6_link *il, mblk_t *mp)
                     walk.iw_error)
                         goto out;
         }
-        if (!spf_ip6(dp, SPF_IN, il->il_muxid, walk.iw_upper, end,
+        if (!spf_ip6(dp, SPF_IN, il->il_muxid, il->il_name, walk.iw_upper, end,
             walk.iw_proto))
                 goto out;
         if (walk.iw_proto == IPPROTO_UDP || walk.iw_proto == IPPROTO_TCP) {
@@ -2064,6 +2066,29 @@ ip6_close(queue_t *q, int flag __unused, struct cred *cr __unused)
         return 0;
 }
 
+/* Name an IPv6 link before it starts admitting packets. */
+static int
+ip6_set_name(const struct ip6_ifname *req)
+{
+        struct ip6_link *link = NULL;
+
+        if (req->in_name[0] == '\0' || !spf_ifname_valid(req->in_name) ||
+            strcmp(req->in_name, "lo0") == 0 || strcmp(req->in_name, "external") == 0)
+                return EINVAL;
+        for (struct ip6_link *il = ip6_links; il != NULL; il = il->il_next) {
+                if (il->il_muxid == req->in_muxid)
+                        link = il;
+                else if (strcmp(il->il_name, req->in_name) == 0)
+                        return EEXIST;
+        }
+        if (link == NULL)
+                return ENXIO;
+        if (link->il_state != IP6_IDLE)
+                return EBUSY;
+        memcpy(link->il_name, req->in_name, sizeof(link->il_name));
+        return 0;
+}
+
 static int
 ip6_uwput(queue_t *q, mblk_t *mp)
 {
@@ -2111,6 +2136,12 @@ ip6_uwput(queue_t *q, mblk_t *mp)
                 case I_PUNLINK:
                         if (len >= sizeof(struct linkblk))
                                 error = ip6_link_ioctl(ioc->ioc_cmd, data);
+                        break;
+                case IP6_IFNAME:
+                        if (ioc->ioc_cr == NULL || !CRED_ISROOT(ioc->ioc_cr))
+                                error = EPERM;
+                        else if (len == sizeof(struct ip6_ifname))
+                                error = ip6_set_name(data);
                         break;
                 case IP6_IFATTACH: {
                         const struct ip6_ifattach *ia = data;
