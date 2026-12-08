@@ -1895,4 +1895,35 @@ this checker.
 `make test-xfs-native` covers both sector sizes, protection of existing
 files, rejection of damaged metadata, ownership conflicts, broken
 directory indexes, disconnected ancestry cycles and classification of
-a dirty native journal. Migration verification remains Stage 4 work.
+a dirty native journal.
+
+### Stage 4 migration by copying files
+
+Create a fresh destination volume. In Belka, mount the source read-only
+and the destination read-write. As root, copy the contents of the source
+mount using the installed `pax`:
+
+```sh
+(cd /mnt/source && pax -rw -pe . /mnt/destination)
+```
+
+The copy preserves regular file contents, hard links within the
+selected tree, symlink targets, logical sparse data, modes, and numeric
+owners and groups. This `pax` preserves atime and mtime to whole seconds.
+It creates new ctimes as it sets destination metadata. Extended
+attributes and ACLs require a separate metadata-aware migration path.
+
+When copying to stock V4, an atime or mtime outside signed 32-bit
+seconds causes `pax` to report a timestamp error and exit nonzero.
+The kernel rejects the timestamp update before changing the inode's
+times. File creation and content copying may already have succeeded,
+so treat a destination from a failed copy as incomplete. Keep the
+source until the copy succeeds, the destination unmounts cleanly,
+and its offline checker accepts it.
+
+`make test-xfs-migration MKFS_XFS=/usr/sbin/mkfs.xfs` exercises
+stock V4 to native and native back to stock on 512-byte and 4 KiB
+sectors. It checks the copied tree, including a pre-1970 directory
+mtime and a file mtime at the last stock V4 second. It also exercises
+a native copy of a 2040 mtime and the failure to transfer that time
+to stock V4.

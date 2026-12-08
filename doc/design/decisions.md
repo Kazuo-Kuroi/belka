@@ -6954,3 +6954,13 @@ The checker uses the same extent and B+tree decoder as the host orphan
 reclaim path. It checks block ownership across allocation metadata and
 both inode forks, then tests namespace connectivity and lookup index
 coverage on the clean image.
+
+
+## Stock and native XFS migration (2026-12-08)
+
+The Stage 4 migration path copies files into a freshly formatted
+volume using Belka's `pax -rw -pe`. Both copy directions are covered
+on 512-byte and 4 KiB sectors. Stock V4 rejects a 2040 timestamp
+with `EOVERFLOW`, leaving the target inode's timestamps intact.
+The tool's timestamp precision and metadata coverage are documented
+under [Stage 4 migration](xfs-v4.md#stage-4-migration-by-copying-files).

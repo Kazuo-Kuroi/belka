@@ -835,6 +835,23 @@ test-xfs-interop: test-xfs
 	    sh tools/xfs-interop.sh $(CONDRIVE) $(XFS_TEST_DIR) $(QEMU) \
 	    $(call QEMU_ROOT_FLAGS,$(XFS_TEST_DIR)/interop/root.img) -cdrom $(BOOT_ISO)
 
+# Copy between native and stock images through the guest VFS and pax.
+XFS_MIGRATE_DIR := $(BUILD)/xfs-migration
+.PHONY: test-xfs-migration
+test-xfs-migration: xfs-native-tools $(BOOT_ISO) $(ROOT_DEPS) $(CONDRIVE) \
+                    $(LIBC_DBGDIR)/xfsmigtime-static \
+                    tools/xfs-migration-test.sh usr/tests/xfs-migration.script \
+                    usr/tests/xfs-migration.sh
+	@mkdir -p $(XFS_MIGRATE_DIR)
+	sh tools/mkroot.sh $(XFS_MIGRATE_DIR)/root.img $(SYS_DIR) $(LIBC_SODIR)
+	printf '%s\n' 'write $(LIBC_DBGDIR)/xfsmigtime-static /usr/tests/xfsmigtime' \
+	    'write usr/tests/xfs-migration.sh /usr/tests/xfs-migration.sh' | \
+	    $(DEBUGFS) -w -f - $(XFS_MIGRATE_DIR)/root.img
+	MKFS_XFS=$(MKFS_XFS) XFS_REPAIR=$(XFS_REPAIR_CMD) \
+	    sh tools/xfs-migration-test.sh $(CONDRIVE) $(XFS_MIGRATE_DIR) \
+	    $(XFS_MKFS_NATIVE) $(XFS_LOGCHECK) $(QEMU) \
+	    $(call QEMU_ROOT_FLAGS,$(XFS_MIGRATE_DIR)/root.img) -cdrom $(BOOT_ISO)
+
 # A panic shown on a display a user-mode driver lent the console: the
 # normal root image, booted from the normal ISO (no debugexit, so the
 # kernel stays halted after it), with QEMU's RV100 beside the standard
