@@ -139,6 +139,7 @@ static struct e1000g_softc *e1000g_units[E1000_MAXUNITS];
 
 static void e1k_report_due(void *);
 static void pch_k1(struct e1000g_softc *, int, uint32_t);
+static void pch_report(struct e1000g_softc *);
 
 static uint32_t
 e1k_read(struct e1000g_softc *sc, uint32_t reg)
@@ -434,6 +435,8 @@ e1k_report(struct e1000g_softc *sc)
             e1k_read(sc, E1000_RDH), e1k_read(sc, E1000_RDT),
             e1k_read(sc, E1000_STATUS), e1k_read(sc, E1000_CTRL),
             e1k_read(sc, E1000_RCTL), e1k_read(sc, E1000_TCTL));
+        if ((sc->e1k_chip->ec_flags & E1K_PCH) != 0)
+                pch_report(sc);
         if (--sc->e1k_reports > 0)
                 sc->e1k_report_to = timeout(e1k_report_due, sc,
                     E1K_REPORT_TICKS);
@@ -570,6 +573,38 @@ static int
 pch_phy_write(struct e1000g_softc *sc, int reg, uint16_t val)
 {
         return pch_mdic(sc, sc->e1k_phy, reg, E1000_MDIC_OP_WRITE, &val);
+}
+
+/*
+ * For e1000g_report: what the PHY negotiated (its control and status,
+ * both sides' abilities, 1000BASE-T's), and the MAC registers that say
+ * who owns the PHY and how the MAC reaches it.
+ */
+static void
+pch_report(struct e1000g_softc *sc)
+{
+        static const int regs[] = { MII_BMCR, MII_BMSR, MII_ANAR, MII_ANLPAR,
+            MII_GTCR, MII_GTSR };
+        uint16_t v[sizeof(regs) / sizeof(regs[0])];
+        int got = 0;
+
+        if (pch_acquire(sc) == 0) {
+                for (got = 0; got < (int)(sizeof(regs) / sizeof(regs[0]));
+                    got++)
+                        if (pch_phy_read(sc, regs[got], &v[got]) != 0)
+                                break;
+                pch_release(sc);
+        }
+        if (got == (int)(sizeof(regs) / sizeof(regs[0])))
+                printf("%s: PHY BMCR %#x BMSR %#x ANAR %#x ANLPAR %#x "
+                    "GTCR %#x GTSR %#x\n", sc->e1k_dl.de_name, v[0], v[1],
+                    v[2], v[3], v[4], v[5]);
+        else
+                printf("%s: PHY unreadable (%d registers read)\n",
+                    sc->e1k_dl.de_name, got);
+        printf("%s: CTRL_EXT %#x FWSM %#x EXTCNF_CTRL %#x\n",
+            sc->e1k_dl.de_name, e1k_read(sc, E1000_CTRL_EXT),
+            e1k_read(sc, E1000_FWSM), e1k_read(sc, E1000_EXTCNF_CTRL));
 }
 
 /*

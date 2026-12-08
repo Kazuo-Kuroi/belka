@@ -93,8 +93,13 @@
 #define  MII_BMCR_ISOLATE       0x0400
 #define  MII_BMCR_PDOWN         0x0800
 #define  MII_BMCR_ANENABLE      0x1000
+#define MII_BMSR                1               /* status */
 #define MII_PHYID1              2
 #define MII_PHYID2              3
+#define MII_ANAR                4               /* what we advertise */
+#define MII_ANLPAR              5               /* what the partner does */
+#define MII_GTCR                9               /* 1000BASE-T control */
+#define MII_GTSR                10              /* 1000BASE-T status */
 
 /* Interrupts. */
 #define E1000_ICR               0x00c0          /* causes; write 1 to clear */
