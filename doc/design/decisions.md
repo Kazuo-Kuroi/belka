@@ -6858,3 +6858,19 @@ new 64-inode chunk first. Details are in
 - **No inode B+tree split yet.** A full leaf holds 255 chunks (16,320
   inodes) in a group, which the fixtures and test images do not reach.
   Splitting it, and freeing chunks that become wholly free, come later.
+
+## MSI-X entries masked before use (2026-12-07)
+
+This revises
+[MSI and MSI-X interrupt affinity](#msi-and-msi-x-interrupt-affinity-2026-11-26).
+
+- When a function's MSI-X table is first mapped, every entry is masked
+  before MSI-X is enabled. Only the entries a driver programs are
+  unmasked. Previously the other entries kept whatever reset or the
+  firmware left in them.
+- An entry nobody programs has message address 0. A device can still
+  signal on it: an NVMe controller always signals its admin queue on
+  vector 0, which Belka's driver polls and does not program. On the
+  NUC6i5SY, VT-d reported a Crucial P310 writing to page 0 during its
+  attach. An unmasked entry 0 is the likely cause, not yet confirmed
+  on that machine. A masked entry only sets its pending bit.

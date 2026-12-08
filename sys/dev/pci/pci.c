@@ -411,6 +411,16 @@ pci_msix_establish_on(struct pci_dev *pd, int entry, int flags, int cpu,
                     (size_t)n * PCI_MSIX_ENTRY_SIZE);
                 if (pd->pd_msix_table == NULL)
                         return NULL;
+                /*
+                 * Every entry masked before MSI-X is turned on: an entry
+                 * no driver programs keeps its reset message, address 0,
+                 * and a device that signals on it anyway (an NVMe
+                 * controller's admin queue, polled) would write there if
+                 * reset or firmware left the entry unmasked.
+                 */
+                for (int i = 0; i < n; i++)
+                        pd->pd_msix_table[i * (PCI_MSIX_ENTRY_SIZE / 4) +
+                            PCI_MSIX_ENTRY_VCTL / 4] |= PCI_MSIX_VCTL_MASK;
         }
         if ((cookie = intr_establish_msi_on(flags, cpu, fn, arg, name, &addr,
             &data)) == NULL)
