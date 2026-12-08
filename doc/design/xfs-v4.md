@@ -1023,8 +1023,8 @@ back after a plain read-only remount and checks that creating a file and
 appending fail with `EOPNOTSUPP`. On the host,
 `tools/xfs-writer-check.sh` requires both copies to pass `xfs_repair -n`
 with a clean journal, and reads the new attributes back with `xfs_db`.
-A Linux V4 kernel reading these copies, or replaying a commit cut short,
-remains a manual check.
+The [stock-kernel exchange](#stage-3-stock-kernel-exchange) exercises the
+same inode-core transaction in both replay directions.
 
 ### Stage 3 writer: truncation
 
@@ -1248,7 +1248,7 @@ the superblock as partial buffers. The homes are written and flushed
 after it, as with the other transactions.
 
 Not yet: a narrow short-form directory and an inode number past
-32 bits; and symbolic links and special files. All fail with
+32 bits; and special files. Symbolic links are described below. All fail with
 `EOPNOTSUPP` before any change. Lookups and `readdir` now hold the
 directory's rwlock shared. Directories past short form, and `mkdir`,
 are described under "Stage 3 writer: directories". A volume with no
@@ -1301,7 +1301,7 @@ orphans (see "Mount-time recovery"). A free that fails
 on a live mount leaves the inode on its list and says so; a later clean
 unmount does not reclaim it.
 
-Not yet: symbolic links and special files; a file with an attribute
+Not yet: special files; a file with an attribute
 fork outside the inode or a B+tree data fork; a short-form directory
 with eight-byte inode numbers. All fail with `EOPNOTSUPP` before any
 change. An immutable or append-only file gives `EPERM`. Removal from a
@@ -1491,8 +1491,7 @@ makes its index entry stale. Rename repoints an entry in place. Each
 change logs the changed chunks of the data blocks it read and of the
 leaf, and the best-free entry of the data block it changed. Data blocks
 that become empty stay until the directory is removed. A leaf that
-cannot index one more name fails with `EOPNOTSUPP` before any change:
-the node form, with several leaves and free-index blocks, comes later.
+cannot index one more name grows into node form as described below.
 
 Removing a leaf directory frees its data blocks and its leaf together
 when the last reference goes: one transaction logs the core with size,
@@ -1674,3 +1673,75 @@ new directory on the 512-byte writer copy and 91 files in seven
 short-form directories on the 4 KiB copy, more than either has free, and
 reads them back after a remount; `xfs_repair -n` accepts both images
 and the superblocks count one more chunk.
+
+
+### Stage 3 writer for symbolic links
+
+`VOP_SYMLINK` shares the inode and name creation transaction used for
+regular files and directories. The V4 inode holds a short target in its
+literal area. A longer target uses one filesystem block. The writer
+flushes the raw target before publishing the inode extent, allocation
+and directory entry together. A crash before publication leaves the
+block free; replay of a published name sees the complete target.
+Hard links, rename and unlink use the same namespace paths as regular
+files. The last unlink leaves the complete symlink on its unlinked list
+until the transaction that frees its inode and remote block together.
+Last unlink of a stock remote target in another allocation group returns
+`EOPNOTSUPP`.
+
+### Stage 3 writer for node directories
+
+A LEAF1 with no room moves its best-free table to a free-index block and
+becomes LEAFN. When that leaf fills, the writer splits it into two sibling
+leaves and puts a level-one node at the original index address. Later
+splits update the adjacent sibling and the root's upper hash bounds in the
+same checkpoint. Shape changes are separate transactions so the name
+operation can commit atomically after space is available. Directory data,
+index and free-index mappings use the extent writer, including its
+single-level B+tree extent maps.
+
+Name operations use the root's bounds and continue across neighboring
+leaves on hash collisions. Removal leaves a stale index entry available
+for compaction on subsequent insertions. Empty data blocks and index
+leaves stay allocated until directory removal. Empty directories can
+release their metadata blocks and extent-map leaves with cancel items in
+one checkpoint, within the existing single-group reclamation limit.
+
+The writer supports 4 KiB directory blocks, one free-index block and one
+level of directory index nodes. Growing past those bounds returns
+`EOPNOTSUPP`. Stock directory formats outside those bounds remain
+readable.
+[XFS directory format](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/directories.asciidoc#Node_Directories)
+
+
+### Stage 3 stock-kernel exchange
+
+`make test-xfs-interop MKFS_XFS=/usr/sbin/mkfs.xfs` runs the standard XFS
+suite and then uses disposable copies of the 512-byte and 4 KiB sector
+writer images. It needs an installed Linux kernel with
+`CONFIG_XFS_SUPPORT_V4=y`, matching installed modules, BusyBox and cpio.
+The defaults are the running kernel release and `/boot/vmlinuz-$(uname -r)`.
+Set `XFS_LINUX_RELEASE`, `XFS_LINUX_KERNEL` or `XFS_LINUX_BUSYBOX` to use
+different installed versions. Output and images are in the XFS test
+directory's `interop` subdirectory.
+
+1. Linux mounts the Belka writer images, checks data Belka wrote and
+   adds a file to each image before clean unmount. Belka then mounts those
+   images for writing and checks the new files.
+2. A QEMU write fault leaves Belka's committed inode mode changes in
+   the journal while the home inodes retain their old modes. Linux
+   mounts and replays the changes.
+3. Linux changes the same mode on separate copies, fsyncs the inodes,
+   and resets without unmounting. Belka replays the pending changes.
+
+The host checks that the journals are dirty and the home inode modes
+are old before replay. Afterward it checks the new modes, clean journals
+and `xfs_repair -n` on all four images. The first run passed with Linux
+`7.0.2-6-pve`. This covers clean volume exchange and stock inode-core
+replay; allocation, namespace and Belka recovery-checkpoint replay
+still need stock-kernel cut fixtures. The writer remains opt-in.
+
+The live-commit power-cut self-test also exercises the signed 32-bit
+timestamp endpoints on both sector sizes. Explicit times one second
+past either endpoint fail with `EOVERFLOW` before any disk write,
+including when the same request asks to truncate the file.

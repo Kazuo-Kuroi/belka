@@ -82,7 +82,10 @@
 #define XFS_BLFT_DINO           8
 #define XFS_BLFT_DIR_BLOCK      10
 #define XFS_BLFT_DIR_DATA       11
+#define XFS_BLFT_DIR_FREE       12
 #define XFS_BLFT_DIR_LEAF1      13
+#define XFS_BLFT_DIR_LEAFN      14
+#define XFS_BLFT_DA_NODE        15
 #define XFS_BLFT_SB             18
 #define XFS_BUF_CHUNK           128
 #define XFS_BUF_MAX_BYTES       (64 * 1024)

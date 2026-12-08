@@ -197,12 +197,23 @@ expect \r\nmaptest: ok\r\nmapw-0\r\n 30000
 # A hundred creates use up the free inodes and take a new chunk.
 send mkdir /mnt/xfs/many && cd /mnt/xfs/many && i=0 && while [ $i -lt 100 ]; do echo $i > f-$i || break; i=$((i + 1)); done; cd /; ls /mnt/xfs/many | wc -l; cat /mnt/xfs/many/f-99; echo many-$?\r
 expect \r\n100\r\n99\r\nmany-0\r\n 120000
+# Add and remove names in the stock node directory, whose fork is already a B+tree.
+send cd /mnt/xfs/node && ln entry-0000-with-a-long-name node-hard && mv node-hard node-moved && mv node-moved entry-0001-with-a-long-name && rm entry-0001-with-a-long-name && mkdir node-sub && rmdir node-sub && echo node-stock-ok; cd /\r
+expect \r\nnode-stock-ok\r\n 30000
+# Use one inode to grow a new directory through LEAF1, LEAFN and a node root.
+send mkdir /mnt/xfs/grown-node && cd /mnt/xfs/grown-node && echo grown > origin && i=0 && while [ $i -lt 540 ]; do ln origin n-$i || break; i=$((i + 1)); done; echo node-grown-$i; rm n-0 n-300 && mv n-539 renamed && cat renamed && ls | wc -l; cd /\r
+expect \r\nnode-grown-540\r\ngrown\r\n539\r\n 180000
+# Link names survive a read-only remount, and unlink reclaims both fork forms.
+send cd /mnt/xfs/small && T=$(printf './%.0s' $(seq 1 100))hello && ln -s hello local-new && ln -s "$T" remote-new && cat local-new remote-new && ln -s "$T" remote-gone && rm remote-gone && mv local-new local-moved && echo symlink-ok; cd /\r
+expect \r\nBelka XFS V4\r\nmore\r\nBelka XFS V4\r\nmore\r\nsymlink-ok\r\n 30000
 send umount /mnt/xfs; mount -F xfs -o ro /dev/vd4 /mnt/xfs && stat -f '%Lp %u %g' /mnt/xfs/small/hello; cat /mnt/xfs/small/new; cat /mnt/xfs/small/tree/sub/f; cat /mnt/xfs/small/tree/sub/moved; cat /mnt/xfs/small/from-leaf; ls /mnt/xfs/small/big | wc -l; cat /mnt/xfs/small/many-files-with-long-names-11; wc -c < /mnt/xfs/data/extents; tail -c 9 /mnt/xfs/data/extents | dd bs=4 count=1 2>/dev/null; echo; umount /mnt/xfs\r
 expect \r\n751 12 34\r\ncreated\r\nagain\r\ninner\r\ncreated\r\nagain\r\nleaf\r\n38\r\n12\r\n193849\r\nxxxx\r\n 30000
 send mount -F xfs -o ro /dev/vd4 /mnt/xfs && tr -d '\\000' < /mnt/xfs/data/mapped | tr '\\n' ' '; echo; umount /mnt/xfs\r
 expect \r\nsecond-000000 mapped-000001 mapped-000002 mapped-000003 mapped-000004 second-000005 \r\n 30000
 send mount -F xfs -o ro /dev/vd4 /mnt/xfs && ls /mnt/xfs/many | wc -l && cat /mnt/xfs/many/f-0 /mnt/xfs/many/f-99; umount /mnt/xfs\r
 expect \r\n100\r\n0\r\n99\r\n 30000
+send mount -F xfs -o ro /dev/vd4 /mnt/xfs && cat /mnt/xfs/small/local-moved /mnt/xfs/small/remote-new /mnt/xfs/grown-node/renamed && ! ls /mnt/xfs/grown-node/n-300 /mnt/xfs/node/entry-0001-with-a-long-name 2>/dev/null && umount /mnt/xfs; echo node-remount-$?\r
+expect \r\nBelka XFS V4\r\nmore\r\nBelka XFS V4\r\nmore\r\ngrown\r\nnode-remount-0\r\n 30000
 send mount -F xfs -o writer /dev/nvd1 /mnt/xfs && chmod 640 /mnt/xfs/small/hello && chown 56:78 /mnt/xfs/small/hello && true > /mnt/xfs/data/extents && echo 4k >> /mnt/xfs/small/hello && echo four > /mnt/xfs/small/new4k && echo gone > /mnt/xfs/small/gone && rm /mnt/xfs/small/gone && ! ls /mnt/xfs/small/gone 2>/dev/null && mkdir /mnt/xfs/small/d4k && touch /mnt/xfs/small/d4k/x && ln /mnt/xfs/small/d4k/x /mnt/xfs/small/y4k && mv /mnt/xfs/small/d4k /mnt/xfs/small/e4k && mkdir /mnt/xfs/small/z4k && mv /mnt/xfs/small/z4k /mnt/xfs/small/e4k/z && rmdir /mnt/xfs/small/e4k/z; echo writer-4k-$?\r
 expect \r\nwriter-4k-0\r\n 30000
 send true > /mnt/xfs/data/btree; wc -c < /mnt/xfs/data/btree; echo btree-4k-$?\r

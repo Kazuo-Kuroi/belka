@@ -1183,7 +1183,6 @@ xfs_flush_pages(struct xfs_inode *ip)
  * own. Directories whose rwlocks are taken together are taken in inode
  * number order; a rename also holds the mount's rename mutex.
  */
-#define FT_REG_FILE 1
 #define FT_DIR 2
 #define DIR_MAXLINK 0x7fffffffu
 #define NULL_AGINO UINT32_MAX
@@ -1195,6 +1194,7 @@ struct dir_block {
         unsigned char old[XFS_BLOCK_SIZE], data[XFS_BLOCK_SIZE];
         unsigned char format[XFS_BUF_FORMAT_BYTES(XFS_BLOCK_SIZE)];
         unsigned type;                  /* the buffer type to log it with */
+        int fresh;
 };
 
 /* An inode buffer item for one next-unlinked pointer. */
@@ -1212,6 +1212,24 @@ struct dir_leaf {
         unsigned ndata;
 };
 
+#define DIR_LEAF_LBN    (XFS_DIR_SPACE / XFS_BLOCK_SIZE)
+#define DIR_FREE_LBN    (2 * DIR_LEAF_LBN)
+#define DIR_LEAF1_MAGIC 0xd2f1
+#define DIR_LEAFN_MAGIC 0xd2ff
+#define DIR_NODE_MAGIC  0xfebe
+#define DIR_FREE_MAGIC  0x58443246
+#define DIR_DA_HEADER   16
+#define DIR_DA_CAP      ((XFS_BLOCK_SIZE - DIR_DA_HEADER) / 8)
+#define DIR_FREE_CAP    ((XFS_BLOCK_SIZE - 16) / 2)
+#define DIR_INDEX_SLOTS 6
+
+struct dir_node {
+        struct dir_block free;
+        struct dir_block index[DIR_INDEX_SLOTS];
+        uint32_t lbn[DIR_INDEX_SLOTS];
+        unsigned nindex;
+};
+
 /* A directory that a transaction changes. */
 struct dir_edit {
         struct xfs_inode *dp;
@@ -1220,7 +1238,8 @@ struct dir_edit {
         unsigned capacity;              /* the short form's room */
         int local;
         int leaf;
-        struct dir_leaf *lx;            /* in leaf form */
+        struct dir_leaf *lx;            /* data and index root */
+        struct dir_node *nx;            /* node form */
         unsigned char format[XFS_LOG_INODE_FORMAT], core[XFS_DINODE_CORE];
         unsigned char disk[XFS_BLOCK_SIZE];
         struct dir_block block;
@@ -1231,7 +1250,7 @@ struct inode_edit {
         uint64_t ino;
         struct xfs_inode_addr a;
         int linked;                     /* its next-unlinked pointer changed */
-        unsigned ddata;                 /* local data bytes to log with it */
+        unsigned ddata;                 /* data fork bytes to log with it */
         unsigned char format[XFS_LOG_INODE_FORMAT], core[XFS_DINODE_CORE];
         unsigned char disk[XFS_BLOCK_SIZE];
         struct link_item link;
@@ -1349,6 +1368,7 @@ init_inode(unsigned char *disk, unsigned inode_size, const struct vattr *va,
     const struct timespec *now, uint64_t parent)
 {
         const int dir = va->va_type == VDIR;
+        const unsigned type = dir ? S_IFDIR : va->va_type == VLNK ? S_IFLNK : S_IFREG;
         uint32_t gen;
 
         if (xfs_be16(disk) != XFS_INODE_MAGIC || disk[4] != 2 || xfs_be16(disk + 2) != 0)
@@ -1357,7 +1377,7 @@ init_inode(unsigned char *disk, unsigned inode_size, const struct vattr *va,
         memset(disk + 2, 0, 28);
         memset(disk + 32, 0, 60);
         memset(disk + XFS_INODE_CORE, 0, inode_size - XFS_INODE_CORE);
-        store_be16(disk + 2, (uint16_t)((dir ? S_IFDIR : S_IFREG) | (va->va_mode & 07777)));
+        store_be16(disk + 2, (uint16_t)(type | (va->va_mode & 07777)));
         disk[4] = 2;
         disk[5] = dir ? XFS_LOCAL : XFS_EXTENTS;
         store_be32(disk + 8, (uint32_t)va->va_uid);
@@ -1398,6 +1418,17 @@ log_link(struct link_item *l, const struct xfs_inode_addr *a, const unsigned cha
 static int
 log_dir_block(struct dir_block *db, struct xfs_log_vector *v, size_t *count, size_t *payload)
 {
+        if (db->fresh) {
+                int bytes = xfs_log_encode_full_buffer(db->format, sizeof(db->format), db->daddr,
+                    XFS_BLOCK_SIZE / XFS_LOG_BASIC, db->type);
+
+                if (bytes < 0)
+                        return EINVAL;
+                v[(*count)++] = (struct xfs_log_vector){ db->format, (size_t)bytes };
+                v[(*count)++] = (struct xfs_log_vector){ db->data, XFS_BLOCK_SIZE };
+                *payload += 2 * XFS_LOG_OP_SIZE + (size_t)bytes + XFS_BLOCK_SIZE;
+                return 0;
+        }
         return xfs_log_changed_block(db->format, sizeof(db->format), db->daddr, db->type,
             db->old, db->data, v, count, payload);
 }
@@ -1415,27 +1446,36 @@ dir_read_block(struct xfs_mount *xm, uint64_t fsb, unsigned type, struct dir_blo
         db->fsb = fsb;
         db->daddr = bno * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
         db->type = type;
+        db->fresh = 0;
         memcpy(db->old, db->data, XFS_BLOCK_SIZE);
         return 0;
 }
 
-/*
- * Read directory dp into d and check that it is a live directory that
- * matches the cached one: in short form; in block form, one block the
- * size of a filesystem block; or in leaf form, data blocks from offset
- * zero without holes and one leaf block, all in an extent list. Other
- * forms fail with EOPNOTSUPP. The caller holds dp's rwlock for update
- * and the log lock, and calls dir_close when done.
- */
+/* Resolve a directory block through the cached, committed fork. */
+static int
+dir_map(struct dir_edit *d, uint64_t lbn, uint64_t *fsb)
+{
+        struct xfs_extent ex;
+        int error = xfs_find_extent(d->dp, lbn, &ex);
+
+        if (error != 0)
+                return error;
+        if (ex.count == 0 || lbn < ex.start)
+                return ENOENT;
+        if (ex.unwritten || lbn - ex.start >= ex.count)
+                return EIO;
+        *fsb = ex.disk + (lbn - ex.start);
+        return 0;
+}
+
+/* The writer edits 4 KiB directory blocks and a node tree of at most one level. */
 static int
 dir_open(struct dir_edit *d, struct xfs_inode *dp)
 {
         struct xfs_mount *xm = dp->mount;
-        unsigned char *disk = d->disk;
-        const uint64_t leaf_lbn = XFS_DIR_SPACE / XFS_BLOCK_SIZE;
-        struct xfs_extent ex;
-        uint64_t size, next = 0;
-        unsigned nextents;
+        unsigned char *disk = d->disk, *index, *free;
+        uint64_t size, fsb;
+        unsigned ndata, magic, count, used = 0;
         int error;
 
         d->dp = dp;
@@ -1454,43 +1494,84 @@ dir_open(struct dir_edit *d, struct xfs_inode *dp)
         d->local = disk[5] == XFS_LOCAL;
         if (d->local)
                 return size > d->capacity ? EIO : 0;
-        nextents = xfs_be32(disk + 76);
-        if (disk[5] != XFS_EXTENTS || xm->dir_shift != 0 || size == 0 ||
-            size % XFS_BLOCK_SIZE != 0 || size > XFS_DIR_SPACE)
+        if ((disk[5] != XFS_EXTENTS && disk[5] != XFS_BTREE) || xm->dir_shift != 0 ||
+            size == 0 || size % XFS_BLOCK_SIZE != 0 || size > XFS_DIR_SPACE)
                 return EOPNOTSUPP;
-        if (nextents != dp->nextents || nextents == 0 || nextents * 16 > d->capacity)
+        if (xfs_be32(disk + 76) != dp->nextents || dp->nextents == 0 ||
+            (disk[5] == XFS_EXTENTS && dp->nextents > d->capacity / 16))
                 return EIO;
-        if (size == XFS_BLOCK_SIZE && nextents == 1) {
-                xfs_decode_extent(disk + XFS_INODE_CORE, &ex);
-                if (ex.start != 0 || ex.count != 1 || ex.unwritten)
-                        return EIO;
-                if ((error = dir_read_block(xm, ex.disk, XFS_BLFT_DIR_BLOCK, &d->block)) != 0)
+        ndata = (unsigned)(size / XFS_BLOCK_SIZE);
+        if (ndata == 1 && dp->nextents == 1) {
+                if ((error = dir_map(d, 0, &fsb)) == 0)
+                        error = dir_read_block(xm, fsb, XFS_BLFT_DIR_BLOCK, &d->block);
+                if (error != 0)
                         return error;
-                return xfs_be32(d->block.data) == 0x58443242 ? 0 : EOPNOTSUPP;
+                return xfs_be32(d->block.data) == 0x58443242 ? 0 : EIO;
         }
 
-        /* Leaf form: data extents in order up to the size, then the leaf. */
-        for (unsigned i = 0; i + 1 < nextents; i++) {
-                xfs_decode_extent(disk + XFS_INODE_CORE + 16 * i, &ex);
-                if (ex.unwritten || ex.start != next)
-                        return ex.start >= leaf_lbn ? EOPNOTSUPP : EIO;
-                next += ex.count;
-        }
-        xfs_decode_extent(disk + XFS_INODE_CORE + 16 * (nextents - 1), &ex);
-        if (next != size / XFS_BLOCK_SIZE || ex.start != leaf_lbn || ex.count != 1 ||
-            ex.unwritten)
-                return ex.start > leaf_lbn || ex.count != 1 ? EOPNOTSUPP : EIO;
         if (d->lx == NULL)
                 d->lx = kmem_alloc(sizeof(*d->lx), KM_SLEEP);
         d->lx->ndata = 0;
-        error = dir_read_block(xm, ex.disk, XFS_BLFT_DIR_LEAF1, &d->lx->leaf);
-        if (error == 0 && xfs_dir_leaf_count(d->lx->leaf.data, XFS_BLOCK_SIZE) < 0)
-                error = xfs_be16(d->lx->leaf.data + 8) == 0xfebe ? EOPNOTSUPP : EIO;
-        if (error == 0 && xfs_be32(d->lx->leaf.data + XFS_BLOCK_SIZE - 4) != next)
-                error = EIO;
-        if (error == 0)
+        if ((error = dir_map(d, DIR_LEAF_LBN, &fsb)) == 0)
+                error = dir_read_block(xm, fsb, XFS_BLFT_DIR_LEAF1, &d->lx->leaf);
+        if (error != 0)
+                return error == ENOENT ? EIO : error;
+        index = d->lx->leaf.data;
+        magic = xfs_be16(index + 8);
+        if (magic == DIR_LEAF1_MAGIC) {
+                if (xfs_dir_leaf_count(index, XFS_BLOCK_SIZE) < 0 ||
+                    xfs_be32(index + XFS_BLOCK_SIZE - 4) != ndata)
+                        return EIO;
                 d->leaf = 1;
-        return error;
+                return 0;
+        }
+        if (magic == DIR_NODE_MAGIC) {
+                count = xfs_be16(index + 12);
+                if (xfs_be16(index + 14) != 1)
+                        return EOPNOTSUPP;
+                if (count == 0 || count > DIR_DA_CAP || xfs_be64(index) != 0)
+                        return EIO;
+                for (unsigned i = 0; i < count; i++) {
+                        const unsigned char *entry = index + DIR_DA_HEADER + 8 * i;
+                        uint32_t child = xfs_be32(entry + 4);
+
+                        if (child <= DIR_LEAF_LBN || child >= DIR_FREE_LBN ||
+                            (i != 0 && xfs_be32(entry) < xfs_be32(entry - 8)))
+                                return EIO;
+                }
+                d->lx->leaf.type = XFS_BLFT_DA_NODE;
+        } else if (magic == DIR_LEAFN_MAGIC) {
+                if (xfs_be64(index) != 0 || xfs_dir_leaf_count(index, XFS_BLOCK_SIZE) < 0)
+                        return EIO;
+                d->lx->leaf.type = XFS_BLFT_DIR_LEAFN;
+        } else {
+                return EIO;
+        }
+
+        if (ndata > DIR_FREE_CAP)
+                return EOPNOTSUPP;
+        if (d->nx == NULL)
+                d->nx = kmem_alloc(sizeof(*d->nx), KM_SLEEP);
+        d->nx->nindex = 0;
+        if ((error = dir_map(d, DIR_FREE_LBN, &fsb)) == 0)
+                error = dir_read_block(xm, fsb, XFS_BLFT_DIR_FREE, &d->nx->free);
+        if (error != 0)
+                return error == ENOENT ? EIO : error;
+        free = d->nx->free.data;
+        if (xfs_be32(free) != DIR_FREE_MAGIC || xfs_be32(free + 4) != 0 ||
+            xfs_be32(free + 8) != ndata || xfs_be16(free + 16) == 0xffff)
+                return EIO;
+        for (unsigned i = 0; i < ndata; i++) {
+                unsigned best = xfs_be16(free + 16 + 2 * i);
+
+                if (best != 0xffff && best > XFS_BLOCK_SIZE - 16)
+                        return EIO;
+                used += best != 0xffff;
+        }
+        if (used != xfs_be32(free + 12))
+                return EIO;
+        d->leaf = 1;
+        return 0;
 }
 
 static void
@@ -1499,6 +1580,9 @@ dir_close(struct dir_edit *d)
         if (d->lx != NULL)
                 kmem_free(d->lx, sizeof(*d->lx));
         d->lx = NULL;
+        if (d->nx != NULL)
+                kmem_free(d->nx, sizeof(*d->nx));
+        d->nx = NULL;
 }
 
 
@@ -1519,24 +1603,6 @@ dir_set_size(struct dir_edit *d, uint64_t size)
 {
         store_be32(d->disk + 56, (uint32_t)(size >> 32));
         store_be32(d->disk + 60, (uint32_t)size);
-}
-
-/* The filesystem block that holds d's logical block lbn. */
-static int
-dir_map(struct dir_edit *d, uint64_t lbn, uint64_t *fsb)
-{
-        const unsigned nextents = xfs_be32(d->disk + 76);
-
-        for (unsigned i = 0; i < nextents; i++) {
-                struct xfs_extent ex;
-
-                xfs_decode_extent(d->disk + XFS_INODE_CORE + 16 * i, &ex);
-                if (lbn >= ex.start && lbn - ex.start < ex.count) {
-                        *fsb = ex.disk + (lbn - ex.start);
-                        return 0;
-                }
-        }
-        return EIO;
 }
 
 /* Data block lbn of leaf directory d, read once per transaction. */
@@ -1566,34 +1632,92 @@ dir_data(struct dir_edit *d, uint64_t lbn, struct dir_block **dbp)
         return 0;
 }
 
-/*
- * Find name in leaf directory d through the leaf's index: its data block,
- * its offset there, its data address and its inode.
- */
-static int
-leaf_find(struct dir_edit *d, const char *name, size_t len, struct dir_block **dbp,
-    unsigned *at, uint32_t *address, uint64_t *ino)
+/* The first child whose upper hash bound covers hash, or the last child. */
+static unsigned
+node_slot(const unsigned char *root, uint32_t hash)
 {
-        const unsigned char *leaf = d->lx->leaf.data;
-        const uint32_t hash = xfs_da_hash((const unsigned char *)name, len);
+        unsigned first = 0, last = xfs_be16(root + 12) - 1;
+
+        while (first < last) {
+                unsigned mid = first + (last - first) / 2;
+
+                if (xfs_be32(root + DIR_DA_HEADER + 8 * mid) < hash)
+                        first = mid + 1;
+                else
+                        last = mid;
+        }
+        return first;
+}
+
+/* Read an index leaf once per namespace transaction. */
+static int
+node_leaf(struct dir_edit *d, unsigned slot, struct dir_block **dbp)
+{
+        struct dir_node *nx = d->nx;
+        const unsigned char *root = d->lx->leaf.data;
+        const unsigned char *entry = root + DIR_DA_HEADER + 8 * slot;
+        const uint32_t lbn = xfs_be32(entry + 4);
+        struct dir_block *db;
+        uint64_t fsb;
+        uint32_t bound = 0;
+        int error, count;
+
+        for (unsigned i = 0; i < nx->nindex; i++)
+                if (nx->lbn[i] == lbn) {
+                        *dbp = &nx->index[i];
+                        return 0;
+                }
+        if (nx->nindex == DIR_INDEX_SLOTS)
+                return EOPNOTSUPP;
+        db = &nx->index[nx->nindex];
+        if ((error = dir_map(d, lbn, &fsb)) == 0)
+                error = dir_read_block(d->dp->mount, fsb, XFS_BLFT_DIR_LEAFN, db);
+        if (error != 0)
+                return error == ENOENT ? EIO : error;
+        count = xfs_dir_leaf_count(db->data, XFS_BLOCK_SIZE);
+        if (xfs_be16(db->data + 8) != DIR_LEAFN_MAGIC || count <= 0 ||
+            xfs_be32(db->data) != (slot + 1 < xfs_be16(root + 12) ?
+            xfs_be32(entry + 12) : 0) ||
+            xfs_be32(db->data + 4) != (slot != 0 ? xfs_be32(entry - 4) : 0))
+                return EIO;
+        (void)xfs_dir_leaf_entry(db->data, (unsigned)count - 1, &bound);
+        if (bound != xfs_be32(entry) ||
+            (slot != 0 && xfs_be32(db->data + DIR_DA_HEADER) < xfs_be32(entry - 8)))
+                return EIO;
+        nx->lbn[nx->nindex++] = lbn;
+        *dbp = db;
+        return 0;
+}
+
+/* Find name through one leaf, returning the data address and inode. */
+static int
+index_find(struct dir_edit *d, const unsigned char *leaf, uint32_t hash,
+    const char *name, size_t len, struct dir_block **dbp, unsigned *at,
+    uint32_t *address, uint64_t *ino)
+{
         const unsigned count = xfs_be16(leaf + 12);
-        uint32_t h = 0, addr;
+        uint32_t h = 0;
 
         for (unsigned i = 0; i < count; i++) {
                 const unsigned char *e;
+                uint32_t addr = xfs_dir_leaf_entry(leaf, i, &h);
                 uint64_t offset;
+                int error;
 
-                addr = xfs_dir_leaf_entry(leaf, i, &h);
                 if (h > hash)
                         break;
                 if (h != hash || addr == 0)
                         continue;
                 offset = (uint64_t)addr * 8;
-                if (offset >= dir_size(d) || dir_data(d, offset / XFS_BLOCK_SIZE, dbp) != 0)
+                if (offset >= dir_size(d))
                         return EIO;
+                error = dir_data(d, offset / XFS_BLOCK_SIZE, dbp);
+                if (error != 0)
+                        return error == ENOENT ? EIO : error;
                 *at = (unsigned)(offset % XFS_BLOCK_SIZE);
                 e = (*dbp)->data + *at;
-                if (*at < 16 || *at > XFS_BLOCK_SIZE - 16 || xfs_be16(e) == 0xffff)
+                if (*at < 16 || *at > XFS_BLOCK_SIZE - 16 || xfs_be16(e) == 0xffff ||
+                    11u + e[8] + d->dp->mount->ftype > XFS_BLOCK_SIZE - *at)
                         return EIO;
                 if (e[8] == len && memcmp(e + 9, name, len) == 0) {
                         *address = addr;
@@ -1602,6 +1726,57 @@ leaf_find(struct dir_edit *d, const char *name, size_t len, struct dir_block **d
                 }
         }
         return ENOENT;
+}
+
+/* Equal hashes may spill across adjacent leaves in the node tree. */
+static int
+leaf_find(struct dir_edit *d, const char *name, size_t len, struct dir_block **dbp,
+    unsigned *at, uint32_t *address, uint64_t *ino, struct dir_block **leafp)
+{
+        const uint32_t hash = xfs_da_hash((const unsigned char *)name, len);
+        struct dir_block *root = &d->lx->leaf;
+        unsigned count, slot;
+        int error;
+
+        *leafp = root;
+        if (root->type != XFS_BLFT_DA_NODE)
+                return index_find(d, root->data, hash, name, len, dbp, at, address, ino);
+        count = xfs_be16(root->data + 12);
+        slot = node_slot(root->data, hash);
+        for (; slot < count; slot++) {
+                uint32_t bound = xfs_be32(root->data + DIR_DA_HEADER + 8 * slot);
+
+                if (bound < hash)
+                        break;
+                if ((error = node_leaf(d, slot, leafp)) != 0)
+                        return error;
+                error = index_find(d, (*leafp)->data, hash, name, len, dbp, at, address, ino);
+                if (error != ENOENT || bound > hash)
+                        return error;
+        }
+        return ENOENT;
+}
+
+/* The longest free region in data block lbn, or zero for a hole. */
+static unsigned
+dir_best(const struct dir_edit *d, unsigned lbn)
+{
+        unsigned best;
+
+        if (d->nx == NULL)
+                best = xfs_dir_leaf_best(d->lx->leaf.data, XFS_BLOCK_SIZE, lbn);
+        else
+                best = xfs_be16(d->nx->free.data + 16 + 2 * lbn);
+        return best == 0xffff ? 0 : best;
+}
+
+static void
+dir_set_best(struct dir_edit *d, unsigned lbn, unsigned best)
+{
+        if (d->nx == NULL)
+                xfs_dir_leaf_set_best(d->lx->leaf.data, XFS_BLOCK_SIZE, lbn, best);
+        else
+                store_be16(d->nx->free.data + 16 + 2 * lbn, (uint16_t)best);
 }
 
 /* The inode that name names in d, or ENOENT. */
@@ -1613,10 +1788,10 @@ dir_lookup(struct dir_edit *d, const char *name, size_t len, uint64_t *ino)
         int found, error;
 
         if (d->leaf) {
-                struct dir_block *db;
+                struct dir_block *db, *leaf;
                 uint32_t address;
 
-                return leaf_find(d, name, len, &db, &at, &address, ino);
+                return leaf_find(d, name, len, &db, &at, &address, ino, &leaf);
         }
         if (!d->local)
                 return xfs_dir_block_find(d->block.data, XFS_BLOCK_SIZE, xm->ftype, name,
@@ -1743,10 +1918,10 @@ dir_convert(struct dir_edit *d, struct free_trans *t)
         return error;
 }
 
-/* One block for directory d in transaction t, near near, else in any group. */
+/* Allocate a run for directory d near near, or in another group. */
 static int
 dir_alloc_block(struct dir_edit *d, struct free_trans *t, uint64_t near, struct dir_block *db,
-    unsigned type)
+    unsigned type, unsigned length)
 {
         struct xfs_mount *xm = d->dp->mount;
         const uint32_t agmask = (uint32_t)((UINT64_C(1) << xm->ag_shift) - 1);
@@ -1758,7 +1933,7 @@ dir_alloc_block(struct dir_edit *d, struct free_trans *t, uint64_t near, struct 
                 ag = (uint32_t)(((near >> xm->ag_shift) + i) % xm->agcount);
                 if ((error = xfs_alloc_begin(&t->alloc, xm, ag)) == 0)
                         error = xfs_alloc_alloc(&t->alloc, i == 0 ? (uint32_t)near & agmask : 0,
-                            1, 1, &agb, &got);
+                            length, length, &agb, &got);
         }
         if (error != 0)
                 return error;
@@ -1767,71 +1942,12 @@ dir_alloc_block(struct dir_edit *d, struct free_trans *t, uint64_t near, struct 
                 return error;
         db->daddr = bno * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
         db->type = type;
+        db->fresh = 0;
         return 0;
 }
 
-/*
- * Commit a change to leaf directory d's shape: its inode with the extent
- * list, the new block whole, and the chunks of each block it read that
- * changed; then write them home. On success d and the cached inode match.
- */
-static int
-dir_commit_shape(struct dir_edit *d, struct free_trans *t, struct dir_block *fresh)
-{
-        struct xfs_inode *dp = d->dp;
-        struct xfs_mount *xm = dp->mount;
-        struct dir_leaf *lx = d->lx;
-        const unsigned fs_basic = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
-        const unsigned nextents = xfs_be32(d->disk + 76);
-        size_t count = 0, payload;
-        int error = 0, bytes, fbytes;
-
-        bytes = xfs_log_encode_inode_extents(d->format, sizeof(d->format), d->ino,
-            d->a.cluster, d->a.cluster_blocks, d->a.cluster_offset, nextents * 16);
-        fbytes = xfs_log_encode_full_buffer(fresh->format, sizeof(fresh->format),
-            fresh->daddr, fs_basic, fresh->type);
-        if (bytes < 0 || fbytes < 0)
-                return EINVAL;
-        xfs_log_swap_core(d->core, d->disk);
-        t->vectors[count++] = (struct xfs_log_vector){ d->format, (size_t)bytes };
-        t->vectors[count++] = (struct xfs_log_vector){ d->core, XFS_DINODE_CORE };
-        t->vectors[count++] = (struct xfs_log_vector){ dir_fork(d), nextents * 16 };
-        t->vectors[count++] = (struct xfs_log_vector){ fresh->format, (size_t)fbytes };
-        t->vectors[count++] = (struct xfs_log_vector){ fresh->data, XFS_BLOCK_SIZE };
-        payload = XFS_LOG_CHECKPOINT_OVERHEAD + 5 * XFS_LOG_OP_SIZE + (size_t)bytes +
-            XFS_DINODE_CORE + nextents * 16 + (size_t)fbytes + XFS_BLOCK_SIZE;
-        for (unsigned i = 0; i < lx->ndata && error == 0; i++)
-                if (&lx->data[i] != fresh)
-                        error = log_dir_block(&lx->data[i], t->vectors, &count, &payload);
-        if (error == 0 && &lx->leaf != fresh)
-                error = log_dir_block(&lx->leaf, t->vectors, &count, &payload);
-        if (error != 0 ||
-            (error = commit_alloc(xm, &t->alloc, t->vectors, count, payload)) != 0)
-                return error;
-        /* The checkpoint is durable; a failure from here on needs recovery. */
-        d->leaf = 1;
-        dp->format = XFS_EXTENTS;
-        dp->nextents = nextents;
-        memcpy(dp->fork, dir_fork(d), dp->fork_size);
-        dp->attr.va_size = (off_t)dir_size(d);
-        dp->attr.va_nblocks = xfs_be64(d->disk + 64) * (XFS_BLOCK_SIZE / 512);
-        error = write_home(xm, d->a.bno * fs_basic, XFS_BLOCK_SIZE, d->a.offset, d->disk,
-            xm->inode_size);
-        for (unsigned i = 0; i <= lx->ndata && error == 0; i++) {
-                struct dir_block *db = i < lx->ndata ? &lx->data[i] : &lx->leaf;
-
-                if (db == fresh || memcmp(db->old, db->data, XFS_BLOCK_SIZE) != 0)
-                        error = xfs_write_block(xm, db->fsb, db->data);
-                memcpy(db->old, db->data, XFS_BLOCK_SIZE);
-        }
-        if (error == 0)
-                error = xfs_alloc_write_home(&t->alloc);
-        if (error == 0)
-                error = blkdev_flush(xm->dev);
-        if (error != 0)
-                home_failed(xm, error);
-        return error;
-}
+static int dir_commit_mappings(struct dir_edit *, struct free_trans *, uint64_t, uint32_t,
+    unsigned);
 
 /*
  * Turn block-form directory d into a leaf directory, in one transaction:
@@ -1843,8 +1959,6 @@ static int
 dir_to_leaf(struct dir_edit *d, struct free_trans *t)
 {
         struct xfs_mount *xm = d->dp->mount;
-        const uint64_t leaf_lbn = XFS_DIR_SPACE / XFS_BLOCK_SIZE;
-        const uint64_t nblocks = xfs_be64(d->disk + 64);
         struct dir_leaf *lx;
         int error;
 
@@ -1862,71 +1976,259 @@ dir_to_leaf(struct dir_edit *d, struct free_trans *t)
         if ((error = xfs_dir_block_to_leaf(lx->data[0].data, XFS_BLOCK_SIZE, xm->ftype,
             lx->leaf.data)) != 0 ||
             (error = dir_alloc_block(d, t, d->block.fsb + 1, &lx->leaf,
-            XFS_BLFT_DIR_LEAF1)) != 0)
+            XFS_BLFT_DIR_LEAF1, 1)) != 0)
                 return error;
-        memset(lx->leaf.old, 0, XFS_BLOCK_SIZE);
-        encode_extent(dir_fork(d) + 16, leaf_lbn, lx->leaf.fsb, 1, 0);
-        store_be32(d->disk + 76, 2);
-        store_be32(d->disk + 64, (uint32_t)((nblocks + 1) >> 32));
-        store_be32(d->disk + 68, (uint32_t)(nblocks + 1));
-        return dir_commit_shape(d, t, &lx->leaf);
+        lx->leaf.fresh = 1;
+        d->leaf = 1;
+        return dir_commit_mappings(d, t, lx->leaf.fsb, DIR_LEAF_LBN, 1);
 }
 
-/*
- * Give leaf directory d one more data block, empty, in one transaction:
- * the extent list grows (or its last data extent does), the size moves
- * past the block, and the leaf's best-free table gains its entry.
- */
+static int dir_log_blocks(struct dir_edit *, struct xfs_log_vector *, size_t *, size_t *);
+static int dir_write_home(struct dir_edit *);
+
+/* Commit the new mappings and all index/data edits for a shape change. */
+static int
+dir_commit_mappings(struct dir_edit *d, struct free_trans *t,
+    uint64_t fsb, uint32_t lbn, unsigned nnew)
+{
+        struct xfs_inode *dp = d->dp;
+        struct xfs_mount *xm = dp->mount;
+        struct xfs_bmap *b = &t->bmap;
+        size_t count = 0, payload = XFS_LOG_CHECKPOINT_OVERHEAD;
+        unsigned fork_bytes, field;
+        unsigned char *fork;
+        uint64_t nblocks;
+        int error, bytes, begun = 1;
+
+        error = xfs_bmap_load(b, xm, d->disk, d->capacity);
+        if (error == 0)
+                error = xfs_bmap_map(b, lbn, fsb, nnew);
+        if (error != 0)
+                goto out;
+        nblocks = xfs_be64(d->disk + 64) + nnew;
+        store_be32(d->disk + 64, (uint32_t)(nblocks >> 32));
+        store_be32(d->disk + 68, (uint32_t)nblocks);
+        if ((error = xfs_bmap_plan(b, d->disk, &t->alloc, &begun, fsb)) != 0)
+                goto out;
+
+        field = d->disk[5] == XFS_BTREE ? XFS_ILOG_DBROOT : XFS_ILOG_DEXT;
+        fork = field == XFS_ILOG_DBROOT ? b->root : dir_fork(d);
+        fork_bytes = field == XFS_ILOG_DBROOT ? b->root_bytes : xfs_be32(d->disk + 76) * 16;
+        bytes = xfs_log_encode_inode_fork(d->format, sizeof(d->format), d->ino,
+            d->a.cluster, d->a.cluster_blocks, d->a.cluster_offset, field, fork_bytes);
+        if (bytes < 0) {
+                error = EINVAL;
+                goto out;
+        }
+        xfs_log_swap_core(d->core, d->disk);
+        t->vectors[count++] = (struct xfs_log_vector){ d->format, (size_t)bytes };
+        t->vectors[count++] = (struct xfs_log_vector){ d->core, XFS_DINODE_CORE };
+        t->vectors[count++] = (struct xfs_log_vector){ fork, fork_bytes };
+        payload += 3 * XFS_LOG_OP_SIZE + (size_t)bytes + XFS_DINODE_CORE + fork_bytes;
+        if ((error = dir_log_blocks(d, t->vectors, &count, &payload)) != 0 ||
+            (error = xfs_bmap_log(b, t->vectors, &count, &payload)) != 0 ||
+            (error = commit_alloc(xm, &t->alloc, t->vectors, count, payload)) != 0)
+                goto out;
+
+        dp->format = d->disk[5];
+        dp->nextents = xfs_be32(d->disk + 76);
+        memcpy(dp->fork, dir_fork(d), dp->fork_size);
+        dp->attr.va_size = (off_t)dir_size(d);
+        dp->attr.va_nblocks = xfs_be64(d->disk + 64) * (XFS_BLOCK_SIZE / 512);
+        error = dir_write_home(d);
+        if (error == 0)
+                error = xfs_bmap_write_home(b);
+        if (error == 0)
+                error = xfs_alloc_write_home(&t->alloc);
+        if (error == 0)
+                error = blkdev_flush(xm->dev);
+        if (error != 0)
+                home_failed(xm, error);
+        else
+                error = dir_open(d, dp);
+out:
+        xfs_bmap_release(b);
+        return error;
+}
+
+/* Move the leaf's best-free table to the first block of free-index space. */
+static int
+dir_to_node(struct dir_edit *d, struct free_trans *t)
+{
+        struct dir_block *leaf = &d->lx->leaf, *fresh;
+        unsigned char *free;
+        const uint32_t ndata = (uint32_t)(dir_size(d) / XFS_BLOCK_SIZE);
+        const uint32_t lbn = DIR_FREE_LBN;
+        unsigned used = 0;
+        int error;
+
+        d->nx = kmem_alloc(sizeof(*d->nx), KM_SLEEP);
+        d->nx->nindex = 0;
+        fresh = &d->nx->free;
+        if ((error = dir_alloc_block(d, t, leaf->fsb + 1, fresh, XFS_BLFT_DIR_FREE, 1)) != 0)
+                return error;
+        fresh->fresh = 1;
+        free = fresh->data;
+        memset(free, 0, XFS_BLOCK_SIZE);
+        store_be32(free, DIR_FREE_MAGIC);
+        store_be32(free + 8, ndata);
+        for (unsigned i = 0; i < ndata; i++) {
+                unsigned best = xfs_dir_leaf_best(leaf->data, XFS_BLOCK_SIZE, i);
+
+                store_be16(free + 16 + 2 * i, (uint16_t)best);
+                used += best != 0xffff;
+        }
+        store_be32(free + 12, used);
+        memset(leaf->data + XFS_BLOCK_SIZE - 4 - 2 * ndata, 0, 4 + 2 * ndata);
+        store_be16(leaf->data + 8, DIR_LEAFN_MAGIC);
+        leaf->type = XFS_BLFT_DIR_LEAFN;
+        return dir_commit_mappings(d, t, fresh->fsb, lbn, 1);
+}
+
+/* Give an indexed directory one more empty data block. */
 static int
 dir_grow(struct dir_edit *d, struct free_trans *t)
 {
         struct dir_leaf *lx = d->lx;
-        unsigned char *fork = dir_fork(d);
-        const unsigned nextents = xfs_be32(d->disk + 76);
-        const uint64_t lbn = dir_size(d) / XFS_BLOCK_SIZE;
-        const uint64_t nblocks = xfs_be64(d->disk + 64);
-        struct xfs_extent last, leaf;
+        const uint32_t lbn = (uint32_t)(dir_size(d) / XFS_BLOCK_SIZE);
         struct dir_block *db;
+        uint64_t near;
         int error;
 
-        if (!d->leaf || nextents < 2)
-                return EIO;
-        if ((nextents + 1) * 16 > d->capacity || lx->ndata == DIR_DATA_SLOTS ||
-            lbn >= XFS_DIR_SPACE / XFS_BLOCK_SIZE)
+        if (lx->ndata == DIR_DATA_SLOTS || lbn >= DIR_LEAF_LBN ||
+            (d->nx != NULL && lbn >= DIR_FREE_CAP))
                 return EOPNOTSUPP;
-        xfs_decode_extent(fork + 16 * (nextents - 2), &last);
-        xfs_decode_extent(fork + 16 * (nextents - 1), &leaf);
+        if ((error = dir_map(d, lbn - 1, &near)) != 0)
+                return error == ENOENT ? EIO : error;
         db = &lx->data[lx->ndata];
-        if ((error = dir_alloc_block(d, t, last.disk + last.count, db,
-            XFS_BLFT_DIR_DATA)) != 0)
+        if ((error = dir_alloc_block(d, t, near + 1, db, XFS_BLFT_DIR_DATA, 1)) != 0)
                 return error;
+        db->fresh = 1;
         xfs_dir_data_init(db->data, XFS_BLOCK_SIZE);
-        memset(db->old, 0, XFS_BLOCK_SIZE);
         lx->lbn[lx->ndata++] = lbn;
-        if ((error = xfs_dir_leaf_add_best(lx->leaf.data, XFS_BLOCK_SIZE,
-            xfs_dir_data_best(db->data))) != 0)
-                return error == ENOSPC ? EOPNOTSUPP : error;
-        if (db->fsb == last.disk + last.count && last.start + last.count == lbn &&
-            last.count < 0x1fffff) {
-                encode_extent(fork + 16 * (nextents - 2), last.start, last.disk,
-                    last.count + 1, 0);
+        if (d->nx != NULL) {
+                unsigned char *free = d->nx->free.data;
+
+                dir_set_best(d, lbn, xfs_dir_data_best(db->data));
+                store_be32(free + 8, lbn + 1);
+                store_be32(free + 12, xfs_be32(free + 12) + 1);
         } else {
-                encode_extent(fork + 16 * (nextents - 1), lbn, db->fsb, 1, 0);
-                encode_extent(fork + 16 * nextents, leaf.start, leaf.disk, 1, 0);
-                store_be32(d->disk + 76, nextents + 1);
+                error = xfs_dir_leaf_add_best(lx->leaf.data, XFS_BLOCK_SIZE,
+                    xfs_dir_data_best(db->data));
+                if (error != 0)
+                        return error;
         }
         dir_set_size(d, dir_size(d) + XFS_BLOCK_SIZE);
-        store_be32(d->disk + 64, (uint32_t)((nblocks + 1) >> 32));
-        store_be32(d->disk + 68, (uint32_t)(nblocks + 1));
-        return dir_commit_shape(d, t, db);
+        return dir_commit_mappings(d, t, db->fsb, lbn, 1);
+}
+
+/* Find one unused logical block in index space, at or after start. */
+static int
+dir_index_hole(struct dir_edit *d, uint32_t *lbn)
+{
+        while (*lbn < DIR_FREE_LBN) {
+                struct xfs_extent ex;
+                int error = xfs_find_extent(d->dp, *lbn, &ex);
+
+                if (error != 0)
+                        return error;
+                if (ex.count == 0 || *lbn < ex.start)
+                        return 0;
+                if (ex.start + ex.count > DIR_FREE_LBN)
+                        return EIO;
+                *lbn = (uint32_t)(ex.start + ex.count);
+        }
+        return EOPNOTSUPP;
+}
+
+/* Split a full LEAFN, keeping the root and sibling links consistent. */
+static int
+dir_split_leaf(struct dir_edit *d, struct free_trans *t, unsigned slot, struct dir_block *leaf)
+{
+        struct dir_node *nx = d->nx;
+        struct dir_block *root = &d->lx->leaf, *left = leaf, *right, *after = NULL;
+        struct dir_block *fresh;
+        uint32_t lbn = DIR_LEAF_LBN + 1;
+        unsigned char *entry = root->data + DIR_DA_HEADER + slot * 8;
+        const int standalone = root == leaf;
+        const unsigned count = standalone ? 0 : xfs_be16(root->data + 12);
+        const unsigned half = DIR_DA_CAP / 2;
+        const uint32_t next = xfs_be32(leaf->data);
+        uint32_t left_lbn, right_lbn;
+        int error;
+
+        if (count == DIR_DA_CAP)
+                return EOPNOTSUPP;
+        if (next != 0 && (error = node_leaf(d, slot + 1, &after)) != 0)
+                return error;
+        if (nx->nindex + (standalone ? 2 : 1) > DIR_INDEX_SLOTS)
+                return EOPNOTSUPP;
+        if ((error = dir_index_hole(d, &lbn)) != 0)
+                return error;
+        if (standalone) {
+                uint32_t second = lbn + 1;
+
+                if ((error = dir_index_hole(d, &second)) != 0)
+                        return error;
+                if (second != lbn + 1)
+                        return EOPNOTSUPP;
+        }
+        fresh = &nx->index[nx->nindex];
+        if ((error = dir_alloc_block(d, t, leaf->fsb + 1, fresh, XFS_BLFT_DIR_LEAFN,
+            standalone ? 2 : 1)) != 0)
+                return error;
+        fresh->fresh = 1;
+        nx->lbn[nx->nindex++] = lbn;
+        right = fresh;
+        right_lbn = lbn;
+        if (standalone) {
+                left = fresh;
+                memcpy(left->data, leaf->data, XFS_BLOCK_SIZE);
+                right = &nx->index[nx->nindex];
+                right->fsb = left->fsb + 1;
+                right->daddr = left->daddr + XFS_BLOCK_SIZE / XFS_LOG_BASIC;
+                right->type = XFS_BLFT_DIR_LEAFN;
+                right->fresh = 1;
+                left_lbn = lbn;
+                right_lbn = lbn + 1;
+                nx->lbn[nx->nindex++] = right_lbn;
+        } else {
+                left_lbn = xfs_be32(entry + 4);
+        }
+        memset(right->data, 0, XFS_BLOCK_SIZE);
+        memcpy(right->data + DIR_DA_HEADER, left->data + DIR_DA_HEADER + half * 8,
+            (DIR_DA_CAP - half) * 8);
+        memset(left->data + DIR_DA_HEADER + half * 8, 0, (DIR_DA_CAP - half) * 8);
+        store_be16(left->data + 12, half);
+        store_be32(left->data, right_lbn);
+        store_be32(right->data, next);
+        store_be32(right->data + 4, left_lbn);
+        store_be16(right->data + 8, DIR_LEAFN_MAGIC);
+        store_be16(right->data + 12, DIR_DA_CAP - half);
+        if (after != NULL)
+                store_be32(after->data + 4, right_lbn);
+
+        if (standalone) {
+                memset(root->data, 0, XFS_BLOCK_SIZE);
+                root->type = XFS_BLFT_DA_NODE;
+                store_be16(root->data + 8, DIR_NODE_MAGIC);
+                store_be16(root->data + 14, 1);
+        } else {
+                memmove(entry + 16, entry + 8, (count - slot - 1) * 8);
+        }
+        store_be16(root->data + 12, standalone ? 2 : count + 1);
+        store_be32(entry, xfs_be32(left->data + DIR_DA_HEADER + (half - 1) * 8));
+        store_be32(entry + 4, left_lbn);
+        store_be32(entry + 8, xfs_be32(right->data + DIR_DA_HEADER + (DIR_DA_CAP - half - 1) * 8));
+        store_be32(entry + 12, right_lbn);
+        return dir_commit_mappings(d, t, fresh->fsb, lbn, standalone ? 2 : 1);
 }
 
 /*
  * Make room in d for name, before any other change to it: a short-form
  * directory that it would outgrow becomes a block; a block without room
- * becomes a leaf directory; a leaf directory whose data blocks have no
- * room gains one. Each is a transaction of its own. A leaf that cannot
- * index one more name fails with EOPNOTSUPP: the node form comes later.
+ * becomes a leaf directory; a full leaf grows into node form. An
+ * indexed directory whose data blocks have no room gains one.
  */
 static int
 dir_make_room(struct dir_edit *d, struct free_trans *t, const char *name, size_t len)
@@ -1953,31 +2255,55 @@ dir_make_room(struct dir_edit *d, struct free_trans *t, const char *name, size_t
                         return error;
         }
         ndata = (unsigned)(dir_size(d) / XFS_BLOCK_SIZE);
-        for (i = 0; i < ndata; i++)
-                if (xfs_dir_leaf_best(d->lx->leaf.data, XFS_BLOCK_SIZE, i) >= need)
-                        break;
-        if (xfs_dir_leaf_room(d->lx->leaf.data, XFS_BLOCK_SIZE, i < ndata ? 0 : 1) != 0)
-                return EOPNOTSUPP;
+        for (i = 0; i < ndata && dir_best(d, i) < need; i++)
+                ;
+        if (d->nx == NULL) {
+                error = xfs_dir_leaf_room(d->lx->leaf.data, XFS_BLOCK_SIZE, i < ndata ? 0 : 1);
+                if (error == 0)
+                        return i < ndata ? 0 : dir_grow(d, t);
+                if (error != ENOSPC || (error = dir_to_node(d, t)) != 0)
+                        return error;
+        }
+
+        struct dir_block *leaf = &d->lx->leaf;
+        unsigned slot = 0;
+
+        if (leaf->type == XFS_BLFT_DA_NODE) {
+                slot = node_slot(leaf->data, xfs_da_hash((const unsigned char *)name, len));
+                if ((error = node_leaf(d, slot, &leaf)) != 0)
+                        return error;
+        }
+        error = xfs_dir_leaf_room(leaf->data, XFS_BLOCK_SIZE, 0);
+        if (error == ENOSPC)
+                error = dir_split_leaf(d, t, slot, leaf);
+        if (error != 0)
+                return error;
         return i < ndata ? 0 : dir_grow(d, t);
 }
 
-/* Add name to leaf directory d, in a data block with room for it. */
+/* Add name to an indexed directory, in a data block with room for it. */
 static int
 leaf_add(struct dir_edit *d, const char *name, size_t len, uint64_t ino, unsigned type)
 {
         struct xfs_mount *xm = d->dp->mount;
-        unsigned char *leaf = d->lx->leaf.data;
         const unsigned need = (unsigned)(11 + len + xm->ftype + 7) & ~7u;
         const unsigned ndata = (unsigned)(dir_size(d) / XFS_BLOCK_SIZE);
-        struct dir_block *db;
-        unsigned i, at;
-        uint32_t address;
+        const uint32_t hash = xfs_da_hash((const unsigned char *)name, len);
+        struct dir_block *db, *leaf, *root = &d->lx->leaf;
+        unsigned i, at, slot = 0;
+        uint32_t address, bound = 0;
         uint64_t old;
-        int error = leaf_find(d, name, len, &db, &at, &address, &old);
+        int error = leaf_find(d, name, len, &db, &at, &address, &old, &leaf);
 
         if (error != ENOENT)
                 return error == 0 ? EEXIST : error;
-        for (i = 0; i < ndata && xfs_dir_leaf_best(leaf, XFS_BLOCK_SIZE, i) < need; i++)
+        leaf = root;
+        if (root->type == XFS_BLFT_DA_NODE) {
+                slot = node_slot(root->data, hash);
+                if ((error = node_leaf(d, slot, &leaf)) != 0)
+                        return error;
+        }
+        for (i = 0; i < ndata && dir_best(d, i) < need; i++)
                 ;
         if (i == ndata)
                 return EIO;             /* the caller made room */
@@ -1985,37 +2311,39 @@ leaf_add(struct dir_edit *d, const char *name, size_t len, uint64_t ino, unsigne
             (error = xfs_dir_data_add(db->data, XFS_BLOCK_SIZE, xm->ftype, name,
             (unsigned)len, ino, type, &at)) != 0)
                 return error == ENOSPC ? EIO : error;
-        xfs_dir_leaf_set_best(leaf, XFS_BLOCK_SIZE, i, xfs_dir_data_best(db->data));
-        error = xfs_dir_leaf_add(leaf, XFS_BLOCK_SIZE, xfs_da_hash((const unsigned char *)name,
-            len), (uint32_t)(((uint64_t)i * XFS_BLOCK_SIZE + at) / 8));
+        dir_set_best(d, i, xfs_dir_data_best(db->data));
+        error = xfs_dir_leaf_add(leaf->data, XFS_BLOCK_SIZE, hash,
+            (uint32_t)(((uint64_t)i * XFS_BLOCK_SIZE + at) / 8));
+        if (error == 0 && root->type == XFS_BLFT_DA_NODE) {
+                (void)xfs_dir_leaf_entry(leaf->data, xfs_be16(leaf->data + 12) - 1, &bound);
+                store_be32(root->data + DIR_DA_HEADER + 8 * slot, bound);
+        }
         return error == ENOSPC ? EIO : error;
 }
 
-/* Remove name from leaf directory d, returning its inode. */
+/* Remove name from an indexed directory, returning its inode. */
 static int
 leaf_remove(struct dir_edit *d, const char *name, size_t len, uint64_t *ino)
 {
         struct xfs_mount *xm = d->dp->mount;
-        unsigned char *leaf = d->lx->leaf.data;
-        struct dir_block *db;
+        struct dir_block *db, *leaf;
         unsigned at;
         uint32_t address;
-        int error = leaf_find(d, name, len, &db, &at, &address, ino);
+        int error = leaf_find(d, name, len, &db, &at, &address, ino, &leaf);
 
         if (error != 0)
                 return error;
         if ((error = xfs_dir_data_remove(db->data, XFS_BLOCK_SIZE, xm->ftype, at)) != 0 ||
-            (error = xfs_dir_leaf_remove(leaf, XFS_BLOCK_SIZE,
+            (error = xfs_dir_leaf_remove(leaf->data, XFS_BLOCK_SIZE,
             xfs_da_hash((const unsigned char *)name, len), address)) != 0)
                 return error;
-        xfs_dir_leaf_set_best(leaf, XFS_BLOCK_SIZE, (unsigned)((uint64_t)address * 8 /
-            XFS_BLOCK_SIZE), xfs_dir_data_best(db->data));
+        dir_set_best(d, (unsigned)((uint64_t)address * 8 / XFS_BLOCK_SIZE),
+            xfs_dir_data_best(db->data));
         return 0;
 }
 
 /*
- * Add name for inode ino of entry type type. A block without room fails
- * with EOPNOTSUPP: the leaf form comes later. The caller made room.
+ * Add name for inode ino of entry type type. The caller made room.
  */
 static int
 dir_add(struct dir_edit *d, const char *name, size_t len, uint64_t ino, unsigned type)
@@ -2097,10 +2425,10 @@ dir_replace(struct dir_edit *d, const char *name, size_t len, uint64_t ino, unsi
         int error;
 
         if (d->leaf) {
-                struct dir_block *db;
+                struct dir_block *db, *leaf;
                 uint32_t address;
 
-                if ((error = leaf_find(d, name, len, &db, &at, &address, &old)) != 0)
+                if ((error = leaf_find(d, name, len, &db, &at, &address, &old, &leaf)) != 0)
                         return error;
                 e = db->data + at;
                 store_be32(e, (uint32_t)(ino >> 32));
@@ -2178,14 +2506,32 @@ leaf_is_empty(struct dir_edit *d)
         for (uint64_t lbn = 0; lbn < ndata && error == 0; lbn++) {
                 uint64_t fsb;
 
-                if ((error = dir_map(d, lbn, &fsb)) == 0 &&
-                    (error = xfs_read_block(xm, fsb, p)) == 0)
+                error = dir_map(d, lbn, &fsb);
+                if (error == ENOENT && d->nx != NULL &&
+                    xfs_be16(d->nx->free.data + 16 + 2 * lbn) == 0xffff) {
+                        error = 0;
+                        continue;
+                }
+                if (error == 0 && (error = xfs_read_block(xm, fsb, p)) == 0)
                         error = xfs_empty_dir_block(p, XFS_BLOCK_SIZE, lbn * XFS_BLOCK_SIZE,
                             xm->ftype, &ed);
         }
         if (error == 0)
                 error = xfs_empty_dir_block(d->lx->leaf.data, XFS_BLOCK_SIZE, XFS_DIR_SPACE,
                     xm->ftype, &ed);
+        if (error == 0 && d->lx->leaf.type == XFS_BLFT_DA_NODE) {
+                const unsigned char *root = d->lx->leaf.data;
+                unsigned count = xfs_be16(root + 12);
+
+                for (unsigned i = 0; i < count && error == 0; i++) {
+                        uint64_t lbn = xfs_be32(root + DIR_DA_HEADER + i * 8 + 4), fsb;
+
+                        if ((error = dir_map(d, lbn, &fsb)) == 0 &&
+                            (error = xfs_read_block(xm, fsb, p)) == 0)
+                                error = xfs_empty_dir_block(p, XFS_BLOCK_SIZE,
+                                    lbn * XFS_BLOCK_SIZE, xm->ftype, &ed);
+                }
+        }
         if (error == 0)
                 error = xfs_empty_dir_done(&ed);
         kmem_free(p, XFS_BLOCK_SIZE);
@@ -2212,6 +2558,26 @@ dir_touch(struct dir_edit *d, const struct timespec *now, int links)
         store_be32(d->disk + 16, xfs_be32(d->disk + 16) + (uint32_t)links);
         store_time(d->disk + 40, now);
         store_time(d->disk + 48, now);
+}
+
+/* Log the changed directory buffers, including a node's free index. */
+static int
+dir_log_blocks(struct dir_edit *d, struct xfs_log_vector *v, size_t *count, size_t *payload)
+{
+        int error;
+
+        if (!d->leaf)
+                return log_dir_block(&d->block, v, count, payload);
+        for (unsigned i = 0; i < d->lx->ndata; i++)
+                if ((error = log_dir_block(&d->lx->data[i], v, count, payload)) != 0)
+                        return error;
+        error = log_dir_block(&d->lx->leaf, v, count, payload);
+        if (error != 0 || d->nx == NULL)
+                return error;
+        for (unsigned i = 0; i < d->nx->nindex; i++)
+                if ((error = log_dir_block(&d->nx->index[i], v, count, payload)) != 0)
+                        return error;
+        return log_dir_block(&d->nx->free, v, count, payload);
 }
 
 /* Log d: its core, and its local data or the chunks of its block that changed. */
@@ -2242,13 +2608,15 @@ dir_log(struct dir_edit *d, struct xfs_log_vector *v, size_t *count, size_t *pay
                 *payload += XFS_LOG_OP_SIZE + padded;
                 return 0;
         }
-        if (d->leaf) {
-                for (unsigned i = 0; i < d->lx->ndata; i++)
-                        if ((bytes = log_dir_block(&d->lx->data[i], v, count, payload)) != 0)
-                                return bytes;
-                return log_dir_block(&d->lx->leaf, v, count, payload);
-        }
-        return log_dir_block(&d->block, v, count, payload);
+        return dir_log_blocks(d, v, count, payload);
+}
+
+static int
+dir_block_home(struct xfs_mount *xm, struct dir_block *db)
+{
+        if (!db->fresh && memcmp(db->old, db->data, XFS_BLOCK_SIZE) == 0)
+                return 0;
+        return xfs_write_block(xm, db->fsb, db->data);
 }
 
 static int
@@ -2258,19 +2626,20 @@ dir_write_home(struct dir_edit *d)
         int error = write_home(xm, d->a.bno * (XFS_BLOCK_SIZE / XFS_LOG_BASIC), XFS_BLOCK_SIZE,
             d->a.offset, d->disk, xm->inode_size);
 
-        if (d->leaf) {
-                for (unsigned i = 0; i <= d->lx->ndata && error == 0; i++) {
-                        struct dir_block *db = i < d->lx->ndata ? &d->lx->data[i] :
-                            &d->lx->leaf;
-
-                        if (memcmp(db->old, db->data, XFS_BLOCK_SIZE) != 0)
-                                error = xfs_write_block(xm, db->fsb, db->data);
-                }
+        if (error != 0 || d->local)
                 return error;
+        if (!d->leaf)
+                return dir_block_home(xm, &d->block);
+        for (unsigned i = 0; i < d->lx->ndata && error == 0; i++)
+                error = dir_block_home(xm, &d->lx->data[i]);
+        if (error == 0)
+                error = dir_block_home(xm, &d->lx->leaf);
+        if (error == 0 && d->nx != NULL) {
+                for (unsigned i = 0; i < d->nx->nindex && error == 0; i++)
+                        error = dir_block_home(xm, &d->nx->index[i]);
+                if (error == 0)
+                        error = dir_block_home(xm, &d->nx->free);
         }
-        if (error == 0 && !d->local &&
-            memcmp(d->block.old, d->block.data, XFS_BLOCK_SIZE) != 0)
-                error = xfs_write_block(xm, d->block.fsb, d->block.data);
         return error;
 }
 
@@ -2337,9 +2706,10 @@ static int
 inode_log(struct inode_edit *e, struct xfs_log_vector *v, size_t *count, size_t *payload)
 {
         const unsigned padded = (e->ddata + 3) & ~3u;
+        const unsigned field = e->disk[5] == XFS_LOCAL ? XFS_ILOG_DDATA : XFS_ILOG_DEXT;
         int bytes = e->ddata != 0 ?
             xfs_log_encode_inode_fork(e->format, sizeof(e->format), e->ino, e->a.cluster,
-            e->a.cluster_blocks, e->a.cluster_offset, XFS_ILOG_DDATA, e->ddata) :
+            e->a.cluster_blocks, e->a.cluster_offset, field, e->ddata) :
             xfs_log_encode_inode(e->format, sizeof(e->format), e->ino, e->a.cluster,
             e->a.cluster_blocks, e->a.cluster_offset);
 
@@ -2558,20 +2928,21 @@ struct create_trans {
 };
 
 /*
- * Create name in directory dp as a new empty regular file or directory,
+ * Create name in directory dp as a regular file, directory or symlink,
  * as va->va_type says, returning its inode number. The caller checked
  * that dp may be written and holds nothing. EEXIST if the name is taken.
  * A volume with no free inode gets a new chunk first (new_chunk()).
  */
-int
-xfs_create_inode(struct xfs_inode *dp, const char *name, const struct vattr *va,
-    uint64_t *inop)
+static int
+create_inode(struct xfs_inode *dp, const char *name, const struct vattr *va,
+    const char *target, uint64_t *inop)
 {
         struct xfs_mount *xm = dp->mount;
         const uint64_t dino = dp->attr.va_nodeid;
         const size_t len = strlen(name);
         const unsigned ishift = xm->ag_shift + xm->inop_shift;
         const int mkdir = va->va_type == VDIR;
+        const size_t target_len = target != NULL ? strlen(target) : 0;
         struct create_trans *c;
         struct dir_edit *d;
         struct inode_edit *n;
@@ -2586,8 +2957,14 @@ xfs_create_inode(struct xfs_inode *dp, const char *name, const struct vattr *va,
                 return EROFS;
         if (dp->attr.va_type != VDIR)
                 return ENOTDIR;
-        if (va->va_type != VREG && va->va_type != VDIR)
+        if (va->va_type == VLNK) {
+                if (target_len == 0)
+                        return EINVAL;
+                if (target_len > XFS_SYMLINK_MAX)
+                        return ENAMETOOLONG;
+        } else if (va->va_type != VREG && va->va_type != VDIR) {
                 return EOPNOTSUPP;
+        }
         if ((error = valid_name(name, len)) != 0)
                 return error;
         /* A new directory's short-form header holds a four-byte parent. */
@@ -2644,8 +3021,42 @@ xfs_create_inode(struct xfs_inode *dp, const char *name, const struct vattr *va,
         if ((error = xfs_inode_home(xm, ino, &n->a)) != 0 ||
             (error = read_home_inode(xm, &n->a, n->disk)) != 0 ||
             (error = init_inode(n->disk, xm->inode_size, va, &now, dino)) != 0 ||
-            (error = dir_add(d, name, len, ino, mkdir ? FT_DIR : FT_REG_FILE)) != 0)
+            (error = dir_add(d, name, len, ino, entry_type(xfs_be16(n->disk + 2)))) != 0)
                 goto out;
+        if (va->va_type == VLNK) {
+                store_be32(n->disk + 60, (uint32_t)target_len);
+                if (target_len <= xm->inode_size - XFS_INODE_CORE) {
+                        n->disk[5] = XFS_LOCAL;
+                        n->ddata = (unsigned)target_len;
+                        memcpy(n->disk + XFS_INODE_CORE, target, target_len);
+                } else {
+                        uint32_t agb, got;
+                        uint64_t fsb;
+
+                        if (xm->log->failed) {
+                                error = EIO;
+                                goto out;
+                        }
+                        error = xfs_alloc_alloc(&c->t.alloc, agino >> xm->inop_shift,
+                            1, 1, &agb, &got);
+                        if (error != 0)
+                                goto out;
+                        fsb = (uint64_t)ag << xm->ag_shift | agb;
+                        encode_extent(n->disk + XFS_INODE_CORE, 0, fsb, 1, 0);
+                        store_be32(n->disk + 68, 1);
+                        store_be32(n->disk + 76, 1);
+                        n->ddata = 16;
+
+                        /* V4 stores the raw target. Flush it before publishing the fork. */
+                        memset(c->t.disk, 0, XFS_BLOCK_SIZE);
+                        memcpy(c->t.disk, target, target_len);
+                        error = xfs_write_block(xm, fsb, c->t.disk);
+                        if (error == 0)
+                                error = blkdev_flush(xm->dev);
+                        if (error != 0)
+                                goto out;
+                }
+        }
         dir_touch(d, &now, mkdir);
         dirs[0] = d;
         inodes[0] = n;
@@ -2662,19 +3073,50 @@ out:
         return error;
 }
 
-/* Whether the cached inode ip may lose or gain a link as a regular file. */
+int
+xfs_create_inode(struct xfs_inode *dp, const char *name, const struct vattr *va,
+    uint64_t *inop)
+{
+        return create_inode(dp, name, va, NULL, inop);
+}
+
+int
+xfs_create_symlink(struct xfs_inode *dp, const char *name, const struct vattr *va,
+    const char *target, uint64_t *inop)
+{
+        return create_inode(dp, name, va, target, inop);
+}
+
+/* Whether the cached regular file or symlink may lose or gain a link. */
 static int
 plain_file(const struct inode_edit *e, const struct xfs_inode *ip)
 {
-        if ((xfs_be16(e->disk + 2) & S_IFMT) != S_IFREG ||
+        const int symlink = ip->attr.va_type == VLNK;
+
+        if ((xfs_be16(e->disk + 2) & S_IFMT) != (symlink ? S_IFLNK : S_IFREG) ||
             xfs_be32(e->disk + 16) != ip->attr.va_nlink)
                 return EIO;
         if ((xfs_be16(e->disk + 90) & (DIFLAG_IMMUTABLE | DIFLAG_APPEND)) != 0)
                 return EPERM;
         /* Inactivation frees extent lists and attributes inside the inode. */
-        if (e->disk[5] != XFS_EXTENTS || (e->disk[82] != 0 && e->disk[83] != XFS_LOCAL))
+        if ((e->disk[5] != XFS_EXTENTS && !(symlink && e->disk[5] == XFS_LOCAL)) ||
+            (e->disk[82] != 0 && e->disk[83] != XFS_LOCAL))
                 return EOPNOTSUPP;
         return 0;
+}
+
+/* The live writer frees a V4 remote target together with its inode. */
+static int
+symlink_extent(struct xfs_mount *xm, uint64_t ino, const unsigned char *disk,
+    struct xfs_extent *ex)
+{
+        const unsigned ishift = xm->ag_shift + xm->inop_shift;
+
+        xfs_decode_extent(disk + XFS_INODE_CORE, ex);
+        if (xfs_be32(disk + 76) != 1 || xfs_be64(disk + 64) != 1 ||
+            ex->start != 0 || ex->count != 1 || ex->unwritten)
+                return EIO;
+        return (ex->disk >> xm->ag_shift) == (ino >> ishift) ? 0 : EOPNOTSUPP;
 }
 
 /* Take a link from e; at none it joins its unlinked bucket. */
@@ -2684,6 +3126,14 @@ drop_link(struct inode_edit *e, struct free_trans *t, struct xfs_mount *xm,
 {
         const uint32_t nlink = all ? 0 : xfs_be32(e->disk + 16) - 1;
 
+        if (nlink == 0 && (xfs_be16(e->disk + 2) & S_IFMT) == S_IFLNK &&
+            e->disk[5] == XFS_EXTENTS) {
+                struct xfs_extent ex;
+                int error = symlink_extent(xm, e->ino, e->disk, &ex);
+
+                if (error != 0)
+                        return error;
+        }
         store_be32(e->disk + 16, nlink);
         store_time(e->disk + 48, now);
         return nlink == 0 ? inode_unlink(e, t, xm) : 0;
@@ -2724,7 +3174,7 @@ remove_name(struct xfs_inode *dp, const char *name, struct xfs_inode *ip, int rm
                 return error;
         if (rmdir ? ip->attr.va_type != VDIR : ip->attr.va_type == VDIR)
                 return rmdir ? ENOTDIR : EPERM;
-        if (!rmdir && ip->attr.va_type != VREG)
+        if (!rmdir && ip->attr.va_type != VREG && ip->attr.va_type != VLNK)
                 return EOPNOTSUPP;
         if (ip == dp)
                 return EINVAL;
@@ -2803,8 +3253,8 @@ struct link_trans {
 };
 
 /*
- * Make name in directory dp another link to regular file ip. The caller
- * holds references to both and no locks.
+ * Make name in directory dp another link to a regular file or symlink.
+ * The caller holds references to both and no locks.
  */
 int
 xfs_link_inode(struct xfs_inode *dp, const char *name, struct xfs_inode *ip)
@@ -2826,7 +3276,7 @@ xfs_link_inode(struct xfs_inode *dp, const char *name, struct xfs_inode *ip)
                 return error;
         if (ip->attr.va_type == VDIR)
                 return EPERM;
-        if (ip->attr.va_type != VREG)
+        if (ip->attr.va_type != VREG && ip->attr.va_type != VLNK)
                 return EOPNOTSUPP;
         gethrestime(&now);
         if (!time_fits(&now))
@@ -2850,7 +3300,8 @@ xfs_link_inode(struct xfs_inode *dp, const char *name, struct xfs_inode *ip)
         if (error == 0)
                 error = dir_make_room(&c->dir, &c->t, name, len);
         if (error == 0)
-                error = dir_add(&c->dir, name, len, ip->attr.va_nodeid, FT_REG_FILE);
+                error = dir_add(&c->dir, name, len, ip->attr.va_nodeid,
+                    entry_type(xfs_be16(c->inode.disk + 2)));
         if (error != 0)
                 goto out;
         store_be32(c->inode.disk + 16, xfs_be32(c->inode.disk + 16) + 1);
@@ -2949,9 +3400,9 @@ xfs_rename_inode(struct xfs_inode *sdp, const char *sname, struct xfs_inode *sip
                 return EINVAL;
         if (tip != NULL && (tip->attr.va_type == VDIR) != isdir)
                 return isdir ? ENOTDIR : EISDIR;
-        if (!isdir && sip->attr.va_type != VREG)
+        if (!isdir && sip->attr.va_type != VREG && sip->attr.va_type != VLNK)
                 return EOPNOTSUPP;
-        if (tip != NULL && !isdir && tip->attr.va_type != VREG)
+        if (tip != NULL && !isdir && tip->attr.va_type != VREG && tip->attr.va_type != VLNK)
                 return EOPNOTSUPP;
         gethrestime(&now);
         if (!time_fits(&now))
@@ -3081,79 +3532,100 @@ out:
 }
 
 /*
- * Free every block of an empty block-form or leaf directory in one
- * transaction: the size and the extent list go to zero, the blocks go
- * back to free space, and each block's earlier logged writes are
- * cancelled, so replay never writes them over the blocks' next use. The
- * blocks must lie in one group; a directory spread wider stays on its
- * unlinked list for recovery to reclaim.
+ * Free the blocks of an empty directory.
+ * The size and extent map go to zero in the same checkpoint as the
+ * buffer cancellations and free-space changes. A fork spread across
+ * allocation groups stays on the unlinked list for recovery.
  */
 #define DIR_FREE_BLOCKS 64
 
 static int
-free_dir_blocks(struct xfs_mount *xm, uint64_t ino, const struct xfs_inode_addr *a,
-    struct free_trans *t, unsigned char (*cancel)[XFS_BUF_FORMAT_BYTES(XFS_BLOCK_SIZE)])
+free_metadata_fork(struct xfs_mount *xm, uint64_t ino, const struct xfs_inode_addr *a,
+    struct free_trans *t, unsigned fork_size,
+    unsigned char (*cancel)[XFS_BUF_FORMAT_BYTES(XFS_BLOCK_SIZE)])
 {
         const unsigned fs_basic = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
         const uint32_t agmask = (uint32_t)((UINT64_C(1) << xm->ag_shift) - 1);
         unsigned char *disk = t->disk;
-        const unsigned nextents = xfs_be32(disk + 76);
+        struct xfs_bmap *b = &t->bmap;
         size_t count = 0, payload;
-        struct xfs_extent ex;
-        uint64_t total = 0, ag = 0;
+        uint64_t total = 0;
+        uint32_t ag;
         unsigned n = 0;
-        int error, bytes;
+        int error, bytes, begun = 1;
 
-        if (nextents == 0 || nextents * 16 > xm->inode_size - XFS_INODE_CORE)
-                return EIO;
-        for (unsigned i = 0; i < nextents; i++) {
-                xfs_decode_extent(disk + XFS_INODE_CORE + 16 * i, &ex);
-                if (i == 0)
-                        ag = ex.disk >> xm->ag_shift;
-                if (ex.disk >> xm->ag_shift != ag || ex.count == 0)
-                        return EOPNOTSUPP;
-                total += ex.count;
+        error = xfs_bmap_load(b, xm, disk, fork_size);
+        if (error != 0)
+                goto out;
+        if (b->n == 0) {
+                error = EIO;
+                goto out;
         }
-        if (total != xfs_be64(disk + 64))
-                return EIO;
-        if (total > DIR_FREE_BLOCKS)
-                return EOPNOTSUPP;
-        if ((error = xfs_alloc_begin(&t->alloc, xm, (uint32_t)ag)) != 0)
-                return error;
+        ag = (uint32_t)(b->rec[0].disk >> xm->ag_shift);
+        for (unsigned i = 0; i < b->n; i++) {
+                const struct xfs_extent *ex = &b->rec[i];
+
+                if (ex->disk >> xm->ag_shift != ag || ex->unwritten) {
+                        error = EOPNOTSUPP;
+                        goto out;
+                }
+                total += ex->count;
+        }
+        if (total + b->nleaves != xfs_be64(disk + 64)) {
+                error = EIO;
+                goto out;
+        }
+        if (total > DIR_FREE_BLOCKS) {
+                error = EOPNOTSUPP;
+                goto out;
+        }
+        if ((error = xfs_alloc_begin(&t->alloc, xm, ag)) != 0)
+                goto out;
         bytes = xfs_log_encode_inode(t->format, sizeof(t->format), ino, a->cluster,
             a->cluster_blocks, a->cluster_offset);
-        if (bytes < 0)
-                return EINVAL;
+        if (bytes < 0) {
+                error = EINVAL;
+                goto out;
+        }
         t->vectors[count++] = (struct xfs_log_vector){ t->format, XFS_LOG_INODE_FORMAT };
         t->vectors[count++] = (struct xfs_log_vector){ t->core, XFS_DINODE_CORE };
         payload = XFS_LOG_CHECKPOINT_OVERHEAD + 2 * XFS_LOG_OP_SIZE + XFS_LOG_INODE_FORMAT +
             XFS_DINODE_CORE;
-        for (unsigned i = 0; i < nextents; i++) {
-                xfs_decode_extent(disk + XFS_INODE_CORE + 16 * i, &ex);
-                if ((error = xfs_alloc_free(&t->alloc, (uint32_t)ex.disk & agmask,
-                    ex.count)) != 0)
-                        return error;
-                for (uint32_t j = 0; j < ex.count; j++, n++) {
+        for (unsigned i = 0; i < b->n; i++) {
+                const struct xfs_extent *ex = &b->rec[i];
+
+                if ((error = xfs_alloc_free(&t->alloc, (uint32_t)ex->disk & agmask,
+                    ex->count)) != 0)
+                        goto out;
+                for (uint32_t j = 0; j < ex->count; j++, n++) {
                         uint64_t bno;
                         int cbytes;
 
-                        if ((error = xfs_fsblock(xm, ex.disk + j, 1, &bno)) != 0)
-                                return error;
+                        if ((error = xfs_fsblock(xm, ex->disk + j, 1, &bno)) != 0)
+                                goto out;
                         cbytes = xfs_log_encode_cancel_buffer(cancel[n], sizeof(cancel[n]),
                             bno * fs_basic, fs_basic);
-                        if (cbytes < 0)
-                                return EINVAL;
+                        if (cbytes < 0) {
+                                error = EINVAL;
+                                goto out;
+                        }
                         t->vectors[count++] = (struct xfs_log_vector){ cancel[n],
                                 (size_t)cbytes };
                         payload += XFS_LOG_OP_SIZE + (size_t)cbytes;
                 }
         }
-        memset(disk + 56, 0, 16);
-        store_be32(disk + 76, 0);
-        memset(disk + XFS_INODE_CORE, 0, 16 * nextents);
+        /* Drop the extent map too; the same checkpoint cancels all its blocks. */
+        b->n = 0;
+        store_be32(disk + 56, 0);
+        store_be32(disk + 60, 0);
+        store_be32(disk + 64, 0);
+        store_be32(disk + 68, b->nleaves);
+        if ((error = xfs_bmap_plan(b, disk, &t->alloc, &begun, 0)) != 0 ||
+            (error = xfs_bmap_log(b, t->vectors, &count, &payload)) != 0)
+                goto out;
         xfs_log_swap_core(t->core, disk);
         if ((error = commit_alloc(xm, &t->alloc, t->vectors, count, payload)) != 0)
-                return error;
+                goto out;
         error = write_home(xm, a->bno * fs_basic, XFS_BLOCK_SIZE, a->offset, disk,
             xm->inode_size);
         if (error == 0)
@@ -3162,6 +3634,8 @@ free_dir_blocks(struct xfs_mount *xm, uint64_t ino, const struct xfs_inode_addr 
                 error = blkdev_flush(xm->dev);
         if (error != 0)
                 home_failed(xm, error);
+out:
+        xfs_bmap_release(b);
         return error;
 }
 
@@ -3190,6 +3664,8 @@ xfs_free_unlinked(struct xfs_inode *ip)
         const uint64_t agmask = (UINT64_C(1) << ishift) - 1;
         const uint32_t agino = (uint32_t)(ino & agmask);
         const int dir = ip->attr.va_type == VDIR;
+        const int symlink = ip->attr.va_type == VLNK;
+        const unsigned type = dir ? S_IFDIR : symlink ? S_IFLNK : S_IFREG;
         struct xfs_inode_addr a, pa;
         struct ifree_trans *c;
         struct free_trans *t;
@@ -3200,7 +3676,7 @@ xfs_free_unlinked(struct xfs_inode *ip)
 
         if (xm->log == NULL)
                 return EROFS;
-        if (ip->attr.va_type != VREG && !dir)
+        if (ip->attr.va_type != VREG && !dir && !symlink)
                 return EOPNOTSUPP;
         if ((error = xfs_inode_home(xm, ino, &a)) != 0)
                 return error;
@@ -3212,21 +3688,22 @@ xfs_free_unlinked(struct xfs_inode *ip)
         if ((error = read_home_inode(xm, &a, t->disk)) != 0)
                 goto out;
         if (xfs_be16(t->disk) != XFS_INODE_MAGIC || t->disk[4] != 2 ||
-            (xfs_be16(t->disk + 2) & S_IFMT) != (dir ? S_IFDIR : S_IFREG) ||
+            (xfs_be16(t->disk + 2) & S_IFMT) != type ||
             xfs_be32(t->disk + 16) != 0) {
                 error = EIO;
                 goto out;
         }
         if (dir) {
-                if (t->disk[5] == XFS_EXTENTS && xfs_be32(t->disk + 76) != 0)
-                        error = free_dir_blocks(xm, ino, &a, t, c->cancel);
+                if ((t->disk[5] == XFS_EXTENTS || t->disk[5] == XFS_BTREE) &&
+                    xfs_be32(t->disk + 76) != 0)
+                        error = free_metadata_fork(xm, ino, &a, t, ip->fork_size, c->cancel);
                 else if (t->disk[5] != XFS_LOCAL && t->disk[5] != XFS_EXTENTS)
                         error = EOPNOTSUPP;
                 if (error == 0) {
                         ip->format = XFS_EXTENTS;
                         ip->nextents = 0;
                 }
-        } else {
+        } else if (!symlink) {
                 if (xfs_be64(t->disk + 56) != 0)
                         error = truncate_inode(ip, &a, t->disk, 0, &now);
                 while (error == 0 && xfs_be32(t->disk + 76) != 0) {
@@ -3238,7 +3715,7 @@ xfs_free_unlinked(struct xfs_inode *ip)
                         }
                 }
         }
-        if (error == 0 && xfs_be64(t->disk + 64) != 0)
+        if (error == 0 && !symlink && xfs_be64(t->disk + 64) != 0)
                 error = EIO;
         if (error != 0)
                 goto out;
@@ -3256,6 +3733,30 @@ xfs_free_unlinked(struct xfs_inode *ip)
         }
         t->vectors[count++] = (struct xfs_log_vector){ t->format, XFS_LOG_INODE_FORMAT };
         t->vectors[count++] = (struct xfs_log_vector){ t->core, XFS_DINODE_CORE };
+
+        /* A symlink keeps its target until the checkpoint that frees its inode. */
+        if (symlink && t->disk[5] == XFS_EXTENTS) {
+                struct xfs_extent ex;
+                uint64_t bno;
+                int bytes;
+
+                if ((error = symlink_extent(xm, ino, t->disk, &ex)) != 0 ||
+                    (error = xfs_fsblock(xm, ex.disk, 1, &bno)) != 0 ||
+                    (error = xfs_alloc_free(&t->alloc,
+                    (uint32_t)(ex.disk & ((UINT64_C(1) << xm->ag_shift) - 1)), 1)) != 0)
+                        goto out;
+                bytes = xfs_log_encode_cancel_buffer(c->cancel[0], sizeof(c->cancel[0]),
+                    bno * fs_basic, fs_basic);
+                if (bytes < 0) {
+                        error = EINVAL;
+                        goto out;
+                }
+                t->vectors[count++] = (struct xfs_log_vector){ c->cancel[0], (size_t)bytes };
+                payload += XFS_LOG_OP_SIZE + (size_t)bytes;
+        } else if (symlink && (t->disk[5] != XFS_LOCAL || xfs_be64(t->disk + 64) != 0)) {
+                error = EOPNOTSUPP;
+                goto out;
+        }
 
         /* Off the list: the bucket or the inode before it skips it. */
         next = xfs_be32(t->disk + DI_NEXT);
@@ -3318,7 +3819,7 @@ xfs_free_unlinked(struct xfs_inode *ip)
                 home_failed(xm, error);
 out:
         mutex_unlock(&xm->log->lock);
-        if (ip->vp != NULL && !dir)
+        if (ip->vp != NULL && !dir && !symlink)
                 (void)pvn_trunc(ip->vp, 0);
         mrunlock(&ip->rwlock);
         kmem_free(c, sizeof(*c));

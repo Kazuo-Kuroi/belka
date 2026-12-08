@@ -36,7 +36,8 @@ make test-boot          # boot the test root image: init, rc, getty, login
 make test-console       # type a session at the serial console, as a person
 make test-audio         # verify AC'97, Intel HDA and USB audio test tones
 make test-all           # every test above
-make test-xfs           # read-only XFS V4 fixtures; needs V4-capable mkfs.xfs
+make test-xfs           # XFS V4 mount, writer and recovery tests with V4-capable mkfs.xfs
+make test-xfs-interop   # also exchanges fixtures with an installed V4-capable Linux kernel
 make live-image         # a USB stick image: write it with dd, boot it
 ```
 

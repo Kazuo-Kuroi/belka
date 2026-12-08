@@ -22,18 +22,6 @@
 
 static const struct vnodeops xfs_vnodeops;
 
-/*
- * A mutation that the writer does not make yet: EROFS on a read-only
- * mount, EOPNOTSUPP on a writer mount.
- */
-static int
-unwritten(const struct vnode *vp)
-{
-        const struct xfs_inode *ip = vp->v_data;
-
-        return ip->mount->log == NULL ? EROFS : EOPNOTSUPP;
-}
-
 static unsigned
 inode_hash(uint64_t ino)
 {
@@ -676,10 +664,12 @@ xfs_mkdir(struct vnode *dvp, const char *name, struct vattr *va, struct vnode **
 }
 
 static int
-xfs_symlink(struct vnode *dvp, const char *name __unused,
-    struct vattr *va __unused, const char *target __unused, struct cred *cr __unused)
+xfs_symlink(struct vnode *dvp, const char *name, struct vattr *va, const char *target,
+    struct cred *cr __unused)
 {
-        return unwritten(dvp);
+        uint64_t ino;
+
+        return xfs_create_symlink(dvp->v_data, name, va, target, &ino);
 }
 
 static const struct vnodeops xfs_vnodeops = {

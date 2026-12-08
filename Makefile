@@ -792,7 +792,10 @@ test-xfs: test-xfs-log $(BOOT_ISO) $(ROOT_DEPS) $(CONDRIVE) \
 	    /small/big/f core.nlinkv2 39 /small/from-leaf core.size 5 \
 	    /data/btree core.format 3 /data/btree core.size 1228800 \
 	    /data/btree core.nextents 280 /data/btree core.nblocks 282 \
-	    /many core.nlinkv2 2 /many/f-99 core.size 3
+	    /many core.nlinkv2 2 /many/f-99 core.size 3 \
+	    /small/local-moved core.format 1 /small/local-moved core.size 5 \
+	    /small/remote-new core.format 2 /small/remote-new core.size 205 \
+	    /grown-node core.nblocks 7
 	XFS_DB=$(XFS_DB_CMD) XFS_REPAIR=$(XFS_REPAIR_CMD) XFS_LOGPRINT=$(XFS_LOGPRINT_CMD) \
 	    sh tools/xfs-writer-check.sh $(XFS_TEST_DIR)/writer-4k.img \
 	    /small/hello core.mode 0100640 /small/hello core.uid 56 \
@@ -809,6 +812,14 @@ test-xfs: test-xfs-log $(BOOT_ISO) $(ROOT_DEPS) $(CONDRIVE) \
 	    sh tools/xfs-crash-test.sh $(CONDRIVE) $(XFS_TEST_DIR) $(QEMU) \
 	    $(call QEMU_ROOT_FLAGS,$(XFS_TEST_DIR)/root.img) -cdrom $(BOOT_ISO)
 	$(E2FSCK) -fn $(XFS_TEST_DIR)/root.img
+
+# Optional stock-kernel check. Use the test-xfs writer images as inputs
+# and a V4-capable installed Linux kernel and modules for the other guest.
+.PHONY: test-xfs-interop
+test-xfs-interop: test-xfs
+	XFS_DB=$(XFS_DB_CMD) XFS_REPAIR=$(XFS_REPAIR_CMD) XFS_LOGPRINT=$(XFS_LOGPRINT_CMD) \
+	    sh tools/xfs-interop.sh $(CONDRIVE) $(XFS_TEST_DIR) $(QEMU) \
+	    $(call QEMU_ROOT_FLAGS,$(XFS_TEST_DIR)/interop/root.img) -cdrom $(BOOT_ISO)
 
 # A panic shown on a display a user-mode driver lent the console: the
 # normal root image, booted from the normal ISO (no debugexit, so the

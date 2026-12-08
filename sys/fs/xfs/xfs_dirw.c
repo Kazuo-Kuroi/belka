@@ -27,6 +27,7 @@
 #define BLOCK_MAGIC     0x58443242
 #define DATA_MAGIC      0x58443244
 #define LEAF_MAGIC      0xd2f1
+#define LEAFN_MAGIC     0xd2ff
 #define LEAF_HEADER     16
 #define HEADER          16
 #define FREE_TAG        0xffff
@@ -511,19 +512,34 @@ xfs_dir_data_remove(unsigned char *p, unsigned size, unsigned ftype, unsigned at
  */
 static int
 leaf_open(const unsigned char *leaf, unsigned size, unsigned *count, unsigned *stale,
-    unsigned *nbests)
+    unsigned *tail)
 {
-        unsigned dead = 0;
+        const unsigned magic = xfs_be16(leaf + 8);
+        unsigned dead = 0, nbests = 0;
+        uint32_t prev = 0;
 
         *count = xfs_be16(leaf + 12);
         *stale = xfs_be16(leaf + 14);
-        *nbests = xfs_be32(leaf + size - 4);
-        if (xfs_be16(leaf + 8) != LEAF_MAGIC || *nbests > (size - LEAF_HEADER - 4) / 2 ||
-            LEAF_HEADER + *count * 8 > size - 4 - *nbests * 2 || *stale > *count)
+        if (magic == LEAF_MAGIC) {
+                nbests = xfs_be32(leaf + size - 4);
+                if (nbests > (size - LEAF_HEADER - 4) / 2)
+                        return EIO;
+        } else if (magic != LEAFN_MAGIC) {
                 return EIO;
-        for (unsigned i = 0; i < *count; i++)
-                if (xfs_be32(leaf + LEAF_HEADER + 8 * i + 4) == 0)
+        }
+        *tail = magic == LEAF_MAGIC ? 4 + 2 * nbests : 0;
+        if (LEAF_HEADER + *count * 8 > size - *tail || *stale > *count)
+                return EIO;
+        for (unsigned i = 0; i < *count; i++) {
+                const unsigned char *entry = leaf + LEAF_HEADER + 8 * i;
+                uint32_t hash = xfs_be32(entry);
+
+                if (hash < prev)
+                        return EIO;
+                prev = hash;
+                if (xfs_be32(entry + 4) == 0)
                         dead++;
+        }
         return dead == *stale ? 0 : EIO;
 }
 
@@ -589,12 +605,12 @@ xfs_dir_block_to_leaf(unsigned char *p, unsigned size, unsigned ftype, unsigned 
 int
 xfs_dir_leaf_room(const unsigned char *leaf, unsigned size, unsigned extra)
 {
-        unsigned count, stale, nbests;
-        int error = leaf_open(leaf, size, &count, &stale, &nbests);
+        unsigned count, stale, tail;
+        int error = leaf_open(leaf, size, &count, &stale, &tail);
 
         if (error != 0)
                 return error;
-        return LEAF_HEADER + (count - stale + 1) * 8 <= size - 4 - (nbests + extra) * 2 ?
+        return LEAF_HEADER + (count - stale + 1) * 8 <= size - tail - 2 * extra ?
             0 : ENOSPC;
 }
 
@@ -602,9 +618,9 @@ xfs_dir_leaf_room(const unsigned char *leaf, unsigned size, unsigned extra)
 int
 xfs_dir_leaf_count(const unsigned char *leaf, unsigned size)
 {
-        unsigned count, stale, nbests;
+        unsigned count, stale, tail;
 
-        return leaf_open(leaf, size, &count, &stale, &nbests) == 0 ? (int)count : -1;
+        return leaf_open(leaf, size, &count, &stale, &tail) == 0 ? (int)count : -1;
 }
 
 /* Data block db's best-free length, from the leaf's table. */
@@ -628,14 +644,14 @@ xfs_dir_leaf_set_best(unsigned char *leaf, unsigned size, unsigned db, unsigned 
 int
 xfs_dir_leaf_add(unsigned char *leaf, unsigned size, uint32_t hash, uint32_t address)
 {
-        unsigned count, stale, nbests, i = 0;
-        int error = leaf_open(leaf, size, &count, &stale, &nbests);
+        unsigned count, stale, tail, i = 0;
+        int error = leaf_open(leaf, size, &count, &stale, &tail);
 
         if (error != 0)
                 return error;
-        if (LEAF_HEADER + (count + 1) * 8 > size - 4 - nbests * 2)
+        if (LEAF_HEADER + (count + 1) * 8 > size - tail)
                 leaf_compact(leaf, &count, &stale);
-        if (LEAF_HEADER + (count + 1) * 8 > size - 4 - nbests * 2)
+        if (LEAF_HEADER + (count + 1) * 8 > size - tail)
                 return ENOSPC;
         while (i < count && xfs_be32(leaf + LEAF_HEADER + 8 * i) <= hash)
                 i++;
@@ -650,8 +666,8 @@ xfs_dir_leaf_add(unsigned char *leaf, unsigned size, uint32_t hash, uint32_t add
 int
 xfs_dir_leaf_remove(unsigned char *leaf, unsigned size, uint32_t hash, uint32_t address)
 {
-        unsigned count, stale, nbests;
-        int error = leaf_open(leaf, size, &count, &stale, &nbests);
+        unsigned count, stale, tail;
+        int error = leaf_open(leaf, size, &count, &stale, &tail);
 
         if (error != 0)
                 return error;
@@ -681,14 +697,18 @@ xfs_dir_leaf_entry(const unsigned char *leaf, unsigned i, uint32_t *hash)
 int
 xfs_dir_leaf_add_best(unsigned char *leaf, unsigned size, unsigned best)
 {
-        unsigned count, stale, nbests;
-        int error = leaf_open(leaf, size, &count, &stale, &nbests);
+        unsigned count, stale, tail;
+        int error = leaf_open(leaf, size, &count, &stale, &tail);
 
         if (error != 0)
                 return error;
-        if (LEAF_HEADER + count * 8 > size - 4 - (nbests + 1) * 2)
+        if (tail == 0)
+                return EINVAL;
+        const unsigned nbests = (tail - 4) / 2;
+
+        if (LEAF_HEADER + count * 8 > size - tail - 2)
                 leaf_compact(leaf, &count, &stale);
-        if (LEAF_HEADER + count * 8 > size - 4 - (nbests + 1) * 2)
+        if (LEAF_HEADER + count * 8 > size - tail - 2)
                 return ENOSPC;
         memmove(leaf + size - 4 - 2 * (nbests + 1), leaf + size - 4 - 2 * nbests, 2 * nbests);
         put16(leaf + size - 6, best);

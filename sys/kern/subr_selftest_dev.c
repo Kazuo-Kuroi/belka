@@ -2020,13 +2020,29 @@ test_xfs_live_commit(struct xfs_mount *xm)
                                 break;
                         }
                         memset(&va, 0, sizeof(va));
-                        va.va_mask = AT_MODE | AT_UID | AT_MTIME;
+                        va.va_mask = AT_MODE | AT_UID | AT_ATIME | AT_MTIME;
                         va.va_mode = 0640;
                         va.va_uid = 1234;
-                        va.va_mtime.tv_sec = 1000000000;
+                        va.va_atime.tv_sec = INT32_MIN;
+                        va.va_mtime.tv_sec = INT32_MAX;
                         va.va_mtime.tv_nsec = 5;
                         recovery_disk.step = 0;
                         recovery_disk.fail = fail;
+                        if (fail == 0) {
+                                struct vattr outside = va;
+                                off_t old_size = ip->attr.va_size;
+
+                                /* Overflow must be refused before a requested truncation. */
+                                outside.va_mask |= AT_SIZE;
+                                outside.va_size = 0;
+                                outside.va_atime.tv_sec = (time_t)INT32_MIN - 1;
+                                CHECK(xfs_setattr_inode(ip, &outside) == EOVERFLOW);
+                                outside.va_atime = va.va_atime;
+                                outside.va_mtime.tv_sec = (time_t)INT32_MAX + 1;
+                                CHECK(xfs_setattr_inode(ip, &outside) == EOVERFLOW);
+                                CHECK(recovery_disk.step == 0 && ip->attr.va_size == old_size);
+                                CHECK(memcmp(inode, base + 194 * 256, 256) == 0);
+                        }
                         error = set = xfs_setattr_inode(ip, &va);
                         if (set == 0)
                                 error = xfs_log_close(xm, 1);
@@ -2042,7 +2058,8 @@ test_xfs_live_commit(struct xfs_mount *xm)
                                 CHECK(xfs_clean_log(xm) == 0);
                                 CHECK(xfs_be16(inode + 2) == (S_IFREG | 0640));
                                 CHECK(xfs_be32(inode + 8) == 1234);
-                                CHECK(xfs_be32(inode + 40) == 1000000000 &&
+                                CHECK((int32_t)xfs_be32(inode + 32) == INT32_MIN);
+                                CHECK(xfs_be32(inode + 40) == INT32_MAX &&
                                     xfs_be32(inode + 44) == 5);
                                 CHECK(xfs_be32(inode + 48) != 0);
                                 /* Only the core changed, and the next commit opens cleanly. */
@@ -2063,9 +2080,11 @@ test_xfs_live_commit(struct xfs_mount *xm)
                         CHECK(xfs_clean_log(xm) == 0);
                         fresh = xfs_be16(inode + 2) == (S_IFREG | 0640) &&
                             xfs_be32(inode + 8) == 1234 &&
-                            xfs_be32(inode + 40) == 1000000000;
+                            (int32_t)xfs_be32(inode + 32) == INT32_MIN &&
+                            xfs_be32(inode + 40) == INT32_MAX;
                         CHECK(fresh || (xfs_be16(inode + 2) == (S_IFREG | 0600) &&
                             xfs_be32(inode + 8) == xfs_be32(base + 194 * 256 + 8) &&
+                            xfs_be32(inode + 32) == xfs_be32(base + 194 * 256 + 32) &&
                             xfs_be32(inode + 40) == xfs_be32(base + 194 * 256 + 40)));
                         CHECK(fresh || !seen_new);
                         seen_new |= fresh;
@@ -9973,14 +9992,14 @@ test_xfs_live_dirs(struct xfs_mount *xm)
  * inode masks and counts; a crash at any write must recover to the
  * summary of a step no earlier than the last crash's.
  */
-#define NAMES_TEST_SLOTS 16
+#define NAMES_TEST_SLOTS 17
 #define NAMES_TEST_NONE 0xff
 #define NAMES_TEST_PRINT 16384
 #define NAMES_TEST_LONG 30
 #define NAMES_TEST_MAXOPS 128
 #define NAMES_TEST_REFS 32
 
-enum { NT_CREATE, NT_MKDIR, NT_LINK, NT_RENAME, NT_REMOVE, NT_RMDIR };
+enum { NT_CREATE, NT_MKDIR, NT_LINK, NT_RENAME, NT_REMOVE, NT_RMDIR, NT_SYMLINK };
 
 struct names_test_op {
         unsigned char op, dir, dir2, src, victim, made;
@@ -10035,6 +10054,7 @@ static const struct names_test_op names_test_fixed[] = {
 #define NAMES_TEST_FIXED (sizeof(names_test_fixed) / sizeof(names_test_fixed[0]))
 
 static char names_test_long[NAMES_TEST_LONG][256];
+static char names_test_target[256];
 static struct names_test_op names_test_ops[NAMES_TEST_MAXOPS];
 static unsigned char names_test_sweep[NAMES_TEST_MAXOPS];
 static unsigned names_test_nops, names_test_leaf_full;
@@ -10103,6 +10123,14 @@ names_test_build(void)
         names_test_add((struct names_test_op)NT_DROP(NT_RMDIR, 0, "leafdir", 13), 1);
         names_test_add((struct names_test_op)NT_DROP(NT_REMOVE, 0, "lf", 14), 1);
 
+        memset(names_test_target, 't', sizeof(names_test_target) - 1);
+        names_test_add((struct names_test_op){ NT_SYMLINK, 0, 0, 0, NAMES_TEST_NONE,
+            15, "inline", "old", 0 }, 1);
+        names_test_add((struct names_test_op){ NT_SYMLINK, 0, 0, 0, NAMES_TEST_NONE,
+            16, "remote", names_test_target, 0 }, 1);
+        names_test_add((struct names_test_op)NT_DROP(NT_REMOVE, 0, "inline", 15), 1);
+        names_test_add((struct names_test_op)NT_DROP(NT_REMOVE, 0, "remote", 16), 1);
+
         /* A new phase where sweeping starts or stops, or after ten. */
         for (unsigned i = 0; i < sizeof(fixed_phases) / sizeof(fixed_phases[0]); i++)
                 names_test_phases[names_test_nphases++] = fixed_phases[i];
@@ -10124,7 +10152,7 @@ static const struct vattr names_test_dir_va = {
 struct names_print {
         unsigned char *p;
         unsigned n;
-        uint64_t dirblocks;
+        uint64_t tracked_blocks;
         unsigned nrefs;
         uint64_t ref_ino[NAMES_TEST_REFS];
         uint32_t refs[NAMES_TEST_REFS];
@@ -10189,7 +10217,7 @@ names_walk(const unsigned char *media, unsigned ss, unsigned ftype, uint64_t ino
         n = dir_test_list_at(media, ino, ftype, list, 48, &up);
         if (n < 0 || n >= 48 || (depth > 0 && up != parent))
                 return -1;
-        f->dirblocks += xfs_be64(dir + 64);
+        f->tracked_blocks += xfs_be64(dir + 64);
         for (int i = 1; i < n; i++) {
                 const struct dir_test_entry e = list[i];
                 int j = i;
@@ -10217,6 +10245,28 @@ names_walk(const unsigned char *media, unsigned ss, unsigned ftype, uint64_t ino
                                 return -1;
                 } else if (names_ref(f, list[i].ino) != 0 || names_put(f, inode + 56, 8) != 0) {
                         return -1;
+                }
+                if ((xfs_be16(inode + 2) & S_IFMT) == S_IFLNK) {
+                        const unsigned char *target = inode + XFS_INODE_CORE;
+                        uint64_t size = xfs_be64(inode + 56);
+
+                        if (size == 0 || size > XFS_SYMLINK_MAX)
+                                return -1;
+                        if (inode[5] == XFS_EXTENTS) {
+                                struct xfs_extent ex;
+
+                                xfs_decode_extent(target, &ex);
+                                if (ex.start != 0 || ex.count != 1 || ex.unwritten ||
+                                    ex.disk >= ALLOC_TEST_BLOCKS)
+                                        return -1;
+                                f->tracked_blocks++;
+                                target = media + ex.disk * XFS_BLOCK_SIZE;
+                        } else if (inode[5] != XFS_LOCAL || size > 256 - XFS_INODE_CORE) {
+                                return -1;
+                        }
+                        if (!xfs_valid_symlink_target(target, size) ||
+                            names_put(f, target, (unsigned)size) != 0)
+                                return -1;
                 }
         }
         if (depth > 0 && xfs_be32(dir + 16) != 2 + subdirs)
@@ -10251,7 +10301,7 @@ names_print(const unsigned char *media, unsigned ss, unsigned ftype, unsigned ch
                 ok = names_put(f, leaf + 16 + 16 * i, 16) == 0;
         ok = ok && names_put(f, agi + 16, 4) == 0 && names_put(f, agi + 28, 4) == 0 &&
             names_put(f, media + 128, 16) == 0 &&
-            names_put64(f, xfs_be64(media + 144) + f->dirblocks) == 0;
+            names_put64(f, xfs_be64(media + 144) + f->tracked_blocks) == 0;
         if (ok) {
                 ok = alloc_test_check(media, ss, &w) >= 0;
                 kmem_free(w.recs, ALLOC_TEST_RECORDS * sizeof(w.recs[0]));
@@ -10291,6 +10341,12 @@ names_test_op(struct xfs_mount *xm, const struct names_test_op *op, uint64_t *sl
                 error = xfs_create_inode(dp, op->name, op->op == NT_MKDIR ?
                     &names_test_dir_va : &create_test_va, &slots[op->made]);
                 break;
+        case NT_SYMLINK: {
+                const struct vattr va = { .va_type = VLNK, .va_mode = 0777 };
+
+                error = xfs_create_symlink(dp, op->name, &va, op->name2, &slots[op->made]);
+                break;
+        }
         case NT_LINK:
                 if ((error = names_test_get(xm, slots, op->src, &ip)) == 0)
                         error = xfs_link_inode(dp, op->name, ip);
@@ -10413,6 +10469,7 @@ test_xfs_live_names(struct xfs_mount *xm)
                         const unsigned end = names_test_phases[p + 1];
                         const int sweep = names_test_sweep[start];
                         unsigned total = 0, last = start;
+                        int unexpected = 0;
 
                         for (unsigned fail = 0; fail == 0 || (sweep && fail <= total);
                             fail++) {
@@ -10482,6 +10539,11 @@ test_xfs_live_names(struct xfs_mount *xm)
                                         memcpy(next, media, bytes);
                                         memcpy(slots, run, sizeof(run));
                                         continue;
+                                }
+                                if (error != EIO && !unexpected) {
+                                        printf("names test: ss %u phase %u-%u cut %u "
+                                            "step %u error %d\n", ss, start, end, fail, s, error);
+                                        unexpected = 1;
                                 }
                                 CHECK(error == EIO);
                                 /* The power failed: only flushed writes remain. */

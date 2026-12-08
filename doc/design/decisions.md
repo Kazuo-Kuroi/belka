@@ -6874,3 +6874,18 @@ This revises
   NUC6i5SY, VT-d reported a Crucial P310 writing to page 0 during its
   attach. An unmasked entry 0 is the likely cause, not yet confirmed
   on that machine. A masked entry only sets its pending bit.
+
+## XFS V4 writer with symbolic links and node directories (2026-12-07)
+
+The writer creates inline and remote symbolic links. A remote target is
+flushed before the transaction publishes the inode and name. Last unlink
+keeps the target intact until the checkpoint that frees the inode and
+target together. See [symbolic links](xfs-v4.md#stage-3-writer-for-symbolic-links).
+
+A full directory leaf moves its free-space index to a separate block.
+Leaf splits commit their mappings, sibling pointers and parent hash
+bounds together, before a namespace operation uses the new space. The
+writer handles 4 KiB directory blocks, one free-index block and a
+level-one directory index. Directory mappings may use inode extents or
+the writer's supported B+tree fork. See
+[node directories](xfs-v4.md#stage-3-writer-for-node-directories).
