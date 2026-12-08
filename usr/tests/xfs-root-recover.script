@@ -1,0 +1,13 @@
+# Copyright (c) 2026 Setsuna Software L.C.
+# Created: 2026-12-08
+# SPDX-License-Identifier: MIT
+
+expect xfs: vd0: journal replayed\r\n 30000
+expect vfs: root is xfs\r\n 30000
+expect login:\x20 120000
+send root\r
+expect #\x20 15000
+send cat /var/tmp/xfs-root-proof\r
+expect \r\nroot-xfs-persisted\r\n 30000
+send rm /var/tmp/xfs-root-proof && halt\r
+expect halted 30000

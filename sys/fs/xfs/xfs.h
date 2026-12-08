@@ -114,6 +114,7 @@ int xfs_log_open(struct xfs_mount *);
 int xfs_log_open_min(struct xfs_mount *, unsigned);
 int xfs_log_commit(struct xfs_mount *, const struct xfs_log_vector *, size_t);
 int xfs_log_close(struct xfs_mount *, int);
+int xfs_log_mark_clean(struct xfs_mount *);
 /* Inode updates through the journal. */
 /* Bytes of inodes that stock V4 writers log together. */
 #define XFS_INODE_CLUSTER 8192

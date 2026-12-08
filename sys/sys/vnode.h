@@ -247,7 +247,7 @@ void vn_rele_inactive(struct vnode *, int (*)(struct vnode *));
 int vn_get(struct vnode *, uint64_t);
 void vn_inactive_done(struct vnode *);
 void vn_gone(struct vnode *);
-void vn_flush_vfs(struct vfs *);
+int vn_flush_vfs(struct vfs *);
 void vn_flush_aged(uint64_t);
 void vn_purge_vfs(struct vfs *);
 void vn_dirty_add(struct vnode *);

@@ -568,9 +568,11 @@ ext2-images: $(LIBC_BINS)
 # A normal boot to a login prompt on the serial console, with the root
 # image; "root" has no password. "run-selftest" boots the self-tests.
 run: $(ISO) $(ROOT_IMG)
+ifeq ($(ROOT_FS),ext2fs)
 	@# A boot that did not end in halt leaves the image dirty, which the
 	@# kernel mounts read-only; repair it here, as Belka has no fsck yet.
 	$(E2FSCK) -p $(ROOT_IMG) || [ $$? -le 1 ]
+endif
 	$(QEMU) $(call QEMU_ROOT_FLAGS,$(ROOT_IMG),$(RUN_NETOPTS),$(QEMU_DISPLAY)) \
 	    -cdrom $(ISO) \
 	    -serial mon:stdio
@@ -730,6 +732,38 @@ $(XFS_MKFS_NATIVE): tools/mkfs-blkx.c sys/fs/xfs/xfs_logfmt.c $(XFS_FORMAT_HDR)
 
 .PHONY: xfs-native-tools
 xfs-native-tools: $(XFS_MKFS_NATIVE) $(XFS_LOGCHECK)
+
+XFS_ROOT_ISO    := $(BUILD)/belka-root-seed.iso
+XFS_ROOT_TIMEOUT ?= 1200
+
+$(XFS_ROOT_ISO): $(ISO_DEPS)
+	sh tools/mkiso.sh $(KERNEL) $(LIMINE_DIR) 0 \
+	    "debugexit rootro single init=/bin/sh" $@
+
+ifeq ($(ROOT_FS),xfs)
+$(ROOT_LIVE_IMG): ROOT_DEVICE = ud0p2
+$(ROOT_IMG) $(ROOT_LIVE_IMG): $(ROOT_DEPS) $(XFS_MKFS_NATIVE) \
+                    $(XFS_LOGCHECK) $(CONDRIVE) tools/mkxfs-root.sh \
+                    tools/xfs-root-install.sh tools/xfs-root-install.script | $(XFS_ROOT_ISO)
+	XFS_ROOT_TIMEOUT=$(XFS_ROOT_TIMEOUT) sh tools/mkxfs-root.sh \
+	    $@ $(or $(ROOT_DEVICE),vd0) $(SYS_DIR) $(LIBC_SODIR) \
+	    $(XFS_MKFS_NATIVE) $(XFS_LOGCHECK) $(CONDRIVE) $(QEMU) \
+	    $(QEMU_BASE) -nic none -display none -no-reboot -cdrom $(XFS_ROOT_ISO)
+
+.PHONY: test-xfs-root
+test-xfs-root: $(ROOT_IMG) $(BOOT_ISO) $(CONDRIVE) $(XFS_LOGCHECK) \
+                    usr/tests/xfs-root-dirty.script usr/tests/xfs-root-recover.script
+	cp --sparse=always $(ROOT_IMG) $(BUILD)/test-xfs-root.img
+	QEMU_TIMEOUT=$(or $(QEMU_TIMEOUT),240) \
+	    sh tools/console-test.sh $(CONDRIVE) usr/tests/xfs-root-dirty.script \
+	    $(BUILD)/test-xfs-root-dirty.log $(QEMU) \
+	    $(call QEMU_ROOT_FLAGS,$(BUILD)/test-xfs-root.img) -cdrom $(BOOT_ISO)
+	QEMU_TIMEOUT=$(or $(QEMU_TIMEOUT),240) \
+	    sh tools/console-test.sh $(CONDRIVE) usr/tests/xfs-root-recover.script \
+	    $(BUILD)/test-xfs-root-recover.log $(QEMU) \
+	    $(call QEMU_ROOT_FLAGS,$(BUILD)/test-xfs-root.img) -cdrom $(BOOT_ISO)
+	$(XFS_LOGCHECK) --native $(BUILD)/test-xfs-root.img
+endif
 
 $(XFS_LOG_FIXTURE): tools/xfs-log-fixture.c sys/fs/xfs/xfs_logfmt.c $(XFS_FORMAT_HDR)
 	@mkdir -p $(dir $@)

@@ -1,0 +1,8 @@
+# Copyright (c) 2026 Setsuna Software L.C.
+# Created: 2026-12-08
+# SPDX-License-Identifier: MIT
+
+expect vfs: root is ext2fs\r\n 30000
+send /bin/sh /usr/tests/xfs-root-install\r
+expect xfs-root-installed\r\n 1200000
+expect halted 30000

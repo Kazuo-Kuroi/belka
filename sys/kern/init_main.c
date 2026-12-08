@@ -13,6 +13,7 @@
 #include <sys/blkdev.h>
 #include <sys/buf.h>
 #include <sys/cred.h>
+#include <sys/errno.h>
 #include <sys/kmem.h>
 #include <sys/kthread.h>
 #include <sys/param.h>
@@ -29,6 +30,7 @@
 #include <sys/vnode.h>
 
 #include <fs/ext2fs/ext2fs.h>
+#include <fs/xfs/xfs.h>
 
 #include <machine/bootinfo.h>
 #include <machine/intr.h>
@@ -76,9 +78,38 @@ root_wait(const char *dev)
         printf("\n");
 }
 
+/* Identify XFS before handing a legacy root to ext2. */
+static int
+mount_root_disk(const char *dev)
+{
+        struct blkdev *bd = blkdev_lookup(dev);
+        struct buf *bp;
+        uint32_t magic;
+        int readonly = boot_option("rootro");
+        int error;
+
+        if (bd == NULL)
+                return ENODEV;
+        error = bread(bd, 0, bd->bd_secsize, &bp);
+        if (error != 0)
+                return error;
+        magic = xfs_be32(bp->b_data);
+        brelse(bp);
+        if (magic == XFS_SB_BELKA || magic == XFS_SB_MAGIC) {
+                struct xfs_args args = {
+                        .dev = bd, .rdonly = readonly, .recover = !readonly
+                };
+
+                return vfs_mountroot("xfs", &args);
+        }
+        struct ext2fs_args args = { dev, readonly };
+
+        return vfs_mountroot("ext2fs", &args);
+}
+
 /*
- * A normal boot: the root file system is ext2 on the disk the command
- * line names (root=vdN; vd0 if none), devfs goes on /dev and procfs on
+ * A normal boot: mount the root disk named by the command line
+ * (root=vdN; vd0 if none), then devfs on /dev and procfs on
  * /proc, and /sbin/init (or init=path) runs as process 1, in
  * single-user mode if the command line says "single". Process 1 never
  * exits.
@@ -91,7 +122,6 @@ start_init(void)
         char dev[16] = "vd0", path[MAXPATHLEN] = "/sbin/init";
         char *argv[] = { init_name, NULL, NULL };
         char *envp[] = { path_env, NULL };
-        struct ext2fs_args args = { dev, 0 };
         int code, data, error;
         pid_t pid;
 
@@ -100,7 +130,7 @@ start_init(void)
         if (boot_option("single"))
                 argv[1] = single;
         root_wait(dev);
-        if ((error = vfs_mountroot("ext2fs", &args)) != 0)
+        if ((error = mount_root_disk(dev)) != 0)
                 panic("cannot mount the root file system from %s: "
                     "error %d", dev, error);
         if ((error = vfs_mount("devfs", "/dev", NULL)) != 0)

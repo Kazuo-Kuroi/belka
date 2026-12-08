@@ -1311,7 +1311,13 @@ ssh-progs: $(DB_PROGS)
 # The root images (tools/mkroot.sh): for "run", kept between boots and
 # made again when what goes in changes; for "test-boot", made afresh
 # for each boot.
-ROOT_IMG        := build/root-$(TOOLCHAIN)$(LDSUFFIX).img
+ROOT_FS         ?= xfs
+ifeq ($(ROOT_FS),xfs)
+ROOT_FS_SUFFIX  := -xfs
+else ifneq ($(ROOT_FS),ext2fs)
+$(error ROOT_FS must be xfs or ext2fs)
+endif
+ROOT_IMG        := build/root$(ROOT_FS_SUFFIX)-$(TOOLCHAIN)$(LDSUFFIX).img
 ROOT_TEST_IMG   := build/root-test-$(TOOLCHAIN)$(LDSUFFIX).img
 ROOT_DEPS       := $(STAGE2_TOOLS) $(STAGE3_TOOLS) $(STAGE3_DOCS) \
                    $(wildcard build/native-compiler-sdk/*.stamp \
@@ -1368,8 +1374,10 @@ ROOT_DEPS       := $(STAGE2_TOOLS) $(STAGE3_TOOLS) $(STAGE3_DOCS) \
                    $(wildcard etc/* etc/defaults/* etc/rc.d/* etc/routed/* etc/dnscache/* etc/dnscache/root/*/* \
                    contrib/netbsd/etc/rc.subr contrib/netbsd/etc/rc.d/*)
 
+ifeq ($(ROOT_FS),ext2fs)
 $(ROOT_IMG): $(ROOT_DEPS)
 	sh tools/mkroot.sh $@ $(SYS_DIR) $(LIBC_SODIR)
+endif
 
 MKROOT_TEST     = sh tools/mkroot.sh -t $(ROOT_TEST_IMG) $(SYS_DIR) $(LIBC_SODIR)
 # The boot test's second disk (vd1), blank, for mount: made afresh.
@@ -1384,17 +1392,19 @@ root-image: $(ROOT_IMG)
 
 # A live USB stick (tools/mklive.sh): the ESP with Limine and the kernel,
 # then a root image of its own, whose vfstab names the stick's ud0p2.
-# ROOT_SIZE sets that root's size (mke2fs's form: 1G).
-ROOT_LIVE_IMG   := build/root-live-$(TOOLCHAIN)$(LDSUFFIX).img
-LIVE_IMG        := build/belka-live-$(TOOLCHAIN)$(LDSUFFIX).img
+# ROOT_SIZE sets the root size using a bytes suffix such as 1G.
+ROOT_LIVE_IMG   := build/root-live$(ROOT_FS_SUFFIX)-$(TOOLCHAIN)$(LDSUFFIX).img
+LIVE_IMG        := build/belka-live$(ROOT_FS_SUFFIX)-$(TOOLCHAIN)$(LDSUFFIX).img
 MKESP           := build/tools/mkesp
 
 $(MKESP): tools/mkesp.c
 	@mkdir -p $(dir $@)
 	$(HOSTCC) -O2 -Wall -o $@ tools/mkesp.c
 
+ifeq ($(ROOT_FS),ext2fs)
 $(ROOT_LIVE_IMG): $(ROOT_DEPS)
 	sh tools/mkroot.sh -r ud0p2 $@ $(SYS_DIR) $(LIBC_SODIR)
+endif
 
 $(LIVE_IMG): $(ROOT_LIVE_IMG) $(KERNEL) $(LIMINE_DIR)/.stamp $(MKESP) \
                 $(MKGPT) tools/mklive.sh

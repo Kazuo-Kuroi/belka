@@ -276,9 +276,55 @@ xfs_statvfs(struct vfs *vfsp, struct statvfs *sp)
 }
 
 static int
-xfs_sync(struct vfs *vfsp __unused, struct cred *cr __unused)
+xfs_check_shutdown_orphans(struct xfs_mount *xm)
 {
+        const unsigned sectors = XFS_BLOCK_SIZE / xm->dev->bd_secsize;
+        const unsigned offset = 2 * xm->sector_size / xm->dev->bd_secsize;
+
+        for (uint32_t ag = 0; ag < xm->agcount; ag++) {
+                uint64_t block = (uint64_t)ag * xm->agblocks * sectors + offset;
+                struct buf *bp;
+                int error = bread(xm->dev, block, xm->sector_size, &bp);
+
+                if (error != 0)
+                        return error;
+                const unsigned char *p = bp->b_data;
+
+                if (xfs_be32(p) != XFS_AGI_MAGIC || xfs_be32(p + 8) != ag)
+                        error = EIO;
+                for (unsigned i = 0; error == 0 && i < XFS_AGI_BUCKETS; i++)
+                        if (xfs_be32(p + XFS_AGI_UNLINK + i * 4) != UINT32_MAX)
+                                error = EBUSY;
+                brelse(bp);
+                if (error != 0)
+                        return error;
+        }
         return 0;
+}
+
+static int
+xfs_sync(struct vfs *vfsp, struct cred *cr __unused)
+{
+        struct xfs_mount *xm = vfsp->vfs_data;
+        int error;
+
+        if (xm->log == NULL)
+                return 0;
+        error = vn_flush_vfs(vfsp);
+        if (!vfs_shutting_down)
+                return error;
+        if (error == 0) {
+                /* Shutdown keeps the mount and its vnodes alive until poweroff. */
+                mutex_lock(&xm->log->lock);
+                error = xfs_check_shutdown_orphans(xm);
+                if (error == 0)
+                        error = xfs_log_mark_clean(xm);
+                mutex_unlock(&xm->log->lock);
+        }
+        if (error != 0)
+                printf("xfs: %s: could not mark the shutdown journal clean (error %d)\n",
+                    xm->dev->bd_name, error);
+        return error;
 }
 
 const struct vfsops xfs_vfsops = {

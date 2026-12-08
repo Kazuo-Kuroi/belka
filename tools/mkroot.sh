@@ -43,7 +43,10 @@
 # an Intel LAN (e1000g0) by DHCP too. ROOT_SIZE, if set, is the image's
 # size (mke2fs's form: 1G).
 #
-# usage: mkroot.sh [-t] [-r dev] image sysdir libdir
+# With -I, build a read-only ext2 seed for the XFS image builder. Its
+# installed vfstab describes the destination root.
+#
+# usage: mkroot.sh [-t] [-I] [-r dev] image sysdir libdir
 #
 
 set -eu
@@ -51,16 +54,18 @@ set -eu
 umask 022
 
 test=0
+xfs_seed=0
 rootdev=
 while [ $# -gt 0 ]; do
         case $1 in
         -t)     test=1; shift ;;
+        -I)     xfs_seed=1; shift ;;
         -r)     rootdev=$2; shift 2 ;;
         *)      break ;;
         esac
 done
 if [ $# -ne 3 ]; then
-        echo "usage: $0 [-t] [-r dev] image sysdir libdir" >&2
+        echo "usage: $0 [-t] [-I] [-r dev] image sysdir libdir" >&2
         exit 1
 fi
 img=$1
@@ -509,6 +514,13 @@ if [ -f build/native-gcc-source-sdk/gcc-source.stamp ]; then
         image_inodes=262144
 fi
 image_size=${ROOT_SIZE:-$image_size}
+if [ "$xfs_seed" -eq 1 ]; then
+        install -m 0755 tools/xfs-root-install.sh "$src/usr/tests/xfs-root-install"
+        tab=$(printf '\t')
+        sed "s,${tab}/${tab}ext2fs${tab}1${tab},${tab}/${tab}xfs${tab}-${tab}," \
+            "$src/etc/vfstab" > "$src/etc/vfstab.new"
+        mv "$src/etc/vfstab.new" "$src/etc/vfstab"
+fi
 if [ -n "$rootdev" ]; then
         tab=$(printf '\t')
         sed "s,^/dev/vd0$tab,/dev/$rootdev$tab," "$src/etc/vfstab" \

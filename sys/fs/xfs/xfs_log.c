@@ -1131,18 +1131,24 @@ xfs_log_commit(struct xfs_mount *xm, const struct xfs_log_vector *vectors, size_
 }
 
 int
+xfs_log_mark_clean(struct xfs_mount *xm)
+{
+        struct xfs_live_log *log = xm->log;
+        const uint64_t head = (log->head / log->ring << 32) | (log->head % log->ring);
+
+        if (log->failed)
+                return EIO;
+        return append_live(xm, xfs_log_encode_clean_format(log->record,
+            CHECKPOINT_CAPACITY, xm->uuid, log->alignment, log->ring,
+            log->record_size, head, log->last_lsn, write_format(xm)));
+}
+
+int
 xfs_log_close(struct xfs_mount *xm, int clean)
 {
         struct xfs_live_log *log = xm->log;
-        int error = 0;
+        int error = clean ? xfs_log_mark_clean(xm) : 0;
 
-        if (clean && log->failed)
-                error = EIO;
-        else if (clean)
-                error = append_live(xm, xfs_log_encode_clean_format(log->record,
-                    CHECKPOINT_CAPACITY, xm->uuid, log->alignment, log->ring,
-                    log->record_size, (log->head / log->ring << 32) |
-                    (log->head % log->ring), log->last_lsn, write_format(xm)));
         kmem_free(log->record, CHECKPOINT_CAPACITY);
         kmem_free(log, sizeof(*log));
         xm->log = NULL;

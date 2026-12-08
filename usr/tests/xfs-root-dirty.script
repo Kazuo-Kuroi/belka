@@ -1,0 +1,12 @@
+# Copyright (c) 2026 Setsuna Software L.C.
+# Created: 2026-12-08
+# SPDX-License-Identifier: MIT
+
+expect vfs: root is xfs\r\n 30000
+expect login:\x20 120000
+send root\r
+expect #\x20 15000
+send awk '$2 == "/" && $3 == "xfs" { found = 1 } END { exit !found }' /etc/mnttab && test -u /usr/bin/passwd && test "$(stat -f %Lp /etc/shadow)" = 400 && echo root-xfs-persisted > /var/tmp/xfs-root-proof && echo root-write-ok\r
+expect \r\nroot-write-ok\r\n 30000
+send halt -q\r
+expect halted 30000

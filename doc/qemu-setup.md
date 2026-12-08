@@ -2,7 +2,7 @@
 
 Belka runs on QEMU's `q35` machine with UEFI firmware (OVMF). The kernel
 boots from an ISO image made with the Limine boot loader. Its root file
-system is an ext2 image on a virtio block device, and its network is a
+system is a native XFS image on a virtio block device, and its network is a
 virtio-net device on QEMU's user-mode network. The console is the first
 serial port, which `make run` connects to your terminal.
 
@@ -25,7 +25,7 @@ sudo apt install build-essential clang git curl m4 \
 - `xorriso` and `mtools`: to make the bootable ISO and its FAT image.
 - `m4`: GNU m4, which the illumos link-editor's libelf build uses.
 - `curl`: the build fetches the Limine boot loader with it.
-- `fakeroot`: `tools/mkroot.sh` makes the root image as root through it.
+- `fakeroot`: `tools/mkroot.sh` sets ownership and modes in the root staging image.
 - `e2fsprogs`: `mke2fs`, `e2fsck` and `debugfs`, to make, repair and
   check the ext2 images.
 
@@ -94,7 +94,7 @@ only what changed. The pieces can also be built alone:
 ```sh
 make                    # the kernel: build/amd64-gcc/belka
 make iso                # the boot ISO: build/amd64-gcc/belka.iso
-make root-image         # the root image: build/root-gcc.img
+make root-image         # the root image: build/root-xfs-gcc.img
 ```
 
 At boot, the serial console shows the firmware, Limine, the kernel's
@@ -141,18 +141,20 @@ keyboard away.
 - **Ctrl-A C** switches between the console and the QEMU monitor. In the
   monitor, `info kvm` says whether KVM is in use.
 
-Quitting without `halt` leaves the root file system dirty. The kernel
-then mounts it read-only, since Belka has no `fsck` yet. `make run`
-repairs the image with the host's `e2fsck` before each boot, so the
-next `make run` is fine.
+After an abrupt exit, the next boot replays a dirty XFS root journal
+before mounting it read-write. Set `rootro` on the kernel command line
+to request a read-only root mount and skip journal replay. A read-only
+XFS root needs a clean journal. With `ROOT_FS=ext2fs`, `make run`
+checks the ext2 image with the host's `e2fsck` before boot.
 
 ### What is kept between runs
 
-The root image, `build/root-gcc.img`, is kept between runs, so files you
-make in Belka are still there next time. It is made again, and what you
+The default root image, `build/root-xfs-gcc.img`, is kept between runs,
+so files you make in Belka are still there next time. It is made again, and what you
 changed is lost, whenever something that goes into it changes: a
 program, a file under `etc/`, or `tools/mkroot.sh`. Keep anything you
-want to hold on to outside the image.
+want to hold on to outside the image. Existing ext2 images such as
+`build/root-gcc.img` use their original paths and can still boot.
 
 ## 4. Inside Belka
 
@@ -294,7 +296,7 @@ qemu-system-x86_64 \
     -machine q35,accel=kvm:tcg -cpu max,+invtsc -smp 4 -m 512M \
     -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
-    -drive file=build/root-gcc.img,if=none,id=vd0,format=raw \
+    -drive file=build/root-xfs-gcc.img,if=none,id=vd0,format=raw \
     -device virtio-blk-pci,drive=vd0,disable-legacy=on \
     -nic none -netdev user,id=n0 \
     -device virtio-net-pci,netdev=n0,disable-legacy=on \
@@ -318,8 +320,8 @@ qemu-system-x86_64 \
 - On a disk with a GUID partition table (made with `fdisk`, `sgdisk`, or
   Belka's `build/tools/mkgpt`), each partition is a device of its own,
   `nvd0p2` for the second: `root=nvd0p2`, and `/dev/nvd0p2` in vfstab.
-- Run `/sbin/e2fsck -p build/root-gcc.img` first if the last run did
-  not end in `halt`.
+- For a legacy ext2 root, run `/sbin/e2fsck -p build/root-gcc.img`
+  first if the last run ended abruptly.
 
 ## 8. When something goes wrong
 

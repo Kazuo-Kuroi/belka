@@ -84,7 +84,7 @@ static void vn_take_ref(struct vnode *);
 static void vn_clear_identity(struct vnode *);
 static int vn_reclaim(struct vnode *, int);
 static struct vnode *vn_reuse(void);
-static int vn_flush(struct vfs *, uint64_t);
+static int vn_flush(struct vfs *, uint64_t, int *);
 
 void
 vn_sysinit(void)
@@ -589,7 +589,7 @@ vn_dirty_remove(struct vnode *vp)
  * were skipped because they were being inactivated or reclaimed.
  */
 static int
-vn_flush(struct vfs *vfsp, uint64_t age)
+vn_flush(struct vfs *vfsp, uint64_t age, int *error)
 {
         uint32_t gen = atomic_inc_32_nv(&vn_flushgens);
         int skipped = 0;
@@ -612,28 +612,34 @@ vn_flush(struct vfs *vfsp, uint64_t age)
                 spin_unlock(&vn_dirty_lock, s);
                 if (vp == NULL)
                         return skipped;
-                (void)VOP_PUTPAGE(vp, 0, kcred);
+                int status = VOP_PUTPAGE(vp, 0, kcred);
+
+                if (error != NULL && *error == 0)
+                        *error = status;
                 VN_RELE(vp);
         }
 }
 
 /* Write back every dirty page of vfsp (sync, unmount). */
-void
+int
 vn_flush_vfs(struct vfs *vfsp)
 {
+        int error = 0;
+
         for (int tries = 0; tries < 1000; tries++) {
-                if (vn_flush(vfsp, 0) == 0)
-                        return;
+                if (vn_flush(vfsp, 0, &error) == 0)
+                        return error;
                 delay(1);
         }
         printf("vn_flush_vfs: gave up on busy vnodes\n");
+        return error != 0 ? error : EBUSY;
 }
 
 /* Write back vnodes dirty for at least age ticks (bdflush). */
 void
 vn_flush_aged(uint64_t age)
 {
-        (void)vn_flush(NULL, age == 0 ? 1 : age);
+        (void)vn_flush(NULL, age == 0 ? 1 : age, NULL);
 }
 
 void

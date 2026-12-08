@@ -41,6 +41,7 @@ make test-xfs-interop   # also exchanges fixtures with an installed V4-capable L
 make xfs-native-tools   # build the Belka native image formatter and checker
 make test-xfs-native    # check native image creation and metadata on the host
 make test-xfs-migration # exercise stock V4 and native copies in both directions
+make test-xfs-root      # boot the native root and recover it after an abrupt halt
 make live-image         # a USB stick image: write it with dd, boot it
 ```
 
@@ -51,8 +52,9 @@ on a root port or behind hubs,
 provides local input, and the serial terminal also works.
 See the QEMU guide for local VNC. [Running under QEMU](doc/qemu-setup.md)
 
-The system programs are built statically against mlibc and put on an
-ext2 root image by `tools/mkroot.sh` (it needs `fakeroot`): NetBSD's
+The system programs are built against mlibc and put on a native XFS root
+image. The image builder uses an ext2 staging image and copies its files
+into XFS in QEMU. The system includes NetBSD's
 `init`, `login` and `su` (`contrib/netbsd`), its `newfs_msdos` and
 `fsck_msdos` for FAT disks, Belka's `dmesg` (the kernel's messages,
 from `/dev/msgbuf`), its `syslogd` (System V's logger, over the STREAMS log driver `/dev/log`), its `swap` (System V's, over `swapctl`), its `truss` (over `/proc`), its `par` (process activity, over `/dev/trace`), its `uvnetd` (a virtio-net driver in user mode, through a PCI handle, serving a user Ethernet interface), its `libgfx` (what user-mode graphics drivers share: the device, DMA memory, interrupts, EDID, timings and DDC), its `gpt` (a disk's GUID partition table), mksh as `/usr/bin/sh`
@@ -76,14 +78,15 @@ The base image also includes `file` and libmagic, `bc`, and standalone
 The base image also provides `tabs`, `mesg`, `write`, `newgrp`,
 `uuencode`, `uudecode`, and `ctags`.
 `make sys-progs` builds the programs and `make root-image` the image.
-`make live-image` builds `build/belka-live-$(TOOLCHAIN).img`, a disk to
+`make live-image` builds `build/belka-live-xfs-$(TOOLCHAIN).img`, a disk to
 write to a USB stick: a GUID partition table, an EFI system partition
 with Limine and the kernel (made by `tools/mkesp.c`, without FAT tools),
 and a root image of its own as `ud0p2` (`ROOT_SIZE=1G` sets its size).
 It boots from the stick alone, with the root on it; nothing else on the
 stick survives `dd`.
-A normal boot (no `selftest` on the kernel command line) mounts that
-image as root and starts `/sbin/init`.
+A normal boot (no `selftest` on the kernel command line) mounts the
+root disk and starts `/sbin/init`. Use `ROOT_FS=ext2fs` with the image
+targets to build the legacy ext2 images.
 
 Every self-test boot attaches `build/test-disk.img`, an 8 MB disk with
 a known pattern in each sector, as a virtio block device (`vd0`); it is
@@ -216,7 +219,7 @@ downloads a pinned, checksummed Limine release into `build/`.
 | `sys/dev/ic` | drivers for chips, independent of the bus |
 | `sys/dev/acpi`, `sys/dev/pci` | ACPI tables, PCI bus support |
 | `sys/dev/virtio` | virtio transport, virtqueues, and drivers |
-| `sys/fs` | file systems: tmpfs, ext2, FAT (dosfs), and read-only XFS V4 |
+| `sys/fs` | file systems: tmpfs, ext2, FAT (dosfs), stock XFS V4 and Belka native XFS |
 | `sys/netinet` | IPv4, ICMP and ARP, as the `/dev/ip` STREAMS driver, and UDP and TCP as `/dev/udp` and `/dev/tcp` |
 | `sys/arch/amd64/amd64` | amd64 machine-dependent code |
 | `sys/arch/amd64/include/machine` | amd64 headers (`<machine/...>`) |

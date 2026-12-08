@@ -6964,3 +6964,17 @@ on 512-byte and 4 KiB sectors. Stock V4 rejects a 2040 timestamp
 with `EOVERFLOW`, leaving the target inode's timestamps intact.
 The tool's timestamp precision and metadata coverage are documented
 under [Stage 4 migration](xfs-v4.md#stage-4-migration-by-copying-files).
+
+
+## Native XFS root images (2026-12-08)
+
+Normal root and live images default to native XFS. The build populates
+a new image with Belka's writer in a bootstrap guest, then runs the
+offline checker before publishing the image. The bootstrap uses a
+read-only ext2 staging image. Select `ROOT_FS=ext2fs` for the legacy
+build and its original image paths.
+
+The kernel identifies an XFS root by its superblock magic and replays
+a dirty journal before a read-write mount. A `rootro` XFS boot requires
+a clean journal. Shutdown flushes mapped pages and appends an XFS
+clean record only after checking that no orphan chain remains.
