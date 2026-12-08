@@ -4364,6 +4364,7 @@ banner says "Belka 0.1-CURRENT". `uname` gives release "0.1" and
 version "CURRENT", the System V split of the two. The I219 report
 ("The I219 on hardware: errata and a report") is now printed only
 with `e1000g_report` on the command line, for the next machine.
+See [Belka 0.2-CURRENT](#belka-02-current-2026-12-08) for the current release.
 
 ## The log driver, syslog and syslogd (2026-11-29)
 
@@ -6978,3 +6979,10 @@ The kernel identifies an XFS root by its superblock magic and replays
 a dirty journal before a read-write mount. A `rootro` XFS boot requires
 a clean journal. Shutdown flushes mapped pages and appends an XFS
 clean record only after checking that no orphan chain remains.
+
+## Belka 0.2-CURRENT (2026-12-08)
+
+Belka's boot banner now shows `Belka 0.2-CURRENT`. The shared kernel
+version definitions keep the banner and the System V `uname` fields
+in sync. The release is `0.2` and the version is `CURRENT`.
+This supersedes [Belka 0.1-CURRENT](#belka-01-current-2026-11-29).

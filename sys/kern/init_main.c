@@ -26,6 +26,7 @@
 #include <sys/systm.h>
 #include <sys/uadmin.h>
 #include <sys/uether.h>
+#include <sys/version.h>
 #include <sys/vfs.h>
 #include <sys/vnode.h>
 
@@ -47,7 +48,7 @@
 #include "dev/audio/audio.h"
 #include "dev/pci/pcivar.h"
 
-static const char version[] = "Belka 0.1-CURRENT";
+static const char version[] = "Belka " BELKA_RELEASE "-" BELKA_VERSION;
 static const char copyright[] =
     "Copyright (c) 2026 Setsuna Software L.C. All rights reserved.";
 
