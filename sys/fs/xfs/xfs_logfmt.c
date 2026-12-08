@@ -467,9 +467,10 @@ xfs_log_encode_inode_extents(unsigned char *p, size_t capacity, uint64_t ino,
 
 /*
  * An inode item with the core and, when bytes is not zero, a data fork
- * region of that many bytes: field is XFS_ILOG_DEXT for an extent list or
- * XFS_ILOG_DDATA for local data, of its exact length (the caller pads the
- * region to four bytes).
+ * region of that many bytes: field is XFS_ILOG_DEXT for an extent list,
+ * XFS_ILOG_DBROOT for a B+tree root in long form, or XFS_ILOG_DDATA for
+ * local data, of its exact length (the caller pads the region to four
+ * bytes).
  */
 int
 xfs_log_encode_inode_fork(unsigned char *p, size_t capacity, uint64_t ino,
@@ -477,7 +478,7 @@ xfs_log_encode_inode_fork(unsigned char *p, size_t capacity, uint64_t ino,
 {
         if (capacity < XFS_LOG_INODE_FORMAT || ino == 0 || blocks == 0 ||
             offset >= blocks * XFS_LOG_BASIC || bytes > UINT16_MAX ||
-            (field != XFS_ILOG_DEXT && field != XFS_ILOG_DDATA))
+            (field != XFS_ILOG_DEXT && field != XFS_ILOG_DDATA && field != XFS_ILOG_DBROOT))
                 return -1;
         for (unsigned i = 0; i < XFS_LOG_INODE_FORMAT; i++)
                 p[i] = 0;

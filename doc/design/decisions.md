@@ -6777,3 +6777,25 @@ block, and grows by data blocks. Details are in
   sweeps crashes through the operations that change a directory's form
   and a sample of the rest, which keeps the self-tests in their time
   limit.
+
+## XFS V4 writer: B+tree data forks (2026-12-07)
+
+Writes, truncation and file frees take a data fork that is a B+tree of
+one level under a root in the inode, and an extent list that outgrows
+the inode becomes one. Details are in
+[xfs-v4.md](xfs-v4.md#stage-3-writer-btree-data-forks).
+
+- **One array, one edit.** Each transaction reads all of the fork's
+  records into a sorted array, edits it once and lays out only the
+  leaves the edit reached. The map, convert and trim edits are the old
+  extent-list ones on an array, so the extent-list case logs exactly
+  what it did before, and the tree code never interprets an edit.
+- **Even leaves, half full.** The leaves in reach of an edit share its
+  records evenly in as few leaves as hold them, widening by a neighbour
+  when they hold fewer than half a leaf. That keeps every leaf but an
+  only one at least half full, as stock trees are, and covers split,
+  borrow and join with one rule.
+- **One level for now.** The nine root slots of a 256-byte inode run
+  out somewhere between 1,144 and 2,287 records, depending on how full
+  the leaves are. A deeper tree, or a change that would need a second
+  group's free space, fails with `EOPNOTSUPP` before anything changes.

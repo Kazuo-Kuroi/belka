@@ -103,12 +103,16 @@ commit_inode_core(struct xfs_mount *xm, uint64_t ino, const struct xfs_inode_add
  */
 #define DIFLAG_IMMUTABLE 0x0008
 #define DIFLAG_APPEND 0x0010
-/* The inode's three vectors, and a format and up to 16 runs per buffer. */
-#define FREE_VECTORS (3 + (XFS_ALLOC_BLOCKS + 3) * 17)
+/*
+ * The inode's three vectors, and a format and up to 16 runs per buffer
+ * of the free space and of the data fork's B+tree leaves.
+ */
+#define FREE_VECTORS (3 + (XFS_ALLOC_BLOCKS + 3 + XFS_BMAP_BUFS) * 17)
 
 /* One free: the inode and the group's free space. */
 struct free_trans {
         struct xfs_alloc_trans alloc;
+        struct xfs_bmap bmap;           /* the data fork under edit */
         struct xfs_log_vector vectors[FREE_VECTORS];
         unsigned char format[XFS_LOG_INODE_FORMAT], core[XFS_DINODE_CORE];
         unsigned char disk[XFS_BLOCK_SIZE];     /* the core and literal area */
@@ -227,23 +231,30 @@ xfs_alloc_extent(struct xfs_mount *xm, uint64_t hint, uint32_t minlen, uint32_t 
 /*
  * Log the inode image in t->disk, its core and extent list, with the
  * free-space changes in t->alloc when alloc is set, then write all of it
- * home. *durable is
- * set once the checkpoint is in the journal; until then nothing has
- * changed on disk and the caller may put t->disk back.
+ * home. With bmap set, the fork is the one xfs_bmap_plan() laid out in
+ * t->disk: a B+tree root is logged as one, with the leaves the plan
+ * changed. *durable is set once the checkpoint is in the journal; until
+ * then nothing has changed on disk and the caller may put t->disk back.
  */
 static int
 commit_inode_alloc(struct xfs_mount *xm, uint64_t ino, const struct xfs_inode_addr *a,
-    struct free_trans *t, int alloc, int *durable)
+    struct free_trans *t, struct xfs_bmap *bmap, int alloc, int *durable)
 {
         const unsigned fs_basic = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
         const unsigned nextents = xfs_be32(t->disk + 76);
+        const int btree = t->disk[5] == XFS_BTREE;
+        const unsigned fork_bytes = !btree ? nextents * 16u : bmap != NULL ?
+            bmap->root_bytes : 0;
         struct xfs_log_vector *vectors = t->vectors;
         size_t count = 0, payload;
         int error, bytes;
 
         *durable = 0;
-        bytes = xfs_log_encode_inode_extents(t->format, sizeof(t->format), ino,
-            a->cluster, a->cluster_blocks, a->cluster_offset, nextents * 16);
+        if (btree && fork_bytes == 0)
+                return EINVAL;
+        bytes = xfs_log_encode_inode_fork(t->format, sizeof(t->format), ino, a->cluster,
+            a->cluster_blocks, a->cluster_offset, btree ? XFS_ILOG_DBROOT : XFS_ILOG_DEXT,
+            fork_bytes);
         if (bytes < 0)
                 return EINVAL;
         xfs_log_swap_core(t->core, t->disk);
@@ -251,11 +262,13 @@ commit_inode_alloc(struct xfs_mount *xm, uint64_t ino, const struct xfs_inode_ad
         vectors[count++] = (struct xfs_log_vector){ t->core, XFS_DINODE_CORE };
         payload = XFS_LOG_CHECKPOINT_OVERHEAD + 2 * XFS_LOG_OP_SIZE + (size_t)bytes +
             XFS_DINODE_CORE;
-        if (nextents != 0) {
-                vectors[count++] = (struct xfs_log_vector){ t->disk + XFS_INODE_CORE,
-                        nextents * 16u };
-                payload += XFS_LOG_OP_SIZE + nextents * 16u;
+        if (fork_bytes != 0) {
+                vectors[count++] = (struct xfs_log_vector){
+                        btree ? bmap->root : t->disk + XFS_INODE_CORE, fork_bytes };
+                payload += XFS_LOG_OP_SIZE + fork_bytes;
         }
+        if (bmap != NULL && (error = xfs_bmap_log(bmap, vectors, &count, &payload)) != 0)
+                return error;
         if (alloc)
                 error = commit_alloc(xm, &t->alloc, vectors, count, payload);
         else if (payload > xm->log->record_size)
@@ -268,6 +281,8 @@ commit_inode_alloc(struct xfs_mount *xm, uint64_t ino, const struct xfs_inode_ad
         *durable = 1;
         error = write_home(xm, a->bno * fs_basic, XFS_BLOCK_SIZE, a->offset, t->disk,
             xm->inode_size);
+        if (error == 0 && bmap != NULL)
+                error = xfs_bmap_write_home(bmap);
         if (error == 0 && alloc)
                 error = xfs_alloc_write_home(&t->alloc);
         if (error == 0)
@@ -284,55 +299,62 @@ commit_inode_alloc(struct xfs_mount *xm, uint64_t ino, const struct xfs_inode_ad
  */
 static int
 free_last_extent(struct xfs_mount *xm, uint64_t ino, const struct xfs_inode_addr *a,
-    struct free_trans *t, uint64_t keep)
+    struct free_trans *t, uint64_t keep, unsigned fork_size)
 {
         unsigned char *disk = t->disk;
-        unsigned nextents = xfs_be32(disk + 76);
-        unsigned char *rec = disk + XFS_INODE_CORE + 16 * (nextents - 1);
-        unsigned char saved[16];
-        struct xfs_extent ex;
+        unsigned char *saved;
         uint64_t fsb, nblocks = xfs_be64(disk + 64);
-        uint32_t ag, length;
-        int error, durable;
+        uint32_t length;
+        int error, durable = 0, begun = 0;
 
-        xfs_decode_extent(rec, &ex);
-        if (ex.count == 0 || ex.start + ex.count <= keep)
-                return EIO;
-        if (ex.start >= keep) {
-                fsb = ex.disk;
-                length = ex.count;
-        } else {
-                fsb = ex.disk + (keep - ex.start);
-                length = (uint32_t)(ex.start + ex.count - keep);
+        if ((error = xfs_bmap_load(&t->bmap, xm, disk, fork_size)) != 0 ||
+            (error = xfs_bmap_trim(&t->bmap, keep, &fsb, &length)) != 0)
+                goto out;
+        if (length > nblocks) {
+                error = EIO;
+                goto out;
         }
-        ag = (uint32_t)(fsb >> xm->ag_shift);
-        if (length > nblocks)
-                return EIO;
-        if ((error = xfs_alloc_begin(&t->alloc, xm, ag)) != 0 ||
-            (error = xfs_alloc_free(&t->alloc,
-                (uint32_t)(fsb & ((UINT64_C(1) << xm->ag_shift) - 1)), length)) != 0)
-                return error;
-
-        memcpy(saved, rec, sizeof(saved));
-        if (ex.start >= keep) {
-                memset(rec, 0, 16);
-                nextents--;
-        } else {
-                uint32_t lo = xfs_be32(rec + 12);
-
-                store_be32(rec + 12, (lo & ~UINT32_C(0x1fffff)) | (uint32_t)(keep - ex.start));
+        saved = kmem_alloc(xm->inode_size, KM_SLEEP);
+        memcpy(saved, disk, xm->inode_size);
+        if ((error = xfs_alloc_begin(&t->alloc, xm, (uint32_t)(fsb >> xm->ag_shift))) == 0)
+                begun = 1;
+        if (error == 0)
+                error = xfs_alloc_free(&t->alloc,
+                    (uint32_t)(fsb & ((UINT64_C(1) << xm->ag_shift) - 1)), length);
+        if (error == 0) {
+                store_be32(disk + 64, (uint32_t)((nblocks - length) >> 32));
+                store_be32(disk + 68, (uint32_t)(nblocks - length));
+                error = xfs_bmap_plan(&t->bmap, disk, &t->alloc, &begun, fsb);
         }
-        store_be32(disk + 76, nextents);
-        store_be32(disk + 64, (uint32_t)((nblocks - length) >> 32));
-        store_be32(disk + 68, (uint32_t)(nblocks - length));
-        error = commit_inode_alloc(xm, ino, a, t, 1, &durable);
+        if (error == 0)
+                error = commit_inode_alloc(xm, ino, a, t, &t->bmap, 1, &durable);
         if (error != 0 && !durable) {
                 /* Nothing was published: put the inode image back. */
-                store_be32(disk + 76, xfs_be32(disk + 76) + (ex.start >= keep));
-                store_be32(disk + 64, (uint32_t)(nblocks >> 32));
-                store_be32(disk + 68, (uint32_t)nblocks);
-                memcpy(rec, saved, sizeof(saved));
+                memcpy(disk, saved, xm->inode_size);
         }
+        kmem_free(saved, xm->inode_size);
+out:
+        xfs_bmap_release(&t->bmap);
+        return error;
+}
+
+/*
+ * How many extents of the fork in disk, of fork_size bytes, reach past
+ * file block keep: *pieces of them, each one free by free_last_extent().
+ */
+static int
+extents_past(struct xfs_mount *xm, struct free_trans *t, const unsigned char *disk,
+    unsigned fork_size, uint64_t keep, unsigned *pieces)
+{
+        int error = xfs_bmap_load(&t->bmap, xm, disk, fork_size);
+
+        *pieces = 0;
+        for (unsigned i = t->bmap.n; error == 0 && i-- > 0;) {
+                if (t->bmap.rec[i].start + t->bmap.rec[i].count <= keep)
+                        break;
+                ++*pieces;
+        }
+        xfs_bmap_release(&t->bmap);
         return error;
 }
 
@@ -341,7 +363,7 @@ static int
 zero_tail(struct xfs_mount *xm, const unsigned char *disk, unsigned fork_size, uint64_t size)
 {
         const struct xfs_fork fork = {
-                disk + XFS_INODE_CORE, xfs_be32(disk + 76), (uint16_t)fork_size, XFS_EXTENTS
+                disk + XFS_INODE_CORE, xfs_be32(disk + 76), (uint16_t)fork_size, disk[5]
         };
         const unsigned from = (unsigned)(size % XFS_BLOCK_SIZE);
         const uint64_t lbn = size / XFS_BLOCK_SIZE;
@@ -401,32 +423,28 @@ truncate_inode(struct xfs_inode *ip, const struct xfs_inode_addr *a, unsigned ch
         const uint64_t old = xfs_be64(disk + 56);
         const uint64_t low = size < old ? size : old;
         const uint64_t keep = (low + XFS_BLOCK_SIZE - 1) / XFS_BLOCK_SIZE;
+        const unsigned nextents = xfs_be32(disk + 76);
         struct free_trans *t;
-        unsigned nextents = xfs_be32(disk + 76), pieces = 0;
+        unsigned pieces = 0;
         int error = 0, sized = 0;
 
         if (size == old)
                 return 0;
         if ((xfs_be16(disk + 90) & (DIFLAG_IMMUTABLE | DIFLAG_APPEND)) != 0)
                 return EPERM;
-        if (disk[5] != XFS_EXTENTS || ip->format != XFS_EXTENTS)
+        if (disk[5] != ip->format || (disk[5] != XFS_EXTENTS && disk[5] != XFS_BTREE))
                 return EOPNOTSUPP;
-        if (nextents != ip->nextents || nextents > ip->fork_size / 16u ||
-            memcmp(disk + XFS_INODE_CORE, ip->fork, nextents * 16u) != 0)
+        if (nextents != ip->nextents || (disk[5] == XFS_EXTENTS ?
+            nextents > ip->fork_size / 16u ||
+            memcmp(disk + XFS_INODE_CORE, ip->fork, nextents * 16u) != 0 :
+            memcmp(disk + XFS_INODE_CORE, ip->fork, ip->fork_size) != 0))
                 return EIO;
-        for (unsigned i = nextents; i-- > 0;) {
-                struct xfs_extent ex;
-
-                xfs_decode_extent(disk + XFS_INODE_CORE + 16 * i, &ex);
-                if (ex.start + ex.count <= keep)
-                        break;
-                pieces++;
-        }
         t = kmem_alloc(sizeof(*t), KM_SLEEP);
         memcpy(t->disk, disk, xm->inode_size);
+        error = extents_past(xm, t, disk, ip->fork_size, keep, &pieces);
 
         /* Buffer items name sectors that the device must hold whole. */
-        if (pieces != 0 && xm->sector_size != xm->dev->bd_secsize)
+        if (error == 0 && pieces != 0 && xm->sector_size != xm->dev->bd_secsize)
                 error = EOPNOTSUPP;
         if (error == 0 && size < old) {
                 store_be32(t->disk + 56, (uint32_t)(size >> 32));
@@ -441,9 +459,10 @@ truncate_inode(struct xfs_inode *ip, const struct xfs_inode_addr *a, unsigned ch
                 }
         }
         while (error == 0 && pieces-- != 0) {
-                error = free_last_extent(xm, ino, a, t, keep);
+                error = free_last_extent(xm, ino, a, t, keep, ip->fork_size);
                 if (error == 0) {
                         ip->nextents = xfs_be32(t->disk + 76);
+                        ip->format = t->disk[5];
                         memcpy(ip->fork, t->disk + XFS_INODE_CORE, ip->fork_size);
                         ip->attr.va_nblocks = xfs_be64(t->disk + 64) * (XFS_BLOCK_SIZE / 512);
                 }
@@ -585,71 +604,13 @@ out:
  * allocation, the new extent record, the size and the times.
  */
 #define WRITE_RUN 16
-#define EXTENT_MAX ((UINT32_C(1) << 21) - 1)
 
 static void
 encode_extent(unsigned char *p, uint64_t start, uint64_t disk, uint32_t count, int unwritten)
 {
-        const uint64_t hi = (uint64_t)(unwritten != 0) << 63 | start << 9 | disk >> 43;
-        const uint64_t lo = (disk & ((UINT64_C(1) << 43) - 1)) << 21 | count;
+        const struct xfs_extent ex = { start, disk, count, unwritten };
 
-        store_be32(p, (uint32_t)(hi >> 32));
-        store_be32(p + 4, (uint32_t)hi);
-        store_be32(p + 8, (uint32_t)(lo >> 32));
-        store_be32(p + 12, (uint32_t)lo);
-}
-
-/*
- * Map count blocks from fsb at file block lbn, a hole, in the inode image:
- * the extent before or after grows when the blocks continue it, or a
- * record is inserted. EOPNOTSUPP when the extent list is full.
- */
-static int
-map_blocks(unsigned char *disk, unsigned capacity, uint64_t lbn, uint64_t fsb, uint32_t count)
-{
-        unsigned char *recs = disk + XFS_INODE_CORE;
-        unsigned n = xfs_be32(disk + 76), i = 0;
-        struct xfs_extent prev = { 0 }, next = { 0 };
-        int left, right;
-
-        while (i < n) {
-                struct xfs_extent ex;
-
-                xfs_decode_extent(recs + 16 * i, &ex);
-                if (ex.start > lbn)
-                        break;
-                if (ex.start + ex.count > lbn)
-                        return EIO;     /* not a hole */
-                prev = ex;
-                i++;
-        }
-        if (i < n) {
-                xfs_decode_extent(recs + 16 * i, &next);
-                if (next.start < lbn + count)
-                        return EIO;
-        }
-        left = i > 0 && !prev.unwritten && prev.start + prev.count == lbn &&
-            prev.disk + prev.count == fsb && prev.count + count <= EXTENT_MAX;
-        right = i < n && !next.unwritten && next.start == lbn + count &&
-            next.disk == fsb + count && next.count + count <= EXTENT_MAX;
-        if (left && right && prev.count + count + next.count <= EXTENT_MAX) {
-                encode_extent(recs + 16 * (i - 1), prev.start, prev.disk,
-                    prev.count + count + next.count, 0);
-                memmove(recs + 16 * i, recs + 16 * (i + 1), 16 * (n - i - 1));
-                memset(recs + 16 * (n - 1), 0, 16);
-                store_be32(disk + 76, n - 1);
-        } else if (left) {
-                encode_extent(recs + 16 * (i - 1), prev.start, prev.disk, prev.count + count, 0);
-        } else if (right) {
-                encode_extent(recs + 16 * i, lbn, fsb, next.count + count, 0);
-        } else {
-                if (n >= capacity)
-                        return EOPNOTSUPP;
-                memmove(recs + 16 * (i + 1), recs + 16 * i, 16 * (n - i));
-                encode_extent(recs + 16 * i, lbn, fsb, count, 0);
-                store_be32(disk + 76, n + 1);
-        }
-        return 0;
+        xfs_encode_extent(p, &ex);
 }
 
 /* The file's mapping of block lbn in the inode image, or a hole up to next. */
@@ -658,7 +619,7 @@ image_extent(struct xfs_inode *ip, const unsigned char *disk, uint64_t lbn,
     struct xfs_extent *ex)
 {
         const struct xfs_fork fork = {
-                disk + XFS_INODE_CORE, xfs_be32(disk + 76), ip->fork_size, XFS_EXTENTS
+                disk + XFS_INODE_CORE, xfs_be32(disk + 76), ip->fork_size, disk[5]
         };
 
         return xfs_fork_extent(ip->mount, &fork, lbn, ex);
@@ -781,6 +742,7 @@ static void
 inode_from_image(struct xfs_inode *ip, const unsigned char *disk, const struct timespec *now)
 {
         ip->nextents = xfs_be32(disk + 76);
+        ip->format = disk[5];
         memcpy(ip->fork, disk + XFS_INODE_CORE, ip->fork_size);
         ip->attr.va_nblocks = xfs_be64(disk + 64) * (XFS_BLOCK_SIZE / 512);
         ip->attr.va_size = (off_t)xfs_be64(disk + 56);
@@ -790,9 +752,10 @@ inode_from_image(struct xfs_inode *ip, const unsigned char *disk, const struct t
 }
 
 /*
- * Fill a hole at the uio's offset: allocate blocks, write the data into
- * them (zeros past what the uio holds), flush, then commit the mapping
- * with the size reached and the times.
+ * Fill a hole at the uio's offset: allocate blocks and lay out the new
+ * mapping, write the data into the blocks (zeros past what the uio
+ * holds), flush, then commit the mapping with the size reached and the
+ * times.
  */
 static int
 write_hole(struct xfs_inode *ip, const struct xfs_inode_addr *a, struct free_trans *t,
@@ -800,16 +763,22 @@ write_hole(struct xfs_inode *ip, const struct xfs_inode_addr *a, struct free_tra
 {
         struct xfs_mount *xm = ip->mount;
         const uint64_t lbn = (uint64_t)uio->uio_offset / XFS_BLOCK_SIZE;
-        const unsigned capacity = ip->fork_size / 16u;
         unsigned char *saved = kmem_alloc(xm->inode_size, KM_SLEEP);
         uint64_t fsb, nblocks = xfs_be64(t->disk + 64);
         uint32_t got;
-        int error, durable = 0;
+        int error, durable = 0, begun = 1;
 
         memcpy(saved, t->disk, xm->inode_size);
-        error = alloc_blocks(ip, a, t, lbn, want, &fsb, &got);
+        error = xfs_bmap_load(&t->bmap, xm, t->disk, ip->fork_size);
         if (error == 0)
-                error = map_blocks(t->disk, capacity, lbn, fsb, got);
+                error = alloc_blocks(ip, a, t, lbn, want, &fsb, &got);
+        if (error == 0)
+                error = xfs_bmap_map(&t->bmap, lbn, fsb, got);
+        if (error == 0) {
+                store_be32(t->disk + 64, (uint32_t)((nblocks + got) >> 32));
+                store_be32(t->disk + 68, (uint32_t)(nblocks + got));
+                error = xfs_bmap_plan(&t->bmap, t->disk, &t->alloc, &begun, fsb);
+        }
         for (uint32_t i = 0; error == 0 && i < got; i++) {
                 if (uio->uio_resid > 0) {
                         error = write_page(ip, uio, lbn + i, fsb + i, 0, size);
@@ -841,87 +810,19 @@ write_hole(struct xfs_inode *ip, const struct xfs_inode_addr *a, struct free_tra
                 int e = blkdev_flush(xm->dev);
 
                 if (e == 0) {
-                        store_be32(t->disk + 64, (uint32_t)((nblocks + got) >> 32));
-                        store_be32(t->disk + 68, (uint32_t)(nblocks + got));
                         set_size_times(t->disk, size, now, strip);
-                        e = commit_inode_alloc(xm, ip->attr.va_nodeid, a, t, 1, &durable);
+                        e = commit_inode_alloc(xm, ip->attr.va_nodeid, a, t, &t->bmap, 1,
+                            &durable);
                 }
                 if (e != 0)
                         error = e;
         }
+        xfs_bmap_release(&t->bmap);
         if (durable)
                 inode_from_image(ip, t->disk, now);
         else
                 memcpy(t->disk, saved, xm->inode_size);
         kmem_free(saved, xm->inode_size);
-        return error;
-}
-
-/*
- * Mark count blocks at file block lbn written in the inode image. They
- * lie inside one unwritten extent, which splits into up to three records;
- * neighbours of the same state that continue each other then merge.
- * EOPNOTSUPP when the result does not fit the extent list.
- */
-static int
-convert_blocks(unsigned char *disk, unsigned capacity, uint64_t lbn, uint32_t count)
-{
-        unsigned char *recs = disk + XFS_INODE_CORE;
-        const unsigned n = xfs_be32(disk + 76);
-        struct xfs_extent *v = kmem_alloc((n + 2) * sizeof(*v), KM_SLEEP);
-        unsigned m = 0, found = 0;
-        int error = 0;
-
-        for (unsigned i = 0; i < n; i++) {
-                struct xfs_extent ex;
-
-                xfs_decode_extent(recs + 16 * i, &ex);
-                if (ex.start > lbn || ex.start + ex.count <= lbn) {
-                        v[m++] = ex;
-                        continue;
-                }
-                if (!ex.unwritten || lbn + count > ex.start + ex.count) {
-                        error = EIO;
-                        break;
-                }
-                found = 1;
-                if (lbn > ex.start)
-                        v[m++] = (struct xfs_extent){ ex.start, ex.disk,
-                                (uint32_t)(lbn - ex.start), 1 };
-                v[m++] = (struct xfs_extent){ lbn, ex.disk + (lbn - ex.start), count, 0 };
-                if (lbn + count < ex.start + ex.count)
-                        v[m++] = (struct xfs_extent){ lbn + count,
-                                ex.disk + (lbn + count - ex.start),
-                                (uint32_t)(ex.start + ex.count - lbn - count), 1 };
-        }
-        if (error == 0 && !found)
-                error = EIO;
-        if (error == 0) {
-                unsigned k = 0;
-
-                for (unsigned i = 1; i < m; i++) {
-                        struct xfs_extent *p = &v[k];
-
-                        if (p->unwritten == v[i].unwritten &&
-                            p->start + p->count == v[i].start &&
-                            p->disk + p->count == v[i].disk &&
-                            p->count + v[i].count <= EXTENT_MAX)
-                                p->count += v[i].count;
-                        else
-                                v[++k] = v[i];
-                }
-                m = m == 0 ? 0 : k + 1;
-                if (m > capacity)
-                        error = EOPNOTSUPP;
-        }
-        if (error == 0) {
-                memset(recs, 0, 16 * n);
-                for (unsigned i = 0; i < m; i++)
-                        encode_extent(recs + 16 * i, v[i].start, v[i].disk, v[i].count,
-                            v[i].unwritten);
-                store_be32(disk + 76, m);
-        }
-        kmem_free(v, (n + 2) * sizeof(*v));
         return error;
 }
 
@@ -940,8 +841,9 @@ write_unwritten(struct xfs_inode *ip, const struct xfs_inode_addr *a, struct fre
         const uint64_t lbn = (uint64_t)uio->uio_offset / XFS_BLOCK_SIZE;
         const uint64_t fsb = ex->disk + (lbn - ex->start);
         unsigned char *saved = kmem_alloc(xm->inode_size, KM_SLEEP);
+        uint64_t near = (a->bno / xm->agblocks) << xm->ag_shift | a->bno % xm->agblocks;
         uint32_t written = 0;
-        int error = 0, durable = 0;
+        int error = 0, durable = 0, begun = 0;
 
         memcpy(saved, t->disk, xm->inode_size);
         for (uint32_t i = 0; i < want && uio->uio_resid > 0; i++) {
@@ -958,11 +860,21 @@ write_unwritten(struct xfs_inode *ip, const struct xfs_inode_addr *a, struct fre
                 int e = blkdev_flush(xm->dev);
 
                 if (e == 0)
-                        e = convert_blocks(t->disk, ip->fork_size / 16u, lbn, written);
+                        e = xfs_bmap_load(&t->bmap, xm, t->disk, ip->fork_size);
+                if (e == 0)
+                        e = xfs_bmap_convert(&t->bmap, lbn, written);
+                if (e == 0) {
+                        /* A new leaf goes near the leaf it splits from. */
+                        if (t->bmap.nleaves != 0)
+                                near = t->bmap.leaf[0];
+                        e = xfs_bmap_plan(&t->bmap, t->disk, &t->alloc, &begun, near);
+                }
                 if (e == 0) {
                         set_size_times(t->disk, size, now, strip);
-                        e = commit_inode_alloc(xm, ip->attr.va_nodeid, a, t, 0, &durable);
+                        e = commit_inode_alloc(xm, ip->attr.va_nodeid, a, t, &t->bmap, begun,
+                            &durable);
                 }
+                xfs_bmap_release(&t->bmap);
                 if (e != 0)
                         error = e;
         }
@@ -976,9 +888,8 @@ write_unwritten(struct xfs_inode *ip, const struct xfs_inode_addr *a, struct fre
 
 /*
  * Write uio to a regular file. The caller holds nothing. Running out of
- * space or past the size limit part way is a short write. Holes and
- * unwritten blocks that the extent list has no room to map fail with
- * EOPNOTSUPP for now.
+ * space or past the size limit part way is a short write. The data fork
+ * may be an extent list or a B+tree of one level; see xfs_bmap.c.
  */
 int
 xfs_write_inode(struct xfs_inode *ip, struct uio *uio, int ioflag, struct cred *cr)
@@ -1037,7 +948,8 @@ xfs_write_inode(struct xfs_inode *ip, struct uio *uio, int ioflag, struct cred *
                 excess = uio->uio_resid - (ssize_t)(uio->uio_limit - uio->uio_offset);
                 uio->uio_resid -= excess;
         }
-        if (t->disk[5] != XFS_EXTENTS || ip->format != XFS_EXTENTS) {
+        if (t->disk[5] != ip->format ||
+            (t->disk[5] != XFS_EXTENTS && t->disk[5] != XFS_BTREE)) {
                 error = EOPNOTSUPP;
                 goto out;
         }
@@ -1051,15 +963,11 @@ xfs_write_inode(struct xfs_inode *ip, struct uio *uio, int ioflag, struct cred *
          */
         if ((uint64_t)uio->uio_offset + (uint64_t)uio->uio_resid > old) {
                 const uint64_t keep = (old + XFS_BLOCK_SIZE - 1) / XFS_BLOCK_SIZE;
+                unsigned pieces = 0;
 
-                while (error == 0 && xfs_be32(t->disk + 76) != 0) {
-                        struct xfs_extent ex;
-
-                        xfs_decode_extent(t->disk + XFS_INODE_CORE +
-                            16 * (xfs_be32(t->disk + 76) - 1), &ex);
-                        if (ex.start + ex.count <= keep)
-                                break;
-                        error = free_last_extent(xm, ino, &a, t, keep);
+                error = extents_past(xm, t, t->disk, ip->fork_size, keep, &pieces);
+                while (error == 0 && pieces-- != 0) {
+                        error = free_last_extent(xm, ino, &a, t, keep, ip->fork_size);
                         if (error == 0)
                                 inode_from_image(ip, t->disk, NULL);
                 }
@@ -1369,37 +1277,8 @@ log_link(struct link_item *l, const struct xfs_inode_addr *a, const unsigned cha
 static int
 log_dir_block(struct dir_block *db, struct xfs_log_vector *v, size_t *count, size_t *payload)
 {
-        const unsigned chunks = XFS_BLOCK_SIZE / XFS_BUF_CHUNK;
-        uint32_t map = 0;
-        int bytes;
-
-        for (unsigned i = 0; i < chunks; i++)
-                if (memcmp(db->old + i * XFS_BUF_CHUNK, db->data + i * XFS_BUF_CHUNK,
-                    XFS_BUF_CHUNK) != 0)
-                        map |= UINT32_C(1) << i;
-        if (map == 0)
-                return 0;
-        bytes = xfs_log_encode_buffer_chunks(db->format, sizeof(db->format), db->daddr,
-            XFS_BLOCK_SIZE / XFS_LOG_BASIC, db->type, map);
-        if (bytes < 0)
-                return EINVAL;
-        v[(*count)++] = (struct xfs_log_vector){ db->format, (size_t)bytes };
-        *payload += XFS_LOG_OP_SIZE + (size_t)bytes;
-        for (unsigned i = 0; i < chunks;) {
-                unsigned run = 0;
-
-                while (i + run < chunks && ((map >> (i + run)) & 1) != 0)
-                        run++;
-                if (run == 0) {
-                        i++;
-                        continue;
-                }
-                v[(*count)++] = (struct xfs_log_vector){ db->data + i * XFS_BUF_CHUNK,
-                        run * XFS_BUF_CHUNK };
-                *payload += XFS_LOG_OP_SIZE + run * XFS_BUF_CHUNK;
-                i += run;
-        }
-        return 0;
+        return xfs_log_changed_block(db->format, sizeof(db->format), db->daddr, db->type,
+            db->old, db->data, v, count, payload);
 }
 
 /* Read directory block fsb, of buffer type type, into db. */
@@ -3108,9 +2987,10 @@ xfs_free_unlinked(struct xfs_inode *ip)
                 if (xfs_be64(t->disk + 56) != 0)
                         error = truncate_inode(ip, &a, t->disk, 0, &now);
                 while (error == 0 && xfs_be32(t->disk + 76) != 0) {
-                        error = free_last_extent(xm, ino, &a, t, 0);
+                        error = free_last_extent(xm, ino, &a, t, 0, ip->fork_size);
                         if (error == 0) {
                                 ip->nextents = xfs_be32(t->disk + 76);
+                                ip->format = t->disk[5];
                                 memcpy(ip->fork, t->disk + XFS_INODE_CORE, ip->fork_size);
                         }
                 }

@@ -177,6 +177,43 @@ void xfs_iunlink_set_head(struct xfs_alloc_trans *, uint32_t, uint32_t);
 int xfs_free_extent(struct xfs_mount *, uint64_t, uint32_t);
 int xfs_alloc_extent(struct xfs_mount *, uint64_t, uint32_t, uint32_t, uint64_t *, uint32_t *);
 
+/* xfs_bmap.c: a data fork's extent records under edit in one transaction. */
+#define XFS_BMAP_BUFS 6                 /* leaf blocks one edit reads or changes */
+struct xfs_bmap_buf {
+        uint64_t fsb, daddr;            /* daddr in basic blocks */
+        int fresh, freed;
+        unsigned char old[XFS_BLOCK_SIZE], data[XFS_BLOCK_SIZE];
+        unsigned char format[XFS_BUF_FORMAT_BYTES(XFS_BLOCK_SIZE)];
+};
+struct xfs_bmap {
+        struct xfs_mount *xm;
+        unsigned fork_size, capacity, slots;    /* records in the inode, root slots */
+        uint8_t format;
+        unsigned n, max;
+        struct xfs_extent *rec;         /* n records, room for max */
+        unsigned nleaves;
+        uint64_t *leaf;                 /* each leaf's block, in key order */
+        unsigned *lcount;               /* and its records */
+        int changed;                    /* [at, at + removed) became [at, at + added) */
+        unsigned at, removed, added;
+        unsigned nbufs;
+        struct xfs_bmap_buf *buf[XFS_BMAP_BUFS];
+        unsigned root_bytes;
+        unsigned char *root;            /* the root in long form, for the log */
+};
+void xfs_encode_extent(unsigned char *, const struct xfs_extent *);
+int xfs_log_changed_block(unsigned char *, size_t, uint64_t, unsigned, const unsigned char *,
+    const unsigned char *, struct xfs_log_vector *, size_t *, size_t *);
+int xfs_bmap_load(struct xfs_bmap *, struct xfs_mount *, const unsigned char *, unsigned);
+void xfs_bmap_release(struct xfs_bmap *);
+int xfs_bmap_map(struct xfs_bmap *, uint64_t, uint64_t, uint32_t);
+int xfs_bmap_convert(struct xfs_bmap *, uint64_t, uint32_t);
+int xfs_bmap_trim(struct xfs_bmap *, uint64_t, uint64_t *, uint32_t *);
+int xfs_bmap_plan(struct xfs_bmap *, unsigned char *, struct xfs_alloc_trans *, int *,
+    uint64_t);
+int xfs_bmap_log(struct xfs_bmap *, struct xfs_log_vector *, size_t *, size_t *);
+int xfs_bmap_write_home(struct xfs_bmap *);
+
 static inline int
 xfs_valid_symlink_target(const unsigned char *p, size_t n)
 {

@@ -1052,8 +1052,9 @@ changes described in "Stage 3 writer: free space". After a change, cached pages 
 page on are dropped. Truncation refuses with `ETXTBSY` while the file is
 mapped and with `EPERM` on an immutable or append-only inode.
 
-A B+tree data fork, or a volume whose sector size differs from the
-device's, fails with `EOPNOTSUPP` before any change. A free that would
+A volume whose sector size differs from the device's fails with
+`EOPNOTSUPP` before any change; a B+tree data fork is cut back as
+described in "Stage 3 writer: B+tree data forks". A free that would
 need more buffers than one transaction holds or a journal record fits
 is refused before its own transaction. A grow then fails with the old
 size; a shrink has already committed its size, so it succeeds, leaves
@@ -1160,11 +1161,10 @@ takes about 87,000 free extents.
 
 ### Stage 3 writer: writes
 
-`VOP_WRITE` on a regular file with an extent-list data fork writes
-synchronously, through the page cache, under the inode's rwlock for
-update and the journal mutex. Data is never journalled. It goes straight
-to its blocks, and is flushed before any transaction that makes it part
-of the file:
+`VOP_WRITE` on a regular file writes synchronously, through the page
+cache, under the inode's rwlock for update and the journal mutex. Data
+is never journalled. It goes straight to its blocks, and is flushed
+before any transaction that makes it part of the file:
 
 - **Mapped blocks.** The page is read in if it is not cached (zeros past
   the size), the bytes are copied in, and the whole page is written to
@@ -1198,9 +1198,9 @@ short write. A write by anyone but root clears the set-user-ID and
 set-group-ID bits. `IO_APPEND` writes at the end; an append-only inode
 takes nothing else, and an immutable one nothing at all.
 
-Not yet: holes and unwritten blocks that would need more extent records
-than the inode's list holds fail with `EOPNOTSUPP`, as does a B+tree data
-fork. Creation and removal are described next; directories and links come later.
+A data fork that outgrows the inode becomes a B+tree; see "Stage 3
+writer: B+tree data forks". Creation and removal are described next;
+directories and links come later.
 
 A kernel self-test writes to a two-block file on the grown fixture, in
 both sector sizes, with a crash at every write: an overwrite inside a
@@ -1521,3 +1521,64 @@ directory with 40 links under 200-byte names, removes two, renames one
 out and reads them back after a read-only remount; makes another and
 removes it; and `xfs_repair -n` accepts the image. The 4 KiB copy has
 16 KiB directory blocks, which the writer does not change.
+
+### Stage 3 writer: B+tree data forks
+
+Writes, truncation and the free of an unlinked file now take a data fork
+that is a B+tree as well as an extent list. `sys/fs/xfs/xfs_bmap.c`
+reads every record of the fork into one sorted array at the start of
+each transaction: from the inode, or from each leaf that the root in the
+inode names, checking the leaves' magic, level, counts, sibling links
+and the root's keys. A tree deeper than one level below the root fails
+with `EOPNOTSUPP`. Each transaction then makes one edit to the array (a
+mapped hole, written unwritten blocks, or the last extent cut back) and
+lays the array out again:
+
+- **In the inode while it fits.** An extent list that outgrows the
+  inode (nine records in a 256-byte inode) moves whole into a new leaf
+  block, and the inode takes a root of one level with one key and one
+  pointer. A tree whose records fit the inode again, which only a single
+  leaf can, goes back into it and frees the leaf.
+- **Only the leaves the edit reached.** The leaves that held the
+  changed records take the new ones evenly, in as few leaves as hold
+  them (254 records each with 4 KiB blocks). A leaf that would overflow
+  splits in two, with a new block; one that would fall below half full
+  (127 records) takes in its right neighbour, or its left one at the
+  end, and the pair is laid out again, which joins them when one block
+  holds both and frees the other. The leaf after a changed run follows
+  with its back pointer. The root's keys and pointers are rewritten from
+  the array; a root with no room for another leaf fails with
+  `EOPNOTSUPP` before any change.
+- **One group.** New leaves come from the group that the transaction's
+  free-space changes are already in (the data's, for a write into a
+  hole or a free), or from the inode's or the old leaf's group. A
+  change that would free a leaf in another group fails with
+  `EOPNOTSUPP` before any change, as a free past one group already did.
+
+The transaction logs the inode with its core and the root in long form
+(`XFS_ILOG_DBROOT`: the 24-byte header, keys and pointers, which replay
+turns into the inode's compact root), a new leaf whole, the changed
+chunks of the others (buffer type 4, `XFS_BLFT_BTREE`) and a cancel item
+for a freed one. The inode's block count includes the leaves. The
+extent-list case logs exactly what it logged before.
+
+A kernel self-test runs two cases on the grown fixture, in both sector
+sizes, with a crash at every write. In the first, a file of eight
+records whose last is a three-block unwritten extent takes a write into
+its middle block: ten records, which move into a new leaf. A truncation
+then frees the last two blocks: the first free takes the records back
+into the inode and frees the leaf. In the second, a file of 381 records
+in two leaves, the first full and the second at the minimum, takes a
+write into a hole of the first leaf, which splits it; a truncation that
+frees the last record then joins the last two leaves. After recovery the
+image shows one of the steps, no earlier than before: the tree is well
+formed (one level, linked leaves in key order, keys that match, no leaf
+but an only one below half full), the free space is well formed and
+short by exactly the data and leaf blocks the file holds, none of them
+free, and the written block holds the data. In `make test-xfs` the
+console test fills 130 holes of `/data/btree` (600 one-block extents
+under a B+tree root) on the 512-byte writer copy, reads it back, cuts
+it to 300 blocks and reads it back again, then empties it on the 4 KiB
+copy, which frees its leaves and takes it back to an empty extent list.
+`xfs_repair -n` accepts both images and `xfs_db` reads the new format,
+size and counts.

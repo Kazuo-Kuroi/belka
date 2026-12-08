@@ -27,7 +27,7 @@ fail() {
     fail "xfs_repair -n rejects it; see $image.repair"
 "$logprint" -t "$image" 2>&1 | grep -q 'state: <CLEAN>' || fail "the journal is dirty"
 while [ $# -ge 3 ]; do
-        got=$("$db" -r -c "path $1" -c "print $2" "$image" | sed 's/.* = //')
+        got=$("$db" -r -c "path $1" -c "print $2" "$image" | sed 's/.* = //; s/ (.*)$//')
         [ "$got" = "$3" ] || fail "$1 has $2 $got, not $3"
         shift 3
 done

@@ -8391,6 +8391,370 @@ test_xfs_live_write(struct xfs_mount *xm)
 }
 
 /*
+ * B+tree data forks (xfs_bmap.c), on inode 194 of the grown fixture. In
+ * the first case the file holds eight extent records, the last unwritten
+ * over three blocks: a write into its middle block makes ten records,
+ * which move into a new leaf under a root in the inode, and a truncation
+ * that frees the last two blocks takes the records back into the inode
+ * and frees the leaf. In the second case the file is a tree of two
+ * leaves, the first full and the second at the minimum: a write into a
+ * hole of the first splits it, and a truncation that frees the last
+ * record joins the last two leaves. Every write of both cases, in both
+ * sector sizes, is a crash point; after recovery the image shows one of
+ * the steps, never one earlier than a crash at an earlier write showed.
+ */
+#define BMAP_TEST_INO 194
+#define BMAP_TEST_LEAF 600              /* the second case's two leaves */
+#define BMAP_TEST_SHARED 610            /* data the tests never free */
+#define BMAP_TEST_LAST 611              /* the second case's last block */
+#define BMAP_TEST_DATA 620              /* the first case's blocks */
+#define BMAP_TEST_FILL 0x5a
+#define BMAP_TEST_FULL 254
+#define BMAP_TEST_MIN 127
+#define BMAP_TEST_ROOT 9                /* root slots in a 256-byte inode */
+#define BMAP_TEST_MAX (BMAP_TEST_FULL + BMAP_TEST_MIN + 4)
+
+struct bmap_test_case {
+        uint64_t write_lbn;             /* the block the write fills */
+        uint64_t size, cut;             /* in blocks: at first, after truncation */
+        unsigned states;
+};
+
+static const struct bmap_test_case bmap_test_cases[] = {
+        { 15, 17, 15, 5 },
+        { 1, 2 * (BMAP_TEST_FULL + BMAP_TEST_MIN) - 1, 2 * (BMAP_TEST_FULL + BMAP_TEST_MIN) - 2,
+                4 },
+};
+
+/*
+ * The records of state k of case c, and the leaves its tree has (0 for
+ * an extent list). A record whose disk block is unknown, the one a write
+ * allocates, has disk 0.
+ */
+static unsigned
+bmap_test_expect(unsigned c, unsigned k, struct xfs_extent *v, unsigned *leaves,
+    uint64_t *size)
+{
+        const struct bmap_test_case *t = &bmap_test_cases[c];
+        unsigned n = 0;
+
+        *size = (k >= 2 ? t->cut : t->size) * XFS_BLOCK_SIZE;
+        if (c == 0) {
+                for (unsigned i = 0; i < 7; i++)
+                        v[n++] = (struct xfs_extent){ 2 * i, BMAP_TEST_DATA + i, 1, 0 };
+                if (k == 0) {
+                        v[n++] = (struct xfs_extent){ 14, BMAP_TEST_DATA + 7, 3, 1 };
+                } else {
+                        v[n++] = (struct xfs_extent){ 14, BMAP_TEST_DATA + 7, 1, 1 };
+                        if (k < 4)
+                                v[n++] = (struct xfs_extent){ 15, BMAP_TEST_DATA + 8, 1, 0 };
+                        if (k < 3)
+                                v[n++] = (struct xfs_extent){ 16, BMAP_TEST_DATA + 9, 1, 1 };
+                }
+                *leaves = n > BMAP_TEST_ROOT ? 1 : 0;
+                return n;
+        }
+        for (unsigned i = 0; i < BMAP_TEST_FULL + BMAP_TEST_MIN; i++) {
+                if (i == 1 && k >= 1)
+                        v[n++] = (struct xfs_extent){ 1, 0, 1, 0 };
+                if (i + 1 < BMAP_TEST_FULL + BMAP_TEST_MIN)
+                        v[n++] = (struct xfs_extent){ 2 * i, BMAP_TEST_SHARED, 1, 0 };
+                else if (k < 3)
+                        v[n++] = (struct xfs_extent){ 2 * i, BMAP_TEST_LAST, 1, 0 };
+        }
+        *leaves = k == 0 ? 2 : k < 3 ? 3 : 2;
+        return n;
+}
+
+/*
+ * Read inode 194's records out of media, checking the tree's shape: one
+ * level under the root, leaves linked in key order, the root's keys the
+ * leaves' first offsets, and every leaf but an only one at least half
+ * full. Returns the record count, or -1; the leaf blocks go in leaf.
+ */
+static int
+bmap_test_records(const unsigned char *media, struct xfs_extent *v, uint64_t *leaf,
+    unsigned *nleaves)
+{
+        const unsigned char *inode = media + BMAP_TEST_INO * 256;
+        const unsigned char *fork = inode + XFS_INODE_CORE;
+        const unsigned nextents = xfs_be32(inode + 76);
+        uint64_t left = UINT64_MAX;
+        unsigned n = 0;
+
+        *nleaves = 0;
+        if (nextents > BMAP_TEST_MAX)
+                return -1;
+        if (inode[5] == XFS_EXTENTS) {
+                if (nextents > BMAP_TEST_ROOT)
+                        return -1;
+                for (unsigned i = 0; i < nextents; i++)
+                        xfs_decode_extent(fork + 16 * i, &v[i]);
+                return (int)nextents;
+        }
+        if (inode[5] != XFS_BTREE || xfs_be16(fork) != 1 || xfs_be16(fork + 2) == 0 ||
+            xfs_be16(fork + 2) > BMAP_TEST_ROOT || nextents <= BMAP_TEST_ROOT)
+                return -1;
+        *nleaves = xfs_be16(fork + 2);
+        for (unsigned i = 0; i < *nleaves; i++) {
+                const uint64_t fsb = xfs_be64(fork + 4 + 8 * (BMAP_TEST_ROOT + i));
+                const unsigned char *p = media + fsb * XFS_BLOCK_SIZE;
+                const unsigned count = fsb < ALLOC_TEST_BLOCKS ? xfs_be16(p + 6) : 0;
+
+                if (fsb >= ALLOC_TEST_BLOCKS || xfs_be32(p) != 0x424d4150 ||
+                    xfs_be16(p + 4) != 0 || count == 0 || count > BMAP_TEST_FULL ||
+                    (*nleaves > 1 && count < BMAP_TEST_MIN) || n + count > nextents ||
+                    xfs_be64(p + 8) != left || xfs_be64(p + 16) != (i + 1 < *nleaves ?
+                    xfs_be64(fork + 4 + 8 * (BMAP_TEST_ROOT + i + 1)) : UINT64_MAX))
+                        return -1;
+                for (unsigned j = 0; j < count; j++)
+                        xfs_decode_extent(p + 24 + 16 * j, &v[n + j]);
+                if (v[n].start != xfs_be64(fork + 4 + 8 * i))
+                        return -1;
+                leaf[i] = fsb;
+                n += count;
+                left = fsb;
+        }
+        return n == nextents ? (int)n : -1;
+}
+
+/*
+ * Which state of case c media shows, or -1. The free space must be well
+ * formed and short by exactly the data and leaf blocks the file gained,
+ * none of which is free; a written block holds the fill.
+ */
+static int
+bmap_test_state(unsigned c, const unsigned char *media, unsigned ss, uint64_t fdblocks,
+    uint64_t base_blocks)
+{
+        const unsigned char *inode = media + BMAP_TEST_INO * 256;
+        struct xfs_extent *have = kmem_alloc(2 * BMAP_TEST_MAX * sizeof(*have), KM_SLEEP);
+        struct xfs_extent *want = have + BMAP_TEST_MAX;
+        uint64_t leaf[BMAP_TEST_ROOT], size;
+        unsigned nleaves, leaves;
+        int n = bmap_test_records(media, have, leaf, &nleaves), state = -1;
+
+        for (unsigned k = 0; n >= 0 && k < bmap_test_cases[c].states && state < 0; k++) {
+                unsigned m = bmap_test_expect(c, k, want, &leaves, &size);
+                uint64_t blocks = 0;
+                int match = (unsigned)n == m && leaves == nleaves &&
+                    xfs_be64(inode + 56) == size;
+
+                for (unsigned i = 0; match && i < m; i++) {
+                        match = have[i].start == want[i].start &&
+                            have[i].count == want[i].count &&
+                            have[i].unwritten == want[i].unwritten &&
+                            (want[i].disk == 0 || have[i].disk == want[i].disk);
+                        blocks += have[i].count;
+                }
+                if (match && xfs_be64(inode + 64) == blocks + nleaves)
+                        state = (int)k;
+        }
+        if (state >= 0) {
+                struct alloc_test_walk w;
+                const uint64_t total = xfs_be64(inode + 64);
+
+                if (alloc_test_check(media, ss, &w) < 0 ||
+                    xfs_be64(media + 144) + total != fdblocks + base_blocks)
+                        state = -1;
+                for (unsigned i = 0; state >= 0 && i < nleaves; i++)
+                        if (alloc_test_free(&w, (uint32_t)leaf[i]) ||
+                            alloc_test_used(&w, (uint32_t)leaf[i]))
+                                state = -1;
+                for (int i = 0; state >= 0 && i < n; i++) {
+                        const unsigned char *data = media + have[i].disk * XFS_BLOCK_SIZE;
+
+                        if (have[i].start != bmap_test_cases[c].write_lbn)
+                                continue;
+                        if (have[i].disk >= ALLOC_TEST_BLOCKS ||
+                            alloc_test_free(&w, (uint32_t)have[i].disk) ||
+                            alloc_test_used(&w, (uint32_t)have[i].disk))
+                                state = -1;
+                        for (unsigned j = 0; state >= 0 && j < XFS_BLOCK_SIZE; j++)
+                                if (data[j] != BMAP_TEST_FILL)
+                                        state = -1;
+                }
+                kmem_free(w.recs, ALLOC_TEST_RECORDS * sizeof(w.recs[0]));
+        }
+        kmem_free(have, 2 * BMAP_TEST_MAX * sizeof(*have));
+        return state;
+}
+
+/* Lay case c's first state out in base. */
+static void
+bmap_test_base(unsigned c, unsigned char *base)
+{
+        unsigned char *inode = base + BMAP_TEST_INO * 256, *fork = inode + XFS_INODE_CORE;
+        struct xfs_extent *v = kmem_alloc(BMAP_TEST_MAX * sizeof(*v), KM_SLEEP);
+        unsigned leaves;
+        uint64_t size, blocks = 0;
+        unsigned n = bmap_test_expect(c, 0, v, &leaves, &size);
+
+        memset(fork, 0, 256 - XFS_INODE_CORE);
+        inode[82] = 0;
+        for (unsigned i = 0; i < n; i++)
+                blocks += v[i].count;
+        if (leaves == 0) {
+                inode[5] = XFS_EXTENTS;
+                for (unsigned i = 0; i < n; i++)
+                        recovery_test_extent_record(fork + 16 * i, v[i].start, v[i].disk,
+                            v[i].count, (unsigned)v[i].unwritten);
+        } else {
+                unsigned first = 0;
+
+                inode[5] = XFS_BTREE;
+                fork[1] = 1;
+                fork[3] = (unsigned char)leaves;
+                for (unsigned i = 0; i < leaves; i++) {
+                        unsigned char *p = base + (size_t)(BMAP_TEST_LEAF + i) * XFS_BLOCK_SIZE;
+                        unsigned count = i == 0 ? BMAP_TEST_FULL : n - first;
+
+                        memset(p, 0, XFS_BLOCK_SIZE);
+                        recovery_test_be32(p, 0x424d4150);
+                        p[7] = (unsigned char)count;
+                        recovery_test_be64(p + 8, i == 0 ? UINT64_MAX : BMAP_TEST_LEAF + i - 1);
+                        recovery_test_be64(p + 16, i + 1 < leaves ? BMAP_TEST_LEAF + i + 1 :
+                            UINT64_MAX);
+                        for (unsigned j = 0; j < count; j++)
+                                recovery_test_extent_record(p + 24 + 16 * j, v[first + j].start,
+                                    v[first + j].disk, v[first + j].count,
+                                    (unsigned)v[first + j].unwritten);
+                        recovery_test_be64(fork + 4 + 8 * i, v[first].start);
+                        recovery_test_be64(fork + 4 + 8 * (BMAP_TEST_ROOT + i),
+                            BMAP_TEST_LEAF + i);
+                        first += count;
+                }
+        }
+        recovery_test_be64(inode + 56, size);
+        recovery_test_be64(inode + 64, blocks + leaves);
+        recovery_test_be32(inode + 76, n);
+        kmem_free(v, BMAP_TEST_MAX * sizeof(*v));
+}
+
+static void
+test_xfs_live_bmap(struct xfs_mount *xm)
+{
+        static const struct xfs_alloc_rec recs[] = { { 47, 3 }, { 51, 1 }, { 200, 300 } };
+        const unsigned ncases = sizeof(bmap_test_cases) / sizeof(bmap_test_cases[0]);
+        const uint64_t sectors = xm->dev->bd_nsectors;
+        const unsigned secsize = xm->dev->bd_secsize;
+        const unsigned sizes[] = { 512, 4096 };
+        const size_t bytes = ALLOC_TEST_BLOCKS * XFS_BLOCK_SIZE;
+        unsigned char *media = kmem_alloc(bytes, KM_SLEEP);
+        unsigned char *durable = kmem_alloc(bytes, KM_SLEEP);
+        unsigned char *base = kmem_alloc(bytes, KM_SLEEP);
+        unsigned char *src = kmem_alloc(XFS_BLOCK_SIZE, KM_SLEEP);
+
+        memset(src, BMAP_TEST_FILL, XFS_BLOCK_SIZE);
+        recovery_disk.large = media;
+        recovery_disk.large_durable = durable;
+        recovery_disk.large_size = bytes;
+        recovery_disk.track = 1;
+        recovery_disk.ndirty = 0;
+        for (unsigned n = 0; n < ncases * sizeof(sizes) / sizeof(sizes[0]); n++) {
+                const unsigned c = n % ncases, ss = sizes[n / ncases];
+                const struct bmap_test_case *t = &bmap_test_cases[c];
+                const int final = (int)t->states - 1;
+                unsigned total = 0;
+                int last = 0;
+                uint64_t fdblocks, base_blocks;
+
+                xm->dev->bd_secsize = ss;
+                xm->dev->bd_nsectors = bytes / ss;
+                recovery_test_mixed_reclaim_image(ss, 0, 20, 0);
+                media[101] |= XFS_V4_ALIGN;
+                memcpy(durable, media, bytes);
+                recovery_disk.fail = recovery_disk.step = 0;
+                CHECK(xfs_recover(xm) == 0);
+                memcpy(base, media, bytes);
+                alloc_test_image(base, ss, recs, 3);
+                bmap_test_base(c, base);
+                fdblocks = xfs_be64(base + 144);
+                base_blocks = xfs_be64(base + BMAP_TEST_INO * 256 + 64);
+                CHECK(bmap_test_state(c, base, ss, fdblocks, base_blocks) == 0);
+
+                for (unsigned fail = 0; fail == 0 || fail <= total; fail++) {
+                        struct iovec iov = { src, XFS_BLOCK_SIZE };
+                        struct uio uio = {
+                                &iov, 1, (off_t)(t->write_lbn * XFS_BLOCK_SIZE),
+                                XFS_BLOCK_SIZE, UIO_NOLIMIT, UIO_SYSSPACE, UIO_WRITE
+                        };
+                        struct xfs_inode *ip = NULL;
+                        struct vattr va;
+                        int error, state;
+
+                        memcpy(media, base, bytes);
+                        memcpy(durable, base, bytes);
+                        binval(xm->dev);
+                        recovery_disk.fail = recovery_disk.step = 0;
+                        CHECK(xfs_super(xm) == 0);
+                        CHECK(xfs_log_open(xm) == 0);
+                        if (xm->log == NULL)
+                                break;
+                        CHECK(xfs_read_inode(xm, BMAP_TEST_INO, &ip) == 0);
+                        if (ip == NULL) {
+                                xfs_log_close(xm, 0);
+                                break;
+                        }
+                        recovery_disk.step = 0;
+                        recovery_disk.fail = fail;
+                        error = xfs_write_inode(ip, &uio, 0, kcred);
+                        if (error == 0) {
+                                CHECK(uio.uio_resid == 0);
+                                if (fail == 0)
+                                        CHECK(bmap_test_state(c, media, ss, fdblocks,
+                                            base_blocks) == 1);
+                                memset(&va, 0, sizeof(va));
+                                va.va_mask = AT_SIZE;
+                                va.va_size = (off_t)(t->cut * XFS_BLOCK_SIZE);
+                                error = xfs_setattr_inode(ip, &va);
+                        }
+                        if (error == 0)
+                                error = xfs_log_close(xm, 1);
+                        else
+                                (void)xfs_log_close(xm, 0);
+                        if (fail == 0) {
+                                CHECK(error == 0);
+                                CHECK(ip->format == (c == 0 ? XFS_EXTENTS : XFS_BTREE) &&
+                                    ip->nextents == xfs_be32(media + BMAP_TEST_INO * 256 + 76));
+                                total = recovery_disk.step;
+                                CHECK(xfs_clean_log(xm) == 0);
+                                CHECK(bmap_test_state(c, media, ss, fdblocks, base_blocks) ==
+                                    final);
+                                xfs_free_inode(ip);
+                                continue;
+                        }
+                        xfs_free_inode(ip);
+                        CHECK(error == EIO);
+                        /* The power failed: only flushed writes remain. */
+                        memcpy(media, durable, bytes);
+                        binval(xm->dev);
+                        recovery_disk.fail = recovery_disk.step = 0;
+                        CHECK(xfs_recover(xm) == 0);
+                        CHECK(xfs_clean_log(xm) == 0);
+                        state = bmap_test_state(c, media, ss, fdblocks, base_blocks);
+                        CHECK(state >= last);
+                        if (state >= last)
+                                last = state;
+                }
+                CHECK(last == final);
+                CHECK(total >= 3 * (unsigned)final);
+        }
+        recovery_disk.track = 0;
+        recovery_disk.ndirty = 0;
+        recovery_disk.large = recovery_disk.large_durable = NULL;
+        recovery_disk.large_size = 0;
+        recovery_disk.fail = recovery_disk.step = 0;
+        xm->dev->bd_secsize = secsize;
+        xm->dev->bd_nsectors = sectors;
+        binval(xm->dev);
+        kmem_free(src, XFS_BLOCK_SIZE);
+        kmem_free(base, bytes);
+        kmem_free(durable, bytes);
+        kmem_free(media, bytes);
+}
+
+/*
  * File creation in a short-form directory: inode 194 becomes a directory
  * that holds one entry, and three names are created in it, each with an
  * inode taken from the inode B+tree's free ones.
@@ -9991,6 +10355,7 @@ test_xfs_recovery_io(void)
         test_xfs_live_truncate(xm);
         test_xfs_live_free_space(xm);
         test_xfs_live_write(xm);
+        test_xfs_live_bmap(xm);
         test_xfs_live_create(xm);
         test_xfs_live_remove(xm);
         test_xfs_dir_block_edits();

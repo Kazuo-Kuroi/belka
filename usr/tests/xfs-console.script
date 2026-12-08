@@ -163,9 +163,12 @@ send dd if=/mnt/xfs/data/extents bs=4096 skip=4 count=1 2>/dev/null | dd bs=14 c
 expect \r\nextents-000004\r\n
 send true > /mnt/xfs/data/prealloc; wc -c < /mnt/xfs/data/prealloc\r
 expect \r\n0\r\n 30000
-send true > /mnt/xfs/data/btree; echo btree-$?\r
-expect Operation not supported
-expect \r\nbtree-1\r\n
+send i=1; while [ $i -lt 260 ]; do printf 'hole-%06d\\n' $i | dd of=/mnt/xfs/data/btree bs=4096 seek=$i conv=notrunc 2>/dev/null || break; i=$((i + 2)); done; echo holes-$i\r
+expect \r\nholes-261\r\n 120000
+send tr -d '\\000' < /mnt/xfs/data/btree | wc -l; tr -d '\\000' < /mnt/xfs/data/btree | sed -n '1p;2p;260p;261p;730p'; wc -c < /mnt/xfs/data/btree\r
+expect \r\n730\r\nbtree-000000\r\nhole-000001\r\nhole-000259\r\nbtree-000260\r\nbtree-001198\r\n4919296\r\n 30000
+send dd if=/dev/null of=/mnt/xfs/data/btree bs=4096 seek=300 2>/dev/null; wc -c < /mnt/xfs/data/btree; tr -d '\\000' < /mnt/xfs/data/btree | wc -l; tr -d '\\000' < /mnt/xfs/data/btree | sed -n '260p;280p'\r
+expect \r\n1228800\r\n280\r\nhole-000259\r\nbtree-000298\r\n 120000
 send echo created > /mnt/xfs/small/new && touch /mnt/xfs/small/new && echo again >> /mnt/xfs/small/new && cat /mnt/xfs/small/new && ls /mnt/xfs/small | tr '\\n' ' '; echo create-$?\r
 expect \r\ncreated\r\nagain\r\nhello local new remote create-0\r\n
 send echo temp > /mnt/xfs/small/temp && exec 3< /mnt/xfs/small/temp && rm /mnt/xfs/small/temp && cat <&3 && exec 3<&- && ls /mnt/xfs/small | tr '\\n' ' '; rm /mnt/xfs/small/temp 2>/dev/null; echo remove-$?\r
@@ -193,6 +196,8 @@ send umount /mnt/xfs; mount -F xfs -o ro /dev/vd4 /mnt/xfs && stat -f '%Lp %u %g
 expect \r\n751 12 34\r\ncreated\r\nagain\r\ninner\r\ncreated\r\nagain\r\nleaf\r\n38\r\n12\r\n193849\r\nxxxx\r\n 30000
 send mount -F xfs -o writer /dev/nvd1 /mnt/xfs && chmod 640 /mnt/xfs/small/hello && chown 56:78 /mnt/xfs/small/hello && true > /mnt/xfs/data/extents && echo 4k >> /mnt/xfs/small/hello && echo four > /mnt/xfs/small/new4k && echo gone > /mnt/xfs/small/gone && rm /mnt/xfs/small/gone && ! ls /mnt/xfs/small/gone 2>/dev/null && mkdir /mnt/xfs/small/d4k && touch /mnt/xfs/small/d4k/x && ln /mnt/xfs/small/d4k/x /mnt/xfs/small/y4k && mv /mnt/xfs/small/d4k /mnt/xfs/small/e4k && mkdir /mnt/xfs/small/z4k && mv /mnt/xfs/small/z4k /mnt/xfs/small/e4k/z && rmdir /mnt/xfs/small/e4k/z; echo writer-4k-$?\r
 expect \r\nwriter-4k-0\r\n 30000
+send true > /mnt/xfs/data/btree; wc -c < /mnt/xfs/data/btree; echo btree-4k-$?\r
+expect \r\n0\r\nbtree-4k-0\r\n 120000
 send printf 'converted\\n' | dd of=/mnt/xfs/data/prealloc bs=4096 seek=3 conv=notrunc 2>/dev/null; for b in 3 4; do dd if=/mnt/xfs/data/prealloc bs=4096 skip=$b count=1 2>/dev/null | tr -d '\\000'; done; wc -c < /mnt/xfs/data/prealloc; umount /mnt/xfs; echo umount-4k-$?\r
 expect \r\nconverted\r\n16400\r\numount-4k-0\r\n 30000
 send halt\r
