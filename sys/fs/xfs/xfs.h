@@ -11,6 +11,8 @@
 
 #include "fs/xfs/xfs_format.h"
 
+struct buf;
+
 #define XFS_DIR_SPACE   (UINT64_C(1) << 35)
 #define XFS_HASH_SIZE   64
 #define XFS_SYMLINK_MAX  1024
@@ -361,6 +363,7 @@ int xfs_dir_leaf_remove(unsigned char *, unsigned, uint32_t, uint32_t);
 uint32_t xfs_dir_leaf_entry(const unsigned char *, unsigned, uint32_t *);
 int xfs_dir_leaf_add_best(unsigned char *, unsigned, unsigned);
 int xfs_da_node(const unsigned char *, unsigned, unsigned, uint32_t, uint32_t *);
+int xfs_bread(struct xfs_mount *, uint64_t, struct buf **);
 int xfs_read_block(struct xfs_mount *, uint64_t, void *);
 int xfs_write_block(struct xfs_mount *, uint64_t, const void *);
 int xfs_write_blocks(struct xfs_mount *, uint64_t, uint32_t, const void *);

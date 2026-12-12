@@ -7030,3 +7030,13 @@ write, capped at the next mapping. It retains the data and journal
 ordering decided above. A 17-block crash-sweep fixture verifies two
 data submissions and a single allocation transaction on both sector
 sizes. [Stage 3 file writes](xfs-v4.md#stage-3-writer-writes)
+
+## XFS caches directory blocks in the metadata buffer cache (2026-12-12)
+
+Mapped directory lookups and readdir use the same device and physical
+block keys as other XFS metadata reads. The reader copies each buffer
+into its existing parsing workspace and releases it. Live home writes
+invalidate any old copy before submitting the direct write under the
+directory update lock. The same invalidation covers blocks reused for
+regular file data. Unmount and exclusive journal replay purge the
+device buffers. Directory validation and log ordering are unchanged.

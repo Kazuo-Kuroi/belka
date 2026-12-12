@@ -8,6 +8,7 @@
  * Version 2 directories. Lookups follow the hash index of block, leaf and
  * node directories; readdir walks the data entries in offset order.
  */
+#include <sys/buf.h>
 #include <sys/dirent.h>
 #include <sys/errno.h>
 #include <sys/kmem.h>
@@ -379,13 +380,18 @@ xfs_da_node(const unsigned char *p, unsigned size, unsigned level, uint32_t hash
         return 0;
 }
 
-/* Read the directory block that starts at file block lbn. */
+/*
+ * Read a directory block through the metadata cache. The directory
+ * rwlock serializes this with home writes, which invalidate the same
+ * physical buffer before writing directly to the device.
+ */
 static int
 dir_read(struct xfs_inode *ip, uint64_t lbn, unsigned char *p, unsigned size)
 {
         struct xfs_extent ex = { 0 };
 
         for (unsigned i = 0; i < size; i += XFS_BLOCK_SIZE, lbn++) {
+                struct buf *bp;
                 int error;
 
                 if ((ex.count == 0 || lbn - ex.start >= ex.count) &&
@@ -394,9 +400,11 @@ dir_read(struct xfs_inode *ip, uint64_t lbn, unsigned char *p, unsigned size)
                 if (ex.count == 0 || ex.unwritten || ex.start > lbn ||
                     lbn - ex.start >= ex.count)
                         return EIO;
-                error = xfs_read_block(ip->mount, ex.disk + lbn - ex.start, p + i);
+                error = xfs_bread(ip->mount, ex.disk + lbn - ex.start, &bp);
                 if (error != 0)
                         return error;
+                memcpy(p + i, bp->b_data, XFS_BLOCK_SIZE);
+                brelse(bp);
         }
         return 0;
 }

@@ -32,8 +32,8 @@ fsblock(struct xfs_mount *xm, uint64_t fsb, uint32_t count, uint64_t *bno)
         return 0;
 }
 
-static int
-read_ag_block(struct xfs_mount *xm, uint64_t fsb, struct buf **bp)
+int
+xfs_bread(struct xfs_mount *xm, uint64_t fsb, struct buf **bp)
 {
         uint64_t bno;
         int error = fsblock(xm, fsb, 1, &bno);
@@ -277,7 +277,7 @@ inode_allocated(struct xfs_mount *xm, uint64_t ag, uint32_t agino)
 
                 if (block == 0 || block >= maxblock)
                         return EIO;
-                if ((error = read_ag_block(xm, base | block, &bp)) != 0)
+                if ((error = xfs_bread(xm, base | block, &bp)) != 0)
                         return error;
                 result = xfs_inobt_lookup(bp->b_data, depth, xm->inop_shift,
                     (uint32_t)maxblock, agino, &block);
@@ -350,7 +350,7 @@ xfs_read_inode(struct xfs_mount *xm, uint64_t ino, struct xfs_inode **ipp)
                 return EIO;
         if ((error = inode_allocated(xm, ag, (uint32_t)agino)) != 0)
                 return error;
-        if ((error = read_ag_block(xm, ino >> xm->inop_shift, &bp)) != 0)
+        if ((error = xfs_bread(xm, ino >> xm->inop_shift, &bp)) != 0)
                 return error;
         p = (const unsigned char *)bp->b_data + offset;
         error = EIO;
@@ -527,7 +527,7 @@ xfs_fork_extent(struct xfs_mount *xm, const struct xfs_fork *fork, uint64_t lbn,
                 if (bp != NULL)
                         brelse(bp);
                 bp = NULL;
-                if ((error = read_ag_block(xm, fsb, &bp)) != 0)
+                if ((error = xfs_bread(xm, fsb, &bp)) != 0)
                         return error;
                 p = bp->b_data;
                 if (xfs_be32(p) != XFS_BMAP_MAGIC ||
@@ -550,7 +550,7 @@ xfs_fork_extent(struct xfs_mount *xm, const struct xfs_fork *fork, uint64_t lbn,
 
         /* The requested offset is in the gap between two leaves. */
         brelse(bp);
-        if ((error = read_ag_block(xm, right, &bp)) != 0)
+        if ((error = xfs_bread(xm, right, &bp)) != 0)
                 return error;
         p = bp->b_data;
         count = xfs_be16(p + 6);

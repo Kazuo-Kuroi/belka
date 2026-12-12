@@ -18,6 +18,7 @@
 #include <sys/blkdev.h>
 #include <sys/cred.h>
 #include <sys/buf.h>
+#include <sys/dirent.h>
 #include <sys/errno.h>
 #include <sys/fbcons.h>
 #include <sys/kmem.h>
@@ -9964,6 +9965,46 @@ dir_test_has(const struct dir_test_entry *list, int n, const char *name, uint64_
         return 0;
 }
 
+/* Check the live reader against the fixture's uncached directory parser. */
+static void
+dir_test_cached(struct xfs_inode *dp, const unsigned char *media, unsigned ftype)
+{
+        struct dir_test_entry list[DIR_TEST_STEPS + 1];
+        const int n = dir_test_list(media, ftype, list, DIR_TEST_STEPS + 1);
+        const size_t bytes = (DIR_TEST_STEPS + 3) * DIRENT_RECLEN(255);
+        unsigned char *buf = kmem_alloc(bytes, KM_SLEEP);
+        struct vnode vp = { .v_type = VDIR, .v_data = dp };
+        struct iovec iov = { buf, bytes };
+        struct uio uio = {
+                &iov, 1, 0, (ssize_t)bytes, UIO_NOLIMIT, UIO_SYSSPACE, UIO_READ
+        };
+        int eof, found = 0;
+
+        CHECK(n >= 0);
+        if (xfs_readdir(&vp, &uio, &eof, kcred) == 0 && eof) {
+                size_t end = bytes - (size_t)uio.uio_resid;
+
+                for (size_t off = 0; off + DIRENT_RECLEN(0) <= end; ) {
+                        const struct dirent *de = (const struct dirent *)(buf + off);
+                        uint64_t ino;
+
+                        if (de->d_reclen < DIRENT_RECLEN(0) || de->d_reclen > end - off)
+                                break;
+                        off += de->d_reclen;
+                        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+                                continue;
+                        if (found >= n || !dir_test_has(list, n, de->d_name, &ino) ||
+                            ino != de->d_ino)
+                                break;
+                        found++;
+                }
+        } else {
+                CHECK(0);
+        }
+        CHECK(n == found);
+        kmem_free(buf, bytes);
+}
+
 /*
  * How many steps the image shows, or -1: the directory holds "old" and
  * the step's names, each a live inode of the right kind; the removed file
@@ -10109,6 +10150,7 @@ test_xfs_live_dirs(struct xfs_mount *xm)
                                 if (fail != 0 || error != 0)
                                         continue;
                                 CHECK(dir_test_state(media, base, ss, &dt) == (int)s + 1);
+                                dir_test_cached(dp, media, dt.ftype);
                                 CHECK(xfs_create_inode(dp, "old", &create_test_va, &ino) ==
                                     EEXIST);
                                 if (s < DIR_TEST_FILES)
@@ -10138,6 +10180,12 @@ test_xfs_live_dirs(struct xfs_mount *xm)
                         CHECK(xfs_recover(xm) == 0);
                         CHECK(xfs_clean_log(xm) == 0);
                         state = dir_test_state(media, base, ss, &dt);
+                        dp = NULL;
+                        CHECK(xfs_read_inode(xm, CREATE_TEST_DIR, &dp) == 0);
+                        if (dp != NULL) {
+                                dir_test_cached(dp, media, dt.ftype);
+                                xfs_free_inode(dp);
+                        }
                         CHECK(state >= last);
                         if (state >= last)
                                 last = state;
