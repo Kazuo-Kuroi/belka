@@ -379,14 +379,66 @@ xfs_getattr(struct vnode *vp, struct vattr *va, struct cred *cr __unused)
         return 0;
 }
 
-/* Find or fill a file page. The inode's rwlock is held. */
+#define XFS_READ_CLUSTER (64 * 1024 / PAGESIZE)
+
+/*
+ * Fill consecutive cold pages with one device request. A competing
+ * reader or memory pressure can shorten the run. A failed request
+ * leaves the first page busy so the caller can retry it on its own.
+ */
 static int
-getpage_locked(struct vnode *vp, off_t off, struct page **ppp)
+read_cluster(struct xfs_inode *ip, struct page *first, uint64_t fsb, uint32_t limit)
+{
+        struct page *pages[XFS_READ_CLUSTER] = { first };
+        unsigned char *buf = NULL;
+        uint32_t count = 1;
+        size_t bytes;
+        int error = ENOMEM;
+
+        while (count < limit) {
+                pages[count] = page_trycreate(ip->vp, first->p_index + count);
+                if (pages[count] == NULL)
+                        break;
+                count++;
+        }
+        if (count == 1)
+                return 0;
+        bytes = (size_t)count * PAGESIZE;
+        buf = kmem_alloc(bytes, KM_NOSLEEP);
+        if (buf != NULL) {
+                error = xfs_read_blocks(ip->mount, fsb, count, buf);
+                if (error == 0) {
+                        for (uint32_t i = 0; i < count; i++) {
+                                uint64_t valid = (uint64_t)ip->attr.va_size -
+                                    pages[i]->p_index * PAGESIZE;
+                                size_t n = valid < PAGESIZE ? (size_t)valid : PAGESIZE;
+                                unsigned char *dst = page_to_kva(pages[i]);
+
+                                memcpy(dst, buf + (size_t)i * PAGESIZE, n);
+                                memset(dst + n, 0, PAGESIZE - n);
+                        }
+                }
+                kmem_free(buf, bytes);
+        }
+        for (uint32_t i = 1; i < count; i++) {
+                if (error == 0) {
+                        page_unbusy(pages[i]);
+                        page_rele(pages[i]);
+                } else {
+                        page_abort(pages[i]);
+                }
+        }
+        return error == 0;
+}
+
+/* Find or fill a file page. The demand range bounds additional I/O. */
+static int
+getpage_locked(struct vnode *vp, off_t off, uint64_t demand, struct page **ppp)
 {
         struct xfs_inode *ip = vp->v_data;
         struct xfs_extent ex;
         struct page *pp;
-        uint64_t index, lbn, subs;
+        uint64_t index;
         unsigned char *buf;
         int isnew, error;
 
@@ -401,15 +453,30 @@ getpage_locked(struct vnode *vp, off_t off, struct page **ppp)
                 return ENOMEM;
         if (isnew) {
                 buf = page_to_kva(pp);
-                lbn = index;
-                error = xfs_find_extent(ip, lbn, &ex);
-                if (error == 0 && ex.count != 0 && ex.start <= lbn &&
+                error = xfs_find_extent(ip, index, &ex);
+                if (error == 0 && ex.count != 0 && ex.start <= index &&
                     !ex.unwritten) {
-                        error = xfs_read_block(ip->mount,
-                            ex.disk + lbn - ex.start, buf);
-                        subs = (uint64_t)ip->attr.va_size - index * PAGESIZE;
-                        if (error == 0 && subs < PAGESIZE)
-                                memset(buf + subs, 0, PAGESIZE - subs);
+                        uint64_t fsb = ex.disk + index - ex.start;
+                        uint64_t remaining = (uint64_t)(ip->attr.va_size - off);
+                        uint64_t count = demand < remaining ? demand : remaining;
+                        uint64_t maxio = ip->mount->dev->bd_maxio / PAGESIZE;
+                        uint64_t limit = ex.start + ex.count - index;
+
+                        count = 1 + ((uint64_t)off % PAGESIZE + count - 1) / PAGESIZE;
+                        if (limit > XFS_READ_CLUSTER)
+                                limit = XFS_READ_CLUSTER;
+                        if (limit > maxio)
+                                limit = maxio;
+                        if (limit > count)
+                                limit = count;
+                        if (limit <= 1 || !read_cluster(ip, pp, fsb, (uint32_t)limit)) {
+                                uint64_t valid = (uint64_t)ip->attr.va_size -
+                                    index * PAGESIZE;
+
+                                error = xfs_read_block(ip->mount, fsb, buf);
+                                if (error == 0 && valid < PAGESIZE)
+                                        memset(buf + valid, 0, PAGESIZE - valid);
+                        }
                 } else if (error == 0) {
                         memset(buf, 0, PAGESIZE);
                 }
@@ -433,7 +500,7 @@ xfs_getpage(struct vnode *vp, off_t off, struct page **ppp,
         if (vp->v_type != VREG)
                 return ENODEV;
         mraccess(&ip->rwlock);
-        error = getpage_locked(vp, off, ppp);
+        error = getpage_locked(vp, off, 1, ppp);
         mrunlock(&ip->rwlock);
         return error;
 }
@@ -455,7 +522,8 @@ xfs_read(struct vnode *vp, struct uio *uio, int flags __unused, struct cred *cr 
                 size_t n = PAGESIZE - offset;
                 struct page *pp;
 
-                if ((error = getpage_locked(vp, uio->uio_offset, &pp)) != 0)
+                if ((error = getpage_locked(vp, uio->uio_offset,
+                    (uint64_t)uio->uio_resid, &pp)) != 0)
                         break;
                 if ((uint64_t)n > (uint64_t)remaining)
                         n = (size_t)remaining;

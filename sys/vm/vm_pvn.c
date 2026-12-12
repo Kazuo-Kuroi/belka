@@ -231,6 +231,38 @@ page_lookup(struct vnode *vp, uint64_t idx)
         }
 }
 
+/* Enter a new busy page without waiting for an existing page. */
+static struct page *
+page_create(struct vnode *vp, uint64_t idx, int *exists)
+{
+        struct vpcache *pc = &vp->v_pc;
+        struct page *np = page_alloc(0, 0);
+        int s, grow;
+
+        *exists = 0;
+        if (np == NULL)
+                return NULL;
+        s = spin_lock(&pc->pc_lock);
+        if (pc_find(pc, idx) != NULL) {
+                spin_unlock(&pc->pc_lock, s);
+                page_free(np, 0);
+                *exists = 1;
+                return NULL;
+        }
+        np->p_vnode = vp;
+        np->p_index = idx;
+        np->p_vflags = P_HASH | P_BUSY;
+        np->p_use = 1;
+        pc_insert(pc, np);
+        grow = pc->pc_npages > PVN_LOAD * pc->pc_nbuckets &&
+            pc->pc_nbuckets < PVN_MAXBUCKETS;
+        spin_unlock(&pc->pc_lock, s);
+        atomic_add_64(&pvn_st.pv_creates, 1);
+        if (grow)
+                pvn_grow(vp);
+        return np;
+}
+
 /*
  * Return page idx of vp, held. If it was not cached, a new page is
  * entered busy, with undefined contents, and *newp is set; the caller
@@ -240,39 +272,29 @@ page_lookup(struct vnode *vp, uint64_t idx)
 struct page *
 page_lookup_create(struct vnode *vp, uint64_t idx, int *newp)
 {
-        struct vpcache *pc = &vp->v_pc;
-
         for (;;) {
-                struct page *pp, *np;
-                int s, grow;
+                struct page *pp;
+                int exists;
 
                 if ((pp = page_lookup(vp, idx)) != NULL) {
                         *newp = 0;
                         return pp;
                 }
-                if ((np = page_alloc(0, 0)) == NULL)
-                        return NULL;
-                s = spin_lock(&pc->pc_lock);
-                if (pc_find(pc, idx) != NULL) {
-                        /* Someone else entered it meanwhile. */
-                        spin_unlock(&pc->pc_lock, s);
-                        page_free(np, 0);
-                        continue;
+                pp = page_create(vp, idx, &exists);
+                if (!exists) {
+                        *newp = pp != NULL;
+                        return pp;
                 }
-                np->p_vnode = vp;
-                np->p_index = idx;
-                np->p_vflags = P_HASH | P_BUSY;
-                np->p_use = 1;
-                pc_insert(pc, np);
-                grow = pc->pc_npages > PVN_LOAD * pc->pc_nbuckets &&
-                    pc->pc_nbuckets < PVN_MAXBUCKETS;
-                spin_unlock(&pc->pc_lock, s);
-                atomic_add_64(&pvn_st.pv_creates, 1);
-                if (grow)
-                        pvn_grow(vp);
-                *newp = 1;
-                return np;
         }
+}
+
+/* Return a new busy page, or NULL if already cached or out of memory. */
+struct page *
+page_trycreate(struct vnode *vp, uint64_t idx)
+{
+        int exists;
+
+        return page_create(vp, idx, &exists);
 }
 
 /* Double the hash of vp; allocates, so no lock is held on entry. */

@@ -31,12 +31,14 @@
 #include <sys/strsubr.h>
 #include <sys/synch.h>
 #include <sys/systm.h>
+#include <sys/vfs.h>
 
 #include <machine/atomic.h>
 
 #include <vm/hat.h>
 #include <vm/kva.h>
 #include <vm/page.h>
+#include <vm/pvn.h>
 
 #include "dev/ic/pckbdvar.h"
 #include "dev/usb/ukbdvar.h"
@@ -438,6 +440,10 @@ static struct {
         uint64_t steps[8];      /* byte offsets, or UINT64_MAX for flush */
         size_t step_bytes[8];   /* byte counts for write steps */
         unsigned fail, step;
+        int trace_reads;
+        uint64_t fail_read;
+        unsigned reads;
+        size_t first_read_bytes;
 } recovery_disk;
 
 static uint64_t
@@ -470,6 +476,13 @@ recovery_test_read(struct blkdev *bd, uint64_t sector, void *buf, size_t n)
         if (sector >= sectors || n > sectors - sector)
                 return EIO;
         memcpy(buf, media + sector * bd->bd_secsize, n * bd->bd_secsize);
+        if (recovery_disk.trace_reads) {
+                if (recovery_disk.reads++ == 0)
+                        recovery_disk.first_read_bytes = n * bd->bd_secsize;
+                if (recovery_disk.fail_read >= sector &&
+                    recovery_disk.fail_read - sector < n)
+                        return EIO;
+        }
         return 0;
 }
 
@@ -10926,6 +10939,112 @@ test_xfs_native_reader(struct xfs_mount *xm)
         dev->bd_nsectors = saved_sectors;
 }
 
+/* Exercise the real vnode read and page cache with a faulting device. */
+static void
+test_xfs_cluster_read(struct xfs_mount *xm, unsigned ss)
+{
+        static const struct xfs_alloc_rec free_space[] = { { 200, 300 } };
+        const uint64_t sectors = xm->dev->bd_nsectors;
+        const unsigned secsize = xm->dev->bd_secsize;
+        const size_t maxio = xm->dev->bd_maxio;
+        const size_t bytes = ALLOC_TEST_BLOCKS * XFS_BLOCK_SIZE;
+        const size_t request = 8 * XFS_BLOCK_SIZE;
+        const off_t eof = 7 * XFS_BLOCK_SIZE + 37;
+        struct vfs vfs = { .vfs_data = xm, .vfs_flag = VFS_RDONLY };
+        struct vnode *vp = NULL;
+        unsigned char *media = kmem_alloc(bytes, KM_SLEEP);
+        unsigned char *inode = media + 194 * 256;
+        unsigned char *buf = kmem_alloc(request, KM_SLEEP);
+
+        recovery_disk.large = media;
+        recovery_disk.large_durable = kmem_alloc(bytes, KM_SLEEP);
+        recovery_disk.large_size = bytes;
+        xm->dev->bd_secsize = ss;
+        xm->dev->bd_nsectors = bytes / ss;
+        xm->dev->bd_maxio = 64 * 1024;
+        recovery_test_mixed_reclaim_image(ss, 0, 20, 0);
+        media[101] |= XFS_V4_ALIGN;
+        memcpy(recovery_disk.large_durable, media, bytes);
+        recovery_disk.fail = recovery_disk.step = 0;
+        CHECK(xfs_recover(xm) == 0);
+        alloc_test_image(media, ss, free_space, 1);
+        recovery_test_be64(inode + 56, (uint64_t)eof);
+        recovery_test_be64(inode + 64, 7);
+        recovery_test_be32(inode + 76, 3);
+        recovery_test_extent_record(inode + XFS_INODE_CORE, 0, 64, 3, 0);
+        recovery_test_extent_record(inode + XFS_INODE_CORE + 16, 4, 80, 2, 1);
+        recovery_test_extent_record(inode + XFS_INODE_CORE + 32, 6, 90, 2, 0);
+        memset(media + 64 * XFS_BLOCK_SIZE, 'a', 3 * XFS_BLOCK_SIZE);
+        memset(media + 80 * XFS_BLOCK_SIZE, 0xee, 2 * XFS_BLOCK_SIZE);
+        memset(media + 90 * XFS_BLOCK_SIZE, 'z', 2 * XFS_BLOCK_SIZE);
+        binval(xm->dev);
+        CHECK(xfs_super(xm) == 0);
+        xm->vfs = &vfs;
+        mutex_init(&xm->lock, "xfs read test");
+        CHECK(xfs_vget(xm, 194, &vp) == 0);
+        if (vp != NULL) {
+                struct page *pp = NULL;
+                const uint64_t bad = 65 * (XFS_BLOCK_SIZE / ss);
+                struct iovec iov = { buf, request };
+                struct uio uio = {
+                        &iov, 1, 0, (ssize_t)request, UIO_NOLIMIT, UIO_SYSSPACE, UIO_READ
+                };
+
+                recovery_disk.trace_reads = 1;
+                recovery_disk.fail_read = bad;
+                recovery_disk.reads = 0;
+                CHECK(VOP_READ(vp, &uio, 0, kcred) == EIO);
+                CHECK(uio.uio_offset == XFS_BLOCK_SIZE && pvn_npages(vp) == 1);
+                CHECK(recovery_disk.first_read_bytes == 3 * XFS_BLOCK_SIZE);
+                (void)pvn_trunc(vp, 0);
+
+                iov = (struct iovec){ buf, request };
+                uio = (struct uio){
+                        &iov, 1, 0, (ssize_t)request, UIO_NOLIMIT, UIO_SYSSPACE, UIO_READ
+                };
+                memset(buf, 0xff, request);
+                recovery_disk.fail_read = UINT64_MAX;
+                recovery_disk.reads = 0;
+                CHECK(VOP_READ(vp, &uio, 0, kcred) == 0);
+                CHECK(uio.uio_offset == eof && buf[eof] == 0xff);
+                CHECK(recovery_disk.reads == 2 &&
+                    recovery_disk.first_read_bytes == 3 * XFS_BLOCK_SIZE);
+                for (size_t i = 0; i < (size_t)eof; i++) {
+                        unsigned char want = i < 3 * XFS_BLOCK_SIZE ? 'a' :
+                            i < 6 * XFS_BLOCK_SIZE ? 0 : 'z';
+
+                        if (buf[i] != want) {
+                                CHECK(0);
+                                break;
+                        }
+                }
+                CHECK(VOP_READ(vp, &uio, 0, kcred) == 0 && uio.uio_offset == eof);
+                CHECK(VOP_GETPAGE(vp, eof, &pp, kcred) == EFAULT);
+                CHECK(VOP_GETPAGE(vp, eof - 1, &pp, kcred) == 0);
+                if (pp != NULL) {
+                        const unsigned char *data = page_to_kva(pp);
+
+                        CHECK(data[36] == 'z' && data[37] == 0 &&
+                            data[XFS_BLOCK_SIZE - 1] == 0);
+                        page_rele(pp);
+                }
+                CHECK(recovery_disk.reads == 2);
+                recovery_disk.trace_reads = 0;
+                VN_RELE(vp);
+                vn_purge_vfs(&vfs);
+        }
+        xm->vfs = NULL;
+        binval(xm->dev);
+        kmem_free(recovery_disk.large_durable, bytes);
+        recovery_disk.large = recovery_disk.large_durable = NULL;
+        recovery_disk.large_size = 0;
+        xm->dev->bd_secsize = secsize;
+        xm->dev->bd_nsectors = sectors;
+        xm->dev->bd_maxio = maxio;
+        kmem_free(buf, request);
+        kmem_free(media, bytes);
+}
+
 static void
 test_xfs_recovery_io(void)
 {
@@ -10957,6 +11076,8 @@ test_xfs_recovery_io(void)
         test_xfs_live_truncate(xm);
         test_xfs_live_free_space(xm);
         test_xfs_live_write(xm);
+        test_xfs_cluster_read(xm, 512);
+        test_xfs_cluster_read(xm, 4096);
         test_xfs_live_bmap(xm);
         test_xfs_live_create(xm);
         test_xfs_live_chunk(xm);

@@ -76,15 +76,21 @@ xfs_inode_home(struct xfs_mount *xm, uint64_t ino, struct xfs_inode_addr *a)
 }
 
 int
-xfs_read_block(struct xfs_mount *xm, uint64_t fsb, void *dst)
+xfs_read_blocks(struct xfs_mount *xm, uint64_t fsb, uint32_t count, void *dst)
 {
         uint64_t bno;
         uint32_t sectors = XFS_BLOCK_SIZE / xm->dev->bd_secsize;
-        int error = fsblock(xm, fsb, 1, &bno);
+        int error = fsblock(xm, fsb, count, &bno);
 
         if (error != 0)
                 return error;
-        return blkdev_read(xm->dev, bno * sectors, dst, sectors);
+        return blkdev_read(xm->dev, bno * sectors, dst, (size_t)count * sectors);
+}
+
+int
+xfs_read_block(struct xfs_mount *xm, uint64_t fsb, void *dst)
+{
+        return xfs_read_blocks(xm, fsb, 1, dst);
 }
 
 /* The linear block of filesystem block fsb, for a run of count. */

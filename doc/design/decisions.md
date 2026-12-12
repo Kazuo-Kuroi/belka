@@ -7040,3 +7040,16 @@ invalidate any old copy before submitting the direct write under the
 directory update lock. The same invalidation covers blocks reused for
 regular file data. Unmount and exclusive journal replay purge the
 device buffers. Directory validation and log ordering are unchanged.
+
+## XFS clusters demanded file page-ins (2026-12-12)
+
+A regular read can fill consecutive cold pages with one request of up
+to 64 KiB, capped by the device, the written extent, the read range
+and EOF. The first page follows the usual blocking page-cache lookup.
+A nonwaiting insertion reserves each additional uncached page and
+stops at the first cache hit or allocation failure. The read path
+publishes completed pages after copying the fetched bytes and zeroing
+a partial EOF page. Sparse and unwritten pages stay zero-filled.
+An unsuccessful cluster discards the additional pages and retries
+the demanded page alone, so a later bad block cannot hide a readable
+prefix. Mapping faults remain single-page reads.
