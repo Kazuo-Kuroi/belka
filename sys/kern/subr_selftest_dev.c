@@ -435,6 +435,7 @@ static struct {
         size_t dirty[32][2];
         unsigned char *touched; /* per 4 KiB block of large: written since cleared */
         uint64_t steps[8];      /* byte offsets, or UINT64_MAX for flush */
+        size_t step_bytes[8];   /* byte counts for write steps */
         unsigned fail, step;
 } recovery_disk;
 
@@ -492,7 +493,11 @@ recovery_test_write(struct blkdev *bd, uint64_t sector, const void *buf, size_t 
         if (backed >= sectors || n > sectors - backed)
                 return EIO;
         uint64_t offset = sector * bd->bd_secsize;
+        unsigned step = recovery_disk.step;
         int error = recovery_test_step(offset);
+
+        if (step < sizeof(recovery_disk.step_bytes) / sizeof(recovery_disk.step_bytes[0]))
+                recovery_disk.step_bytes[step] = n * bd->bd_secsize;
 
         if (error == 0)
                 memcpy(media + backed * bd->bd_secsize, buf, n * bd->bd_secsize);
@@ -8141,7 +8146,7 @@ test_xfs_live_free_space(struct xfs_mount *xm)
  * a crash at every write must leave, after recovery, the state after some
  * step, never an earlier one than before.
  */
-#define WRITE_TEST_BYTES 65536
+#define WRITE_TEST_BYTES (21 * XFS_BLOCK_SIZE)
 #define WRITE_TEST_MAXSTEPS 4
 
 struct write_test_step {
@@ -8183,7 +8188,12 @@ static const struct write_test_case write_test_cases[] = {
             { { 0, 45, 2, 0 }, { 4, 60, 1, 0 }, { 5, 61, 7, 1 } },
             { { 0, 45, 2, 0 }, { 4, 60, 1, 0 }, { 5, 61, 3, 1 }, { 8, 64, 2, 0 },
               { 10, 66, 2, 1 } },
-            { { 0, 45, 2, 0 }, { 4, 60, 6, 0 }, { 10, 66, 2, 1 } } } }
+            { { 0, 45, 2, 0 }, { 4, 60, 6, 0 }, { 10, 66, 2, 1 } } } },
+        /* One allocation transaction spans two data requests. */
+        { 2 * XFS_BLOCK_SIZE, 1,
+          { { 4 * XFS_BLOCK_SIZE, 17 * XFS_BLOCK_SIZE, 'H' } },
+          { 1, 2 },
+          { { { 0, 45, 2, 0 } }, { { 0, 45, 2, 0 }, { 4, 200, 17, 0 } } } }
 };
 
 /* The file's bytes and size after the first k steps of case c. */
@@ -8306,6 +8316,7 @@ test_xfs_live_write(struct xfs_mount *xm)
         const unsigned ncases = sizeof(write_test_cases) / sizeof(write_test_cases[0]);
         const uint64_t sectors = xm->dev->bd_nsectors;
         const unsigned secsize = xm->dev->bd_secsize;
+        const size_t maxio = xm->dev->bd_maxio;
         const unsigned sizes[] = { 512, 4096 };
         const size_t bytes = ALLOC_TEST_BLOCKS * XFS_BLOCK_SIZE;
         unsigned char *media = kmem_alloc(bytes, KM_SLEEP);
@@ -8318,6 +8329,7 @@ test_xfs_live_write(struct xfs_mount *xm)
         recovery_disk.large_durable = durable;
         recovery_disk.large_size = bytes;
         recovery_disk.track = 1;
+        xm->dev->bd_maxio = 64 * 1024;
         recovery_disk.ndirty = 0;
         for (unsigned n = 0; n < ncases * sizeof(sizes) / sizeof(sizes[0]); n++) {
                 const struct write_test_case *c = &write_test_cases[n % ncases];
@@ -8391,6 +8403,12 @@ test_xfs_live_write(struct xfs_mount *xm)
 
                                 memset(src, c->steps[s].fill, c->steps[s].length);
                                 error = xfs_write_inode(ip, &uio, 0, kcred);
+                                if (c == &write_test_cases[2] && fail == 0) {
+                                        CHECK(recovery_disk.steps[0] == 200 * XFS_BLOCK_SIZE);
+                                        CHECK(recovery_disk.step_bytes[0] == 16 * XFS_BLOCK_SIZE);
+                                        CHECK(recovery_disk.steps[1] == 216 * XFS_BLOCK_SIZE);
+                                        CHECK(recovery_disk.step_bytes[1] == XFS_BLOCK_SIZE);
+                                }
                                 if (c == write_test_cases && s == 0 && fail == 0) {
                                         /*
                                          * The 512-byte record has a separate body;
@@ -8459,6 +8477,7 @@ test_xfs_live_write(struct xfs_mount *xm)
         recovery_disk.large_size = 0;
         recovery_disk.fail = recovery_disk.step = 0;
         xm->dev->bd_secsize = secsize;
+        xm->dev->bd_maxio = maxio;
         xm->dev->bd_nsectors = sectors;
         binval(xm->dev);
         kmem_free(src, WRITE_TEST_BYTES);

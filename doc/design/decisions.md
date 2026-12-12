@@ -7019,3 +7019,14 @@ retire the current record. The record format and recovery publication
 sequence are unchanged. The simulated power-loss checks verify both
 sector sizes around the header write.
 [Ordered data and the journal body](xfs-v4.md#ordered-data-and-the-journal-body)
+
+## XFS coalesces data writes and allocates larger runs (2026-12-12)
+
+A write stages up to 64 KiB of consecutive pages per device submission.
+The staged buffer preserves the page cache and existing partial-block
+copy semantics. A single-block write goes directly from its page.
+Allocating or converting an extent now covers up to 1 MiB of one
+write, capped at the next mapping. It retains the data and journal
+ordering decided above. A 17-block crash-sweep fixture verifies two
+data submissions and a single allocation transaction on both sector
+sizes. [Stage 3 file writes](xfs-v4.md#stage-3-writer-writes)

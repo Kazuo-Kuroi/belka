@@ -363,6 +363,7 @@ int xfs_dir_leaf_add_best(unsigned char *, unsigned, unsigned);
 int xfs_da_node(const unsigned char *, unsigned, unsigned, uint32_t, uint32_t *);
 int xfs_read_block(struct xfs_mount *, uint64_t, void *);
 int xfs_write_block(struct xfs_mount *, uint64_t, const void *);
+int xfs_write_blocks(struct xfs_mount *, uint64_t, uint32_t, const void *);
 int xfs_fsblock(struct xfs_mount *, uint64_t, uint32_t, uint64_t *);
 int xfs_vget(struct xfs_mount *, uint64_t, struct vnode **);
 int xfs_lookup(struct vnode *, const char *, struct vnode **, struct cred *);

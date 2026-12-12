@@ -1186,7 +1186,7 @@ before any transaction that makes it part of the file:
   the size), the bytes are copied in, and the whole page is written to
   its block. A size that grows inside the last mapped block, and the
   new times, are committed after a flush once the write is done.
-- **Holes.** A run of up to 16 blocks is allocated, preferring the block
+- **Holes.** A run of up to 1 MiB is allocated, preferring the block
   after the extent that ends just before the hole, then near the inode,
   then any group in turn. The data is written into the new blocks (the
   rest of a partial block as zeros) and flushed. Then one transaction
@@ -1217,6 +1217,12 @@ takes nothing else, and an immutable one nothing at all.
 A data fork that outgrows the inode becomes a B+tree; see "Stage 3
 writer: B+tree data forks". Creation and removal are described next;
 directories and links come later.
+
+File writes stage physically contiguous pages in batches of up to
+64 KiB. The block layer splits batches to the device's request limit.
+A growth transaction can cover multiple batches and publishes the
+mapping only after all of its initialized blocks reach disk. A short
+copy into a new extent zeroes the other blocks in that allocation.
 
 A kernel self-test writes to a two-block file on the grown fixture, in
 both sector sizes, with a crash at every write: an overwrite inside a

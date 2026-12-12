@@ -613,7 +613,8 @@ out:
  * hole gets up to WRITE_RUN blocks per transaction, which carries the
  * allocation, the new extent record, the size and the times.
  */
-#define WRITE_RUN 16
+#define WRITE_RUN       (1024 * 1024 / XFS_BLOCK_SIZE)
+#define WRITE_IO_BLOCKS (64 * 1024 / XFS_BLOCK_SIZE)
 
 static void
 encode_extent(unsigned char *p, uint64_t start, uint64_t disk, uint32_t count, int unwritten)
@@ -636,14 +637,13 @@ image_extent(struct xfs_inode *ip, const unsigned char *disk, uint64_t lbn,
 }
 
 /*
- * Copy the next part of uio into the page for file block lbn and write
- * the page to fsb. A page not yet cached starts as the file reads there:
- * mapped data inside size, else zeros. The page is written whole even
- * when the copy faults part way, so the cache and the block agree.
+ * Copy the next part of uio into the page for file block lbn. A page not
+ * yet cached starts as the file reads there: mapped data inside size,
+ * else zeros. Stage or write the whole page even after a partial copy.
  */
 static int
 write_page(struct xfs_inode *ip, struct uio *uio, uint64_t lbn, uint64_t fsb, int mapped,
-    uint64_t size)
+    uint64_t size, unsigned char *stage)
 {
         const size_t offset = (size_t)((uint64_t)uio->uio_offset % PAGESIZE);
         size_t n = PAGESIZE - offset;
@@ -661,7 +661,7 @@ write_page(struct xfs_inode *ip, struct uio *uio, uint64_t lbn, uint64_t fsb, in
         } else {
                 /* An inode with no vnode, as in the self-tests, has no pages. */
                 pp = NULL;
-                buf = kmem_alloc(PAGESIZE, KM_SLEEP);
+                buf = stage != NULL ? stage : kmem_alloc(PAGESIZE, KM_SLEEP);
                 isnew = 1;
         }
         if (isnew) {
@@ -676,7 +676,7 @@ write_page(struct xfs_inode *ip, struct uio *uio, uint64_t lbn, uint64_t fsb, in
                 if (error != 0) {
                         if (pp != NULL)
                                 page_abort(pp);
-                        else
+                        else if (stage == NULL)
                                 kmem_free(buf, PAGESIZE);
                         return error;
                 }
@@ -684,7 +684,10 @@ write_page(struct xfs_inode *ip, struct uio *uio, uint64_t lbn, uint64_t fsb, in
                         page_unbusy(pp);
         }
         error = uiomove(buf + offset, n, UIO_WRITE, uio);
-        {
+        if (stage != NULL) {
+                if (pp != NULL)
+                        memcpy(stage, buf, PAGESIZE);
+        } else {
                 int werror = xfs_write_block(ip->mount, fsb, buf);
 
                 /* A failed write matters more than a short copy. */
@@ -693,9 +696,78 @@ write_page(struct xfs_inode *ip, struct uio *uio, uint64_t lbn, uint64_t fsb, in
         }
         if (pp != NULL)
                 page_rele(pp);
-        else
+        else if (stage == NULL)
                 kmem_free(buf, PAGESIZE);
         return error;
+}
+
+/*
+ * Submit consecutive pages together. Newly allocated space must be
+ * initialized even when a user copy faults. Unwritten extents can keep
+ * the unvisited part unwritten instead.
+ */
+static int
+write_pages(struct xfs_inode *ip, struct uio *uio, uint64_t lbn, uint64_t fsb,
+    uint32_t count, int mapped, uint64_t size, int zero_rest, uint32_t *written)
+{
+        const uint32_t capacity = count < WRITE_IO_BLOCKS ? count : WRITE_IO_BLOCKS;
+        const size_t bytes = (size_t)capacity * XFS_BLOCK_SIZE;
+        unsigned char *stage;
+        int error = 0;
+
+        *written = 0;
+        if (count == 1) {
+                error = write_page(ip, uio, lbn, fsb, mapped, size, NULL);
+                if (error == 0 || error == EFAULT)
+                        *written = 1;
+                return error;
+        }
+        stage = kmem_alloc(bytes, KM_SLEEP);
+        while (*written < count) {
+                uint32_t pending = count - *written;
+                uint32_t batch = pending < capacity ? pending : capacity;
+                uint32_t staged = 0;
+
+                while (staged < batch && error == 0 && uio->uio_resid > 0) {
+                        uint32_t i = *written + staged;
+
+                        error = write_page(ip, uio, lbn + i, fsb + i, mapped, size,
+                            stage + (size_t)staged * XFS_BLOCK_SIZE);
+                        if (error == 0 || error == EFAULT)
+                                staged++;
+                }
+                if (zero_rest && staged < batch && (error == 0 || error == EFAULT)) {
+                        memset(stage + (size_t)staged * XFS_BLOCK_SIZE, 0,
+                            (size_t)(batch - staged) * XFS_BLOCK_SIZE);
+                        staged = batch;
+                }
+                if (staged != 0) {
+                        int werror = xfs_write_blocks(ip->mount, fsb + *written,
+                            staged, stage);
+
+                        if (werror != 0) {
+                                error = werror;
+                                break;
+                        }
+                        *written += staged;
+                }
+                if (staged < batch || (error != 0 && error != EFAULT))
+                        break;
+        }
+        kmem_free(stage, bytes);
+        return error;
+}
+
+/* Bound one allocation or conversion, stopping at the next mapping. */
+static uint32_t
+write_run_length(const struct uio *uio, uint64_t available)
+{
+        uint64_t blocks = ((uint64_t)uio->uio_offset % XFS_BLOCK_SIZE +
+            (uint64_t)uio->uio_resid + XFS_BLOCK_SIZE - 1) / XFS_BLOCK_SIZE;
+
+        if (blocks > available)
+                blocks = available;
+        return blocks > WRITE_RUN ? WRITE_RUN : (uint32_t)blocks;
 }
 
 /*
@@ -789,33 +861,16 @@ write_hole(struct xfs_inode *ip, const struct xfs_inode_addr *a, struct free_tra
                 store_be32(t->disk + 68, (uint32_t)(nblocks + got));
                 error = xfs_bmap_plan(&t->bmap, t->disk, &t->alloc, &begun, fsb);
         }
-        for (uint32_t i = 0; error == 0 && i < got; i++) {
+        if (error == 0) {
                 if (t->block != NULL) {
-                        error = xfs_write_block(xm, fsb + i, t->block);
-                } else if (uio->uio_resid > 0) {
-                        error = write_page(ip, uio, lbn + i, fsb + i, 0, size);
+                        error = xfs_write_block(xm, fsb, t->block);
+                } else {
+                        uint32_t written;
+
+                        error = write_pages(ip, uio, lbn, fsb, got, 0, size, 1,
+                            &written);
                         if ((uint64_t)uio->uio_offset > size)
                                 size = (uint64_t)uio->uio_offset;
-                } else {
-                        /* A block the data did not reach must not show stale bytes. */
-                        unsigned char *zero = kmem_zalloc(XFS_BLOCK_SIZE, KM_SLEEP);
-
-                        error = xfs_write_block(xm, fsb + i, zero);
-                        kmem_free(zero, XFS_BLOCK_SIZE);
-                }
-                if (error != 0 && error != EFAULT)
-                        break;
-                if (error == EFAULT) {
-                        /* Keep the blocks: zero the rest, then commit what was copied. */
-                        unsigned char *zero = kmem_zalloc(XFS_BLOCK_SIZE, KM_SLEEP);
-                        int e = 0;
-
-                        for (uint32_t j = i + 1; e == 0 && j < got; j++)
-                                e = xfs_write_block(xm, fsb + j, zero);
-                        kmem_free(zero, XFS_BLOCK_SIZE);
-                        if (e != 0)
-                                error = e;
-                        break;
                 }
         }
         if (error == 0 || error == EFAULT) {
@@ -856,16 +911,14 @@ write_unwritten(struct xfs_inode *ip, const struct xfs_inode_addr *a, struct fre
         int error = 0, durable = 0, begun = 0;
 
         memcpy(saved, t->disk, xm->inode_size);
-        for (uint32_t i = 0; i < want && (t->block != NULL || uio->uio_resid > 0); i++) {
-                error = t->block != NULL ? xfs_write_block(xm, fsb + i, t->block) :
-                    write_page(ip, uio, lbn + i, fsb + i, 0, size);
+        if (t->block != NULL) {
+                error = xfs_write_block(xm, fsb, t->block);
+                if (error == 0)
+                        written = 1;
+        } else {
+                error = write_pages(ip, uio, lbn, fsb, want, 0, size, 0, &written);
                 if ((uint64_t)uio->uio_offset > size)
                         size = (uint64_t)uio->uio_offset;
-                /* A copy fault still wrote the block whole. */
-                if (error == 0 || error == EFAULT)
-                        written = i + 1;
-                if (error != 0)
-                        break;
         }
         if (written != 0 && (error == 0 || error == EFAULT)) {
                 int e = xfs_bmap_load(&t->bmap, xm, t->disk, ip->fork_size);
@@ -998,36 +1051,32 @@ xfs_write_inode(struct xfs_inode *ip, struct uio *uio, int ioflag, struct cred *
 
                 if ((error = image_extent(ip, t->disk, lbn, &ex)) != 0)
                         break;
-                if (ex.count != 0 && ex.start <= lbn && ex.unwritten) {
-                        uint64_t blocks = ((uint64_t)uio->uio_offset % XFS_BLOCK_SIZE +
-                            (uint64_t)uio->uio_resid + XFS_BLOCK_SIZE - 1) / XFS_BLOCK_SIZE;
+                if (ex.count != 0 && ex.start <= lbn) {
+                        uint32_t blocks = write_run_length(uio, ex.start + ex.count - lbn);
 
-                        if (blocks > ex.start + ex.count - lbn)
-                                blocks = ex.start + ex.count - lbn;
-                        if (blocks > WRITE_RUN)
-                                blocks = WRITE_RUN;
-                        if (dirty && (error = blkdev_flush(xm->dev)) != 0)
-                                break;
-                        error = write_unwritten(ip, &a, t, uio, &ex, (uint32_t)blocks, size,
-                            &now, strip);
-                        size = (uint64_t)ip->attr.va_size;
-                        dirty = 0;
-                } else if (ex.count != 0 && ex.start <= lbn) {
-                        error = write_page(ip, uio, lbn, ex.disk + lbn - ex.start, 1, size);
-                        dirty = 1;
-                        if ((uint64_t)uio->uio_offset > size)
-                                size = (uint64_t)uio->uio_offset;
+                        if (ex.unwritten) {
+                                if (dirty && (error = blkdev_flush(xm->dev)) != 0)
+                                        break;
+                                error = write_unwritten(ip, &a, t, uio, &ex, blocks,
+                                    size, &now, strip);
+                                size = (uint64_t)ip->attr.va_size;
+                                dirty = 0;
+                        } else {
+                                uint32_t written;
+
+                                error = write_pages(ip, uio, lbn, ex.disk + lbn - ex.start,
+                                    blocks, 1, size, 0, &written);
+                                dirty = 1;
+                                if ((uint64_t)uio->uio_offset > size)
+                                        size = (uint64_t)uio->uio_offset;
+                        }
                 } else {
-                        uint64_t blocks = ((uint64_t)uio->uio_offset % XFS_BLOCK_SIZE +
-                            (uint64_t)uio->uio_resid + XFS_BLOCK_SIZE - 1) / XFS_BLOCK_SIZE;
+                        uint32_t blocks = write_run_length(uio,
+                            ex.count != 0 ? ex.start - lbn : WRITE_RUN);
 
-                        if (ex.count != 0 && ex.start - lbn < blocks)
-                                blocks = ex.start - lbn;
-                        if (blocks > WRITE_RUN)
-                                blocks = WRITE_RUN;
                         if (dirty && (error = blkdev_flush(xm->dev)) != 0)
                                 break;
-                        error = write_hole(ip, &a, t, uio, (uint32_t)blocks, size, &now, strip);
+                        error = write_hole(ip, &a, t, uio, blocks, size, &now, strip);
                         size = (uint64_t)ip->attr.va_size;
                         dirty = 0;
                 }
