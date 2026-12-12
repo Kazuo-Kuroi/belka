@@ -11,6 +11,7 @@
 #               fallback paths that a compiler without GNU inline
 #               assembly would use
 #   WERROR      yes to treat warnings as errors
+#   NET_PROFILE yes to build optional network instrumentation
 #   LINKER      illumos (default) or gnu: the link-editor for the
 #               kernel and user programs (mk/linker-*.mk)
 #   SMP         number of CPUs given to QEMU (default 4)
@@ -30,6 +31,7 @@ TOOLCHAIN       ?= gcc
 LINKER          ?= illumos
 INLINE_ASM      ?= yes
 WERROR          ?= no
+NET_PROFILE     ?= no
 SMP             ?= 4
 MEM             ?= 512M
 
@@ -45,6 +47,9 @@ ifneq ($(INLINE_ASM),yes)
 BUILD           := $(BUILD)-noasm
 endif
 BUILD           := $(BUILD)$(LDSUFFIX)
+ifeq ($(NET_PROFILE),yes)
+BUILD           := $(BUILD)-netprof
+endif
 
 .DEFAULT_GOAL   := all
 
@@ -109,6 +114,9 @@ WARNINGS        += -Werror
 endif
 
 DEFINES         := -D_KERNEL
+ifeq ($(NET_PROFILE),yes)
+DEFINES         += -DBELKA_NET_PROFILE
+endif
 ifneq ($(INLINE_ASM),yes)
 DEFINES         += -DBELKA_NO_INLINE_ASM
 endif

@@ -37,6 +37,8 @@
 #include <machine/intr.h>
 #include <machine/param.h>
 
+#include <net/net_profile.h>
+
 #include <vm/anon.h>
 #include <vm/as.h>
 #include <vm/hat.h>
@@ -177,6 +179,9 @@ main(void)
         intr_init();
         rnd_init();
         sched_init();
+#ifdef BELKA_NET_PROFILE
+        net_profile_enabled = boot_option("netprofile");
+#endif
         cpu_boot_secondary_processors();
         bootloader_reclaim();
         spl0();

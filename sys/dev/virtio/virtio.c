@@ -29,6 +29,8 @@
 #include <sys/synch.h>
 #include <sys/systm.h>
 
+#include <net/net_profile.h>
+
 #include <machine/atomic.h>
 #include <machine/param.h>
 #include <machine/vmparam.h>
@@ -170,6 +172,14 @@ vq_submit1(struct virtqueue *vq, const struct vq_seg *segs, int nout,
         vq->vq_avail->idx = (uint16_t)(vq->vq_avail->idx + 1);
         membar_sync();
         *vq->vq_notify = vq->vq_index;
+#ifdef BELKA_NET_PROFILE
+        if (net_profile_enabled && vq->vq_sc->vs_type == VIRTIO_ID_NET) {
+                if (vq->vq_index == 0)
+                        NP_INC(rx_kicks);
+                else
+                        NP_INC(tx_kicks);
+        }
+#endif
         spin_unlock(&vq->vq_lock, s);
         return 0;
 }
@@ -242,6 +252,14 @@ vq_intr(void *arg)
         int s = spin_lock(&vq->vq_lock);
         int claimed = vq_reap(vq);
 
+#ifdef BELKA_NET_PROFILE
+        if (net_profile_enabled && vq->vq_sc->vs_type == VIRTIO_ID_NET) {
+                if (vq->vq_index == 0)
+                        NP_INC(rx_irqs);
+                else
+                        NP_INC(tx_irqs);
+        }
+#endif
         spin_unlock(&vq->vq_lock, s);
         return claimed;
 }

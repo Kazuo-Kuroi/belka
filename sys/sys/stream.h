@@ -55,6 +55,9 @@ typedef struct msgb {
         unsigned char   b_band;         /* priority band */
         unsigned short  b_flag;         /* MSG* */
         struct queue    *b_queue;       /* deferred put's target (Belka's) */
+#ifdef BELKA_NET_PROFILE
+        uint64_t        b_prof_put;     /* sampled syncq enqueue time */
+#endif
 } mblk_t;
 
 /* b_flag. */

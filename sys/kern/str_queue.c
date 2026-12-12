@@ -41,6 +41,8 @@
 #include <sys/synch.h>
 #include <sys/systm.h>
 
+#include <net/net_profile.h>
+
 #include <machine/atomic.h>
 #include <machine/intr.h>
 
@@ -169,6 +171,10 @@ run_put(mblk_t *mp)
         queue_t *q = mp->b_queue;
 
         mp->b_queue = NULL;
+#ifdef BELKA_NET_PROFILE
+        if (net_profile_enabled)
+                NP_END(syncq_wait, mp->b_prof_put);
+#endif
         if ((q->q_flag & QOFF) != 0 || q->q_qinfo->qi_putp == NULL)
                 freemsg(mp);
         else
@@ -904,6 +910,19 @@ put(queue_t *q, mblk_t *mp)
         mp->b_queue = q;
         mp->b_next = NULL;
         s = spin_lock(&sq->sq_lock);
+#ifdef BELKA_NET_PROFILE
+        if (net_profile_enabled) {
+                mp->b_prof_put = 0;
+                if (DB_TYPE(mp) == M_DATA || DB_TYPE(mp) == M_PROTO ||
+                    DB_TYPE(mp) == M_CTL) {
+                        NP_INC(syncq_puts);
+                        if ((sq->sq_flags & SQ_BUSY) != 0) {
+                                NP_INC(syncq_busy);
+                                mp->b_prof_put = NP_START(syncq_wait);
+                        }
+                }
+        }
+#endif
         if (sq->sq_puttail != NULL)
                 sq->sq_puttail->b_next = mp;
         else

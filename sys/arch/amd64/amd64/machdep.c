@@ -17,6 +17,8 @@
 #include <sys/systm.h>
 #include <sys/uadmin.h>
 
+#include <net/net_profile.h>
+
 #include <machine/acpi_machdep.h>
 #include <machine/ioapic.h>
 #include <machine/atomic.h>
@@ -875,6 +877,10 @@ mdboot(int fcn, int status)
         cpu_halt_others();
         if (atomic_swap_32(&reported, 1) != 0)
                 cpu_halt_self_forever();
+
+#ifdef BELKA_NET_PROFILE
+        net_profile_dump();
+#endif
 
         if (fcn == AD_BOOT || fcn == AD_IBOOT) {
                 printf("rebooting\n");

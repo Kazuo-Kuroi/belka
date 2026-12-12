@@ -7092,3 +7092,29 @@ The five-run QEMU/KVM comparison includes both Belka request limits
 and Linux XFS V5. Sequential reads used fewer device requests and the
 initial random-read timing difference did not recur in an alternating
 before-and-after run. [Read throughput and request counts](../images/xfs-virtio-read-profile.svg)
+
+## Opt-in network profiling (2026-12-12)
+
+`make NET_PROFILE=yes` builds an instrumented kernel under a separate
+`build/*-netprof/` directory. Add `netprofile` to the Limine kernel
+command line to collect counters. Boot the same kernel without that
+option for the instrumentation-off control. Use an isolated guest or
+test machine. At halt, the kernel writes cumulative `netprofile count`
+and `netprofile time` records to the console. Run one workload per boot
+when attributing the counters to a specific workload.
+
+The counters cover virtio-net submissions, queue interrupts and
+completions, RX worker batches, selected DLPI and TCP allocation and
+copy sites, and TCP ACKs, retransmits, and send-window stalls. Window
+wait totals cover completed stalls, classified by the first limiting
+window, through the next attempt to send new data. The syncq counters
+cover data and protocol messages across STREAMS. Each timing record
+contains the number of eligible events, completed samples and total
+sampled nanoseconds. Timings sample every 64th event, include any
+preemption, and can nest where one put procedure drains another syncq.
+Treat the samples as elapsed-time measurements and use host or guest
+CPU accounting for CPU use.
+
+The counters use atomics. Samples use the existing monotonic clock and
+add no lock acquisitions to the packet path. The kernel compile option
+keeps the extra message and TCP connection fields out of default builds.

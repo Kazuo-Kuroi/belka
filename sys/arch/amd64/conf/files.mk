@@ -165,6 +165,10 @@ MI_SRCS         := sys/kern/init_main.c \
                    sys/dev/ic/pckbd.c \
                    sys/dev/fb/fbcons.c
 
+ifeq ($(NET_PROFILE),yes)
+MI_SRCS         += sys/net/net_profile.c
+endif
+
 MD_SRCS         := sys/arch/amd64/amd64/locore.S \
                    sys/arch/amd64/amd64/atomic.S \
                    sys/arch/amd64/amd64/cpufunc.S \

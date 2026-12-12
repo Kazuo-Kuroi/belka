@@ -34,6 +34,8 @@
 #include <sys/synch.h>
 #include <sys/systm.h>
 
+#include <net/net_profile.h>
+
 #include <machine/atomic.h>
 
 #define DE_DLADDRLEN    (ETHER_ADDRLEN + 2)     /* address, then type */
@@ -127,10 +129,12 @@ de_unitdata_ind(const uint8_t *frame, uint16_t type, const uint8_t *data,
 
         if ((mp = allocb(sizeof(ind) + 2 * DE_DLADDRLEN, BPRI_MED)) == NULL)
                 return NULL;
+        NP_INC(dl_rx_allocs);
         if ((dp = allocb(len, BPRI_MED)) == NULL) {
                 freeb(mp);
                 return NULL;
         }
+        NP_INC(dl_rx_allocs);
         memset(&ind, 0, sizeof(ind));
         ind.dl_primitive = DL_UNITDATA_IND;
         ind.dl_dest_addr_length = DE_DLADDRLEN;
@@ -145,6 +149,7 @@ de_unitdata_ind(const uint8_t *frame, uint16_t type, const uint8_t *data,
             frame + ETHER_ADDRLEN, type);
         mp->b_wptr += sizeof(ind) + 2 * DE_DLADDRLEN;
         memcpy(dp->b_wptr, data, len);
+        NP_ADD(dl_rx_copy_bytes, len);
         dp->b_wptr += len;
         mp->b_cont = dp;
         return mp;
@@ -182,6 +187,7 @@ dlether_input(struct dlether *de, const uint8_t *frame, size_t len)
                 mp = de_unitdata_ind(frame, type, frame + ETHER_HDRLEN,
                     len - ETHER_HDRLEN);
                 if (mp == NULL) {
+                        NP_INC(dl_rx_drops);
                         atomic_inc_64_nv(&de->de_drops);
                         continue;
                 }
@@ -257,6 +263,7 @@ de_rput(queue_t *q, mblk_t *mp)
         if (DB_TYPE(mp) >= QPCTL || canputnext(q)) {
                 (void)putnext(q, mp);
         } else {
+                NP_INC(dl_rx_drops);
                 atomic_inc_64_nv(&ds->ds_de->de_drops);
                 freemsg(mp);
         }
@@ -618,10 +625,12 @@ de_unitdata(queue_t *q, mblk_t *mp)
         if (frame < ETHER_MINFRAME)
                 frame = ETHER_MINFRAME;
         if ((buf = kmem_zalloc(frame, KM_NOSLEEP)) == NULL) {
+                NP_INC(dl_tx_drops);
                 atomic_inc_64_nv(&de->de_drops);
                 freemsg(mp);
                 return;
         }
+        NP_INC(dl_tx_allocs);
         memcpy(buf, dest, ETHER_ADDRLEN);
         memcpy(buf + ETHER_ADDRLEN, de->de_addr, ETHER_ADDRLEN);
         buf[12] = (uint8_t)(sap >> 8);
@@ -633,11 +642,14 @@ de_unitdata(queue_t *q, mblk_t *mp)
                 memcpy(p, bp->b_rptr, MBLKL(bp));
                 p += MBLKL(bp);
         }
+        NP_ADD(dl_tx_copy_bytes, len);
         freemsg(mp);
-        if (de->de_output(de, buf, frame) == 0)
+        if (de->de_output(de, buf, frame) == 0) {
                 atomic_inc_64_nv(&de->de_opackets);
-        else
+        } else {
+                NP_INC(dl_tx_drops);
                 atomic_inc_64_nv(&de->de_drops);
+        }
         kmem_free(buf, frame);
 }
 

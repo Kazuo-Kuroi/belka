@@ -29,6 +29,8 @@
 #include <sys/stropts.h>
 #include <sys/systm.h>
 
+#include <net/net_profile.h>
+
 #include <netinet/in.h>
 #include <netinet/ip.h>
 #include <netinet/ip_var.h>
@@ -1628,9 +1630,13 @@ static int
 ip_uwput(queue_t *q, mblk_t *mp)
 {
         switch (DB_TYPE(mp)) {
-        case M_DATA:
+        case M_DATA: {
+                uint64_t start = NP_START(ip_output);
+
                 ip_usend(q, mp);
+                NP_END(ip_output, start);
                 return 0;
+        }
         case M_CTL:
                 ip_uctl(mp);
                 return 0;
@@ -1665,8 +1671,12 @@ ip_lrput(queue_t *q, mblk_t *mp)
                                 break;
                 if (il == NULL)
                         freemsg(mp);
-                else
+                else {
+                        uint64_t start = NP_START(ip_input);
+
                         ip_dlpi(il, mp);
+                        NP_END(ip_input, start);
+                }
                 return 0;
         case M_FLUSH:
                 if ((*mp->b_rptr & FLUSHW) != 0) {

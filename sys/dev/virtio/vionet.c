@@ -31,6 +31,8 @@
 #include <sys/synch.h>
 #include <sys/systm.h>
 
+#include <net/net_profile.h>
+
 #include "dev/virtio/virtioreg.h"
 #include "dev/virtio/virtiovar.h"
 
@@ -80,6 +82,7 @@ vnet_rxdone(void *cookie, uint32_t len)
         struct vionet_softc *sc = rb->rb_sc;
         int s = spin_lock(&sc->vnet_rxlock);
 
+        NP_INC(rx_completions);
         rb->rb_len = len;
         rb->rb_next = NULL;
         if (sc->vnet_rxtail != NULL)
@@ -91,22 +94,31 @@ vnet_rxdone(void *cookie, uint32_t len)
         spin_unlock(&sc->vnet_rxlock, s);
 }
 
-/* Transmit completion: the frame's buffer is done with. */
 static void
-vnet_txdone(void *cookie, uint32_t len __unused)
+vnet_txfree(void *cookie)
 {
         struct vnet_txbuf *tb = cookie;
 
         kmem_free(tb, tb->tb_size);
 }
 
+/* Transmit completion: the frame's buffer is done with. */
+static void
+vnet_txdone(void *cookie, uint32_t len __unused)
+{
+        NP_INC(tx_completions);
+        vnet_txfree(cookie);
+}
+
 static void
 vnet_post(struct vionet_softc *sc, struct vnet_rxbuf *rb)
 {
         struct vq_seg seg = { rb->rb_data, VN_RXBUFSZ };
+        uint64_t start = NP_START(rx_refill);
 
         if (vq_submit(sc->vnet_rxq, &seg, 0, 1, rb) != 0)
                 panic("vionet%u: cannot post a receive buffer", sc->vnet_unit);
+        NP_END(rx_refill, start);
 }
 
 static void
@@ -116,12 +128,6 @@ vnet_rxfree(void *cookie)
 
         kmem_free(rb->rb_data, VN_RXBUFSZ);
         kmem_free(rb, sizeof(*rb));
-}
-
-static void
-vnet_txfree(void *cookie)
-{
-        vnet_txdone(cookie, 0);
 }
 
 /* The device's kernel thread: frames received, to the streams. */
@@ -152,12 +158,17 @@ vnet_thread(void *arg)
                 }
                 spin_unlock(&sc->vnet_rxlock, s);
 
+                NP_INC(rx_worker_batches);
                 for (; rb != NULL; rb = next) {
                         next = rb->rb_next;
-                        if (rb->rb_len > VN_HDRLEN)
+                        if (rb->rb_len > VN_HDRLEN) {
+                                uint64_t start = NP_START(rx_dispatch);
+
                                 dlether_input(&sc->vnet_dl,
                                     rb->rb_data + VN_HDRLEN,
                                     rb->rb_len - VN_HDRLEN);
+                                NP_END(rx_dispatch, start);
+                        }
                         vnet_post(sc, rb);
                 }
         }
@@ -171,14 +182,28 @@ vnet_output(struct dlether *de, const uint8_t *frame, size_t len)
         size_t size = sizeof(struct vnet_txbuf) + VN_HDRLEN + len;
         struct vnet_txbuf *tb;
         struct vq_seg seg;
+        uint64_t start;
+        int error;
 
-        if ((tb = kmem_zalloc(size, KM_NOSLEEP)) == NULL)
+        if ((tb = kmem_zalloc(size, KM_NOSLEEP)) == NULL) {
+                NP_INC(tx_errors);
                 return -1;
+        }
+        NP_INC(tx_buffer_allocs);
         tb->tb_size = size;
         memcpy(tb->tb_data + VN_HDRLEN, frame, len);
+        NP_ADD(tx_copy_bytes, len);
         seg.vs_buf = tb->tb_data;
         seg.vs_len = VN_HDRLEN + len;
-        if (vq_trysubmit(sc->vnet_txq, &seg, 1, 0, tb) != 0) {
+        start = NP_START(tx_submit);
+        error = vq_trysubmit(sc->vnet_txq, &seg, 1, 0, tb);
+
+        NP_END(tx_submit, start);
+        if (error != 0) {
+                if (error == 1)
+                        NP_INC(tx_ring_full);
+                else
+                        NP_INC(tx_errors);
                 kmem_free(tb, size);
                 return -1;
         }

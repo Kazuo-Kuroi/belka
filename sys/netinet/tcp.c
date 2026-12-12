@@ -54,6 +54,8 @@
 #include <sys/tihdr.h>
 #include <sys/time.h>
 
+#include <net/net_profile.h>
+
 #include <netinet/in.h>
 #include <netinet/ip.h>
 #include <netinet/ip_var.h>
@@ -228,6 +230,10 @@ struct tcb {
         int             tc_kprobes;     /* keep-alives unanswered */
         int             tc_softerr;     /* an ICMP error's, if it times out */
         struct tcp_opt  tc_opt;
+#ifdef BELKA_NET_PROFILE
+        uint64_t        tc_prof_window_start;
+        int             tc_prof_peer_window;
+#endif
 };
 
 /* A segment that came out of order, held until the gap before it fills. */
@@ -758,9 +764,11 @@ tcp_xmit(struct tcp_stack *stack, const struct tcp_addr *src,
 
         if (stack->st_lower == NULL || !canputnext(stack->st_lower) ||
             (hp = allocb(hl, BPRI_MED)) == NULL) {
+                NP_INC(tcp_tx_resource_drops);
                 freemsg(data);          /* retransmission's to mend */
                 return;
         }
+        NP_INC(tcp_tx_allocs);
         memset(hp->b_wptr, 0, hl);
         th = hp->b_wptr + hlen;
         memcpy(th, &sport, 2);
@@ -793,6 +801,7 @@ tcp_xmit(struct tcp_stack *stack, const struct tcp_addr *src,
                         freemsg(hp);
                         return;
                 }
+                NP_INC(tcp_tx_allocs);
                 ip[0] = 0x60;
                 ip[4] = len >> 8;
                 ip[5] = len & 0xff;
@@ -813,6 +822,14 @@ tcp_xmit(struct tcp_stack *stack, const struct tcp_addr *src,
                 ip->ip_src = src->ta_ip.v4;
                 ip->ip_dst = dst->ta_ip.v4;
         }
+#ifdef BELKA_NET_PROFILE
+        if (net_profile_enabled) {
+                if (data != NULL)
+                        NP_INC(tcp_tx_data);
+                else if (flags == TH_ACK)
+                        NP_INC(tcp_tx_ack_only);
+        }
+#endif
         (void)putnext(stack->st_lower, hp);
 }
 
@@ -841,6 +858,8 @@ tcp_copydata(const struct tcb *tc, size_t off, size_t len)
                 off = 0;
         }
         mp->b_wptr += done;
+        NP_INC(tcp_tx_allocs);
+        NP_ADD(tcp_tx_copy_bytes, done);
         return mp;
 }
 
@@ -886,7 +905,7 @@ tcp_send(struct tcb *tc, uint32_t seq, uint8_t flags, mblk_t *data)
 
 /* Send what tc may: its SYN, data and FIN, or an ACK it owes. */
 static void
-tcp_output(struct tcb *tc)
+tcp_output_segments(struct tcb *tc)
 {
         if (tc->tc_state == TCPS_SYN_SENT || tc->tc_state == TCPS_SYN_RCVD) {
                 if (tc->tc_snd_nxt == tc->tc_iss) {
@@ -925,6 +944,20 @@ tcp_output(struct tcb *tc)
                 len = win > flight ? win - flight : 0;
                 if (len == 0 && avail > 0 && (tc->tc_flags & TF_FORCE) != 0)
                         len = 1;
+#ifdef BELKA_NET_PROFILE
+                if (net_profile_enabled && len == 0 && avail > 0) {
+                        int peer = tc->tc_snd_wnd <= tc->tc_cwnd;
+
+                        if (peer)
+                                NP_INC(tcp_peer_window_blocks);
+                        else
+                                NP_INC(tcp_cwnd_blocks);
+                        if (tc->tc_prof_window_start == 0) {
+                                tc->tc_prof_window_start = gethrtime();
+                                tc->tc_prof_peer_window = peer;
+                        }
+                }
+#endif
                 if (len > avail)
                         len = avail;
                 if (len > tc->tc_mss)
@@ -938,16 +971,37 @@ tcp_output(struct tcb *tc)
                  */
                 if (len > 0 && len < tc->tc_mss && len == avail && !fin &&
                     flight > 0 && !tc->tc_opt.to_nodelay &&
-                    (tc->tc_flags & (TF_FORCE | TF_ONESEG)) == 0)
+                    (tc->tc_flags & (TF_FORCE | TF_ONESEG)) == 0) {
+                        NP_INC(tcp_nagle_blocks);
                         len = 0;
+                }
                 if (len == 0 && !fin) {
                         if ((tc->tc_flags & TF_ACKNOW) != 0)
                                 tcp_send(tc, tc->tc_snd_nxt, TH_ACK, NULL);
                         break;
                 }
                 if (len > 0) {
-                        if ((data = tcp_copydata(tc, off, len)) == NULL)
+                        if ((data = tcp_copydata(tc, off, len)) == NULL) {
+                                NP_INC(tcp_tx_resource_drops);
                                 break;
+                        }
+#ifdef BELKA_NET_PROFILE
+                        if (net_profile_enabled) {
+                                if (SEQ_LT(tc->tc_snd_nxt, tc->tc_snd_max)) {
+                                        NP_INC(tcp_retransmit_data);
+                                } else if (tc->tc_prof_window_start != 0 &&
+                                    (tc->tc_flags & TF_FORCE) == 0) {
+                                        uint64_t ns = gethrtime() -
+                                            tc->tc_prof_window_start;
+
+                                        if (tc->tc_prof_peer_window)
+                                                NP_ADD(tcp_peer_window_wait_ns, ns);
+                                        else
+                                                NP_ADD(tcp_cwnd_wait_ns, ns);
+                                        tc->tc_prof_window_start = 0;
+                                }
+                        }
+#endif
                         flags |= TH_PSH;
                 }
                 if (fin)
@@ -970,6 +1024,15 @@ tcp_output(struct tcb *tc)
         if (tc->tc_snd_wnd == 0 && tc->tc_rexmt == 0 &&
             tc->tc_snd_nxt - tc->tc_sndbase < tc->tc_sndcc)
                 tc->tc_rexmt = tc->tc_rto;
+}
+
+static void
+tcp_output(struct tcb *tc)
+{
+        uint64_t start = NP_START(tcp_output);
+
+        tcp_output_segments(tc);
+        NP_END(tcp_output, start);
 }
 
 /*
@@ -1731,7 +1794,8 @@ drop:
 
 /* A segment from IP, its IP header first. Frees mp. */
 static void
-tcp_input(mblk_t *mp, struct tcp_stack *stack, size_t hlen, uint32_t scope)
+tcp_input_segment(mblk_t *mp, struct tcp_stack *stack, size_t hlen,
+    uint32_t scope)
 {
         struct tcp_seg sg;
         struct tcb *tc, *best = NULL;
@@ -1791,6 +1855,14 @@ tcp_input(mblk_t *mp, struct tcp_stack *stack, size_t hlen, uint32_t scope)
         sg.ts_flags = th[13];
         sg.ts_win = (uint32_t)th[14] << 8 | th[15];
         sg.ts_len = len - hlen - off;
+#ifdef BELKA_NET_PROFILE
+        if (net_profile_enabled) {
+                if (sg.ts_len != 0)
+                        NP_INC(tcp_rx_data);
+                else if (sg.ts_flags == TH_ACK)
+                        NP_INC(tcp_rx_ack_only);
+        }
+#endif
         sg.ts_wscale = -1;
         /* The options: MSS and the window scale, and only on a SYN. */
         if ((sg.ts_flags & TH_SYN) != 0) {
@@ -1861,6 +1933,15 @@ drop:
                 freemsg(mp);
 }
 
+static void
+tcp_input(mblk_t *mp, struct tcp_stack *stack, size_t hlen, uint32_t scope)
+{
+        uint64_t start = NP_START(tcp_input);
+
+        tcp_input_segment(mp, stack, hlen, scope);
+        NP_END(tcp_input, start);
+}
+
 /* --- The timer. --- */
 
 static void
@@ -1869,6 +1950,7 @@ tcp_timeout(struct tcb *tc)
         int limit = TCPS_SYNCED(tc->tc_state) ? TCP_MAXRXT : TCP_MAXSYNRXT;
         uint32_t flight = tc->tc_snd_max - tc->tc_snd_una;
 
+        NP_INC(tcp_rto);
         if (++tc->tc_rxtshift > limit) {
                 tcp_drop(tc, tc->tc_softerr != 0 ? tc->tc_softerr :
                     ETIMEDOUT, 1);
