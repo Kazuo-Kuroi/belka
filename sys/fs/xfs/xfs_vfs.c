@@ -14,6 +14,7 @@
 #include <sys/uio.h>
 #include <sys/vfs.h>
 
+#include <machine/atomic.h>
 #include <machine/param.h>
 #include <vm/page.h>
 #include <vm/pvn.h>
@@ -380,6 +381,9 @@ xfs_getattr(struct vnode *vp, struct vattr *va, struct cred *cr __unused)
 }
 
 #define XFS_READ_CLUSTER (64 * 1024 / PAGESIZE)
+#define XFS_RA_SHIFT    3
+#define XFS_RA_MASK     ((1U << XFS_RA_SHIFT) - 1)
+#define XFS_RA_MAX      5
 
 /*
  * Fill consecutive cold pages with one device request. A competing
@@ -431,7 +435,7 @@ read_cluster(struct xfs_inode *ip, struct page *first, uint64_t fsb, uint32_t li
         return error == 0;
 }
 
-/* Find or fill a file page. The demand range bounds additional I/O. */
+/* Find or fill a page, clustering within the supplied read range. */
 static int
 getpage_locked(struct vnode *vp, off_t off, uint64_t demand, struct page **ppp)
 {
@@ -509,21 +513,46 @@ static int
 xfs_read(struct vnode *vp, struct uio *uio, int flags __unused, struct cred *cr __unused)
 {
         struct xfs_inode *ip = vp->v_data;
+        const off_t start = uio->uio_offset;
+        off_t ahead = start;
+        uint64_t history, next = 0;
+        unsigned streak = 0;
         int error = 0;
 
         if (vp->v_type == VDIR)
                 return EISDIR;
-        if (vp->v_type != VREG || uio->uio_offset < 0)
+        if (vp->v_type != VREG || start < 0)
                 return EINVAL;
         mraccess(&ip->rwlock);
+        history = atomic_load_64(&ip->read_ahead);
+        /*
+         * Follow the next file page across calls. Two consecutive
+         * transitions earn a two-page window, then double it up to
+         * the cluster limit. A different page starts a new streak.
+         */
+        if (uio->uio_resid >= (ssize_t)PAGESIZE && start < ip->attr.va_size &&
+            history >> XFS_RA_SHIFT == (uint64_t)start / PAGESIZE + 1) {
+                streak = (unsigned)(history & XFS_RA_MASK);
+                if (streak < XFS_RA_MAX)
+                        streak++;
+                if (streak >= 2) {
+                        off_t window = (off_t)PAGESIZE << (streak - 1);
+                        off_t available = ip->attr.va_size - start;
+
+                        ahead = start + (window < available ? window : available);
+                }
+        }
         while (uio->uio_resid > 0 && uio->uio_offset < ip->attr.va_size) {
                 off_t remaining = ip->attr.va_size - uio->uio_offset;
                 size_t offset = (uint64_t)uio->uio_offset % PAGESIZE;
                 size_t n = PAGESIZE - offset;
+                uint64_t demand = (uint64_t)uio->uio_resid;
                 struct page *pp;
 
-                if ((error = getpage_locked(vp, uio->uio_offset,
-                    (uint64_t)uio->uio_resid, &pp)) != 0)
+                if (ahead > uio->uio_offset &&
+                    (uint64_t)(ahead - uio->uio_offset) > demand)
+                        demand = (uint64_t)(ahead - uio->uio_offset);
+                if ((error = getpage_locked(vp, uio->uio_offset, demand, &pp)) != 0)
                         break;
                 if ((uint64_t)n > (uint64_t)remaining)
                         n = (size_t)remaining;
@@ -535,6 +564,12 @@ xfs_read(struct vnode *vp, struct uio *uio, int flags __unused, struct cred *cr 
                 if (error != 0)
                         break;
         }
+        /* Record completed reads without replacing a concurrent reader's hint. */
+        if (error == 0 && uio->uio_offset - start >= (off_t)PAGESIZE)
+                next = (((uint64_t)uio->uio_offset / PAGESIZE + 1) << XFS_RA_SHIFT) |
+                    streak;
+        if (next != history)
+                (void)atomic_cas_64(&ip->read_ahead, history, next);
         mrunlock(&ip->rwlock);
         return error;
 }

@@ -7053,3 +7053,19 @@ a partial EOF page. Sparse and unwritten pages stay zero-filled.
 An unsuccessful cluster discards the additional pages and retries
 the demanded page alone, so a later bad block cannot hide a readable
 prefix. Mapping faults remain single-page reads.
+
+## XFS adapts read-ahead to consecutive file reads (2026-12-12)
+
+The inode keeps an atomic hint for the next file page and the streak
+of consecutive page-sized or larger completed reads. Two consecutive
+transitions enable a two-page window, which doubles up to 64 KiB
+while the reads continue. A discontinuity resets the streak. A
+competing reader can replace the hint without blocking an I/O
+operation. The predictor is shared by the inode's open handles.
+
+Read-ahead extends the existing demand cluster on a cache miss.
+The cluster stays within a written extent, EOF and the device
+request limit. Page faults remain demand-only. A failed speculative
+cluster uses the same demand-only fallback as a failed demand
+cluster. The regression fixture covers the ramp, a seek, and an
+I/O error on a speculative page on both sector sizes.

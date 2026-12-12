@@ -79,6 +79,7 @@ struct xfs_inode {
         struct xfs_inode *next;
         struct vnode *vp;
         struct vattr attr;
+        volatile uint64_t read_ahead;   /* expected page and sequential streak */
         uint32_t nextents, anextents;
         uint16_t fork_size, afork_size, literal_size;
         uint8_t format, aformat;
