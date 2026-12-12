@@ -146,6 +146,19 @@ test_scattered_buffer(void)
 }
 
 static void
+test_large_block_read(struct blkdev *bd, uint64_t sector, uint64_t disk_sector)
+{
+        size_t count = blkdev_read_maxio(bd) / SECSIZE + 1;
+        size_t bytes = count * SECSIZE + 100;
+        unsigned char *buf = kmem_alloc(bytes, KM_SLEEP);
+
+        /* The first request reaches the read limit in an unaligned buffer. */
+        CHECK(blkdev_read(bd, sector, buf + 100, count) == 0);
+        CHECK(pattern_ok(buf + 100, disk_sector, count));
+        kmem_free(buf, bytes);
+}
+
+static void
 test_block_io(const char *name)
 {
         unsigned char *big = kmem_alloc(200 * SECSIZE, KM_SLEEP);
@@ -167,11 +180,13 @@ test_block_io(const char *name)
                 CHECK(blkdev_read(disk, s, one, 1) == 0);
                 CHECK(pattern_ok(one, s, 1));
         }
-        CHECK(blkdev_read(disk, 4000, big, 128) == 0);   /* one 64 KB request */
+        CHECK(blkdev_read(disk, 4000, big, 128) == 0);
         CHECK(pattern_ok(big, 4000, 128));
-        CHECK(blkdev_read(disk, 8100, big, 200) == 0);   /* split in two */
+        CHECK(blkdev_read(disk, 8100, big, 200) == 0);
         CHECK(pattern_ok(big, 8100, 200));
         test_scattered_buffer();
+        if (strcmp(name, "vd0") == 0)
+                test_large_block_read(disk, 6000, 6000);
 
         /* Out of range. */
         CHECK(blkdev_read(disk, DISK_SECTORS, one, 1) == ENXIO);
@@ -216,6 +231,8 @@ test_partitions(void)
                 goto out;
         CHECK(p1->bd_parent == d && p1->bd_start == 2048 &&
             p1->bd_nsectors == 2048 && p1->bd_secsize == SECSIZE);
+        CHECK(blkdev_read_maxio(p1) == blkdev_read_maxio(d) &&
+            p1->bd_maxio == d->bd_maxio);
         CHECK(p2->bd_start == 4096 && p2->bd_nsectors == 8192);
         CHECK(p4->bd_start == 12288 && p4->bd_nsectors == 16000 - 12288 + 1);
 
@@ -244,6 +261,7 @@ test_partitions(void)
         blkdev_unclaim(d, BLKDEV_RAW_WRITE);
 
         CHECK(blkdev_read(p1, 0, buf, 4) == 0 && pattern_ok(buf, 2048, 4));
+        test_large_block_read(p1, 0, 2048);
         CHECK(blkdev_read(p2, 100, buf, 1) == 0 && pattern_ok(buf, 4196, 1));
         CHECK(blkdev_read(p2, 8190, buf, 2) == 0 &&
             pattern_ok(buf, 4096 + 8190, 2));

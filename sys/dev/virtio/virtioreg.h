@@ -92,11 +92,15 @@ struct vring_used {
 };
 
 /* Block device. */
+#define VIRTIO_BLK_F_SIZE_MAX           1
+#define VIRTIO_BLK_F_SEG_MAX            2
 #define VIRTIO_BLK_F_RO                 5
 #define VIRTIO_BLK_F_BLK_SIZE           6
 #define VIRTIO_BLK_F_FLUSH              9
 
 #define VIRTIO_BLK_CFG_CAPACITY         0       /* 64 bits, in 512 bytes */
+#define VIRTIO_BLK_CFG_SIZE_MAX         8       /* 32 bits */
+#define VIRTIO_BLK_CFG_SEG_MAX          12      /* 32 bits */
 #define VIRTIO_BLK_CFG_BLK_SIZE         20      /* 32 bits */
 
 #define VIRTIO_BLK_T_IN                 0

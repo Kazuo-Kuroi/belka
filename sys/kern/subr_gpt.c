@@ -262,6 +262,7 @@ gpt_scan(struct blkdev *disk, int reg, int *backupp)
                 gp->gp_bd.bd_secsize = disk->bd_secsize;
                 gp->gp_bd.bd_nsectors = end - start + 1;
                 gp->gp_bd.bd_maxio = disk->bd_maxio;
+                gp->gp_bd.bd_maxread = disk->bd_maxread;
                 gp->gp_bd.bd_readonly = disk->bd_readonly;
                 gp->gp_bd.bd_ops = &gpt_ops;
                 gp->gp_bd.bd_softc = gp;

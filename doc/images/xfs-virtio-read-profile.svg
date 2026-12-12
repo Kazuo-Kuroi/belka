@@ -1,0 +1,153 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1240 758" width="1240" height="758" role="img" aria-labelledby="title description">
+<title id="title">XFS larger virtio-blk reads</title>
+<desc id="description">Four panels compare sequential and random reads with 64 KiB and 256 KiB limits in Belka, with Linux XFS V5 as a reference.</desc>
+<rect width="1240" height="758" fill="#f4f6f8"/>
+<text x="40" y="55" fill="#1d2a38" text-anchor="start" font-family="DejaVu Sans, sans-serif" font-size="36" font-weight="700">XFS larger virtio-blk reads</text>
+<text x="40" y="89" fill="#536477" text-anchor="start" font-family="DejaVu Sans, sans-serif" font-size="17" font-weight="400">Belka native XFS with 64 KiB and 256 KiB request limits · five runs per variant</text>
+<rect x="40" y="116" width="12" height="12" rx="2" fill="#a84f22"/>
+<text x="60" y="127" fill="#1d2a38" text-anchor="start" font-family="DejaVu Sans, sans-serif" font-size="15" font-weight="700">Belka 64 KiB</text>
+<rect x="206" y="116" width="12" height="12" rx="2" fill="#087f8c"/>
+<text x="226" y="127" fill="#1d2a38" text-anchor="start" font-family="DejaVu Sans, sans-serif" font-size="15" font-weight="700">Belka 256 KiB</text>
+<rect x="390" y="116" width="12" height="12" rx="2" fill="#6245a2"/>
+<text x="410" y="127" fill="#1d2a38" text-anchor="start" font-family="DejaVu Sans, sans-serif" font-size="15" font-weight="700">Linux XFS V5</text>
+<text x="565" y="127" fill="#536477" text-anchor="start" font-family="DejaVu Sans, sans-serif" font-size="14" font-weight="400">Dot = median, whiskers = min–max</text>
+<rect x="40" y="156" width="568" height="263" rx="12" fill="#fff"/>
+<text x="60" y="186" fill="#1d2a38" text-anchor="start" font-family="DejaVu Sans, sans-serif" font-size="20" font-weight="700">Cold sequential throughput</text>
+<text x="60" y="209" fill="#536477" text-anchor="start" font-family="DejaVu Sans, sans-serif" font-size="13" font-weight="400">MiB/s for a 32 MiB file · logarithmic scale</text>
+<line x1="245" y1="224" x2="245" y2="382" stroke="#d9e2ea" stroke-width="1"/>
+<text x="245" y="402" fill="#536477" text-anchor="middle" font-family="DejaVu Sans, sans-serif" font-size="12" font-weight="400">100</text>
+<line x1="576" y1="224" x2="576" y2="382" stroke="#d9e2ea" stroke-width="1"/>
+<text x="576" y="402" fill="#536477" text-anchor="middle" font-family="DejaVu Sans, sans-serif" font-size="12" font-weight="400">1000</text>
+<text x="234" y="267.5" fill="#1d2a38" text-anchor="end" font-family="DejaVu Sans, sans-serif" font-size="13" font-weight="400">4 KiB sequential calls</text>
+<line x1="339.443" y1="253.5" x2="365.652" y2="253.5" stroke="#a84f22" stroke-width="2"/>
+<line x1="339.443" y1="249.5" x2="339.443" y2="257.5" stroke="#a84f22" stroke-width="1.5"/>
+<line x1="365.652" y1="249.5" x2="365.652" y2="257.5" stroke="#a84f22" stroke-width="1.5"/>
+<circle cx="354.849" cy="253.5" r="4.7" fill="#a84f22"/>
+<line x1="372.839" y1="263.5" x2="380.508" y2="263.5" stroke="#087f8c" stroke-width="2"/>
+<line x1="372.839" y1="259.5" x2="372.839" y2="267.5" stroke="#087f8c" stroke-width="1.5"/>
+<line x1="380.508" y1="259.5" x2="380.508" y2="267.5" stroke="#087f8c" stroke-width="1.5"/>
+<circle cx="375.055" cy="263.5" r="4.7" fill="#087f8c"/>
+<line x1="458.591" y1="273.5" x2="459.203" y2="273.5" stroke="#6245a2" stroke-width="2"/>
+<line x1="458.591" y1="269.5" x2="458.591" y2="277.5" stroke="#6245a2" stroke-width="1.5"/>
+<line x1="459.203" y1="269.5" x2="459.203" y2="277.5" stroke="#6245a2" stroke-width="1.5"/>
+<circle cx="458.942" cy="273.5" r="4.7" fill="#6245a2"/>
+<text x="234" y="346.5" fill="#1d2a38" text-anchor="end" font-family="DejaVu Sans, sans-serif" font-size="13" font-weight="400">1 MiB sequential calls</text>
+<line x1="349.7" y1="332.5" x2="363.805" y2="332.5" stroke="#a84f22" stroke-width="2"/>
+<line x1="349.7" y1="328.5" x2="349.7" y2="336.5" stroke="#a84f22" stroke-width="1.5"/>
+<line x1="363.805" y1="328.5" x2="363.805" y2="336.5" stroke="#a84f22" stroke-width="1.5"/>
+<circle cx="352.223" cy="332.5" r="4.7" fill="#a84f22"/>
+<line x1="372.062" y1="342.5" x2="380.469" y2="342.5" stroke="#087f8c" stroke-width="2"/>
+<line x1="372.062" y1="338.5" x2="372.062" y2="346.5" stroke="#087f8c" stroke-width="1.5"/>
+<line x1="380.469" y1="338.5" x2="380.469" y2="346.5" stroke="#087f8c" stroke-width="1.5"/>
+<circle cx="375.656" cy="342.5" r="4.7" fill="#087f8c"/>
+<line x1="459.635" y1="352.5" x2="461.547" y2="352.5" stroke="#6245a2" stroke-width="2"/>
+<line x1="459.635" y1="348.5" x2="459.635" y2="356.5" stroke="#6245a2" stroke-width="1.5"/>
+<line x1="461.547" y1="348.5" x2="461.547" y2="356.5" stroke="#6245a2" stroke-width="1.5"/>
+<circle cx="459.891" cy="352.5" r="4.7" fill="#6245a2"/>
+<rect x="632" y="156" width="568" height="263" rx="12" fill="#fff"/>
+<text x="652" y="186" fill="#1d2a38" text-anchor="start" font-family="DejaVu Sans, sans-serif" font-size="20" font-weight="700">Cold sequential device reads</text>
+<text x="652" y="209" fill="#536477" text-anchor="start" font-family="DejaVu Sans, sans-serif" font-size="13" font-weight="400">Requests for a 32 MiB file · logarithmic scale</text>
+<line x1="837" y1="224" x2="837" y2="382" stroke="#d9e2ea" stroke-width="1"/>
+<text x="837" y="402" fill="#536477" text-anchor="middle" font-family="DejaVu Sans, sans-serif" font-size="12" font-weight="400">10</text>
+<line x1="1002.5" y1="224" x2="1002.5" y2="382" stroke="#d9e2ea" stroke-width="1"/>
+<text x="1002.5" y="402" fill="#536477" text-anchor="middle" font-family="DejaVu Sans, sans-serif" font-size="12" font-weight="400">100</text>
+<line x1="1168" y1="224" x2="1168" y2="382" stroke="#d9e2ea" stroke-width="1"/>
+<text x="1168" y="402" fill="#536477" text-anchor="middle" font-family="DejaVu Sans, sans-serif" font-size="12" font-weight="400">1000</text>
+<text x="826" y="267.5" fill="#1d2a38" text-anchor="end" font-family="DejaVu Sans, sans-serif" font-size="13" font-weight="400">4 KiB sequential calls</text>
+<line x1="1120.44" y1="253.5" x2="1120.44" y2="253.5" stroke="#a84f22" stroke-width="2"/>
+<line x1="1120.44" y1="249.5" x2="1120.44" y2="257.5" stroke="#a84f22" stroke-width="1.5"/>
+<line x1="1120.44" y1="249.5" x2="1120.44" y2="257.5" stroke="#a84f22" stroke-width="1.5"/>
+<circle cx="1120.44" cy="253.5" r="4.7" fill="#a84f22"/>
+<line x1="1022.45" y1="263.5" x2="1022.45" y2="263.5" stroke="#087f8c" stroke-width="2"/>
+<line x1="1022.45" y1="259.5" x2="1022.45" y2="267.5" stroke="#087f8c" stroke-width="1.5"/>
+<line x1="1022.45" y1="259.5" x2="1022.45" y2="267.5" stroke="#087f8c" stroke-width="1.5"/>
+<circle cx="1022.45" cy="263.5" r="4.7" fill="#087f8c"/>
+<line x1="866.143" y1="273.5" x2="866.143" y2="273.5" stroke="#6245a2" stroke-width="2"/>
+<line x1="866.143" y1="269.5" x2="866.143" y2="277.5" stroke="#6245a2" stroke-width="1.5"/>
+<line x1="866.143" y1="269.5" x2="866.143" y2="277.5" stroke="#6245a2" stroke-width="1.5"/>
+<circle cx="866.143" cy="273.5" r="4.7" fill="#6245a2"/>
+<text x="826" y="346.5" fill="#1d2a38" text-anchor="end" font-family="DejaVu Sans, sans-serif" font-size="13" font-weight="400">1 MiB sequential calls</text>
+<line x1="1119.88" y1="332.5" x2="1119.88" y2="332.5" stroke="#a84f22" stroke-width="2"/>
+<line x1="1119.88" y1="328.5" x2="1119.88" y2="336.5" stroke="#a84f22" stroke-width="1.5"/>
+<line x1="1119.88" y1="328.5" x2="1119.88" y2="336.5" stroke="#a84f22" stroke-width="1.5"/>
+<circle cx="1119.88" cy="332.5" r="4.7" fill="#a84f22"/>
+<line x1="1020.24" y1="342.5" x2="1020.24" y2="342.5" stroke="#087f8c" stroke-width="2"/>
+<line x1="1020.24" y1="338.5" x2="1020.24" y2="346.5" stroke="#087f8c" stroke-width="1.5"/>
+<line x1="1020.24" y1="338.5" x2="1020.24" y2="346.5" stroke="#087f8c" stroke-width="1.5"/>
+<circle cx="1020.24" cy="342.5" r="4.7" fill="#087f8c"/>
+<line x1="837" y1="352.5" x2="843.85" y2="352.5" stroke="#6245a2" stroke-width="2"/>
+<line x1="837" y1="348.5" x2="837" y2="356.5" stroke="#6245a2" stroke-width="1.5"/>
+<line x1="843.85" y1="348.5" x2="843.85" y2="356.5" stroke="#6245a2" stroke-width="1.5"/>
+<circle cx="837" cy="352.5" r="4.7" fill="#6245a2"/>
+<rect x="40" y="440" width="568" height="263" rx="12" fill="#fff"/>
+<text x="60" y="470" fill="#1d2a38" text-anchor="start" font-family="DejaVu Sans, sans-serif" font-size="20" font-weight="700">Cold random throughput</text>
+<text x="60" y="493" fill="#536477" text-anchor="start" font-family="DejaVu Sans, sans-serif" font-size="13" font-weight="400">MiB/s · 4 KiB calls · logarithmic scale</text>
+<line x1="245" y1="508" x2="245" y2="666" stroke="#d9e2ea" stroke-width="1"/>
+<text x="245" y="686" fill="#536477" text-anchor="middle" font-family="DejaVu Sans, sans-serif" font-size="12" font-weight="400">10</text>
+<line x1="410.5" y1="508" x2="410.5" y2="666" stroke="#d9e2ea" stroke-width="1"/>
+<text x="410.5" y="686" fill="#536477" text-anchor="middle" font-family="DejaVu Sans, sans-serif" font-size="12" font-weight="400">100</text>
+<line x1="576" y1="508" x2="576" y2="666" stroke="#d9e2ea" stroke-width="1"/>
+<text x="576" y="686" fill="#536477" text-anchor="middle" font-family="DejaVu Sans, sans-serif" font-size="12" font-weight="400">1000</text>
+<text x="234" y="551.5" fill="#1d2a38" text-anchor="end" font-family="DejaVu Sans, sans-serif" font-size="13" font-weight="400">Strided permutation</text>
+<line x1="307.35" y1="537.5" x2="310.7" y2="537.5" stroke="#a84f22" stroke-width="2"/>
+<line x1="307.35" y1="533.5" x2="307.35" y2="541.5" stroke="#a84f22" stroke-width="1.5"/>
+<line x1="310.7" y1="533.5" x2="310.7" y2="541.5" stroke="#a84f22" stroke-width="1.5"/>
+<circle cx="309.36" cy="537.5" r="4.7" fill="#a84f22"/>
+<line x1="305.902" y1="547.5" x2="308.665" y2="547.5" stroke="#087f8c" stroke-width="2"/>
+<line x1="305.902" y1="543.5" x2="305.902" y2="551.5" stroke="#087f8c" stroke-width="1.5"/>
+<line x1="308.665" y1="543.5" x2="308.665" y2="551.5" stroke="#087f8c" stroke-width="1.5"/>
+<circle cx="307.948" cy="547.5" r="4.7" fill="#087f8c"/>
+<line x1="452.491" y1="557.5" x2="457.219" y2="557.5" stroke="#6245a2" stroke-width="2"/>
+<line x1="452.491" y1="553.5" x2="452.491" y2="561.5" stroke="#6245a2" stroke-width="1.5"/>
+<line x1="457.219" y1="553.5" x2="457.219" y2="561.5" stroke="#6245a2" stroke-width="1.5"/>
+<circle cx="453.452" cy="557.5" r="4.7" fill="#6245a2"/>
+<text x="234" y="630.5" fill="#1d2a38" text-anchor="end" font-family="DejaVu Sans, sans-serif" font-size="13" font-weight="400">Shuffled permutation</text>
+<line x1="305.447" y1="616.5" x2="311.691" y2="616.5" stroke="#a84f22" stroke-width="2"/>
+<line x1="305.447" y1="612.5" x2="305.447" y2="620.5" stroke="#a84f22" stroke-width="1.5"/>
+<line x1="311.691" y1="612.5" x2="311.691" y2="620.5" stroke="#a84f22" stroke-width="1.5"/>
+<circle cx="307.367" cy="616.5" r="4.7" fill="#a84f22"/>
+<line x1="305.897" y1="626.5" x2="307.722" y2="626.5" stroke="#087f8c" stroke-width="2"/>
+<line x1="305.897" y1="622.5" x2="305.897" y2="630.5" stroke="#087f8c" stroke-width="1.5"/>
+<line x1="307.722" y1="622.5" x2="307.722" y2="630.5" stroke="#087f8c" stroke-width="1.5"/>
+<circle cx="306.617" cy="626.5" r="4.7" fill="#087f8c"/>
+<line x1="343.378" y1="636.5" x2="347.553" y2="636.5" stroke="#6245a2" stroke-width="2"/>
+<line x1="343.378" y1="632.5" x2="343.378" y2="640.5" stroke="#6245a2" stroke-width="1.5"/>
+<line x1="347.553" y1="632.5" x2="347.553" y2="640.5" stroke="#6245a2" stroke-width="1.5"/>
+<circle cx="344.137" cy="636.5" r="4.7" fill="#6245a2"/>
+<rect x="632" y="440" width="568" height="263" rx="12" fill="#fff"/>
+<text x="652" y="470" fill="#1d2a38" text-anchor="start" font-family="DejaVu Sans, sans-serif" font-size="20" font-weight="700">Cold random device reads</text>
+<text x="652" y="493" fill="#536477" text-anchor="start" font-family="DejaVu Sans, sans-serif" font-size="13" font-weight="400">Requests for a 32 MiB file · logarithmic scale</text>
+<line x1="837" y1="508" x2="837" y2="666" stroke="#d9e2ea" stroke-width="1"/>
+<text x="837" y="686" fill="#536477" text-anchor="middle" font-family="DejaVu Sans, sans-serif" font-size="12" font-weight="400">100</text>
+<line x1="1002.5" y1="508" x2="1002.5" y2="666" stroke="#d9e2ea" stroke-width="1"/>
+<text x="1002.5" y="686" fill="#536477" text-anchor="middle" font-family="DejaVu Sans, sans-serif" font-size="12" font-weight="400">1000</text>
+<line x1="1168" y1="508" x2="1168" y2="666" stroke="#d9e2ea" stroke-width="1"/>
+<text x="1168" y="686" fill="#536477" text-anchor="middle" font-family="DejaVu Sans, sans-serif" font-size="12" font-weight="400">10000</text>
+<text x="826" y="551.5" fill="#1d2a38" text-anchor="end" font-family="DejaVu Sans, sans-serif" font-size="13" font-weight="400">Strided permutation</text>
+<line x1="1153.67" y1="537.5" x2="1153.67" y2="537.5" stroke="#a84f22" stroke-width="2"/>
+<line x1="1153.67" y1="533.5" x2="1153.67" y2="541.5" stroke="#a84f22" stroke-width="1.5"/>
+<line x1="1153.67" y1="533.5" x2="1153.67" y2="541.5" stroke="#a84f22" stroke-width="1.5"/>
+<circle cx="1153.67" cy="537.5" r="4.7" fill="#a84f22"/>
+<line x1="1153.67" y1="547.5" x2="1153.67" y2="547.5" stroke="#087f8c" stroke-width="2"/>
+<line x1="1153.67" y1="543.5" x2="1153.67" y2="551.5" stroke="#087f8c" stroke-width="1.5"/>
+<line x1="1153.67" y1="543.5" x2="1153.67" y2="551.5" stroke="#087f8c" stroke-width="1.5"/>
+<circle cx="1153.67" cy="547.5" r="4.7" fill="#087f8c"/>
+<line x1="977.477" y1="557.5" x2="977.477" y2="557.5" stroke="#6245a2" stroke-width="2"/>
+<line x1="977.477" y1="553.5" x2="977.477" y2="561.5" stroke="#6245a2" stroke-width="1.5"/>
+<line x1="977.477" y1="553.5" x2="977.477" y2="561.5" stroke="#6245a2" stroke-width="1.5"/>
+<circle cx="977.477" cy="557.5" r="4.7" fill="#6245a2"/>
+<text x="826" y="630.5" fill="#1d2a38" text-anchor="end" font-family="DejaVu Sans, sans-serif" font-size="13" font-weight="400">Shuffled permutation</text>
+<line x1="1153.67" y1="616.5" x2="1153.67" y2="616.5" stroke="#a84f22" stroke-width="2"/>
+<line x1="1153.67" y1="612.5" x2="1153.67" y2="620.5" stroke="#a84f22" stroke-width="1.5"/>
+<line x1="1153.67" y1="612.5" x2="1153.67" y2="620.5" stroke="#a84f22" stroke-width="1.5"/>
+<circle cx="1153.67" cy="616.5" r="4.7" fill="#a84f22"/>
+<line x1="1153.67" y1="626.5" x2="1153.67" y2="626.5" stroke="#087f8c" stroke-width="2"/>
+<line x1="1153.67" y1="622.5" x2="1153.67" y2="630.5" stroke="#087f8c" stroke-width="1.5"/>
+<line x1="1153.67" y1="622.5" x2="1153.67" y2="630.5" stroke="#087f8c" stroke-width="1.5"/>
+<circle cx="1153.67" cy="626.5" r="4.7" fill="#087f8c"/>
+<line x1="1129.05" y1="636.5" x2="1129.05" y2="636.5" stroke="#6245a2" stroke-width="2"/>
+<line x1="1129.05" y1="632.5" x2="1129.05" y2="640.5" stroke="#6245a2" stroke-width="1.5"/>
+<line x1="1129.05" y1="632.5" x2="1129.05" y2="640.5" stroke="#6245a2" stroke-width="1.5"/>
+<circle cx="1129.05" cy="636.5" r="4.7" fill="#6245a2"/>
+<text x="40" y="732" fill="#536477" text-anchor="start" font-family="DejaVu Sans, sans-serif" font-size="14" font-weight="400">QEMU/KVM · raw virtio-blk · cold phases start with empty guest file caches.</text>
+</svg>

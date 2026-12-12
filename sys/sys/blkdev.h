@@ -45,7 +45,8 @@ struct blkdev {
         char                    bd_name[BLKDEV_NAMELEN];
         uint32_t                bd_secsize;
         uint64_t                bd_nsectors;
-        size_t                  bd_maxio;       /* bytes per request */
+        size_t                  bd_maxio;       /* default bytes per request */
+        size_t                  bd_maxread;     /* read limit override, or zero */
         int                     bd_readonly;
         const struct blkdev_ops *bd_ops;
         void                    *bd_softc;
@@ -107,6 +108,12 @@ int blkdev_claim(struct blkdev *, enum blkdev_claim);
 void blkdev_unclaim(struct blkdev *, enum blkdev_claim);
 
 /* Range-checked operations; nsec sectors starting at sector. */
+static inline size_t
+blkdev_read_maxio(const struct blkdev *bd)
+{
+        return bd->bd_maxread != 0 ? bd->bd_maxread : bd->bd_maxio;
+}
+
 int blkdev_read(struct blkdev *, uint64_t, void *, size_t);
 int blkdev_write(struct blkdev *, uint64_t, const void *, size_t);
 /* Return EOPNOTSUPP if the driver cannot confirm durability. */

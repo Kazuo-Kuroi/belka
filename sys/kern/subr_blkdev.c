@@ -6,7 +6,7 @@
 
 /*
  * Block device registry and range-checked I/O. See <sys/blkdev.h>.
- * Requests larger than a device's bd_maxio are split.
+ * Requests larger than a device's read or write limit are split.
  */
 
 #include <stddef.h>
@@ -193,7 +193,7 @@ blkdev_check(const struct blkdev *bd, uint64_t sector, size_t nsec)
 int
 blkdev_read(struct blkdev *bd, uint64_t sector, void *buf, size_t nsec)
 {
-        size_t per = bd->bd_maxio / bd->bd_secsize;
+        size_t per = blkdev_read_maxio(bd) / bd->bd_secsize;
         int error = blkdev_check(bd, sector, nsec);
 
         while (error == 0 && nsec > 0) {

@@ -380,10 +380,20 @@ xfs_getattr(struct vnode *vp, struct vattr *va, struct cred *cr __unused)
         return 0;
 }
 
-#define XFS_READ_CLUSTER (64 * 1024 / PAGESIZE)
+#define XFS_READ_CLUSTER (256 * 1024 / PAGESIZE)
+#define XFS_READ_DEFAULT (64 * 1024 / PAGESIZE)
 #define XFS_RA_SHIFT    3
 #define XFS_RA_MASK     ((1U << XFS_RA_SHIFT) - 1)
-#define XFS_RA_MAX      5
+#define XFS_RA_MAX      7
+
+static size_t
+read_cluster_limit(const struct blkdev *dev)
+{
+        size_t cap = dev->bd_maxread != 0 ? XFS_READ_CLUSTER : XFS_READ_DEFAULT;
+        size_t pages = blkdev_read_maxio(dev) / PAGESIZE;
+
+        return pages < cap ? pages : cap;
+}
 
 /*
  * Fill consecutive cold pages with one device request. A competing
@@ -463,14 +473,12 @@ getpage_locked(struct vnode *vp, off_t off, uint64_t demand, struct page **ppp)
                         uint64_t fsb = ex.disk + index - ex.start;
                         uint64_t remaining = (uint64_t)(ip->attr.va_size - off);
                         uint64_t count = demand < remaining ? demand : remaining;
-                        uint64_t maxio = ip->mount->dev->bd_maxio / PAGESIZE;
+                        size_t cap = read_cluster_limit(ip->mount->dev);
                         uint64_t limit = ex.start + ex.count - index;
 
                         count = 1 + ((uint64_t)off % PAGESIZE + count - 1) / PAGESIZE;
-                        if (limit > XFS_READ_CLUSTER)
-                                limit = XFS_READ_CLUSTER;
-                        if (limit > maxio)
-                                limit = maxio;
+                        if (limit > cap)
+                                limit = cap;
                         if (limit > count)
                                 limit = count;
                         if (limit <= 1 || !read_cluster(ip, pp, fsb, (uint32_t)limit)) {
@@ -528,7 +536,7 @@ xfs_read(struct vnode *vp, struct uio *uio, int flags __unused, struct cred *cr 
         /*
          * Follow the next file page across calls. Two consecutive
          * transitions earn a two-page window, then double it up to
-         * the cluster limit. A different page starts a new streak.
+         * the device's cluster limit. A different page resets it.
          */
         if (uio->uio_resid >= (ssize_t)PAGESIZE && start < ip->attr.va_size &&
             history >> XFS_RA_SHIFT == (uint64_t)start / PAGESIZE + 1) {
@@ -537,8 +545,11 @@ xfs_read(struct vnode *vp, struct uio *uio, int flags __unused, struct cred *cr 
                         streak++;
                 if (streak >= 2) {
                         off_t window = (off_t)PAGESIZE << (streak - 1);
+                        off_t cap = (off_t)(read_cluster_limit(ip->mount->dev) * PAGESIZE);
                         off_t available = ip->attr.va_size - start;
 
+                        if (window > cap)
+                                window = cap;
                         ahead = start + (window < available ? window : available);
                 }
         }

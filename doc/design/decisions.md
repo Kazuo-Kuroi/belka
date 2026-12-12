@@ -7069,3 +7069,26 @@ request limit. Page faults remain demand-only. A failed speculative
 cluster uses the same demand-only fallback as a failed demand
 cluster. The regression fixture covers the ramp, a seek, and an
 I/O error on a speculative page on both sector sizes.
+
+## XFS uses larger virtio-blk read requests (2026-12-12)
+
+The block layer can advertise a read limit separately from the
+default transfer size. GPT partitions inherit it from the disk.
+Virtio-blk allows reads up to 256 KiB when its negotiated data-segment
+limit and virtqueue have room. The calculation reserves descriptors
+for the request header, status byte and possibly unaligned buffer.
+A smaller segment-size limit reduces the request size. A queue with
+room for one data segment uses an aligned bounce page when needed.
+Writes retain their 64 KiB ceiling, subject to device limits.
+[Virtio block configuration](https://docs.oasis-open.org/virtio/virtio/v1.2/cs01/virtio-v1.2-cs01.html)
+
+XFS demand clustering and the adaptive window can use the larger
+read limit. Devices without an override retain the prior cluster
+ceiling. A cluster still stops at an extent boundary, EOF or an
+existing cached page. This extends the limit in
+[XFS adapts read-ahead to consecutive file reads](#xfs-adapts-read-ahead-to-consecutive-file-reads-2026-12-12).
+
+The five-run QEMU/KVM comparison includes both Belka request limits
+and Linux XFS V5. Sequential reads used fewer device requests and the
+initial random-read timing difference did not recur in an alternating
+before-and-after run. [Read throughput and request counts](../images/xfs-virtio-read-profile.svg)

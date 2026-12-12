@@ -23,11 +23,15 @@
 #include <sys/synch.h>
 #include <sys/systm.h>
 
+#include <machine/param.h>
+#include <vm/page.h>
+
 #include "dev/virtio/virtioreg.h"
 #include "dev/virtio/virtiovar.h"
 
 #define VIOBLK_SECSIZE  512
 #define VIOBLK_MAXIO    (64 * 1024)
+#define VIOBLK_MAXREAD  (256 * 1024)
 #define VIOBLK_QSIZE    128
 
 /* The header must be exactly what the device reads. */
@@ -40,11 +44,13 @@ struct vioblk_req {
 };
 
 CTASSERT(offsetof(struct vioblk_req, vr_status) == 16);
+CTASSERT(KMEM_ALIGN % 16 == 0);     /* the request header fits in one page */
 
 struct vioblk_softc {
         struct virtio_softc *vb_virtio;
         struct virtqueue *vb_vq;
         struct kmem_zone *vb_reqzone;
+        int vb_one_segment;
         struct blkdev   vb_bd;
 };
 
@@ -117,10 +123,35 @@ vioblk_io(struct vioblk_softc *vb, uint32_t type, uint64_t sector,
 }
 
 static int
+vioblk_data(struct blkdev *bd, uint32_t type, uint64_t sector, void *buf,
+    size_t nsec)
+{
+        struct vioblk_softc *vb = bd->bd_softc;
+        size_t bytes = nsec * VIOBLK_SECSIZE;
+        struct page *page;
+        unsigned char *bounce;
+        int error;
+
+        if (!vb->vb_one_segment || bytes <= PAGESIZE - ((uintptr_t)buf & PAGEOFFSET))
+                return vioblk_io(vb, type, sector, buf, bytes);
+        /* A device allowing one data descriptor needs a page-aligned buffer. */
+        page = page_alloc(0, 0);
+        if (page == NULL)
+                return ENOMEM;
+        bounce = page_to_kva(page);
+        if (type == VIRTIO_BLK_T_OUT)
+                memcpy(bounce, buf, bytes);
+        error = vioblk_io(vb, type, sector, bounce, bytes);
+        if (error == 0 && type == VIRTIO_BLK_T_IN)
+                memcpy(buf, bounce, bytes);
+        page_free(page, 0);
+        return error;
+}
+
+static int
 vioblk_read(struct blkdev *bd, uint64_t sector, void *buf, size_t nsec)
 {
-        return vioblk_io(bd->bd_softc, VIRTIO_BLK_T_IN, sector, buf,
-            nsec * VIOBLK_SECSIZE);
+        return vioblk_data(bd, VIRTIO_BLK_T_IN, sector, buf, nsec);
 }
 
 static int
@@ -128,8 +159,8 @@ vioblk_write(struct blkdev *bd, uint64_t sector, const void *buf,
     size_t nsec)
 {
         /* The device only reads the buffer. */
-        return vioblk_io(bd->bd_softc, VIRTIO_BLK_T_OUT, sector,
-            (void *)(uintptr_t)buf, nsec * VIOBLK_SECSIZE);
+        return vioblk_data(bd, VIRTIO_BLK_T_OUT, sector, (void *)(uintptr_t)buf,
+            nsec);
 }
 
 static int
@@ -147,8 +178,13 @@ vioblk_attach(struct virtio_softc *sc)
 {
         struct vioblk_softc *vb;
         uint64_t features;
+        size_t maxio;
+        unsigned segments;
+        uint32_t size_max = PAGESIZE, seg_max = 0;
 
         features = virtio_negotiate(sc,
+            ((uint64_t)1 << VIRTIO_BLK_F_SIZE_MAX) |
+            ((uint64_t)1 << VIRTIO_BLK_F_SEG_MAX) |
             ((uint64_t)1 << VIRTIO_BLK_F_RO) |
             ((uint64_t)1 << VIRTIO_BLK_F_BLK_SIZE) |
             ((uint64_t)1 << VIRTIO_BLK_F_FLUSH));
@@ -156,22 +192,51 @@ vioblk_attach(struct virtio_softc *sc)
                 printf("vioblk: feature negotiation failed\n");
                 return -1;
         }
+        if (virtio_has_feature(sc, VIRTIO_BLK_F_SIZE_MAX))
+                size_max = virtio_cfg_read(sc, VIRTIO_BLK_CFG_SIZE_MAX, 4);
+        if (size_max < VIOBLK_SECSIZE) {
+                printf("vioblk: segment limit smaller than a sector\n");
+                return -1;
+        }
+        if (virtio_has_feature(sc, VIRTIO_BLK_F_SEG_MAX)) {
+                seg_max = virtio_cfg_read(sc, VIRTIO_BLK_CFG_SEG_MAX, 4);
+                if (seg_max == 0)
+                        seg_max = 1;
+        }
 
         vb = kmem_zalloc(sizeof(*vb), KM_SLEEP);
         vb->vb_virtio = sc;
-        vb->vb_reqzone = kmem_zone_init(sizeof(struct vioblk_req), "vioblk");
         vb->vb_vq = virtio_alloc_vq(sc, 0, VIOBLK_QSIZE, vioblk_done,
             "vioblk");
         if (vb->vb_vq == NULL) {
                 kmem_free(vb, sizeof(*vb));
                 return -1;
         }
+        if (vb->vb_vq->vq_size < 3) {
+                printf("vioblk: queue too small for a data request\n");
+                kmem_free(vb, sizeof(*vb));
+                return -1;
+        }
+        /*
+         * Header and status use two entries. Allow an extra descriptor
+         * for an unaligned data buffer at the maximum request size.
+         */
+        segments = vb->vb_vq->vq_size - 2;
+        if (seg_max != 0 && segments > seg_max)
+                segments = seg_max;
+        vb->vb_one_segment = segments == 1;
+        maxio = vb->vb_one_segment ? PAGESIZE : (segments - 1) * PAGESIZE;
+        if (size_max < PAGESIZE)
+                maxio = size_max - size_max % VIOBLK_SECSIZE;
+        vb->vb_reqzone = kmem_zone_init(sizeof(struct vioblk_req), "vioblk");
         sc->vs_child = vb;
 
         vb->vb_bd.bd_secsize = VIOBLK_SECSIZE;
         vb->vb_bd.bd_nsectors = virtio_cfg_read64(sc,
             VIRTIO_BLK_CFG_CAPACITY);
-        vb->vb_bd.bd_maxio = VIOBLK_MAXIO;
+        vb->vb_bd.bd_maxio = maxio < VIOBLK_MAXIO ? maxio : VIOBLK_MAXIO;
+        if (seg_max != 0 && maxio > vb->vb_bd.bd_maxio)
+                vb->vb_bd.bd_maxread = maxio < VIOBLK_MAXREAD ? maxio : VIOBLK_MAXREAD;
         vb->vb_bd.bd_readonly = virtio_has_feature(sc, VIRTIO_BLK_F_RO);
         vb->vb_bd.bd_ops = &vioblk_ops;
         vb->vb_bd.bd_softc = vb;
