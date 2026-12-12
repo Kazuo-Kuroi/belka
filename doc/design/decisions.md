@@ -7008,3 +7008,14 @@ Belka's boot banner now shows `Belka 0.2-CURRENT`. The shared kernel
 version definitions keep the banner and the System V `uname` fields
 in sync. The release is `0.2` and the version is `CURRENT`.
 This supersedes [Belka 0.1-CURRENT](#belka-01-current-2026-11-29).
+
+## XFS orders file data with the checkpoint body (2026-12-12)
+
+Live file writes can pass their data dependency to the journal. For a
+multi-sector checkpoint the body flush orders the file data as well.
+A single-sector checkpoint still flushes pending data before writing
+its header. Home metadata is flushed before a subsequent commit can
+retire the current record. The record format and recovery publication
+sequence are unchanged. The simulated power-loss checks verify both
+sector sizes around the header write.
+[Ordered data and the journal body](xfs-v4.md#ordered-data-and-the-journal-body)

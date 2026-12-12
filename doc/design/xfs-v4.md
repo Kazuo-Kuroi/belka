@@ -197,6 +197,22 @@ log checksum can be considered independently of home metadata.
 [XFS allocation groups](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/728d229c0c67ee41f8ac9e67ec7356d0235d8d0a/design/XFS_Filesystem_Structure/allocation_groups.asciidoc)
 [XFS delayed logging](https://kernel.googlesource.com/pub/scm/fs/xfs/xfs-documentation/+/master/design/XFS_Filesystem_Structure/delayed_logging.asciidoc)
 
+### Ordered data and the journal body
+
+File growth, unwritten-extent conversion, mapped overwrites and shared
+page writeback submit their data before entering the log writer. The
+log writer submits the checkpoint body, flushes both sets of writes,
+then submits and flushes the header. A single-sector checkpoint has
+no separate body. If the caller ordered data, the writer still flushes
+before submitting that header. A failed ordering flush leaves the old
+head recoverable and prevents further transactions on the live log.
+
+The home metadata flush still precedes the next checkpoint. Each new
+checkpoint sets its tail to its own sequence number, which retires the
+preceding redo record. Deferring home writeback would require the log
+to retain that record until its home writes were durable. Recovery and
+clean-marker publication retain their existing flush sequences.
+
 ### Recovery parser in Stage 2
 
 The kernel and host inspector share the V2 record header decoder,

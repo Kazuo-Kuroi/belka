@@ -62,7 +62,7 @@ store_time(const struct xfs_mount *xm, unsigned char *p, const struct timespec *
  */
 static int
 commit_inode_core(struct xfs_mount *xm, uint64_t ino, const struct xfs_inode_addr *a,
-    const unsigned char *disk)
+    const unsigned char *disk, int order_data)
 {
         unsigned char format[XFS_LOG_INODE_FORMAT], core[XFS_DINODE_CORE];
         const struct xfs_log_vector vectors[] = {
@@ -76,7 +76,7 @@ commit_inode_core(struct xfs_mount *xm, uint64_t ino, const struct xfs_inode_add
             a->cluster_blocks, a->cluster_offset) < 0)
                 return EINVAL;
         xfs_log_swap_core(core, disk, xm->native);
-        if ((error = xfs_log_commit(xm, vectors, 2)) != 0)
+        if ((error = xfs_log_commit(xm, vectors, 2, order_data)) != 0)
                 return error;
         /* The checkpoint is durable; a failure from here on needs recovery. */
         error = bread(xm->dev, a->bno * (XFS_BLOCK_SIZE / ss), XFS_BLOCK_SIZE, &bp);
@@ -150,14 +150,14 @@ home_failed(struct xfs_mount *xm, int error)
  */
 static int
 commit_alloc(struct xfs_mount *xm, struct xfs_alloc_trans *t, struct xfs_log_vector *v,
-    size_t count, size_t payload)
+    size_t count, size_t payload, int order_data)
 {
         int error = xfs_alloc_log(t, v, FREE_VECTORS, &count, &payload);
 
         if (error == 0 && payload > xm->log->record_size)
                 error = EOPNOTSUPP;
         if (error == 0)
-                error = xfs_log_commit(xm, v, count);
+                error = xfs_log_commit(xm, v, count, order_data);
         return error;
 }
 
@@ -177,7 +177,7 @@ xfs_free_extent(struct xfs_mount *xm, uint64_t fsb, uint32_t length)
                 error = xfs_alloc_free(&t->alloc,
                     (uint32_t)(fsb & ((UINT64_C(1) << xm->ag_shift) - 1)), length);
         if (error == 0)
-                error = commit_alloc(xm, &t->alloc, t->vectors, 0, XFS_LOG_CHECKPOINT_OVERHEAD);
+                error = commit_alloc(xm, &t->alloc, t->vectors, 0, XFS_LOG_CHECKPOINT_OVERHEAD, 0);
         if (error == 0) {
                 /* The checkpoint is durable; a failure from here on needs recovery. */
                 error = xfs_alloc_write_home(&t->alloc);
@@ -215,7 +215,7 @@ xfs_alloc_extent(struct xfs_mount *xm, uint64_t hint, uint32_t minlen, uint32_t 
                 error = xfs_alloc_alloc(&t->alloc, (uint32_t)hint & mask, minlen, maxlen,
                     &agb, length);
         if (error == 0)
-                error = commit_alloc(xm, &t->alloc, t->vectors, 0, XFS_LOG_CHECKPOINT_OVERHEAD);
+                error = commit_alloc(xm, &t->alloc, t->vectors, 0, XFS_LOG_CHECKPOINT_OVERHEAD, 0);
         if (error == 0) {
                 error = xfs_alloc_write_home(&t->alloc);
                 if (error == 0)
@@ -240,7 +240,8 @@ xfs_alloc_extent(struct xfs_mount *xm, uint64_t hint, uint32_t minlen, uint32_t 
  */
 static int
 commit_inode_alloc(struct xfs_mount *xm, uint64_t ino, const struct xfs_inode_addr *a,
-    struct free_trans *t, struct xfs_bmap *bmap, int alloc, int *durable)
+    struct free_trans *t, struct xfs_bmap *bmap, int alloc, int order_data,
+    int *durable)
 {
         const unsigned fs_basic = XFS_BLOCK_SIZE / XFS_LOG_BASIC;
         const unsigned nextents = xfs_be32(t->disk + 76);
@@ -272,11 +273,11 @@ commit_inode_alloc(struct xfs_mount *xm, uint64_t ino, const struct xfs_inode_ad
         if (bmap != NULL && (error = xfs_bmap_log(bmap, vectors, &count, &payload)) != 0)
                 return error;
         if (alloc)
-                error = commit_alloc(xm, &t->alloc, vectors, count, payload);
+                error = commit_alloc(xm, &t->alloc, vectors, count, payload, order_data);
         else if (payload > xm->log->record_size)
                 error = EOPNOTSUPP;
         else
-                error = xfs_log_commit(xm, vectors, count);
+                error = xfs_log_commit(xm, vectors, count, order_data);
         if (error != 0)
                 return error;
         /* The checkpoint is durable; a failure from here on needs recovery. */
@@ -329,7 +330,7 @@ free_last_extent(struct xfs_mount *xm, uint64_t ino, const struct xfs_inode_addr
                 error = xfs_bmap_plan(&t->bmap, disk, &t->alloc, &begun, fsb);
         }
         if (error == 0)
-                error = commit_inode_alloc(xm, ino, a, t, &t->bmap, 1, &durable);
+                error = commit_inode_alloc(xm, ino, a, t, &t->bmap, 1, 0, &durable);
         if (error != 0 && !durable) {
                 /* Nothing was published: put the inode image back. */
                 memcpy(disk, saved, xm->inode_size);
@@ -453,7 +454,7 @@ truncate_inode(struct xfs_inode *ip, const struct xfs_inode_addr *a, unsigned ch
                 store_be32(t->disk + 60, (uint32_t)size);
                 store_time(xm, t->disk + 40, now);
                 store_time(xm, t->disk + 48, now);
-                error = commit_inode_core(xm, ino, a, t->disk);
+                error = commit_inode_core(xm, ino, a, t->disk, 0);
                 if (error == 0) {
                         ip->attr.va_size = (off_t)size;
                         ip->attr.va_mtime = ip->attr.va_ctime = *now;
@@ -486,7 +487,7 @@ truncate_inode(struct xfs_inode *ip, const struct xfs_inode_addr *a, unsigned ch
                         store_be32(t->disk + 60, (uint32_t)size);
                         store_time(xm, t->disk + 40, now);
                         store_time(xm, t->disk + 48, now);
-                        error = commit_inode_core(xm, ino, a, t->disk);
+                        error = commit_inode_core(xm, ino, a, t->disk, 0);
                 }
                 if (error == 0) {
                         ip->attr.va_size = (off_t)size;
@@ -575,7 +576,7 @@ xfs_setattr_inode(struct xfs_inode *ip, const struct vattr *va)
         if ((va->va_mask & AT_MTIME) != 0)
                 store_time(xm, disk + 40, &va->va_mtime);
         store_time(xm, disk + 48, &now);
-        error = commit_inode_core(xm, ino, &a, disk);
+        error = commit_inode_core(xm, ino, &a, disk, 0);
         if (error == 0) {
                 if ((va->va_mask & AT_MODE) != 0)
                         ip->attr.va_mode = va->va_mode & 07777;
@@ -763,8 +764,8 @@ inode_from_image(struct xfs_inode *ip, const unsigned char *disk, const struct t
 /*
  * Fill a hole at the uio's offset: allocate blocks and lay out the new
  * mapping, write the data into the blocks (zeros past what the uio
- * holds), flush, then commit the mapping with the size reached and the
- * times.
+ * holds), then order the data as part of committing the mapping, size
+ * and times.
  */
 static int
 write_hole(struct xfs_inode *ip, const struct xfs_inode_addr *a, struct free_trans *t,
@@ -818,13 +819,11 @@ write_hole(struct xfs_inode *ip, const struct xfs_inode_addr *a, struct free_tra
                 }
         }
         if (error == 0 || error == EFAULT) {
-                int e = blkdev_flush(xm->dev);
+                int e;
 
-                if (e == 0) {
-                        set_size_times(xm, t->disk, size, now, strip);
-                        e = commit_inode_alloc(xm, ip->attr.va_nodeid, a, t, &t->bmap, 1,
-                            &durable);
-                }
+                set_size_times(xm, t->disk, size, now, strip);
+                e = commit_inode_alloc(xm, ip->attr.va_nodeid, a, t, &t->bmap, 1,
+                    1, &durable);
                 if (e != 0)
                         error = e;
         }
@@ -840,8 +839,8 @@ write_hole(struct xfs_inode *ip, const struct xfs_inode_addr *a, struct free_tra
 /*
  * Write into an unwritten extent at the uio's offset: the data goes into
  * the blocks first (zeros where the uio does not reach, as the extent
- * reads), then, after a flush, one transaction marks the blocks written
- * with the size reached and the times.
+ * reads), then one transaction orders the data before marking the blocks
+ * written with the size reached and the times.
  */
 static int
 write_unwritten(struct xfs_inode *ip, const struct xfs_inode_addr *a, struct free_trans *t,
@@ -869,10 +868,8 @@ write_unwritten(struct xfs_inode *ip, const struct xfs_inode_addr *a, struct fre
                         break;
         }
         if (written != 0 && (error == 0 || error == EFAULT)) {
-                int e = blkdev_flush(xm->dev);
+                int e = xfs_bmap_load(&t->bmap, xm, t->disk, ip->fork_size);
 
-                if (e == 0)
-                        e = xfs_bmap_load(&t->bmap, xm, t->disk, ip->fork_size);
                 if (e == 0)
                         e = xfs_bmap_convert(&t->bmap, lbn, written);
                 if (e == 0) {
@@ -884,7 +881,7 @@ write_unwritten(struct xfs_inode *ip, const struct xfs_inode_addr *a, struct fre
                 if (e == 0) {
                         set_size_times(xm, t->disk, size, now, strip);
                         e = commit_inode_alloc(xm, ip->attr.va_nodeid, a, t, &t->bmap, begun,
-                            &durable);
+                            1, &durable);
                 }
                 xfs_bmap_release(&t->bmap);
                 if (e != 0)
@@ -1043,12 +1040,10 @@ xfs_write_inode(struct xfs_inode *ip, struct uio *uio, int ioflag, struct cred *
          */
         if (dirty && uio->uio_resid + excess != start &&
             (error == 0 || error == ENOSPC || error == EFBIG || error == EFAULT)) {
-                int e = blkdev_flush(xm->dev);
+                int e;
 
-                if (e == 0) {
-                        set_size_times(xm, t->disk, size, &now, strip);
-                        e = commit_inode_core(xm, ino, &a, t->disk);
-                }
+                set_size_times(xm, t->disk, size, &now, strip);
+                e = commit_inode_core(xm, ino, &a, t->disk, 1);
                 if (e == 0)
                         inode_from_image(ip, t->disk, &now);
                 else if (error == 0)
@@ -1079,8 +1074,8 @@ out:
  * written block takes it in place, as an overwrite does. A hole gets a
  * new block, and a block inside an unwritten extent is marked written,
  * each in a transaction as a write's is. The size never changes: a
- * mapping ends at the end of file. A flush and one commit of the times
- * follow the pages.
+ * mapping ends at the end of file. One commit orders the writes and
+ * records the new times.
  */
 static int
 writeback_block(struct xfs_inode *ip, const struct xfs_inode_addr *a, struct free_trans *t,
@@ -1159,12 +1154,8 @@ xfs_flush_pages(struct xfs_inode *ip)
                 page_write_done(pp, error);
         }
         if (wrote && error == 0) {
-                if (dirty)
-                        error = blkdev_flush(xm->dev);
-                if (error == 0) {
-                        set_size_times(xm, t->disk, size, &now, 0);
-                        error = commit_inode_core(xm, ip->attr.va_nodeid, &a, t->disk);
-                }
+                set_size_times(xm, t->disk, size, &now, 0);
+                error = commit_inode_core(xm, ip->attr.va_nodeid, &a, t->disk, dirty);
                 if (error == 0)
                         inode_from_image(ip, t->disk, &now);
         }
@@ -1897,7 +1888,7 @@ dir_convert(struct dir_edit *d, struct free_trans *t)
         t->vectors[count++] = (struct xfs_log_vector){ db->data, XFS_BLOCK_SIZE };
         payload = XFS_LOG_CHECKPOINT_OVERHEAD + 5 * XFS_LOG_OP_SIZE + (size_t)bytes +
             XFS_DINODE_CORE + 16 + (size_t)fbytes + XFS_BLOCK_SIZE;
-        if ((error = commit_alloc(xm, &t->alloc, t->vectors, count, payload)) != 0)
+        if ((error = commit_alloc(xm, &t->alloc, t->vectors, count, payload, 0)) != 0)
                 return error;
         /* The checkpoint is durable; a failure from here on needs recovery. */
         d->local = 0;
@@ -2029,7 +2020,7 @@ dir_commit_mappings(struct dir_edit *d, struct free_trans *t,
         payload += 3 * XFS_LOG_OP_SIZE + (size_t)bytes + XFS_DINODE_CORE + fork_bytes;
         if ((error = dir_log_blocks(d, t->vectors, &count, &payload)) != 0 ||
             (error = xfs_bmap_log(b, t->vectors, &count, &payload)) != 0 ||
-            (error = commit_alloc(xm, &t->alloc, t->vectors, count, payload)) != 0)
+            (error = commit_alloc(xm, &t->alloc, t->vectors, count, payload, 0)) != 0)
                 goto out;
 
         dp->format = d->disk[5];
@@ -2754,11 +2745,11 @@ commit_names(struct xfs_mount *xm, struct free_trans *t, struct dir_edit **dirs,
         if (error != 0)
                 return error;
         if (alloc)
-                error = commit_alloc(xm, &t->alloc, t->vectors, count, payload);
+                error = commit_alloc(xm, &t->alloc, t->vectors, count, payload, 0);
         else if (payload > xm->log->record_size)
                 error = EOPNOTSUPP;
         else
-                error = xfs_log_commit(xm, t->vectors, count);
+                error = xfs_log_commit(xm, t->vectors, count, 0);
         if (error != 0)
                 return error;
         /* The checkpoint is durable; a failure from here on needs recovery. */
@@ -2899,7 +2890,7 @@ new_chunk(struct xfs_mount *xm, struct free_trans *t, uint64_t dino)
                         (size_t)i * XFS_BLOCK_SIZE, XFS_BLOCK_SIZE };
                 payload += 2 * XFS_LOG_OP_SIZE + (size_t)bytes + XFS_BLOCK_SIZE;
         }
-        if ((error = commit_alloc(xm, &t->alloc, t->vectors, count, payload)) != 0)
+        if ((error = commit_alloc(xm, &t->alloc, t->vectors, count, payload, 0)) != 0)
                 goto out;
         /* The checkpoint is durable; a failure from here on needs recovery. */
         for (uint32_t i = 0; i < blocks && error == 0; i++) {
@@ -3635,7 +3626,7 @@ free_metadata_fork(struct xfs_mount *xm, uint64_t ino, const struct xfs_inode_ad
             (error = xfs_bmap_log(b, t->vectors, &count, &payload)) != 0)
                 goto out;
         xfs_log_swap_core(t->core, disk, xm->native);
-        if ((error = commit_alloc(xm, &t->alloc, t->vectors, count, payload)) != 0)
+        if ((error = commit_alloc(xm, &t->alloc, t->vectors, count, payload, 0)) != 0)
                 goto out;
         error = write_home(xm, a->bno * fs_basic, XFS_BLOCK_SIZE, a->offset, disk,
             xm->inode_size);
@@ -3818,7 +3809,7 @@ xfs_free_unlinked(struct xfs_inode *ip)
         memset(t->disk + XFS_INODE_CORE, 0, xm->inode_size - XFS_INODE_CORE);
         xfs_log_swap_core(t->core, t->disk, xm->native);
         if ((error = log_link(&c->links[0], &a, t->disk, t->vectors, &count, &payload)) != 0 ||
-            (error = commit_alloc(xm, &t->alloc, t->vectors, count, payload)) != 0)
+            (error = commit_alloc(xm, &t->alloc, t->vectors, count, payload, 0)) != 0)
                 goto out;
         /* The checkpoint is durable; a failure from here on needs recovery. */
         error = write_home(xm, a.bno * fs_basic, XFS_BLOCK_SIZE, a.offset, t->disk,

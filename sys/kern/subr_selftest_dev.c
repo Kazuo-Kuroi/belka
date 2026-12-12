@@ -8360,6 +8360,8 @@ test_xfs_live_write(struct xfs_mount *xm)
 
                 for (unsigned fail = 0; fail == 0 || fail <= total; fail++) {
                         struct xfs_inode *ip = NULL;
+                        uint64_t header;
+                        const unsigned before_header = ss == 512 ? 3 : 2;
                         int error = 0, state;
 
                         memcpy(media, base, bytes);
@@ -8375,6 +8377,8 @@ test_xfs_live_write(struct xfs_mount *xm)
                                 xfs_log_close(xm, 0);
                                 break;
                         }
+                        header = xm->log->log_first * ss +
+                            (xm->log->head % xm->log->ring) * XFS_LOG_BASIC;
                         recovery_disk.step = 0;
                         recovery_disk.fail = fail;
                         for (unsigned s = 0; s < c->nsteps && error == 0; s++) {
@@ -8387,6 +8391,30 @@ test_xfs_live_write(struct xfs_mount *xm)
 
                                 memset(src, c->steps[s].fill, c->steps[s].length);
                                 error = xfs_write_inode(ip, &uio, 0, kcred);
+                                if (c == write_test_cases && s == 0 && fail == 0) {
+                                        /*
+                                         * The 512-byte record has a separate body;
+                                         * the 4 KiB record fits in its header sector.
+                                         * Both order data before publishing that header.
+                                         */
+                                        CHECK(recovery_disk.steps[0] ==
+                                            45 * XFS_BLOCK_SIZE);
+                                        if (ss == 512)
+                                                CHECK(recovery_disk.steps[1] == header + ss);
+                                        CHECK(recovery_disk.steps[before_header - 1] ==
+                                            UINT64_MAX);
+                                        CHECK(recovery_disk.steps[before_header] == header);
+                                        CHECK(recovery_disk.steps[before_header + 1] ==
+                                            UINT64_MAX);
+                                }
+                                if (c == write_test_cases && s == 0 &&
+                                    (fail == before_header || fail == before_header + 1)) {
+                                        CHECK(error == EIO);
+                                        CHECK(durable[45 * XFS_BLOCK_SIZE + 10] ==
+                                            (fail == before_header ? 0xaa : 'A'));
+                                        CHECK(memcmp(durable + header, base + header,
+                                            ss) == 0);
+                                }
                                 if (error == 0)
                                         CHECK(uio.uio_resid == 0);
                                 if (fail == 0 && error == 0)

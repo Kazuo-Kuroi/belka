@@ -788,7 +788,7 @@ xfs_recovery_walk(struct xfs_recovery *r, xfs_recovery_checkpoint_fn visit,
  */
 static int
 write_log_record(struct blkdev *dev, uint64_t first_sector, uint64_t ring_sectors,
-    uint64_t start, const unsigned char *record, size_t sectors)
+    uint64_t start, const unsigned char *record, size_t sectors, int order_data)
 {
         unsigned ss = dev->bd_secsize;
         size_t left = sectors - 1;
@@ -804,9 +804,12 @@ write_log_record(struct blkdev *dev, uint64_t first_sector, uint64_t ring_sector
                 if (error == 0 && first < left)
                         error = blkdev_write(dev, first_sector,
                             record + (1 + first) * ss, left - first);
-                if (error != 0 || (error = blkdev_flush(dev)) != 0)
+                if (error != 0)
                         return error;
         }
+        /* A single-sector record still needs to order prior data writes. */
+        if ((left != 0 || order_data) && (error = blkdev_flush(dev)) != 0)
+                return error;
         error = blkdev_write(dev, first_sector + start, record, 1);
         return error == 0 ? blkdev_flush(dev) : error;
 }
@@ -816,7 +819,7 @@ publish_log_record(const struct xfs_recovery *r, uint64_t start,
     const unsigned char *record, size_t sectors)
 {
         return write_log_record(r->dev, r->log_first, r->log_sectors, start, record,
-            sectors);
+            sectors, 0);
 }
 
 #define CHECKPOINT_CAPACITY (XFS_LOG_MAXHDR + XFS_LOG_MAXDATA + XFS_BLOCK_SIZE)
@@ -1087,7 +1090,7 @@ xfs_log_open_min(struct xfs_mount *xm, unsigned minimum)
 }
 
 static int
-append_live(struct xfs_mount *xm, int count)
+append_live(struct xfs_mount *xm, int count, int order_data)
 {
         struct xfs_live_log *log = xm->log;
         const unsigned step = xm->dev->bd_secsize / XFS_LOG_BASIC;
@@ -1098,7 +1101,8 @@ append_live(struct xfs_mount *xm, int count)
         if ((uint64_t)count + log->last_blocks > log->ring)
                 return ENOSPC;
         error = write_log_record(xm->dev, log->log_first, log->log_sectors,
-            log->head % log->ring / step, log->record, (unsigned)count / step);
+            log->head % log->ring / step, log->record, (unsigned)count / step,
+            order_data);
         if (error != 0) {
                 log->failed = 1;
                 return error;
@@ -1110,7 +1114,8 @@ append_live(struct xfs_mount *xm, int count)
 }
 
 int
-xfs_log_commit(struct xfs_mount *xm, const struct xfs_log_vector *vectors, size_t count)
+xfs_log_commit(struct xfs_mount *xm, const struct xfs_log_vector *vectors, size_t count,
+    int order_data)
 {
         struct xfs_live_log *log = xm->log;
         const uint64_t lsn = (log->head / log->ring << 32) | (log->head % log->ring);
@@ -1127,7 +1132,7 @@ xfs_log_commit(struct xfs_mount *xm, const struct xfs_log_vector *vectors, size_
         if (++log->tid == 0)
                 log->tid = 1;
         return append_live(xm, xfs_log_encode_checkpoint(log->record, CHECKPOINT_CAPACITY,
-            &emit, log->tid, vectors, count));
+            &emit, log->tid, vectors, count), order_data);
 }
 
 int
@@ -1140,7 +1145,7 @@ xfs_log_mark_clean(struct xfs_mount *xm)
                 return EIO;
         return append_live(xm, xfs_log_encode_clean_format(log->record,
             CHECKPOINT_CAPACITY, xm->uuid, log->alignment, log->ring,
-            log->record_size, head, log->last_lsn, write_format(xm)));
+            log->record_size, head, log->last_lsn, write_format(xm)), 0);
 }
 
 int

@@ -107,12 +107,13 @@ int xfs_clean_log(struct xfs_mount *);
 /*
  * The writable mount's journal. Open requires a clean journal. Commit,
  * under log->lock, appends one checkpoint whose home writes the caller
- * makes durable before the next commit. Close appends a clean record when
- * asked and frees the state.
+ * makes durable before the next commit. When order_data is set, the
+ * commit also makes prior data writes durable before publishing its header.
+ * Close appends a clean record when asked and frees the state.
  */
 int xfs_log_open(struct xfs_mount *);
 int xfs_log_open_min(struct xfs_mount *, unsigned);
-int xfs_log_commit(struct xfs_mount *, const struct xfs_log_vector *, size_t);
+int xfs_log_commit(struct xfs_mount *, const struct xfs_log_vector *, size_t, int order_data);
 int xfs_log_close(struct xfs_mount *, int);
 int xfs_log_mark_clean(struct xfs_mount *);
 /* Inode updates through the journal. */
