@@ -13,8 +13,8 @@
  * 12-byte virtio-net header, all zeros on the way out (no offloads).
  * Receive completions are handed by the queue's interrupt thread to the
  * device's kernel thread, which gives each frame to dlether_input and
- * reposts the buffers in bounded batches. A transmitted frame is copied into
- * one buffer, which its completion returns to a per-device cache.
+ * reposts the buffers in bounded batches. Outgoing frames are built in
+ * reusable transmit buffers, which completion returns to a per-device cache.
  *
  * Locks: vnet_rxlock (a spin lock) covers the completed receive
  * buffers, and is taken inside the receive queue's vq_lock. vnet_txlock
@@ -235,7 +235,8 @@ vnet_thread(void *arg)
 
 /* A frame out: copied after a zeroed virtio header. */
 static int
-vnet_output(struct dlether *de, const uint8_t *frame, size_t len)
+vnet_output_msg(struct dlether *de, const uint8_t *header,
+    const struct msgb *payload, size_t len)
 {
         struct vionet_softc *sc = de->de_softc;
         struct vnet_txbuf *tb;
@@ -247,7 +248,7 @@ vnet_output(struct dlether *de, const uint8_t *frame, size_t len)
                 NP_INC(tx_errors);
                 return -1;
         }
-        memcpy(tb->tb_data + VN_HDRLEN, frame, len);
+        dlether_copy_frame(tb->tb_data + VN_HDRLEN, header, payload, len);
         NP_ADD(tx_copy_bytes, len);
         seg.vs_buf = tb->tb_data;
         seg.vs_len = VN_HDRLEN + len;
@@ -301,7 +302,7 @@ vionet_attach(struct virtio_softc *vsc)
         name = sc->vnet_dl.de_name;
         for (int i = 0; i < ETHER_ADDRLEN; i++)
                 sc->vnet_dl.de_addr[i] = (uint8_t)virtio_cfg_read(vsc, i, 1);
-        sc->vnet_dl.de_output = vnet_output;
+        sc->vnet_dl.de_output_msg = vnet_output_msg;
         sc->vnet_dl.de_softc = sc;
         sc->vnet_rxq = virtio_alloc_vq(vsc, 0, VN_QSIZE, vnet_rxdone, name);
         sc->vnet_txq = virtio_alloc_vq(vsc, 1, VN_QSIZE, vnet_txdone, name);

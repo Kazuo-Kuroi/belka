@@ -7165,3 +7165,14 @@ virtqueue lock and compare indices across 16-bit wrap. Detach closes
 the transmit entry point and clears pending notifications under the
 queue lock before device reset.
 [Virtio 1.2 split virtqueue specification](https://docs.oasis-open.org/virtio/virtio/v1.2/cs01/virtio-v1.2-cs01.html)
+
+## Virtio-net constructs DLPI frames in the transmit buffer (2026-12-12)
+
+DLPI validates the destination and payload and constructs a small
+Ethernet header. Virtio-net borrows that header and the STREAMS data
+chain for the duration of its nonblocking output callback. It copies
+the frame directly into a reusable TX DMA buffer and zeroes any
+minimum-frame padding before publication. DLPI frees the message
+after the callback returns, and the virtqueue owns only the TX buffer.
+Drivers with a contiguous output callback use the same frame-copy
+routine with a temporary buffer.

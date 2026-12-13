@@ -204,7 +204,8 @@ next_test(int fd, const uint8_t *src, int ms)
 static void
 sizes(int tx, int rx, const uint8_t *src, const uint8_t *dst)
 {
-        static const size_t lens[] = { 1, 45, 46, 47, 100, 1000, 1499, 1500 };
+        /* A short frame sent after a full frame may reuse its buffer. */
+        static const size_t lens[] = { 1500, 1, 45, 46, 47, 100, 1000, 1499 };
         uint8_t buf[1500];
 
         for (size_t i = 0; i < sizeof(lens) / sizeof(lens[0]); i++) {

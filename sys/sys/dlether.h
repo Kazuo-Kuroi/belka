@@ -27,6 +27,7 @@
 #define ETHER_MAXFRAME  (ETHER_HDRLEN + ETHER_MTU)
 
 struct dlether_stream;
+struct msgb;
 
 struct dlether {
         /* Set by the driver before dlether_register(). */
@@ -39,6 +40,14 @@ struct dlether {
          */
         int             (*de_output)(struct dlether *, const uint8_t *,
                             size_t);
+        /*
+         * Optional output from a header and M_DATA chain. The length
+         * includes padding to ETHER_MINFRAME. The caller owns the
+         * header and chain, so the driver must copy them before
+         * returning. The queue and wait rules are those of de_output.
+         */
+        int             (*de_output_msg)(struct dlether *, const uint8_t *,
+                            const struct msgb *, size_t);
         /*
          * Optional: take every frame (on) or only the station's and
          * group ones (off), as the first stream turns DL_PROMISC_PHYS on
@@ -69,6 +78,10 @@ struct dlether {
 
 /* /dev/<de_name> as unit of major; 0, or -1 if there is no room. */
 int dlether_register(struct dlether *, unsigned int major, unsigned int unit);
+
+/* Copy the validated frame and zero its padding in the transmit buffer. */
+void dlether_copy_frame(uint8_t *, const uint8_t *, const struct msgb *,
+    size_t);
 
 /*
  * A received frame (no frame check sequence), to the streams that want

@@ -13,8 +13,8 @@
  * Each open of /dev/<name> is a stream of its own, bound to an Ethernet
  * type with DL_BIND_REQ, or taking every type with DL_PROMISCON_REQ.
  * dlether_input() copies a frame into a DL_UNITDATA_IND for every
- * stream that wants it; DL_UNITDATA_REQ builds a frame and gives it to
- * the driver's de_output.
+ * stream that wants it; DL_UNITDATA_REQ prepares an Ethernet header
+ * and presents the outgoing frame to the driver.
  *
  * Locks: de_lock (a mutex) covers the list of streams and their state;
  * dlether_input holds it while it puts frames to the streams (a put
@@ -589,6 +589,23 @@ de_phys_addr(queue_t *q, mblk_t *mp)
         qreply(q, rp);
 }
 
+void
+dlether_copy_frame(uint8_t *buf, const uint8_t *header, const mblk_t *payload,
+    size_t frame)
+{
+        uint8_t *p = buf + ETHER_HDRLEN;
+
+        memcpy(buf, header, ETHER_HDRLEN);
+        for (const mblk_t *bp = payload; bp != NULL; bp = bp->b_cont) {
+                if (DB_TYPE(bp) != M_DATA)
+                        continue;
+                memcpy(p, bp->b_rptr, MBLKL(bp));
+                p += MBLKL(bp);
+        }
+        if (p < buf + frame)
+                memset(p, 0, (size_t)(buf + frame - p));
+}
+
 /* DL_UNITDATA_REQ: one frame out, to the address given. */
 static void
 de_unitdata(queue_t *q, mblk_t *mp)
@@ -598,8 +615,9 @@ de_unitdata(queue_t *q, mblk_t *mp)
         dl_unitdata_req_t req;
         const uint8_t *dest;
         size_t len = msgdsize(mp->b_cont), frame;
-        uint8_t *buf, *p;
+        uint8_t header[ETHER_HDRLEN];
         uint16_t sap;
+        int error = -1;
 
         if (ds->ds_state != DL_IDLE) {
                 de_error_ack(q, mp, DL_UNITDATA_REQ, DL_OUTSTATE, 0);
@@ -624,33 +642,33 @@ de_unitdata(queue_t *q, mblk_t *mp)
         frame = ETHER_HDRLEN + len;
         if (frame < ETHER_MINFRAME)
                 frame = ETHER_MINFRAME;
-        if ((buf = kmem_zalloc(frame, KM_NOSLEEP)) == NULL) {
-                NP_INC(dl_tx_drops);
-                atomic_inc_64_nv(&de->de_drops);
+        memcpy(header, dest, ETHER_ADDRLEN);
+        memcpy(header + ETHER_ADDRLEN, de->de_addr, ETHER_ADDRLEN);
+        header[12] = (uint8_t)(sap >> 8);
+        header[13] = (uint8_t)sap;
+        if (de->de_output_msg != NULL) {
+                error = de->de_output_msg(de, header, mp->b_cont, frame);
                 freemsg(mp);
-                return;
+        } else {
+                uint8_t *buf = kmem_alloc(frame, KM_NOSLEEP);
+
+                if (buf != NULL) {
+                        NP_INC(dl_tx_allocs);
+                        dlether_copy_frame(buf, header, mp->b_cont, frame);
+                        NP_ADD(dl_tx_copy_bytes, len);
+                }
+                freemsg(mp);
+                if (buf != NULL) {
+                        error = de->de_output(de, buf, frame);
+                        kmem_free(buf, frame);
+                }
         }
-        NP_INC(dl_tx_allocs);
-        memcpy(buf, dest, ETHER_ADDRLEN);
-        memcpy(buf + ETHER_ADDRLEN, de->de_addr, ETHER_ADDRLEN);
-        buf[12] = (uint8_t)(sap >> 8);
-        buf[13] = (uint8_t)sap;
-        p = buf + ETHER_HDRLEN;
-        for (mblk_t *bp = mp->b_cont; bp != NULL; bp = bp->b_cont) {
-                if (DB_TYPE(bp) != M_DATA)
-                        continue;
-                memcpy(p, bp->b_rptr, MBLKL(bp));
-                p += MBLKL(bp);
-        }
-        NP_ADD(dl_tx_copy_bytes, len);
-        freemsg(mp);
-        if (de->de_output(de, buf, frame) == 0) {
+        if (error == 0) {
                 atomic_inc_64_nv(&de->de_opackets);
         } else {
                 NP_INC(dl_tx_drops);
                 atomic_inc_64_nv(&de->de_drops);
         }
-        kmem_free(buf, frame);
 }
 
 static void
