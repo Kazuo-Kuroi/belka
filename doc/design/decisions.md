@@ -7137,3 +7137,15 @@ the device notification. The worker enters the batch without holding
 the receive-completion lock and does not wait for descriptors. After
 initial queue population, each `rx_refill` timing event covers one
 batch submission.
+
+## Virtio-net reuses transmit buffers (2026-12-12)
+
+Each interface caches completed transmit buffers up to its TX queue
+size. The cache starts empty and grows on demand through the existing
+nonblocking allocation path. Buffers have space for a full Ethernet
+frame and a virtio header, which is initialized on allocation. The TX
+descriptor covers the current frame length. Completion returns the
+buffer after DMA unload, and submission failure returns it directly.
+The device reset and queue teardown release DMA-owned buffers at
+detach. Detach then frees the cached buffers, with transmit streams
+closed and the interrupt handler drained.

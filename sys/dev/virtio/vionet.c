@@ -14,10 +14,11 @@
  * Receive completions are handed by the queue's interrupt thread to the
  * device's kernel thread, which gives each frame to dlether_input and
  * reposts the buffers in bounded batches. A transmitted frame is copied into
- * one buffer, which its completion frees.
+ * one buffer, which its completion returns to a per-device cache.
  *
  * Locks: vnet_rxlock (a spin lock) covers the completed receive
- * buffers, and is taken inside the receive queue's vq_lock.
+ * buffers, and is taken inside the receive queue's vq_lock. vnet_txlock
+ * protects the transmit buffer cache and may be taken inside the TX vq_lock.
  */
 
 #include <stddef.h>
@@ -54,8 +55,9 @@ struct vnet_rxbuf {
 };
 
 struct vnet_txbuf {
-        size_t          tb_size;        /* of this allocation */
-        uint8_t         tb_data[];
+        struct vnet_txbuf *tb_next;
+        struct vionet_softc *tb_sc;
+        uint8_t         tb_data[VN_HDRLEN + ETHER_MAXFRAME];
 };
 
 struct vionet_softc {
@@ -70,6 +72,9 @@ struct vionet_softc {
         struct vnet_rxbuf *vnet_rxtail;
         int             vnet_stopping;  /* detaching: the thread is to end */
         struct sema     vnet_exited;    /* and has */
+        struct spinlock vnet_txlock;
+        struct vnet_txbuf *vnet_txfree;  /* available for another frame */
+        unsigned int    vnet_ntxfree;
 };
 
 /* The units, by number: a unit's number is free again once it detaches. */
@@ -100,7 +105,45 @@ vnet_txfree(void *cookie)
 {
         struct vnet_txbuf *tb = cookie;
 
-        kmem_free(tb, tb->tb_size);
+        kmem_free(tb, sizeof(*tb));
+}
+
+static struct vnet_txbuf *
+vnet_txget(struct vionet_softc *sc)
+{
+        struct vnet_txbuf *tb;
+        int s = spin_lock(&sc->vnet_txlock);
+
+        tb = sc->vnet_txfree;
+        if (tb != NULL) {
+                sc->vnet_txfree = tb->tb_next;
+                sc->vnet_ntxfree--;
+        }
+        spin_unlock(&sc->vnet_txlock, s);
+        if (tb == NULL && (tb = kmem_alloc(sizeof(*tb), KM_NOSLEEP)) != NULL) {
+                tb->tb_sc = sc;
+                memset(tb->tb_data, 0, VN_HDRLEN);
+                NP_INC(tx_buffer_allocs);
+        }
+        return tb;
+}
+
+static void
+vnet_txput(struct vnet_txbuf *tb)
+{
+        struct vionet_softc *sc = tb->tb_sc;
+        int s = spin_lock(&sc->vnet_txlock);
+
+        if (sc->vnet_ntxfree < sc->vnet_txq->vq_size) {
+                tb->tb_next = sc->vnet_txfree;
+                sc->vnet_txfree = tb;
+                sc->vnet_ntxfree++;
+        } else {
+                spin_unlock(&sc->vnet_txlock, s);
+                vnet_txfree(tb);
+                return;
+        }
+        spin_unlock(&sc->vnet_txlock, s);
 }
 
 /* Transmit completion: the frame's buffer is done with. */
@@ -108,7 +151,7 @@ static void
 vnet_txdone(void *cookie, uint32_t len __unused)
 {
         NP_INC(tx_completions);
-        vnet_txfree(cookie);
+        vnet_txput(cookie);
 }
 
 static void
@@ -194,18 +237,15 @@ static int
 vnet_output(struct dlether *de, const uint8_t *frame, size_t len)
 {
         struct vionet_softc *sc = de->de_softc;
-        size_t size = sizeof(struct vnet_txbuf) + VN_HDRLEN + len;
         struct vnet_txbuf *tb;
         struct vq_seg seg;
         uint64_t start;
         int error;
 
-        if ((tb = kmem_zalloc(size, KM_NOSLEEP)) == NULL) {
+        if (len > ETHER_MAXFRAME || (tb = vnet_txget(sc)) == NULL) {
                 NP_INC(tx_errors);
                 return -1;
         }
-        NP_INC(tx_buffer_allocs);
-        tb->tb_size = size;
         memcpy(tb->tb_data + VN_HDRLEN, frame, len);
         NP_ADD(tx_copy_bytes, len);
         seg.vs_buf = tb->tb_data;
@@ -219,7 +259,7 @@ vnet_output(struct dlether *de, const uint8_t *frame, size_t len)
                         NP_INC(tx_ring_full);
                 else
                         NP_INC(tx_errors);
-                kmem_free(tb, size);
+                vnet_txput(tb);
                 return -1;
         }
         return 0;
@@ -252,6 +292,7 @@ vionet_attach(struct virtio_softc *vsc)
         sc->vnet_virtio = vsc;
         sc->vnet_unit = unit;
         spinlock_init(&sc->vnet_rxlock, "vionetrx");
+        spinlock_init(&sc->vnet_txlock, "vionettx");
         sv_init(&sc->vnet_rxsv, "vionetrx");
         sema_init(&sc->vnet_exited, 0, "vionetexit");
         snprintf(sc->vnet_dl.de_name, sizeof(sc->vnet_dl.de_name),
@@ -314,6 +355,12 @@ vionet_detach(struct virtio_softc *vsc)
         psema(&sc->vnet_exited);
         vq_teardown(sc->vnet_rxq, vnet_rxfree);
         vq_teardown(sc->vnet_txq, vnet_txfree);
+        while (sc->vnet_txfree != NULL) {
+                struct vnet_txbuf *tb = sc->vnet_txfree;
+
+                sc->vnet_txfree = tb->tb_next;
+                vnet_txfree(tb);
+        }
         vionet_units[sc->vnet_unit] = NULL;
         vsc->vs_child = NULL;
         kmem_free(sc, sizeof(*sc));
