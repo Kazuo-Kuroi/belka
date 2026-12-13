@@ -7149,3 +7149,19 @@ buffer after DMA unload, and submission failure returns it directly.
 The device reset and queue teardown release DMA-owned buffers at
 detach. Detach then frees the cached buffers, with transmit streams
 closed and the interrupt handler drained.
+
+## Virtio-net batches TX notifications (2026-12-12)
+
+The TX queue publishes each frame as it arrives. It kicks immediately
+when no work from the previous kick is outstanding, or after eight
+new entries. Otherwise the completion path kicks when the used index
+reaches the previous kick's available index and pending entries
+still need service. If the device has already consumed the pending
+entries, the completion path clears the pending count. This bounds
+the batch by count and device progress without waiting for a future
+sender or a timer. The available-index update precedes the used-index
+check across a full barrier. Submission and completion share the
+virtqueue lock and compare indices across 16-bit wrap. Detach closes
+the transmit entry point and clears pending notifications under the
+queue lock before device reset.
+[Virtio 1.2 split virtqueue specification](https://docs.oasis-open.org/virtio/virtio/v1.2/cs01/virtio-v1.2-cs01.html)

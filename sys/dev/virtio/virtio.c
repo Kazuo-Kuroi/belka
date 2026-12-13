@@ -17,7 +17,8 @@
  * write; on the completion side the used index is read before the
  * entries it covers. amd64 orders ordinary stores and loads, and an
  * uncached store is not passed by earlier stores, so compiler barriers
- * suffice except before the notify, where a full barrier is used.
+ * suffice except after publishing the index, where a full barrier
+ * orders the update before a notification or a used-index check.
  */
 
 #include <stddef.h>
@@ -80,6 +81,7 @@ vq_init(struct virtqueue *vq, int size)
         vq->vq_free_head = 0;
         vq->vq_nfree = (uint16_t)size;
         vq->vq_last_used = 0;
+        vq->vq_unnotified = 0;
         return 0;
 }
 
@@ -150,13 +152,11 @@ vq_prepare(struct virtqueue *vq, const struct vq_seg *segs, int nout,
         return head;
 }
 
-/* Make the new entries visible, then notify. vq_lock is held. */
+/* Notify after the available index is visible. vq_lock is held. */
 static void
-vq_publish(struct virtqueue *vq, uint16_t idx)
+vq_kick(struct virtqueue *vq)
 {
-        membar_producer();
-        vq->vq_avail->idx = idx;
-        membar_sync();
+        vq->vq_unnotified = 0;
         *vq->vq_notify = vq->vq_index;
 #ifdef BELKA_NET_PROFILE
         if (net_profile_enabled && vq->vq_sc->vs_type == VIRTIO_ID_NET) {
@@ -169,15 +169,44 @@ vq_publish(struct virtqueue *vq, uint16_t idx)
 }
 
 /*
+ * Count across 16-bit ring wrap. There are at most vq_size outstanding
+ * requests, so a used index at or beyond the most recent kick's boundary
+ * falls in the interval [boundary, avail].
+ */
+static int
+vq_kicked_work_done(struct virtqueue *vq, uint16_t avail, uint16_t used)
+{
+        uint16_t boundary = (uint16_t)(avail - vq->vq_unnotified);
+
+        return (uint16_t)(used - boundary) <= vq->vq_unnotified;
+}
+
+/* Make the new entries visible and decide whether to kick. */
+static void
+vq_publish(struct virtqueue *vq, uint16_t idx, unsigned int batch)
+{
+        membar_producer();
+        vq->vq_avail->idx = idx;
+        membar_sync();
+        /*
+         * Check used after publishing. With notified work still in
+         * flight, its completion will flush the pending notification.
+         */
+        if (batch == 1 || ++vq->vq_unnotified >= batch ||
+            vq_kicked_work_done(vq, idx, vq->vq_used->idx))
+                vq_kick(vq);
+}
+
+/*
  * Queue a request of nout device-readable segments followed by nin
  * device-writable ones, waiting for free descriptors if wait (else
- * returning 1 if there are too few now), and notify the device. cookie
- * is passed to the completion callback. Returns 0, or -1 if the
- * request can never fit.
+ * returning 1 if there are too few now), then publish it with the
+ * requested notification policy. The cookie is passed to the completion
+ * callback. Returns 0, or -1 if the request cannot fit or be mapped.
  */
 static int
 vq_submit1(struct virtqueue *vq, const struct vq_seg *segs, int nout,
-    int nin, void *cookie, int wait)
+    int nin, void *cookie, int wait, unsigned int batch)
 {
         int need = vq_descriptors_needed(segs, nout + nin);
         uint16_t idx;
@@ -205,7 +234,7 @@ vq_submit1(struct virtqueue *vq, const struct vq_seg *segs, int nout,
         }
         idx = vq->vq_avail->idx;
         vq->vq_avail->ring[idx % vq->vq_size] = (uint16_t)head;
-        vq_publish(vq, (uint16_t)(idx + 1));
+        vq_publish(vq, (uint16_t)(idx + 1), batch);
         spin_unlock(&vq->vq_lock, s);
         return 0;
 }
@@ -215,7 +244,7 @@ int
 vq_submit(struct virtqueue *vq, const struct vq_seg *segs, int nout,
     int nin, void *cookie)
 {
-        return vq_submit1(vq, segs, nout, nin, cookie, 1);
+        return vq_submit1(vq, segs, nout, nin, cookie, 1, 1);
 }
 
 /* Never waits (for STREAMS procedures): 1 if the ring is full now. */
@@ -223,7 +252,15 @@ int
 vq_trysubmit(struct virtqueue *vq, const struct vq_seg *segs, int nout,
     int nin, void *cookie)
 {
-        return vq_submit1(vq, segs, nout, nin, cookie, 0);
+        return vq_submit1(vq, segs, nout, nin, cookie, 0, 1);
+}
+
+/* Nonblocking, one readable buffer, with a bounded notification batch. */
+int
+vq_trysubmit_batch_notify(struct virtqueue *vq, const struct vq_seg *seg,
+    void *cookie, unsigned int batch)
+{
+        return vq_submit1(vq, seg, 1, 0, cookie, 0, batch);
 }
 
 /*
@@ -254,7 +291,7 @@ vq_submit_rx_batch(struct virtqueue *vq, const struct vq_rxbuf *bufs,
                 idx++;
         }
         if (posted != 0)
-                vq_publish(vq, idx);
+                vq_publish(vq, idx, 1);
         spin_unlock(&vq->vq_lock, s);
         return posted;
 }
@@ -299,6 +336,16 @@ vq_reap(struct virtqueue *vq)
                 if (vq->vq_done != NULL)
                         vq->vq_done(cookie, len);
         }
+        if (vq->vq_unnotified != 0) {
+                uint16_t avail = vq->vq_avail->idx;
+
+                if (vq->vq_last_used == avail)
+                        vq->vq_unnotified = 0;
+                else if (vq_kicked_work_done(vq, avail, vq->vq_last_used)) {
+                        membar_sync();
+                        vq_kick(vq);
+                }
+        }
         if (claimed)
                 (void)sv_broadcast(&vq->vq_space);
         return claimed;
@@ -321,6 +368,16 @@ vq_intr(void *arg)
 #endif
         spin_unlock(&vq->vq_lock, s);
         return claimed;
+}
+
+/* Stop completion-driven kicks before reset, once producers have stopped. */
+void
+vq_cancel_notify(struct virtqueue *vq)
+{
+        int s = spin_lock(&vq->vq_lock);
+
+        vq->vq_unnotified = 0;
+        spin_unlock(&vq->vq_lock, s);
 }
 
 /*

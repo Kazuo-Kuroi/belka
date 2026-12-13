@@ -44,6 +44,7 @@
 #define VN_RXBUFSZ      2048
 #define VN_NRX          64
 #define VN_RX_BATCH     8
+#define VN_TX_BATCH     8
 #define VN_QSIZE        128
 #define VN_MAXUNITS     8
 
@@ -251,7 +252,7 @@ vnet_output(struct dlether *de, const uint8_t *frame, size_t len)
         seg.vs_buf = tb->tb_data;
         seg.vs_len = VN_HDRLEN + len;
         start = NP_START(tx_submit);
-        error = vq_trysubmit(sc->vnet_txq, &seg, 1, 0, tb);
+        error = vq_trysubmit_batch_notify(sc->vnet_txq, &seg, tb, VN_TX_BATCH);
 
         NP_END(tx_submit, start);
         if (error != 0) {
@@ -345,6 +346,7 @@ vionet_detach(struct virtio_softc *vsc)
 
         if ((error = dlether_unregister(&sc->vnet_dl)) != 0)
                 return error;
+        vq_cancel_notify(sc->vnet_txq);
         virtio_reset(vsc);
         vq_release_intr(sc->vnet_rxq);
         vq_release_intr(sc->vnet_txq);

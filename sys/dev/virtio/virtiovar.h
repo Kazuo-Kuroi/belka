@@ -59,6 +59,7 @@ struct virtqueue {
         uint16_t        vq_free_head;
         uint16_t        vq_nfree;
         uint16_t        vq_last_used;
+        uint16_t        vq_unnotified;  /* entries awaiting notification */
         volatile struct vring_desc *vq_desc;
         volatile struct vring_avail *vq_avail;
         volatile struct vring_used *vq_used;
@@ -98,10 +99,13 @@ uint64_t virtio_cfg_read64(struct virtio_softc *, int);
 int vq_init(struct virtqueue *, int);
 int vq_submit(struct virtqueue *, const struct vq_seg *, int, int, void *);
 int vq_trysubmit(struct virtqueue *, const struct vq_seg *, int, int, void *);
+int vq_trysubmit_batch_notify(struct virtqueue *, const struct vq_seg *,
+    void *, unsigned int);
 unsigned int vq_submit_rx_batch(struct virtqueue *, const struct vq_rxbuf *,
     unsigned int);
 int vq_intr(void *);
 int vq_descriptors_needed(const struct vq_seg *, int);
+void vq_cancel_notify(struct virtqueue *);
 void vq_release_intr(struct virtqueue *);
 void vq_teardown(struct virtqueue *, void (*)(void *));
 
