@@ -7221,3 +7221,15 @@ setting `pch_k1` makes are still in place.
   keeping whatever the reset left in RAH0's address select and pool
   fields. With `e1000g_report`, attach prints RAL0 and RAH0 as loaded,
   and the report prints them as they are, to show whether that was it.
+- **Result of that (the same day):** RAH0 came out of reset as
+  `0x8000f22e` and RAL0 as `0xebedaeb8`: the right address, valid, no
+  other field set. That was not it, and still nothing came in. The
+  receive control register was the same as the Nov 29 driver's, which
+  leased. Nothing else turns on unicast promiscuous mode, then or now.
+  So with the same filter settings, frames that passed then do not now.
+- **Next:** with `e1000g_report`, the first twelve frames each way
+  are printed with their destination, source and type. On a boot with
+  `e1000g_promisc` that shows where the frames that do arrive are
+  addressed. If it is this station, the I219's own-address match is
+  failing; if it is another address, something sends this host's
+  frames there.

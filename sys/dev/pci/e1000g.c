@@ -130,6 +130,7 @@ struct e1000g_softc {
         void            *e1k_ih;        /* its interrupt */
         int             e1k_stopping;   /* detaching: the thread is to end */
         struct sema     e1k_exited;     /* and has */
+        volatile uint32_t e1k_trace[2]; /* e1000g_report: frames to show */
 };
 
 #define E1K_REPORTS     6
@@ -216,6 +217,25 @@ e1k_txreclaim(struct e1000g_softc *sc)
         }
 }
 
+/*
+ * With e1000g_report, the first frames each way: their destination,
+ * source and type, to show whom the frames that come are addressed to.
+ */
+static void
+e1k_trace(struct e1000g_softc *sc, int rx, const uint8_t *f, size_t len)
+{
+        uint32_t left = sc->e1k_trace[rx];
+
+        if (left == 0 || len < 14 ||
+            (int32_t)atomic_dec_32_nv(&sc->e1k_trace[rx]) < 0)
+                return;
+        printf("%s: %s %02x:%02x:%02x:%02x:%02x:%02x < "
+            "%02x:%02x:%02x:%02x:%02x:%02x type %02x%02x, %zu bytes\n",
+            sc->e1k_dl.de_name, rx ? "in " : "out", f[0], f[1], f[2], f[3],
+            f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12], f[13],
+            len);
+}
+
 /* A frame out, into the next slot; -1 if the ring is full. */
 static int
 e1k_output(struct dlether *de, const uint8_t *frame, size_t len)
@@ -227,6 +247,7 @@ e1k_output(struct dlether *de, const uint8_t *frame, size_t len)
 
         if (len > E1000_BUFSZ)
                 return -1;
+        e1k_trace(sc, 0, frame, len);
         s = spin_lock(&sc->e1k_txlock);
         if (sc->e1k_txfree == 0)
                 e1k_txreclaim(sc);
@@ -334,10 +355,11 @@ e1k_rxdrain(struct e1000g_softc *sc)
                 membar_consumer();
                 if ((status & E1000_RXD_EOP) != 0 &&
                     (rd->rd_errors & E1000_RXE_MASK) == 0 &&
-                    rd->rd_len <= E1000_BUFSZ)
+                    rd->rd_len <= E1000_BUFSZ) {
+                        e1k_trace(sc, 1, sc->e1k_rxbuf[i], rd->rd_len);
                         dlether_input(&sc->e1k_dl, sc->e1k_rxbuf[i],
                             rd->rd_len);
-                else
+                } else
                         atomic_inc_64_nv(&sc->e1k_dl.de_drops);
                 rd->rd_status = 0;
                 rd->rd_errors = 0;
@@ -999,8 +1021,10 @@ e1000g_attach(struct pci_dev *pd)
                 kmem_free(sc, sizeof(*sc));
                 return -1;
         }
-        if (boot_option("e1000g_report"))
+        if (boot_option("e1000g_report")) {
                 printf("%s: RAL0 %#x RAH0 %#x as loaded\n", name, ral, rah);
+                sc->e1k_trace[0] = sc->e1k_trace[1] = 12;
+        }
         /*
          * Written back whole: the address, valid, and RAH's other fields
          * (address select, pool) zero, so the filter matches it as the
