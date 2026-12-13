@@ -45,6 +45,11 @@ struct vq_seg {
         size_t          vs_len;
 };
 
+struct vq_rxbuf {
+        struct vq_seg    vr_seg;
+        void            *vr_cookie;
+};
+
 struct virtqueue {
         struct virtio_softc *vq_sc;
         struct spinlock vq_lock;
@@ -93,6 +98,8 @@ uint64_t virtio_cfg_read64(struct virtio_softc *, int);
 int vq_init(struct virtqueue *, int);
 int vq_submit(struct virtqueue *, const struct vq_seg *, int, int, void *);
 int vq_trysubmit(struct virtqueue *, const struct vq_seg *, int, int, void *);
+unsigned int vq_submit_rx_batch(struct virtqueue *, const struct vq_rxbuf *,
+    unsigned int);
 int vq_intr(void *);
 int vq_descriptors_needed(const struct vq_seg *, int);
 void vq_release_intr(struct virtqueue *);

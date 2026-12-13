@@ -7118,3 +7118,22 @@ CPU accounting for CPU use.
 The counters use atomics. Samples use the existing monotonic clock and
 add no lock acquisitions to the packet path. The kernel compile option
 keeps the extra message and TCP connection fields out of default builds.
+
+## Virtio-net batches RX refills (2026-12-12)
+
+The receive worker reposts buffers in groups of up to eight and
+immediately posts the remainder of the completion list. A sparse
+arrival still gets its buffer back when the worker handles it.
+Each successful group publishes the available index once and sends
+one notification. Descriptor preparation and cookie ownership use the
+same rules as single submissions. If batch preparation fails, the
+virtqueue publishes the prepared prefix and leaves the rest with the
+caller. The receive worker uses space reclaimed by completion and
+retains its existing fatal handling of an unexpected refill failure.
+
+The RX batch uses the existing virtqueue lock and the producer barrier
+before updating the available index, followed by the full barrier before
+the device notification. The worker enters the batch without holding
+the receive-completion lock and does not wait for descriptors. After
+initial queue population, each `rx_refill` timing event covers one
+batch submission.

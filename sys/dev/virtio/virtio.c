@@ -102,34 +102,15 @@ vq_descriptors_needed(const struct vq_seg *segs, int nsegs)
 }
 
 /*
- * Queue a request of nout device-readable segments followed by nin
- * device-writable ones, waiting for free descriptors if wait (else
- * returning 1 if there are too few now), and notify the device. cookie
- * is passed to the completion callback. Returns 0, or -1 if the
- * request can never fit.
+ * Prepare a chain without publishing it. The caller holds vq_lock and has
+ * checked that all its descriptors fit. A mapping failure leaves the free
+ * list and cookies intact.
  */
 static int
-vq_submit1(struct virtqueue *vq, const struct vq_seg *segs, int nout,
-    int nin, void *cookie, int wait)
+vq_prepare(struct virtqueue *vq, const struct vq_seg *segs, int nout,
+    int nin, void *cookie, int need)
 {
-        int need = vq_descriptors_needed(segs, nout + nin);
         uint16_t head, idx, prev = 0;
-        int s;
-
-        if (need == 0 || need > vq->vq_size)
-                return -1;
-        s = spin_lock(&vq->vq_lock);
-        /* The device may be done before its interrupt thread runs. */
-        if (!wait && vq->vq_nfree < need)
-                (void)vq_reap(vq);
-        while (vq->vq_nfree < need) {
-                if (!wait) {
-                        spin_unlock(&vq->vq_lock, s);
-                        return 1;
-                }
-                sv_wait(&vq->vq_space, &vq->vq_lock, s);
-                s = spin_lock(&vq->vq_lock);
-        }
 
         head = idx = vq->vq_free_head;
         for (int i = 0; i < nout + nin; i++) {
@@ -150,7 +131,6 @@ vq_submit1(struct virtqueue *vq, const struct vq_seg *segs, int nout,
                         /* Each page the device's until it is done. */
                         if (pci_dma_load(vq->vq_sc->vs_pci, pa, chunk) != 0) {
                                 vq_unload(vq, head, idx);
-                                spin_unlock(&vq->vq_lock, s);
                                 return -1;
                         }
                         d->addr = pa;
@@ -167,9 +147,15 @@ vq_submit1(struct virtqueue *vq, const struct vq_seg *segs, int nout,
         vq->vq_nfree = (uint16_t)(vq->vq_nfree - need);
         vq->vq_cookie[head] = cookie;
 
-        vq->vq_avail->ring[vq->vq_avail->idx % vq->vq_size] = head;
+        return head;
+}
+
+/* Make the new entries visible, then notify. vq_lock is held. */
+static void
+vq_publish(struct virtqueue *vq, uint16_t idx)
+{
         membar_producer();
-        vq->vq_avail->idx = (uint16_t)(vq->vq_avail->idx + 1);
+        vq->vq_avail->idx = idx;
         membar_sync();
         *vq->vq_notify = vq->vq_index;
 #ifdef BELKA_NET_PROFILE
@@ -180,6 +166,46 @@ vq_submit1(struct virtqueue *vq, const struct vq_seg *segs, int nout,
                         NP_INC(tx_kicks);
         }
 #endif
+}
+
+/*
+ * Queue a request of nout device-readable segments followed by nin
+ * device-writable ones, waiting for free descriptors if wait (else
+ * returning 1 if there are too few now), and notify the device. cookie
+ * is passed to the completion callback. Returns 0, or -1 if the
+ * request can never fit.
+ */
+static int
+vq_submit1(struct virtqueue *vq, const struct vq_seg *segs, int nout,
+    int nin, void *cookie, int wait)
+{
+        int need = vq_descriptors_needed(segs, nout + nin);
+        uint16_t idx;
+        int head, s;
+
+        if (need == 0 || need > vq->vq_size)
+                return -1;
+        s = spin_lock(&vq->vq_lock);
+        /* The device may be done before its interrupt thread runs. */
+        if (!wait && vq->vq_nfree < need)
+                (void)vq_reap(vq);
+        while (vq->vq_nfree < need) {
+                if (!wait) {
+                        spin_unlock(&vq->vq_lock, s);
+                        return 1;
+                }
+                sv_wait(&vq->vq_space, &vq->vq_lock, s);
+                s = spin_lock(&vq->vq_lock);
+        }
+
+        head = vq_prepare(vq, segs, nout, nin, cookie, need);
+        if (head < 0) {
+                spin_unlock(&vq->vq_lock, s);
+                return -1;
+        }
+        idx = vq->vq_avail->idx;
+        vq->vq_avail->ring[idx % vq->vq_size] = (uint16_t)head;
+        vq_publish(vq, (uint16_t)(idx + 1));
         spin_unlock(&vq->vq_lock, s);
         return 0;
 }
@@ -198,6 +224,39 @@ vq_trysubmit(struct virtqueue *vq, const struct vq_seg *segs, int nout,
     int nin, void *cookie)
 {
         return vq_submit1(vq, segs, nout, nin, cookie, 0);
+}
+
+/*
+ * Post independent writable buffers with one index update and notification.
+ * Return the number posted. If space or mapping fails, the caller still owns
+ * the unposted suffix. A receive producer can use space already reclaimed by
+ * the completion callback without waiting or reaping.
+ */
+unsigned int
+vq_submit_rx_batch(struct virtqueue *vq, const struct vq_rxbuf *bufs,
+    unsigned int count)
+{
+        int s = spin_lock(&vq->vq_lock);
+        uint16_t idx = vq->vq_avail->idx;
+        unsigned int posted;
+
+        for (posted = 0; posted < count; posted++) {
+                int need = vq_descriptors_needed(&bufs[posted].vr_seg, 1);
+                int head;
+
+                if (need == 0 || need > vq->vq_nfree)
+                        break;
+                head = vq_prepare(vq, &bufs[posted].vr_seg, 0, 1,
+                    bufs[posted].vr_cookie, need);
+                if (head < 0)
+                        break;
+                vq->vq_avail->ring[idx % vq->vq_size] = (uint16_t)head;
+                idx++;
+        }
+        if (posted != 0)
+                vq_publish(vq, idx);
+        spin_unlock(&vq->vq_lock, s);
+        return posted;
 }
 
 /*

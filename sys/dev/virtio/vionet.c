@@ -13,8 +13,8 @@
  * 12-byte virtio-net header, all zeros on the way out (no offloads).
  * Receive completions are handed by the queue's interrupt thread to the
  * device's kernel thread, which gives each frame to dlether_input and
- * reposts the buffer. A transmitted frame is copied into one buffer,
- * which its completion frees.
+ * reposts the buffers in bounded batches. A transmitted frame is copied into
+ * one buffer, which its completion frees.
  *
  * Locks: vnet_rxlock (a spin lock) covers the completed receive
  * buffers, and is taken inside the receive queue's vq_lock.
@@ -42,6 +42,7 @@
 #define VN_HDRLEN       12              /* struct virtio_net_hdr, version 1 */
 #define VN_RXBUFSZ      2048
 #define VN_NRX          64
+#define VN_RX_BATCH     8
 #define VN_QSIZE        128
 #define VN_MAXUNITS     8
 
@@ -135,9 +136,11 @@ static void
 vnet_thread(void *arg)
 {
         struct vionet_softc *sc = arg;
+        struct vq_rxbuf refill[VN_RX_BATCH];
 
         for (;;) {
                 struct vnet_rxbuf *rb, *next;
+                unsigned int nrefill = 0;
                 int s = spin_lock(&sc->vnet_rxlock);
 
                 while (sc->vnet_rxhead == NULL && !sc->vnet_stopping) {
@@ -169,7 +172,19 @@ vnet_thread(void *arg)
                                     rb->rb_len - VN_HDRLEN);
                                 NP_END(rx_dispatch, start);
                         }
-                        vnet_post(sc, rb);
+                        refill[nrefill++] = (struct vq_rxbuf){
+                            { rb->rb_data, VN_RXBUFSZ }, rb };
+                        /* Do not wait for more traffic to fill a batch. */
+                        if (nrefill == VN_RX_BATCH || next == NULL) {
+                                uint64_t start = NP_START(rx_refill);
+
+                                if (vq_submit_rx_batch(sc->vnet_rxq, refill,
+                                    nrefill) != nrefill)
+                                        panic("vionet%u: cannot refill RX",
+                                            sc->vnet_unit);
+                                NP_END(rx_refill, start);
+                                nrefill = 0;
+                        }
                 }
         }
 }
