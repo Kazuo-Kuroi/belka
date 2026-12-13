@@ -435,11 +435,12 @@ e1k_report(struct e1000g_softc *sc)
             (uintmax_t)sc->e1k_dl.de_ipackets,
             (uintmax_t)sc->e1k_dl.de_opackets, (uintmax_t)sc->e1k_nintr);
         printf("%s: TDH %u TDT %u RDH %u RDT %u, STATUS %#x CTRL %#x "
-            "RCTL %#x TCTL %#x\n", sc->e1k_dl.de_name,
+            "RCTL %#x TCTL %#x RAL0 %#x RAH0 %#x\n", sc->e1k_dl.de_name,
             e1k_read(sc, E1000_TDH), e1k_read(sc, E1000_TDT),
             e1k_read(sc, E1000_RDH), e1k_read(sc, E1000_RDT),
             e1k_read(sc, E1000_STATUS), e1k_read(sc, E1000_CTRL),
-            e1k_read(sc, E1000_RCTL), e1k_read(sc, E1000_TCTL));
+            e1k_read(sc, E1000_RCTL), e1k_read(sc, E1000_TCTL),
+            e1k_read(sc, E1000_RAL0), e1k_read(sc, E1000_RAH0));
         if ((sc->e1k_chip->ec_flags & E1K_PCH) != 0)
                 pch_report(sc);
         if (--sc->e1k_reports > 0)
@@ -998,6 +999,17 @@ e1000g_attach(struct pci_dev *pd)
                 kmem_free(sc, sizeof(*sc));
                 return -1;
         }
+        if (boot_option("e1000g_report"))
+                printf("%s: RAL0 %#x RAH0 %#x as loaded\n", name, ral, rah);
+        /*
+         * Written back whole: the address, valid, and RAH's other fields
+         * (address select, pool) zero, so the filter matches it as the
+         * destination of a frame and nothing else. The I219 receives no
+         * unicast frame for its own address as it comes out of reset.
+         */
+        e1k_write(sc, E1000_RAL0, ral);
+        e1k_write(sc, E1000_RAH0, (rah & 0xffff) | E1000_RAH_AV);
+        (void)e1k_read(sc, E1000_STATUS);
         for (int i = 0; i < 4; i++)
                 sc->e1k_dl.de_addr[i] = (uint8_t)(ral >> (8 * i));
         sc->e1k_dl.de_addr[4] = (uint8_t)rah;
@@ -1040,16 +1052,7 @@ e1000g_attach(struct pci_dev *pd)
                     e1k_read(sc, E1000_CTRL_EXT) | E1000_CTRL_EXT_PBA);
         }
 
-        /*
-         * The NUC6i5SY's I219-V receives nothing at all, DHCP offers
-         * included, unless multicast promiscuous mode is on; it leased
-         * on every boot with it and on none without. The cause in the
-         * filters is not known, so the PCH keeps the mode on, as it did
-         * before the hash filter. e1000g_promisc, for bring-up, takes
-         * every unicast frame as well.
-         */
-        if ((sc->e1k_chip->ec_flags & E1K_PCH) != 0)
-                sc->e1k_rxall = E1000_RCTL_MPE;
+        /* For bring-up: rule out the address filters. */
         if (boot_option("e1000g_promisc"))
                 sc->e1k_rxall = E1000_RCTL_UPE | E1000_RCTL_MPE;
         e1k_txinit(sc);

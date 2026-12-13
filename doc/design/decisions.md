@@ -7208,3 +7208,16 @@ setting `pch_k1` makes are still in place.
   it, DHCP offers included, is not known. The report now also counts
   broadcast and multicast frames received, so the next boot shows
   which kind of frame the mode lets through.
+- **Result of that (the same day):** no lease with multicast
+  promiscuous mode alone, and no frame of any kind counted. Only
+  unicast promiscuous mode lets frames through, and the network is
+  quiet enough that the promiscuous boot saw only the five DHCP and
+  ARP frames for this host. So what fails is the match on the
+  station's own address. The PCH no longer keeps multicast promiscuous
+  mode on.
+- **Decision:** attach writes RAL0 and RAH0 back whole, with the
+  address, the valid bit, and every other field of RAH0 zero.
+  Previously it only set the valid bit, and only when it was clear,
+  keeping whatever the reset left in RAH0's address select and pool
+  fields. With `e1000g_report`, attach prints RAL0 and RAH0 as loaded,
+  and the report prints them as they are, to show whether that was it.
