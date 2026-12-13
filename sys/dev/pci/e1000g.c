@@ -123,7 +123,7 @@ struct e1000g_softc {
 
         /* For a machine with no serial line: what the device has seen. */
         volatile uint64_t e1k_nintr;
-        uint64_t        e1k_st[7];      /* E1000_TPT ... E1000_CRCERRS */
+        uint64_t        e1k_st[9];      /* E1000_TPT ... E1000_MPRC */
         int             e1k_reports;    /* left to print */
         int             e1k_report_now; /* one is due (e1k_intrlock) */
         toid_t          e1k_report_to;  /* the callout, while reports are left */
@@ -418,17 +418,20 @@ e1k_report_due(void *arg)
 static void
 e1k_report(struct e1000g_softc *sc)
 {
-        static const uint32_t regs[7] = { E1000_TPT, E1000_GPTC, E1000_TPR,
-            E1000_GPRC, E1000_MPC, E1000_RXERRC, E1000_CRCERRS };
+        static const uint32_t regs[9] = { E1000_TPT, E1000_GPTC, E1000_TPR,
+            E1000_GPRC, E1000_MPC, E1000_RXERRC, E1000_CRCERRS, E1000_BPRC,
+            E1000_MPRC };
         uint64_t *st = sc->e1k_st;
 
-        for (int i = 0; i < 7; i++)
+        for (int i = 0; i < 9; i++)
                 st[i] += e1k_read(sc, regs[i]);
         printf("%s: sent %ju (good %ju), received %ju (good %ju, missed "
-            "%ju, errors %ju, CRC %ju), up %ju, down %ju, interrupts %ju\n",
+            "%ju, errors %ju, CRC %ju, broadcast %ju, multicast %ju), up %ju, "
+            "down %ju, interrupts %ju\n",
             sc->e1k_dl.de_name, (uintmax_t)st[0], (uintmax_t)st[1],
             (uintmax_t)st[2], (uintmax_t)st[3], (uintmax_t)st[4],
-            (uintmax_t)st[5], (uintmax_t)st[6],
+            (uintmax_t)st[5], (uintmax_t)st[6], (uintmax_t)st[7],
+            (uintmax_t)st[8],
             (uintmax_t)sc->e1k_dl.de_ipackets,
             (uintmax_t)sc->e1k_dl.de_opackets, (uintmax_t)sc->e1k_nintr);
         printf("%s: TDH %u TDT %u RDH %u RDT %u, STATUS %#x CTRL %#x "
@@ -1037,7 +1040,16 @@ e1000g_attach(struct pci_dev *pd)
                     e1k_read(sc, E1000_CTRL_EXT) | E1000_CTRL_EXT_PBA);
         }
 
-        /* For bring-up: rule out the address filters. */
+        /*
+         * The NUC6i5SY's I219-V receives nothing at all, DHCP offers
+         * included, unless multicast promiscuous mode is on; it leased
+         * on every boot with it and on none without. The cause in the
+         * filters is not known, so the PCH keeps the mode on, as it did
+         * before the hash filter. e1000g_promisc, for bring-up, takes
+         * every unicast frame as well.
+         */
+        if ((sc->e1k_chip->ec_flags & E1K_PCH) != 0)
+                sc->e1k_rxall = E1000_RCTL_MPE;
         if (boot_option("e1000g_promisc"))
                 sc->e1k_rxall = E1000_RCTL_UPE | E1000_RCTL_MPE;
         e1k_txinit(sc);

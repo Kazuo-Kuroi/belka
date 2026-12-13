@@ -169,6 +169,8 @@
 #define E1000_RXERRC            0x400c
 #define E1000_MPC               0x4010          /* missed, the FIFO full */
 #define E1000_GPRC              0x4074          /* good received */
+#define E1000_BPRC              0x4078          /* broadcasts received */
+#define E1000_MPRC              0x407c          /* multicasts received */
 #define E1000_GPTC              0x4080          /* good sent */
 #define E1000_TPR               0x40d0          /* all received */
 #define E1000_TPT               0x40d4          /* all sent */

@@ -7196,3 +7196,15 @@ promiscuous mode for the hash filter.
 With `e1000g_report`, the PCH's report now also gives FEXTNVM6 and the
 Kumeran K1_CONFIG register, to show whether the PLL request and K1
 setting `pch_k1` makes are still in place.
+- **Result (the same day):** `iommu=off` made no difference.
+  `e1000g_promisc` leased an address on its boot, and two boots
+  without it failed, as every boot had since the hash filter. The
+  Nov 29 driver that leased on four boots kept multicast promiscuous
+  mode on, and so did the boot that worked. With FEXTNVM6's PLL
+  request set and K1 configured as `pch_k1` leaves them, the K1 fix
+  still held while it failed.
+- **Decision:** the PCH parts keep multicast promiscuous mode on, as
+  before the hash filter. Why the I219's filters pass nothing without
+  it, DHCP offers included, is not known. The report now also counts
+  broadcast and multicast frames received, so the next boot shows
+  which kind of frame the mode lets through.
