@@ -699,7 +699,9 @@ test_tcp_peer(void)
         CHECK(n == 0);
         c.rcv += 10;
         tcp_out(c.port, c.snd, c.rcv, 0x10, c.win, NULL, 0, NULL, 0);
-        CHECK(tcp_in(c.port, 1000, &s) && s.dlen == 50 && s.seq == c.rcv);
+        CHECK(tcp_in(c.port, 1000, &s) && s.dlen == 50 && s.seq == c.rcv &&
+            memcmp(s.data, "abcdefghijabcdefghijabcdefghijabcdefghij"
+            "abcdefghij", 50) == 0);
         c.rcv += 50;
         /* TCP_NODELAY: each goes at once. */
         CHECK(setsockopt(c.fd, IPPROTO_TCP, TCP_NODELAY, &on,
@@ -718,6 +720,8 @@ test_tcp_peer(void)
          * went. A timeout would resend the first alone.
          */
         CHECK(tcp_peer_open(l, &d, 40006, 2, 65535, &s));
+        for (size_t i = 0; i < 8 * 1460; i++)
+                buf[i] = (char)((i + i / 256) & 0x7f);
         CHECK(write(d.fd, buf, 8 * 1460) == 8 * 1460);
         n = tcp_drain_unacked(&d, 60, &first);
         CHECK(n == 4380 && first == d.rcv);    /* RFC 5681's first window */
@@ -730,10 +734,15 @@ test_tcp_peer(void)
                 int again = 0, beyond = 0;
 
                 while (tcp_in(d.port, 300, &s))
-                        if (s.dlen > 0 && s.seq == d.rcv)
+                        if (s.dlen > 0 && s.seq == d.rcv) {
+                                CHECK(s.dlen == 1460 &&
+                                    memcmp(s.data, buf, 1460) == 0);
                                 again = 1;
-                        else if (s.dlen > 0 && s.seq == d.rcv + n)
+                        } else if (s.dlen > 0 && s.seq == d.rcv + n) {
+                                CHECK(s.dlen <= 1460 && memcmp(s.data,
+                                    buf + 3 * 1460, s.dlen) == 0);
                                 beyond = 1;
+                        }
                 CHECK(again && beyond);
         }
         tcp_out(d.port, d.snd, d.rcv + 8 * 1460, 0x10, d.win, NULL, 0, NULL,

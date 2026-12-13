@@ -7177,6 +7177,19 @@ after the callback returns, and the virtqueue owns only the TX buffer.
 Drivers with a contiguous output callback use the same frame-copy
 routine with a temporary buffer.
 
+## IPv4 TCP shares single-block transmit payloads (2026-12-13)
+
+The bulk upload profile after the DLPI copy removal showed one TCP
+send-queue copy per payload byte, no peer-window stall, and no
+retransmissions. A segment wholly within one IPv4 send-queue block
+now takes a reference to its data block and sets independent message
+cursors to the segment range. TCP builds a private header, and IPv4
+checksums the chain and updates the header. The ACK path can trim or
+release the send-queue block while the segment holds its own reference.
+The allocation-and-copy path handles spans across blocks, duplication
+allocation failure, and IPv6 output, which currently pulls up the
+entire datagram.
+
 ## The I219 receiving nothing again (2026-12-13)
 
 **Context:** On the NUC6i5SY the I219-V links at 1000 Mb/s, its PHY

@@ -833,24 +833,42 @@ tcp_xmit(struct tcp_stack *stack, const struct tcp_addr *src,
         (void)putnext(stack->st_lower, hp);
 }
 
-/* len bytes of tc's send queue from off, in a new message. */
+/* len bytes of tc's send queue from off, in a new segment payload. */
 static mblk_t *
-tcp_copydata(const struct tcb *tc, size_t off, size_t len)
+tcp_segment_data(const struct tcb *tc, size_t off, size_t len)
 {
-        mblk_t *mp = allocb(len, BPRI_MED);
+        mblk_t *bp = tc->tc_sndq;
+        mblk_t *mp;
         size_t done = 0;
 
+        while (bp != NULL && off >= MBLKL(bp)) {
+                off -= MBLKL(bp);
+                bp = bp->b_cont;
+        }
+        if (bp == NULL)
+                return NULL;
+        /*
+         * IPv4 changes only the separate header block. Share a single
+         * payload block with independent read/write pointers, so ACK
+         * trimming and freeing either message cannot affect the other.
+         * IPv6 currently pulls up the whole datagram during output.
+         */
+        if (tc->tc_stack == &tcp4 && len <= MBLKL(bp) - off &&
+            (mp = dupb(bp)) != NULL) {
+                mp->b_rptr += off;
+                mp->b_wptr = mp->b_rptr + len;
+                mp->b_band = 0;
+                mp->b_flag = 0;
+                NP_INC(tcp_tx_allocs);
+                return mp;
+        }
+
+        mp = allocb(len, BPRI_MED);
         if (mp == NULL)
                 return NULL;
-        for (const mblk_t *bp = tc->tc_sndq; bp != NULL && done < len;
-            bp = bp->b_cont) {
-                size_t n = MBLKL(bp);
+        for (; bp != NULL && done < len; bp = bp->b_cont) {
+                size_t n = MBLKL(bp) - off;
 
-                if (off >= n) {
-                        off -= n;
-                        continue;
-                }
-                n -= off;
                 if (n > len - done)
                         n = len - done;
                 memcpy(mp->b_wptr + done, bp->b_rptr + off, n);
@@ -981,7 +999,7 @@ tcp_output_segments(struct tcb *tc)
                         break;
                 }
                 if (len > 0) {
-                        if ((data = tcp_copydata(tc, off, len)) == NULL) {
+                        if ((data = tcp_segment_data(tc, off, len)) == NULL) {
                                 NP_INC(tcp_tx_resource_drops);
                                 break;
                         }
