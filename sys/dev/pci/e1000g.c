@@ -104,6 +104,7 @@ struct e1000g_softc {
         volatile uint8_t *e1k_regs;
         unsigned int    e1k_unit;
         int             e1k_link;       /* up, as last seen */
+        uint32_t        e1k_rxall;      /* e1000g_promisc: UPE and MPE kept on */
 
         volatile struct e1000_rxdesc *e1k_rxd;
         uint8_t         *e1k_rxbuf[E1000_NDESC];
@@ -287,6 +288,7 @@ e1k_multi(struct dlether *de, const uint8_t (*list)[ETHER_ADDRLEN], int n,
          * back for a second after every write to it.
          */
         rctl = e1k_read(sc, E1000_RCTL);
+        all = all || (sc->e1k_rxall & E1000_RCTL_MPE) != 0;
         if (((rctl & E1000_RCTL_MPE) != 0) != (all != 0))
                 e1k_write(sc, E1000_RCTL, all ? rctl | E1000_RCTL_MPE :
                     rctl & ~E1000_RCTL_MPE);
@@ -302,7 +304,7 @@ e1k_promisc(struct dlether *de, int on)
         int s = spin_lock(&sc->e1k_txlock);
         uint32_t rctl = e1k_read(sc, E1000_RCTL);
 
-        if (on)
+        if (on || (sc->e1k_rxall & E1000_RCTL_UPE) != 0)
                 rctl |= E1000_RCTL_UPE;
         else
                 rctl &= ~E1000_RCTL_UPE;
@@ -587,12 +589,19 @@ pch_report(struct e1000g_softc *sc)
             MII_GTCR, MII_GTSR };
         uint16_t v[sizeof(regs) / sizeof(regs[0])];
         int got = 0;
+        uint32_t k1 = 0xffffffff;
 
         if (pch_acquire(sc) == 0) {
                 for (got = 0; got < (int)(sizeof(regs) / sizeof(regs[0]));
                     got++)
                         if (pch_phy_read(sc, regs[got], &v[got]) != 0)
                                 break;
+                /* The MAC-PHY link's K1 setting, as pch_k1 reads it. */
+                e1k_write(sc, E1000_KMRNCTRLSTA,
+                    E1000_KMRN_OFFSET(E1000_KMRN_K1_CONFIG) | E1000_KMRN_REN);
+                (void)e1k_read(sc, E1000_STATUS);
+                e1k_spin(2);
+                k1 = e1k_read(sc, E1000_KMRNCTRLSTA) & 0xffff;
                 pch_release(sc);
         }
         if (got == (int)(sizeof(regs) / sizeof(regs[0])))
@@ -602,9 +611,11 @@ pch_report(struct e1000g_softc *sc)
         else
                 printf("%s: PHY unreadable (%d registers read)\n",
                     sc->e1k_dl.de_name, got);
-        printf("%s: CTRL_EXT %#x FWSM %#x EXTCNF_CTRL %#x\n",
-            sc->e1k_dl.de_name, e1k_read(sc, E1000_CTRL_EXT),
-            e1k_read(sc, E1000_FWSM), e1k_read(sc, E1000_EXTCNF_CTRL));
+        printf("%s: CTRL_EXT %#x FWSM %#x EXTCNF_CTRL %#x FEXTNVM6 %#x "
+            "K1_CONFIG %#x\n", sc->e1k_dl.de_name,
+            e1k_read(sc, E1000_CTRL_EXT), e1k_read(sc, E1000_FWSM),
+            e1k_read(sc, E1000_EXTCNF_CTRL), e1k_read(sc, E1000_FEXTNVM6),
+            k1);
 }
 
 /*
@@ -856,8 +867,8 @@ e1k_rxinit(struct e1000g_softc *sc)
         e1k_write(sc, E1000_RDTR, 0);
         e1k_write(sc, E1000_RADV, 0);
         /* Group frames only as streams ask for them (e1k_multi). */
-        e1k_write(sc, E1000_RCTL, E1000_RCTL_EN | E1000_RCTL_BAM |
-            E1000_RCTL_BSIZE_2048 | E1000_RCTL_SECRC);
+        e1k_write(sc, E1000_RCTL, sc->e1k_rxall | E1000_RCTL_EN |
+            E1000_RCTL_BAM | E1000_RCTL_BSIZE_2048 | E1000_RCTL_SECRC);
 }
 
 static void
@@ -1026,6 +1037,9 @@ e1000g_attach(struct pci_dev *pd)
                     e1k_read(sc, E1000_CTRL_EXT) | E1000_CTRL_EXT_PBA);
         }
 
+        /* For bring-up: rule out the address filters. */
+        if (boot_option("e1000g_promisc"))
+                sc->e1k_rxall = E1000_RCTL_UPE | E1000_RCTL_MPE;
         e1k_txinit(sc);
         e1k_rxinit(sc);
         e1k_write(sc, E1000_CTRL, (e1k_read(sc, E1000_CTRL) |

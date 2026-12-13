@@ -7176,3 +7176,23 @@ minimum-frame padding before publication. DLPI frees the message
 after the callback returns, and the virtqueue owns only the TX buffer.
 Drivers with a contiguous output callback use the same frame-copy
 routine with a temporary buffer.
+
+## The I219 receiving nothing again (2026-12-13)
+
+**Context:** On the NUC6i5SY the I219-V links at 1000 Mb/s, its PHY
+reports both receivers good, and frames go out, but the MAC counts no
+frame received (TPR 0, nothing missed), as before
+[The I219's K1 at 1000 Mb/s](#the-i219s-k1-at-1000-mbs-2026-11-29).
+Since the boots that leased an address, VT-d has taken the I219 into
+a domain of its own, and receive control has dropped multicast
+promiscuous mode for the hash filter.
+
+**Decision:** two switches for one boot to tell these apart:
+- `iommu=off` (already there) leaves VT-d off.
+- `e1000g_promisc` keeps the unicast and multicast promiscuous bits on
+  in receive control, whatever the streams ask, ruling out the address
+  filters.
+
+With `e1000g_report`, the PCH's report now also gives FEXTNVM6 and the
+Kumeran K1_CONFIG register, to show whether the PLL request and K1
+setting `pch_k1` makes are still in place.
