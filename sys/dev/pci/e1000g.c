@@ -603,6 +603,69 @@ pch_phy_write(struct e1000g_softc *sc, int reg, uint16_t val)
         return pch_mdic(sc, sc->e1k_phy, reg, E1000_MDIC_OP_WRITE, &val);
 }
 
+/* Register reg of a PHY page from 768 up: 0, or -1. MDIO is owned. */
+static int
+pch_phy_high(struct e1000g_softc *sc, int page, int reg, uint32_t op,
+    uint16_t *val)
+{
+        uint16_t sel = (uint16_t)(page << PCH_PHY_PAGE_SHIFT);
+
+        if (pch_mdic(sc, PCH_PHY_HIGH_ADDR, PCH_PHY_PAGE_SELECT,
+            E1000_MDIC_OP_WRITE, &sel) != 0)
+                return -1;
+        return pch_mdic(sc, PCH_PHY_HIGH_ADDR, reg & 31, op, val);
+}
+
+/*
+ * The PHY taken out of its ultra-low power mode and off SMBus, as the
+ * driver must do when no management firmware does: firmware or a
+ * previous system may leave the PHY forced to SMBus, where it answers
+ * MDIO and keeps its link but passes no frames to the MAC. The MAC's
+ * own SMBus setting alone does not bring it back. MDIO is owned.
+ */
+static void
+pch_ulp_off(struct e1000g_softc *sc)
+{
+        const char *name = sc->e1k_dl.de_name;
+        uint16_t smb, ulp, pm;
+
+        if ((e1k_read(sc, E1000_FWSM) & E1000_FWSM_FW_VALID) != 0)
+                return;
+        if (pch_phy_high(sc, PCH_CV_SMB_CTRL_PAGE, PCH_CV_SMB_CTRL,
+            E1000_MDIC_OP_READ, &smb) != 0 ||
+            pch_phy_high(sc, PCH_ULP_CONFIG1_PAGE, PCH_ULP_CONFIG1,
+            E1000_MDIC_OP_READ, &ulp) != 0) {
+                printf("%s: cannot read the PHY's SMBus and ULP settings\n",
+                    name);
+                return;
+        }
+        if (boot_option("e1000g_report"))
+                printf("%s: PHY CV_SMB_CTRL %#x ULP_CONFIG1 %#x as found\n",
+                    name, smb, ulp);
+        smb &= (uint16_t)~PCH_CV_SMB_FORCE_SMBUS;
+        (void)pch_phy_high(sc, PCH_CV_SMB_CTRL_PAGE, PCH_CV_SMB_CTRL,
+            E1000_MDIC_OP_WRITE, &smb);
+        e1k_write(sc, E1000_CTRL_EXT, e1k_read(sc, E1000_CTRL_EXT) &
+            ~E1000_CTRL_EXT_FORCE_SMBUS);
+        if (pch_phy_high(sc, PCH_PM_CTRL_PAGE, PCH_PM_CTRL,
+            E1000_MDIC_OP_READ, &pm) == 0) {
+                pm |= PCH_PM_CTRL_K1_ENABLE;
+                (void)pch_phy_high(sc, PCH_PM_CTRL_PAGE, PCH_PM_CTRL,
+                    E1000_MDIC_OP_WRITE, &pm);
+        }
+        ulp &= (uint16_t)~(PCH_ULP_IND | PCH_ULP_STICKY | PCH_ULP_INBAND_EXIT |
+            PCH_ULP_WOL_HOST | PCH_ULP_RESET_TO_SMBUS | PCH_ULP_EN_LANPHYPC |
+            PCH_ULP_DIS_CLR_STICKY | PCH_ULP_DIS_SMB_PERST);
+        (void)pch_phy_high(sc, PCH_ULP_CONFIG1_PAGE, PCH_ULP_CONFIG1,
+            E1000_MDIC_OP_WRITE, &ulp);
+        ulp |= PCH_ULP_START;                   /* and applied */
+        (void)pch_phy_high(sc, PCH_ULP_CONFIG1_PAGE, PCH_ULP_CONFIG1,
+            E1000_MDIC_OP_WRITE, &ulp);
+        e1k_write(sc, E1000_FEXTNVM7, e1k_read(sc, E1000_FEXTNVM7) &
+            ~E1000_FEXTNVM7_DISABLE_SMB_PERST);
+        (void)e1k_read(sc, E1000_STATUS);
+}
+
 /*
  * For e1000g_report: what the PHY negotiated (its control and status,
  * both sides' abilities, 1000BASE-T's), and the MAC registers that say
@@ -614,6 +677,7 @@ pch_report(struct e1000g_softc *sc)
         static const int regs[] = { MII_BMCR, MII_BMSR, MII_ANAR, MII_ANLPAR,
             MII_GTCR, MII_GTSR };
         uint16_t v[sizeof(regs) / sizeof(regs[0])];
+        uint16_t smb = 0xffff, ulp = 0xffff;
         int got = 0;
         uint32_t k1 = 0xffffffff;
 
@@ -628,6 +692,10 @@ pch_report(struct e1000g_softc *sc)
                 (void)e1k_read(sc, E1000_STATUS);
                 e1k_spin(2);
                 k1 = e1k_read(sc, E1000_KMRNCTRLSTA) & 0xffff;
+                (void)pch_phy_high(sc, PCH_CV_SMB_CTRL_PAGE, PCH_CV_SMB_CTRL,
+                    E1000_MDIC_OP_READ, &smb);
+                (void)pch_phy_high(sc, PCH_ULP_CONFIG1_PAGE, PCH_ULP_CONFIG1,
+                    E1000_MDIC_OP_READ, &ulp);
                 pch_release(sc);
         }
         if (got == (int)(sizeof(regs) / sizeof(regs[0])))
@@ -638,10 +706,11 @@ pch_report(struct e1000g_softc *sc)
                 printf("%s: PHY unreadable (%d registers read)\n",
                     sc->e1k_dl.de_name, got);
         printf("%s: CTRL_EXT %#x FWSM %#x EXTCNF_CTRL %#x FEXTNVM6 %#x "
-            "K1_CONFIG %#x\n", sc->e1k_dl.de_name,
+            "K1_CONFIG %#x CV_SMB_CTRL %#x ULP_CONFIG1 %#x\n",
+            sc->e1k_dl.de_name,
             e1k_read(sc, E1000_CTRL_EXT), e1k_read(sc, E1000_FWSM),
             e1k_read(sc, E1000_EXTCNF_CTRL), e1k_read(sc, E1000_FEXTNVM6),
-            k1);
+            k1, smb, ulp);
 }
 
 /*
@@ -863,6 +932,7 @@ pch_reset(struct e1000g_softc *sc)
                 pch_release(sc);
                 return -1;
         }
+        pch_ulp_off(sc);
         if (pch_phy_read(sc, MII_BMCR, &bmcr) == 0)
                 (void)pch_phy_write(sc, MII_BMCR, (uint16_t)((bmcr &
                     ~(MII_BMCR_PDOWN | MII_BMCR_ISOLATE)) |

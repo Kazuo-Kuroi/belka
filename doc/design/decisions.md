@@ -7233,3 +7233,24 @@ setting `pch_k1` makes are still in place.
   addressed. If it is this station, the I219's own-address match is
   failing; if it is another address, something sends this host's
   frames there.
+- **Result of that (the same day):** with `e1000g_promisc`, the next
+  boot also received nothing: no frame counted, in promiscuous mode.
+  So the earlier promiscuous boot that leased was luck, not the
+  filters. The trace showed the DHCP discovers leaving with the right
+  source. Frames are not reaching the MAC from the PHY at all, on most
+  boots, as on Nov 29: about one boot in eight has worked since.
+- **Decision:** the driver now does what the host driver must on these
+  chipsets when no management firmware runs. The PHY's own SMBus mode
+  is unforced (page 769, register 23, bit 0). Its ultra-low power
+  settings are cleared and applied (page 779, register 16, then its
+  start bit). FEXTNVM7's disable-SMBus-on-PERST bit is cleared, and K1
+  is enabled in the PHY (page 770, register 17, bit 14; `pch_k1` still
+  turns it off in the MAC at 1000 Mb/s). Those pages are at PHY address
+  1, selected by writing page << 5 to its register 31. Belka never
+  touched any of them before: firmware or a previous system that leaves
+  the PHY forced to SMBus gets a PHY that answers MDIO and keeps its
+  link but passes no frames to the MAC. Clearing only the MAC's SMBus
+  bit, as before, does not bring it back. The register numbers and the
+  order come from FreeBSD's BSD-licensed Intel e1000 code (the ULP exit
+  without firmware). With `e1000g_report`, the two PHY registers are
+  printed as found and in each report.

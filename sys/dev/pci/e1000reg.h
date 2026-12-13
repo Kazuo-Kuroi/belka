@@ -67,6 +67,7 @@
 /* PCH (I219): ownership, firmware, and the 100 series' settings. */
 #define E1000_FEXTNVM7          0x00e4
 #define  E1000_FEXTNVM7_SIDE_CLK_UNGATE (1u << 2)
+#define  E1000_FEXTNVM7_DISABLE_SMB_PERST (1u << 5)
 #define E1000_FEXTNVM6          0x0010
 #define  E1000_FEXTNVM6_REQ_PLL_CLK (1u << 8)  /* the PLL clock kept on */
 #define E1000_KMRNCTRLSTA       0x0034          /* the MAC-PHY link's registers */
@@ -100,6 +101,32 @@
 #define MII_ANLPAR              5               /* what the partner does */
 #define MII_GTCR                9               /* 1000BASE-T control */
 #define MII_GTSR                10              /* 1000BASE-T status */
+
+/*
+ * The PCH PHYs' registers beyond the standard ones: page 768 and up
+ * are at PHY address 1, the page selected by writing page << 5 to
+ * register 31 there.
+ */
+#define PCH_PHY_HIGH_ADDR       1
+#define PCH_PHY_PAGE_SELECT     31
+#define PCH_PHY_PAGE_SHIFT      5
+#define PCH_CV_SMB_CTRL_PAGE    769             /* the PHY's SMBus mode */
+#define PCH_CV_SMB_CTRL         23
+#define  PCH_CV_SMB_FORCE_SMBUS (1u << 0)
+#define PCH_PM_CTRL_PAGE        770             /* its power management */
+#define PCH_PM_CTRL             17
+#define  PCH_PM_CTRL_K1_ENABLE  (1u << 14)
+#define PCH_ULP_CONFIG1_PAGE    779             /* its ultra-low power mode */
+#define PCH_ULP_CONFIG1         16
+#define  PCH_ULP_START          (1u << 0)       /* apply the settings */
+#define  PCH_ULP_IND            (1u << 2)
+#define  PCH_ULP_STICKY         (1u << 4)
+#define  PCH_ULP_INBAND_EXIT    (1u << 5)
+#define  PCH_ULP_WOL_HOST       (1u << 6)
+#define  PCH_ULP_RESET_TO_SMBUS (1u << 8)
+#define  PCH_ULP_EN_LANPHYPC    (1u << 10)
+#define  PCH_ULP_DIS_CLR_STICKY (1u << 11)
+#define  PCH_ULP_DIS_SMB_PERST  (1u << 12)
 
 /* Interrupts. */
 #define E1000_ICR               0x00c0          /* causes; write 1 to clear */
