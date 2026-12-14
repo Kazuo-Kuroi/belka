@@ -19,6 +19,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <sys/compiler.h>
 #include <sys/cred.h>
 #include <sys/dlpi.h>
 #include <sys/errno.h>
@@ -84,19 +85,52 @@ struct streamtab ipinfo = { &ip_urinit, &ip_uwinit, &ip_lrinit, &ip_lwinit };
 
 /* --- Checksums and tables. --- */
 
-/* The Internet checksum of a buffer, in host order. */
-uint16_t
-in_cksum_buf(const uint8_t *p, size_t len)
+static uint32_t
+in_reduce(uint32_t sum)
 {
-        uint32_t sum = 0;
+        while ((sum >> 16) != 0)
+                sum = (sum & 0xffff) + (sum >> 16);
+        return sum;
+}
 
+/* Add a contiguous byte range starting on an even checksum position. */
+static uint32_t
+in_sum_buf(const uint8_t *p, size_t len, uint32_t sum)
+{
+        if (len >= sizeof(uint64_t)) {
+                uint64_t wide = 0;
+                uint32_t words;
+
+                /*
+                 * A native word represents four checksum words. Carry
+                 * out of bit 63 wraps into bit 0 in ones' complement.
+                 * Fold before converting the native byte order.
+                 */
+                do {
+                        uint64_t word;
+
+                        __memcpy_fixed(&word, p, sizeof(word));
+                        wide += word;
+                        wide += wide < word;
+                        p += sizeof(word);
+                        len -= sizeof(word);
+                } while (len >= sizeof(uint64_t));
+                words = (uint16_t)wide + (uint16_t)(wide >> 16) +
+                    (uint16_t)(wide >> 32) + (uint16_t)(wide >> 48);
+                sum += ntohs((uint16_t)in_reduce(words));
+        }
         for (; len > 1; p += 2, len -= 2)
                 sum += (uint32_t)p[0] << 8 | p[1];
         if (len > 0)
                 sum += (uint32_t)p[0] << 8;
-        while ((sum >> 16) != 0)
-                sum = (sum & 0xffff) + (sum >> 16);
-        return (uint16_t)~sum;
+        return sum;
+}
+
+/* The Internet checksum of a buffer, in host order. */
+uint16_t
+in_cksum_buf(const uint8_t *p, size_t len)
+{
+        return in_fold(in_sum_buf(p, len, 0));
 }
 
 /*
@@ -122,13 +156,12 @@ in_sum(const mblk_t *mp, size_t off, size_t len, uint32_t sum)
                 if (n > len)
                         n = len;
                 len -= n;
-                while (n-- > 0) {
-                        sum += odd ? *p : (uint32_t)*p << 8;
-                        p++;
-                        odd = !odd;
+                if (odd) {
+                        sum += *p++;
+                        n--;
                 }
-                while ((sum >> 16) != 0)
-                        sum = (sum & 0xffff) + (sum >> 16);
+                sum = in_reduce(in_sum_buf(p, n, sum));
+                odd = (n & 1) != 0;
         }
         return sum;
 }
@@ -147,9 +180,7 @@ in_pseudo(in_addr_t src, in_addr_t dst, uint8_t proto, size_t len)
 uint16_t
 in_fold(uint32_t sum)
 {
-        while ((sum >> 16) != 0)
-                sum = (sum & 0xffff) + (sum >> 16);
-        return (uint16_t)~sum;
+        return (uint16_t)~in_reduce(sum);
 }
 
 /* The Internet checksum of len bytes of a message, in host order. */

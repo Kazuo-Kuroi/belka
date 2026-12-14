@@ -7305,6 +7305,16 @@ setting `pch_k1` makes are still in place.
   frame trace, the wake-up registers as found and the PHY lines, and
   `e1000g_promisc` stays, for the next network card that misbehaves.
 
+## IP sums contiguous checksum ranges a word at a time (2026-12-13)
+
+After TCP payload sharing, bulk upload spent little time blocked by
+the send windows and the IPv4 output timer still covered the software
+transport checksum on every segment. The checksum routine now adds
+native 64-bit words with end-around carry, folds them to 16 bits and
+converts the byte order. Residual bytes and odd STREAMS block
+boundaries retain their checksum positions. The same routine serves
+the IPv4 and IPv6 software checksum callers. The STREAMS self-test
+compares split and unaligned chains with an independent byte sum.
 
 ## skld: the Skylake driver's skeleton and state dump (2026-12-13)
 

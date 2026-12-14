@@ -44,6 +44,13 @@
 #define __predict_false(e)      ((e) != 0)
 #endif
 
+/* Let freestanding compilers inline a copy whose size is constant. */
+#ifdef BELKA_GNUC
+#define __memcpy_fixed(d, s, n)  __builtin_memcpy((d), (s), (n))
+#else
+#define __memcpy_fixed(d, s, n)  memcpy((d), (s), (n))
+#endif
+
 /*
  * __insn_barrier() stops the compiler from moving memory accesses across
  * it. It is not a hardware memory barrier; see <machine/atomic.h> for

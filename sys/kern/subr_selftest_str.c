@@ -22,6 +22,8 @@
 #include <sys/strsubr.h>
 #include <sys/systm.h>
 
+#include <netinet/ip_var.h>
+
 int selftest_str(void);
 
 static int failures;
@@ -364,6 +366,57 @@ test_syncq(void)
         sq_rele(sq2);
 }
 
+/* Reference checksum over bytes, independent of native word loads. */
+static uint16_t
+checksum_reference(const uint8_t *data, size_t len, uint32_t seed)
+{
+        for (size_t i = 0; i < len; i++)
+                seed += (uint32_t)data[i] << ((i & 1) == 0 ? 8 : 0);
+        while (seed > 0xffff)
+                seed = (seed >> 16) + (seed & 0xffff);
+        return (uint16_t)~seed;
+}
+
+static void
+test_chain_checksum(void)
+{
+        uint8_t data[99];
+        mblk_t *first = allocb(sizeof(data), BPRI_MED);
+        mblk_t *second = allocb(sizeof(data) + 1, BPRI_MED);
+        const uint32_t seed = 0x13579;
+
+        CHECK(first != NULL && second != NULL);
+        if (first == NULL || second == NULL) {
+                if (first != NULL)
+                        freeb(first);
+                if (second != NULL)
+                        freeb(second);
+                return;
+        }
+        first->b_cont = second;
+        second->b_rptr++;       /* Exercise native loads at odd addresses. */
+        for (int pattern = 0; pattern < 2; pattern++) {
+                for (size_t i = 0; i < sizeof(data); i++)
+                        data[i] = pattern ? 0xff : (uint8_t)(37 * i + 13);
+                CHECK(in_cksum_buf(data, sizeof(data)) ==
+                    checksum_reference(data, sizeof(data), 0));
+                for (size_t split = 0; split <= sizeof(data); split++) {
+                        memcpy(first->b_rptr, data, split);
+                        first->b_wptr = first->b_rptr + split;
+                        memcpy(second->b_rptr, data + split,
+                            sizeof(data) - split);
+                        second->b_wptr = second->b_rptr + sizeof(data) - split;
+                        for (size_t off = 0; off < 8; off++) {
+                                size_t len = sizeof(data) - off - 1;
+
+                                CHECK(in_fold(in_sum(first, off, len, seed)) ==
+                                    checksum_reference(data + off, len, seed));
+                        }
+                }
+        }
+        freemsg(first);
+}
+
 int
 selftest_str(void)
 {
@@ -372,5 +425,6 @@ selftest_str(void)
         test_queue_order();
         test_flow();
         test_syncq();
+        test_chain_checksum();
         return failures;
 }
