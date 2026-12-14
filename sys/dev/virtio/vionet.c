@@ -13,8 +13,8 @@
  * 12-byte virtio-net header, all zeros on the way out (no offloads).
  * Receive completions are handed by the queue's interrupt thread to the
  * device's kernel thread, which gives each frame to dlether_input and
- * reposts the buffers in bounded batches. Outgoing frames are built in
- * reusable transmit buffers, which completion returns to a per-device cache.
+ * reposts the buffers in bounded batches. Transmit uses reusable buffers,
+ * and can map a large payload separately from its headers.
  *
  * Locks: vnet_rxlock (a spin lock) covers the completed receive
  * buffers, and is taken inside the receive queue's vq_lock. vnet_txlock
@@ -29,22 +29,30 @@
 #include <sys/kthread.h>
 #include <sys/mkdev.h>
 #include <sys/spinlock.h>
+#include <sys/stream.h>
 #include <sys/synch.h>
 #include <sys/systm.h>
 
 #include <net/net_profile.h>
+#include <netinet/in.h>
+#include <netinet/ip.h>
+
+#include <machine/param.h>
 
 #include "dev/virtio/virtioreg.h"
 #include "dev/virtio/virtiovar.h"
 
 #define VIRTIO_NET_F_MAC        5
 #define VIRTIO_NET_F_STATUS     16
+#define ETHERTYPE_IP            0x0800
 
 #define VN_HDRLEN       12              /* struct virtio_net_hdr, version 1 */
 #define VN_RXBUFSZ      2048
 #define VN_NRX          64
 #define VN_RX_BATCH     8
 #define VN_TX_BATCH     8
+#define VN_TX_TAIL_MIN  512
+#define VN_TX_HEAD_MAX  128
 #define VN_QSIZE        128
 #define VN_MAXUNITS     8
 
@@ -58,6 +66,7 @@ struct vnet_rxbuf {
 struct vnet_txbuf {
         struct vnet_txbuf *tb_next;
         struct vionet_softc *tb_sc;
+        mblk_t          *tb_payload;    /* held until the TX DMA is done */
         uint8_t         tb_data[VN_HDRLEN + ETHER_MAXFRAME];
 };
 
@@ -106,6 +115,7 @@ vnet_txfree(void *cookie)
 {
         struct vnet_txbuf *tb = cookie;
 
+        freemsg(tb->tb_payload);
         kmem_free(tb, sizeof(*tb));
 }
 
@@ -123,6 +133,7 @@ vnet_txget(struct vionet_softc *sc)
         spin_unlock(&sc->vnet_txlock, s);
         if (tb == NULL && (tb = kmem_alloc(sizeof(*tb), KM_NOSLEEP)) != NULL) {
                 tb->tb_sc = sc;
+                tb->tb_payload = NULL;
                 memset(tb->tb_data, 0, VN_HDRLEN);
                 NP_INC(tx_buffer_allocs);
         }
@@ -133,8 +144,11 @@ static void
 vnet_txput(struct vnet_txbuf *tb)
 {
         struct vionet_softc *sc = tb->tb_sc;
-        int s = spin_lock(&sc->vnet_txlock);
+        int s;
 
+        freemsg(tb->tb_payload);
+        tb->tb_payload = NULL;
+        s = spin_lock(&sc->vnet_txlock);
         if (sc->vnet_ntxfree < sc->vnet_txq->vq_size) {
                 tb->tb_next = sc->vnet_txfree;
                 sc->vnet_txfree = tb;
@@ -233,29 +247,88 @@ vnet_thread(void *arg)
         }
 }
 
-/* A frame out: copied after a zeroed virtio header. */
+static int
+vnet_txsubmit(struct vnet_txbuf *tb, const struct vq_seg *segs, int nout)
+{
+        uint64_t start = NP_START(tx_submit);
+        int error = vq_trysubmit_batch_notify(tb->tb_sc->vnet_txq, segs,
+            nout, tb, VN_TX_BATCH);
+
+        NP_END(tx_submit, start);
+        return error;
+}
+
+/*
+ * Map a large data block without copying it. The private transmit buffer
+ * holds the headers. Only internal STREAMS blocks can be freed under the
+ * completion lock. A short or page-spanning tail uses the copy path.
+ */
+static int
+vnet_txsplit(struct vnet_txbuf *tb, const uint8_t *header, mblk_t *payload,
+    size_t len)
+{
+        mblk_t *tail = payload->b_cont;
+        size_t prefix = MBLKL(payload), bytes;
+        uint8_t *frame = tb->tb_data + VN_HDRLEN;
+        struct vq_seg segs[2];
+
+        if ((((unsigned int)header[12] << 8) | header[13]) != ETHERTYPE_IP ||
+            tail == NULL || tail->b_cont != NULL ||
+            prefix < IP_MINHLEN || prefix > VN_TX_HEAD_MAX ||
+            DB_TYPE(payload) != M_DATA || DB_TYPE(tail) != M_DATA ||
+            ((payload->b_datap->db_flags | tail->b_datap->db_flags) &
+            DBF_EXT) != 0 ||
+            payload->b_rptr[offsetof(struct ip, ip_p)] != IPPROTO_TCP)
+                return -1;
+        bytes = MBLKL(tail);
+        if (bytes < VN_TX_TAIL_MIN || ETHER_HDRLEN + prefix + bytes != len ||
+            ((uintptr_t)tail->b_rptr & PAGEOFFSET) + bytes > PAGESIZE ||
+            ((uintptr_t)tb->tb_data & PAGEOFFSET) + VN_HDRLEN +
+            ETHER_HDRLEN + prefix > PAGESIZE)
+                return -1;
+
+        memcpy(frame, header, ETHER_HDRLEN);
+        memcpy(frame + ETHER_HDRLEN, payload->b_rptr, prefix);
+        NP_ADD(tx_copy_bytes, ETHER_HDRLEN + prefix);
+        segs[0] = (struct vq_seg){ tb->tb_data, VN_HDRLEN + ETHER_HDRLEN +
+            prefix };
+        segs[1] = (struct vq_seg){ tail->b_rptr, bytes };
+        tb->tb_payload = payload;
+        if (vnet_txsubmit(tb, segs, 2) != 0) {
+                tb->tb_payload = NULL;
+                return -1;
+        }
+        NP_INC(tx_direct_frames);
+        NP_ADD(tx_direct_bytes, bytes);
+        return 0;
+}
+
+/* A frame out. Takes ownership of the chain only for payload DMA. */
 static int
 vnet_output_msg(struct dlether *de, const uint8_t *header,
-    const struct msgb *payload, size_t len)
+    mblk_t **payload, size_t len)
 {
         struct vionet_softc *sc = de->de_softc;
         struct vnet_txbuf *tb;
         struct vq_seg seg;
-        uint64_t start;
         int error;
 
         if (len > ETHER_MAXFRAME || (tb = vnet_txget(sc)) == NULL) {
                 NP_INC(tx_errors);
                 return -1;
         }
-        dlether_copy_frame(tb->tb_data + VN_HDRLEN, header, payload, len);
+        if (sc->vnet_txq->vq_indirect != NULL &&
+            len >= ETHER_HDRLEN + VN_TX_TAIL_MIN &&
+            vnet_txsplit(tb, header, *payload, len) == 0) {
+                *payload = NULL;
+                return 0;
+        }
+
+        dlether_copy_frame(tb->tb_data + VN_HDRLEN, header, *payload, len);
         NP_ADD(tx_copy_bytes, len);
         seg.vs_buf = tb->tb_data;
         seg.vs_len = VN_HDRLEN + len;
-        start = NP_START(tx_submit);
-        error = vq_trysubmit_batch_notify(sc->vnet_txq, &seg, tb, VN_TX_BATCH);
-
-        NP_END(tx_submit, start);
+        error = vnet_txsubmit(tb, &seg, 1);
         if (error != 0) {
                 if (error == 1)
                         NP_INC(tx_ring_full);
@@ -285,7 +358,8 @@ vionet_attach(struct virtio_softc *vsc)
         }
         features = virtio_negotiate(vsc,
             ((uint64_t)1 << VIRTIO_NET_F_MAC) |
-            ((uint64_t)1 << VIRTIO_NET_F_STATUS));
+            ((uint64_t)1 << VIRTIO_NET_F_STATUS) |
+            ((uint64_t)1 << VIRTIO_F_INDIRECT_DESC));
         if (features == 0 || !virtio_has_feature(vsc, VIRTIO_NET_F_MAC)) {
                 printf("vionet: feature negotiation failed\n");
                 return -1;
@@ -311,6 +385,7 @@ vionet_attach(struct virtio_softc *vsc)
                 kmem_free(sc, sizeof(*sc));
                 return -1;
         }
+        vq_alloc_indirect(sc->vnet_txq);
         vsc->vs_child = sc;
         virtio_ready(vsc);
         for (int i = 0; i < VN_NRX; i++) {

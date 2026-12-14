@@ -7368,3 +7368,24 @@ IPv4 and TCP input skip a second pullup when their validated header
 length equals the minimum already checked. IPv4 output applies the
 same rule to its IP header. Headers with options and full-message
 pullups keep their existing behavior.
+
+## Virtio-net maps eligible IPv4 TCP payload blocks directly (2026-12-14)
+
+The post-pullup TCP upload profile counted about 279 MB copied into
+virtio-net transmit buffers across four transfers. For eligible IPv4
+TCP packets, the Ethernet output callback takes ownership of the data
+chain. Virtio-net assembles the headers in its reusable transmit buffer
+and maps the internal STREAMS payload block separately. The payload
+must have at least 512 bytes, and the headers and payload must each
+fit in one page.
+
+Two ordinary ring descriptors per frame produced ring-full drops in
+a four-flow upload. With `VIRTIO_F_INDIRECT_DESC`, virtio-net reserves
+one page of two-entry tables, one table per TX ring slot. Each split
+packet therefore takes one slot. The table page stays mapped for the
+queue's lifetime. The queue unloads each packet's data mappings before
+the completion or teardown callback frees its chain. Devices without
+the feature and packets that cannot use an indirect table use the
+contiguous transmit buffer. The caller releases those chains after
+submission, keeping external buffer callbacks outside the queue lock.
+[Virtio 1.2, §2.7.5.3](https://docs.oasis-open.org/virtio/virtio/v1.2/cs01/virtio-v1.2-cs01.html)

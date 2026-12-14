@@ -42,12 +42,13 @@ struct dlether {
                             size_t);
         /*
          * Optional output from a header and M_DATA chain. The length
-         * includes padding to ETHER_MINFRAME. The caller owns the
-         * header and chain, so the driver must copy them before
-         * returning. The queue and wait rules are those of de_output.
+         * includes padding to ETHER_MINFRAME. The driver may take the
+         * chain on success by clearing the caller's pointer to it.
+         * The caller owns the header, which is valid only during the
+         * call. The queue and wait rules are those of de_output.
          */
         int             (*de_output_msg)(struct dlether *, const uint8_t *,
-                            const struct msgb *, size_t);
+                            struct msgb **, size_t);
         /*
          * Optional: take every frame (on) or only the station's and
          * group ones (off), as the first stream turns DL_PROMISC_PHYS on

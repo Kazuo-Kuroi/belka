@@ -23,7 +23,8 @@
         X(tcp_tx_allocs) X(tcp_tx_copy_bytes) X(tcp_tx_resource_drops) \
         X(tcp_retransmit_data) X(tcp_rto) X(tcp_peer_window_blocks) \
         X(tcp_cwnd_blocks) X(tcp_nagle_blocks) \
-        X(tcp_peer_window_wait_ns) X(tcp_cwnd_wait_ns)
+        X(tcp_peer_window_wait_ns) X(tcp_cwnd_wait_ns) \
+        X(tx_direct_frames) X(tx_direct_bytes)
 
 #define NET_PROFILE_TIMERS(X) \
         X(rx_dispatch) X(rx_refill) X(tx_submit) X(syncq_wait) \

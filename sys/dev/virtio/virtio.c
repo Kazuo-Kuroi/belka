@@ -85,6 +85,27 @@ vq_init(struct virtqueue *vq, int size)
         return 0;
 }
 
+/* Optional two-entry TX tables. Called before the device is ready. */
+void
+vq_alloc_indirect(struct virtqueue *vq)
+{
+        struct page *tables;
+        struct pci_dev *pd = vq->vq_sc->vs_pci;
+
+        if (!virtio_has_feature(vq->vq_sc, VIRTIO_F_INDIRECT_DESC) ||
+            vq->vq_size < 2 ||
+            vq->vq_size * sizeof(*vq->vq_indirect) > PAGESIZE)
+                return;
+        tables = page_alloc(0, PA_ZERO);
+        if (tables == NULL)
+                return;
+        if (pci_dma_load(pd, page_to_pa(tables), PAGESIZE) != 0) {
+                page_free(tables, 0);
+                return;
+        }
+        vq->vq_indirect = page_to_kva(tables);
+}
+
 /* Descriptors a request needs: one per page each segment touches. */
 int
 vq_descriptors_needed(const struct vq_seg *segs, int nsegs)
@@ -152,6 +173,39 @@ vq_prepare(struct virtqueue *vq, const struct vq_seg *segs, int nout,
         return head;
 }
 
+/* Map two page-contained readable buffers using a single ring descriptor. */
+static int
+vq_prepare_indirect(struct virtqueue *vq, const struct vq_seg *segs,
+    void *cookie)
+{
+        uint16_t head = vq->vq_free_head;
+        volatile struct vring_desc *d = &vq->vq_desc[head];
+        struct vring_desc *table = vq->vq_indirect[head];
+        struct pci_dev *pd = vq->vq_sc->vs_pci;
+
+        for (int i = 0; i < 2; i++) {
+                paddr_t pa;
+
+                if (hat_kextract((uintptr_t)segs[i].vs_buf, &pa) != 0)
+                        panic("vq_submit: buffer %p is not mapped",
+                            segs[i].vs_buf);
+                if (pci_dma_load(pd, pa, segs[i].vs_len) != 0) {
+                        if (i != 0)
+                                pci_dma_unload(pd, table[0].addr, table[0].len);
+                        return -1;
+                }
+                table[i] = (struct vring_desc){ pa, (uint32_t)segs[i].vs_len,
+                    i == 0 ? VRING_DESC_F_NEXT : 0, i == 0 ? 1 : 0 };
+        }
+        d->addr = kva_to_phys(table);
+        d->len = sizeof(*vq->vq_indirect);
+        d->flags = VRING_DESC_F_INDIRECT;
+        vq->vq_free_head = d->next;
+        vq->vq_nfree--;
+        vq->vq_cookie[head] = cookie;
+        return head;
+}
+
 /* Notify after the available index is visible. vq_lock is held. */
 static void
 vq_kick(struct virtqueue *vq)
@@ -201,12 +255,13 @@ vq_publish(struct virtqueue *vq, uint16_t idx, unsigned int batch)
  * Queue a request of nout device-readable segments followed by nin
  * device-writable ones, waiting for free descriptors if wait (else
  * returning 1 if there are too few now), then publish it with the
- * requested notification policy. The cookie is passed to the completion
- * callback. Returns 0, or -1 if the request cannot fit or be mapped.
+ * requested notification policy. An indirect request has two readable
+ * buffers, each contained in one page. The cookie is passed to the
+ * completion callback. Returns 0, or -1 if it cannot fit or be mapped.
  */
 static int
 vq_submit1(struct virtqueue *vq, const struct vq_seg *segs, int nout,
-    int nin, void *cookie, int wait, unsigned int batch)
+    int nin, void *cookie, int wait, unsigned int batch, int indirect)
 {
         int need = vq_descriptors_needed(segs, nout + nin);
         uint16_t idx;
@@ -214,6 +269,12 @@ vq_submit1(struct virtqueue *vq, const struct vq_seg *segs, int nout,
 
         if (need == 0 || need > vq->vq_size)
                 return -1;
+        if (indirect) {
+                if (vq->vq_indirect == NULL || need != 2 ||
+                    segs[0].vs_len == 0 || segs[1].vs_len == 0)
+                        return -1;
+                need = 1;
+        }
         s = spin_lock(&vq->vq_lock);
         /* The device may be done before its interrupt thread runs. */
         if (!wait && vq->vq_nfree < need)
@@ -227,7 +288,8 @@ vq_submit1(struct virtqueue *vq, const struct vq_seg *segs, int nout,
                 s = spin_lock(&vq->vq_lock);
         }
 
-        head = vq_prepare(vq, segs, nout, nin, cookie, need);
+        head = indirect ? vq_prepare_indirect(vq, segs, cookie) :
+            vq_prepare(vq, segs, nout, nin, cookie, need);
         if (head < 0) {
                 spin_unlock(&vq->vq_lock, s);
                 return -1;
@@ -244,7 +306,7 @@ int
 vq_submit(struct virtqueue *vq, const struct vq_seg *segs, int nout,
     int nin, void *cookie)
 {
-        return vq_submit1(vq, segs, nout, nin, cookie, 1, 1);
+        return vq_submit1(vq, segs, nout, nin, cookie, 1, 1, 0);
 }
 
 /* Never waits (for STREAMS procedures): 1 if the ring is full now. */
@@ -252,15 +314,17 @@ int
 vq_trysubmit(struct virtqueue *vq, const struct vq_seg *segs, int nout,
     int nin, void *cookie)
 {
-        return vq_submit1(vq, segs, nout, nin, cookie, 0, 1);
+        return vq_submit1(vq, segs, nout, nin, cookie, 0, 1, 0);
 }
 
-/* Nonblocking, one readable buffer, with a bounded notification batch. */
+/* Nonblocking and batched. Two buffers require one indirect ring entry. */
 int
-vq_trysubmit_batch_notify(struct virtqueue *vq, const struct vq_seg *seg,
-    void *cookie, unsigned int batch)
+vq_trysubmit_batch_notify(struct virtqueue *vq, const struct vq_seg *segs,
+    int nout, void *cookie, unsigned int batch)
 {
-        return vq_submit1(vq, seg, 1, 0, cookie, 0, batch);
+        if (nout != 1 && nout != 2)
+                return -1;
+        return vq_submit1(vq, segs, nout, 0, cookie, 0, batch, nout == 2);
 }
 
 /*
@@ -296,6 +360,32 @@ vq_submit_rx_batch(struct virtqueue *vq, const struct vq_rxbuf *bufs,
         return posted;
 }
 
+/* Unload a request's data and return its slot count and last ring slot. */
+static unsigned int
+vq_unload_chain(struct virtqueue *vq, uint16_t id, uint16_t *last)
+{
+        struct pci_dev *pd = vq->vq_sc->vs_pci;
+        unsigned int n = 1;
+
+        *last = id;
+        if ((vq->vq_desc[id].flags & VRING_DESC_F_INDIRECT) != 0) {
+                const struct vring_desc *table = vq->vq_indirect[id];
+
+                for (int i = 0; i < 2; i++)
+                        pci_dma_unload(pd, table[i].addr, table[i].len);
+                return n;
+        }
+        for (;;) {
+                volatile struct vring_desc *d = &vq->vq_desc[*last];
+
+                pci_dma_unload(pd, d->addr, d->len);
+                if ((d->flags & VRING_DESC_F_NEXT) == 0)
+                        return n;
+                *last = d->next;
+                n++;
+        }
+}
+
 /*
  * Collect completed requests: return each chain to the free list and
  * call the completion callback. vq_lock is held. Returns nonzero if
@@ -308,7 +398,8 @@ vq_reap(struct virtqueue *vq)
 
         while (vq->vq_last_used != vq->vq_used->idx) {
                 volatile struct vring_used_elem *e;
-                uint16_t id, last, n = 1;
+                uint16_t id, last;
+                unsigned int n;
                 uint32_t len;
                 void *cookie;
 
@@ -319,14 +410,7 @@ vq_reap(struct virtqueue *vq)
                 cookie = vq->vq_cookie[id];
                 vq->vq_cookie[id] = NULL;
 
-                for (last = id;; last = vq->vq_desc[last].next) {
-                        pci_dma_unload(vq->vq_sc->vs_pci,
-                            vq->vq_desc[last].addr, vq->vq_desc[last].len);
-                        if ((vq->vq_desc[last].flags &
-                            VRING_DESC_F_NEXT) == 0)
-                                break;
-                        n++;
-                }
+                n = vq_unload_chain(vq, id, &last);
                 vq->vq_desc[last].next = vq->vq_free_head;
                 vq->vq_free_head = id;
                 vq->vq_nfree = (uint16_t)(vq->vq_nfree + n);
@@ -408,21 +492,23 @@ vq_teardown(struct virtqueue *vq, void (*drop)(void *))
         vq_release_intr(vq);
         for (uint16_t id = 0; id < vq->vq_size; id++) {
                 void *cookie = vq->vq_cookie[id];
+                uint16_t last;
 
                 if (cookie == NULL)
                         continue;
-                for (uint16_t d = id;; d = vq->vq_desc[d].next) {
-                        pci_dma_unload(pd, vq->vq_desc[d].addr,
-                            vq->vq_desc[d].len);
-                        if ((vq->vq_desc[d].flags & VRING_DESC_F_NEXT) == 0)
-                                break;
-                }
+                (void)vq_unload_chain(vq, id, &last);
                 vq->vq_cookie[id] = NULL;
                 if (drop != NULL)
                         drop(cookie);
         }
         pci_dma_unload(pd, ring, PAGESIZE);
         pci_dma_unload(pd, used, PAGESIZE);
+        if (vq->vq_indirect != NULL) {
+                paddr_t tables = kva_to_phys(vq->vq_indirect);
+
+                pci_dma_unload(pd, tables, PAGESIZE);
+                page_free(pa_to_page(tables), 0);
+        }
         page_free(pa_to_page(ring), 0);
         page_free(pa_to_page(used), 0);
         kmem_free(vq->vq_cookie, (size_t)vq->vq_size * sizeof(void *));

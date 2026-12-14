@@ -647,7 +647,7 @@ de_unitdata(queue_t *q, mblk_t *mp)
         header[12] = (uint8_t)(sap >> 8);
         header[13] = (uint8_t)sap;
         if (de->de_output_msg != NULL) {
-                error = de->de_output_msg(de, header, mp->b_cont, frame);
+                error = de->de_output_msg(de, header, &mp->b_cont, frame);
                 freemsg(mp);
         } else {
                 uint8_t *buf = kmem_alloc(frame, KM_NOSLEEP);

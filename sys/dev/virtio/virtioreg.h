@@ -23,6 +23,7 @@
 #define VIRTIO_STATUS_FAILED            0x80
 
 /* Transport-independent feature bits. */
+#define VIRTIO_F_INDIRECT_DESC          28
 #define VIRTIO_F_VERSION_1              32
 
 /* Device types. */
@@ -66,6 +67,7 @@
 /* Split virtqueue. */
 #define VRING_DESC_F_NEXT               1
 #define VRING_DESC_F_WRITE              2
+#define VRING_DESC_F_INDIRECT           4
 
 struct vring_desc {
         uint64_t        addr;

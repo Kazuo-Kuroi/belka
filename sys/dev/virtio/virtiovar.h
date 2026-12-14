@@ -18,9 +18,9 @@
  * page, so they may lie anywhere in the kernel address space; one
  * segment may therefore become several descriptors.
  *
- * Locking: vq_lock protects a virtqueue's rings, free list, and cookies.
- * The completion callback runs with vq_lock held, from the queue's
- * interrupt thread, and may only wake threads.
+ * Locking: vq_lock protects a virtqueue's rings, indirect tables, free
+ * list, and cookies. Completion callbacks run under vq_lock and must
+ * not block.
  */
 
 #ifndef _DEV_VIRTIO_VIRTIOVAR_H_
@@ -61,6 +61,7 @@ struct virtqueue {
         uint16_t        vq_last_used;
         uint16_t        vq_unnotified;  /* entries awaiting notification */
         volatile struct vring_desc *vq_desc;
+        struct vring_desc (*vq_indirect)[2]; /* optional table per head */
         volatile struct vring_avail *vq_avail;
         volatile struct vring_used *vq_used;
         volatile uint16_t *vq_notify;
@@ -97,9 +98,10 @@ uint64_t virtio_cfg_read64(struct virtio_softc *, int);
 
 /* Virtqueues (virtio.c). */
 int vq_init(struct virtqueue *, int);
+void vq_alloc_indirect(struct virtqueue *);
 int vq_submit(struct virtqueue *, const struct vq_seg *, int, int, void *);
 int vq_trysubmit(struct virtqueue *, const struct vq_seg *, int, int, void *);
-int vq_trysubmit_batch_notify(struct virtqueue *, const struct vq_seg *,
+int vq_trysubmit_batch_notify(struct virtqueue *, const struct vq_seg *, int,
     void *, unsigned int);
 unsigned int vq_submit_rx_batch(struct virtqueue *, const struct vq_rxbuf *,
     unsigned int);
