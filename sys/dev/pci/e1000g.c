@@ -666,6 +666,105 @@ pch_ulp_off(struct e1000g_softc *sc)
         (void)e1k_read(sc, E1000_STATUS);
 }
 
+/* A high-page PHY register's bits clr cleared and set set; was, as read. */
+static int
+pch_phy_rmw(struct e1000g_softc *sc, int page, int reg, uint16_t clr,
+    uint16_t set, uint16_t *was)
+{
+        uint16_t v;
+
+        if (pch_phy_high(sc, page, reg, E1000_MDIC_OP_READ, &v) != 0)
+                return -1;
+        if (was != NULL)
+                *was = v;
+        v = (uint16_t)((v & ~clr) | set);
+        return pch_phy_high(sc, page, reg, E1000_MDIC_OP_WRITE, &v);
+}
+
+/*
+ * The PHY's wake-up state undone. A system that shut down or slept with
+ * wake-on-LAN, or firmware, can leave the PHY waking the host and
+ * filtering for itself: answering MDIO, keeping its link, and passing
+ * no frames on. So, as a driver must after a PHY reset and when coming
+ * back from sleep: host wake-up off; with no management firmware, also
+ * automatic LPI off, the SMBus release kept disabled, the multicast
+ * table reset off, and the proxy control (page 800) cleared. MDIO is
+ * owned.
+ */
+static void
+pch_wakeup_off(struct e1000g_softc *sc)
+{
+        uint16_t found = 0xffff, lpi = 0xffff, mem = 0xffff, cgf = 0xffff;
+        uint16_t gen, v;
+
+        (void)pch_phy_rmw(sc, PCH_PORT_GEN_CFG_PAGE, PCH_PORT_GEN_CFG,
+            PCH_WUC_HOST_WU, 0, &found);
+        if ((e1k_read(sc, E1000_FWSM) & E1000_FWSM_FW_VALID) == 0) {
+                (void)pch_phy_rmw(sc, PCH_LPI_GPIO_PAGE, PCH_LPI_GPIO,
+                    PCH_LPI_GPIO_AUTO_EN, 0, &lpi);
+                (void)pch_phy_rmw(sc, PCH_MEMPWR_PAGE, PCH_MEMPWR, 0,
+                    PCH_MEMPWR_DIS_SMB_RELEASE, &mem);
+                (void)pch_phy_rmw(sc, PCH_CGFREG_PAGE, PCH_CGFREG,
+                    PCH_CGFREG_MTA_RESET, 0, &cgf);
+
+                /*
+                 * Page 800 is reached with its access enabled in the
+                 * wake-up control, and each register through an address
+                 * and a data register; the control is put back after.
+                 */
+                if (pch_phy_high(sc, PCH_PORT_GEN_CFG_PAGE, PCH_PORT_GEN_CFG,
+                    E1000_MDIC_OP_READ, &gen) == 0) {
+                        uint16_t on = (uint16_t)((gen | PCH_WUC_ENABLE) &
+                            ~(PCH_WUC_HOST_WU | PCH_WUC_ME_WU));
+                        uint16_t sel = (uint16_t)(PCH_WUC_PAGE <<
+                            PCH_PHY_PAGE_SHIFT), reg = PCH_PROXY_CTRL;
+
+                        v = 0;
+                        if (pch_phy_high(sc, PCH_PORT_GEN_CFG_PAGE,
+                            PCH_PORT_GEN_CFG, E1000_MDIC_OP_WRITE, &on) == 0 &&
+                            pch_mdic(sc, PCH_PHY_HIGH_ADDR,
+                            PCH_PHY_PAGE_SELECT, E1000_MDIC_OP_WRITE,
+                            &sel) == 0 &&
+                            pch_mdic(sc, PCH_PHY_HIGH_ADDR, PCH_WUC_ADDRESS,
+                            E1000_MDIC_OP_WRITE, &reg) == 0)
+                                (void)pch_mdic(sc, PCH_PHY_HIGH_ADDR,
+                                    PCH_WUC_DATA, E1000_MDIC_OP_WRITE, &v);
+                        (void)pch_phy_high(sc, PCH_PORT_GEN_CFG_PAGE,
+                            PCH_PORT_GEN_CFG, E1000_MDIC_OP_WRITE, &gen);
+                }
+        }
+        if (boot_option("e1000g_report"))
+                printf("%s: PHY PORT_GEN_CFG %#x LPI_GPIO %#x MEMPWR %#x "
+                    "CGFREG %#x as found\n", sc->e1k_dl.de_name, found, lpi,
+                    mem, cgf);
+}
+
+/*
+ * The 100 series PHY's settings for the link's speed, at each link up:
+ * its PLL clock gate delay, and the gap its receive buffer keeps
+ * between pointers (at least 0x18 at 1000 Mb/s). MDIO is owned.
+ */
+static void
+pch_link_phy(struct e1000g_softc *sc, int gig)
+{
+        uint16_t v;
+
+        (void)pch_phy_rmw(sc, PCH_PLL_GATE_PAGE, PCH_PLL_GATE,
+            PCH_PLL_GATE_MASK, gig ? 0xfa : 0x3e8, NULL);
+        if (!gig) {
+                v = PCH_PTR_GAP_SLOW;
+                (void)pch_phy_high(sc, PCH_PTR_GAP_PAGE, PCH_PTR_GAP,
+                    E1000_MDIC_OP_WRITE, &v);
+        } else if (pch_phy_high(sc, PCH_PTR_GAP_PAGE, PCH_PTR_GAP,
+            E1000_MDIC_OP_READ, &v) == 0 &&
+            ((v & PCH_PTR_GAP_MASK) >> PCH_PTR_GAP_SHIFT) < PCH_PTR_GAP_MIN) {
+                v = (uint16_t)((v & ~PCH_PTR_GAP_MASK) |
+                    PCH_PTR_GAP_MIN << PCH_PTR_GAP_SHIFT);
+                (void)pch_phy_high(sc, PCH_PTR_GAP_PAGE, PCH_PTR_GAP,
+                    E1000_MDIC_OP_WRITE, &v);
+        }
+}
+
 /*
  * For e1000g_report: what the PHY negotiated (its control and status,
  * both sides' abilities, 1000BASE-T's), and the MAC registers that say
@@ -678,6 +777,7 @@ pch_report(struct e1000g_softc *sc)
             MII_GTCR, MII_GTSR };
         uint16_t v[sizeof(regs) / sizeof(regs[0])];
         uint16_t smb = 0xffff, ulp = 0xffff;
+        uint16_t gen = 0xffff, gap = 0xffff, gate = 0xffff;
         int got = 0;
         uint32_t k1 = 0xffffffff;
 
@@ -696,6 +796,12 @@ pch_report(struct e1000g_softc *sc)
                     E1000_MDIC_OP_READ, &smb);
                 (void)pch_phy_high(sc, PCH_ULP_CONFIG1_PAGE, PCH_ULP_CONFIG1,
                     E1000_MDIC_OP_READ, &ulp);
+                (void)pch_phy_high(sc, PCH_PORT_GEN_CFG_PAGE, PCH_PORT_GEN_CFG,
+                    E1000_MDIC_OP_READ, &gen);
+                (void)pch_phy_high(sc, PCH_PTR_GAP_PAGE, PCH_PTR_GAP,
+                    E1000_MDIC_OP_READ, &gap);
+                (void)pch_phy_high(sc, PCH_PLL_GATE_PAGE, PCH_PLL_GATE,
+                    E1000_MDIC_OP_READ, &gate);
                 pch_release(sc);
         }
         if (got == (int)(sizeof(regs) / sizeof(regs[0])))
@@ -711,6 +817,8 @@ pch_report(struct e1000g_softc *sc)
             e1k_read(sc, E1000_CTRL_EXT), e1k_read(sc, E1000_FWSM),
             e1k_read(sc, E1000_EXTCNF_CTRL), e1k_read(sc, E1000_FEXTNVM6),
             k1, smb, ulp);
+        printf("%s: PHY PORT_GEN_CFG %#x PTR_GAP %#x PLL_GATE %#x\n",
+            sc->e1k_dl.de_name, gen, gap, gate);
 }
 
 /*
@@ -796,6 +904,10 @@ pch_k1(struct e1000g_softc *sc, int up, uint32_t st)
         if (!up || E1000_STATUS_SPEED(st) < 2) {
                 e1k_write(sc, E1000_FEXTNVM6,
                     fext & ~E1000_FEXTNVM6_REQ_PLL_CLK);
+                if (up && pch_acquire(sc) == 0) {
+                        pch_link_phy(sc, 0);
+                        pch_release(sc);
+                }
                 return;
         }
         if (pch_acquire(sc) != 0) {
@@ -803,6 +915,7 @@ pch_k1(struct e1000g_softc *sc, int up, uint32_t st)
                     sc->e1k_dl.de_name);
                 return;
         }
+        pch_link_phy(sc, 1);
         e1k_write(sc, E1000_KMRNCTRLSTA,
             E1000_KMRN_OFFSET(E1000_KMRN_K1_CONFIG) | E1000_KMRN_REN);
         (void)e1k_read(sc, E1000_STATUS);
@@ -933,6 +1046,7 @@ pch_reset(struct e1000g_softc *sc)
                 return -1;
         }
         pch_ulp_off(sc);
+        pch_wakeup_off(sc);
         if (pch_phy_read(sc, MII_BMCR, &bmcr) == 0)
                 (void)pch_phy_write(sc, MII_BMCR, (uint16_t)((bmcr &
                     ~(MII_BMCR_PDOWN | MII_BMCR_ISOLATE)) |

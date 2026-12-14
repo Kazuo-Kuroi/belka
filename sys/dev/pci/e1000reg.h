@@ -127,6 +127,33 @@
 #define  PCH_ULP_EN_LANPHYPC    (1u << 10)
 #define  PCH_ULP_DIS_CLR_STICKY (1u << 11)
 #define  PCH_ULP_DIS_SMB_PERST  (1u << 12)
+#define PCH_PORT_GEN_CFG_PAGE   769             /* wake-up control */
+#define PCH_PORT_GEN_CFG        17
+#define  PCH_WUC_ENABLE         (1u << 2)       /* page 800 reachable */
+#define  PCH_WUC_HOST_WU        (1u << 4)       /* the PHY wakes the host */
+#define  PCH_WUC_ME_WU          (1u << 5)
+#define PCH_LPI_GPIO_PAGE       772
+#define PCH_LPI_GPIO            18
+#define  PCH_LPI_GPIO_AUTO_EN   (1u << 11)
+#define PCH_MEMPWR_PAGE         772
+#define PCH_MEMPWR              26
+#define  PCH_MEMPWR_DIS_SMB_RELEASE (1u << 4)
+#define PCH_PLL_GATE_PAGE       772             /* the PLL clock gate delay */
+#define PCH_PLL_GATE            28
+#define  PCH_PLL_GATE_MASK      0x07ff
+#define PCH_CGFREG_PAGE         772
+#define PCH_CGFREG              29
+#define  PCH_CGFREG_MTA_RESET   (1u << 1)
+#define PCH_PTR_GAP_PAGE        776             /* 100 series: buffer gap */
+#define PCH_PTR_GAP             20
+#define  PCH_PTR_GAP_SHIFT      2
+#define  PCH_PTR_GAP_MASK       (0x3ffu << 2)
+#define  PCH_PTR_GAP_MIN        0x18
+#define  PCH_PTR_GAP_SLOW       0xc023          /* at 10 and 100 Mb/s */
+#define PCH_WUC_PAGE            800             /* the wake-up registers */
+#define PCH_WUC_ADDRESS         0x11            /* through these two */
+#define PCH_WUC_DATA            0x12
+#define PCH_PROXY_CTRL          70
 
 /* Interrupts. */
 #define E1000_ICR               0x00c0          /* causes; write 1 to clear */

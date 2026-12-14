@@ -7267,3 +7267,24 @@ setting `pch_k1` makes are still in place.
   order come from FreeBSD's BSD-licensed Intel e1000 code (the ULP exit
   without firmware). With `e1000g_report`, the two PHY registers are
   printed as found and in each report.
+- **Result of that (the same day):** the PHY was not forced to SMBus
+  (CV_SMB_CTRL `0x8000`), and ULP_CONFIG1 held only `0x800`, which the
+  driver cleared. Still nothing received. SMBus mode was not it.
+- **Decision:** the driver now also makes the PHY settings that the
+  same reference makes after a PHY reset, on resume, and at link up,
+  none of which Belka made before:
+  - after reset, host wake-up off (page 769, register 17, bit 4);
+  - with no management firmware, as on resume from sleep: automatic
+    LPI off (772.18 bit 11), SMBus release kept disabled (772.26 bit 4),
+    multicast table reset off (772.29 bit 1), and the proxy control
+    cleared (page 800, register 70, reached through the wake-up access
+    enable in 769.17 bit 2 and the address and data registers 0x11 and
+    0x12). A system that shut down with wake-on-LAN sets these the
+    other way;
+  - at each link up, the PLL clock gate delay (772.28: 0xfa at 1000
+    Mb/s, 0x3e8 below) and, on the 100 series, the receive buffer's
+    pointer gap (776.20: at least 0x18 at 1000 Mb/s, 0xc023 below).
+
+  With `e1000g_report`, the wake-up registers are printed as found, and
+  each report prints the host wake-up, pointer gap and clock gate
+  registers.
