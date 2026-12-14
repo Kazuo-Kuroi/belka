@@ -119,6 +119,46 @@ test_messages(void)
         }
 }
 
+static void
+test_pullup_prefix(void)
+{
+        mblk_t *first = msg("abcd", M_DATA, 0);
+        mblk_t *second = msg("efgh", M_DATA, 0);
+        mblk_t *control = msg("!", M_PROTO, 0);
+        mblk_t *shared;
+        dblk_t *original;
+
+        CHECK(first != NULL && second != NULL && control != NULL);
+        if (first == NULL || second == NULL || control == NULL) {
+                freemsg(first);
+                freemsg(second);
+                freemsg(control);
+                return;
+        }
+        first->b_cont = second;
+        second->b_cont = control;
+        original = first->b_datap;
+        CHECK(pullupmsg(first, 3) && first->b_datap == original &&
+            MBLKL(first) == 4 && first->b_cont == second);
+        CHECK(!pullupmsg(first, 9) && first->b_datap == original &&
+            first->b_cont == second && second->b_cont == control);
+
+        shared = dupb(first);
+        CHECK(shared != NULL);
+        if (shared != NULL) {
+                CHECK(pullupmsg(first, 3) && first->b_datap != original &&
+                    shared->b_datap == original && MBLKL(shared) == 4 &&
+                    memcmp(shared->b_rptr, "abcd", 4) == 0);
+                freeb(shared);
+        }
+        CHECK(pullupmsg(first, 6) && MBLKL(first) == 6 &&
+            memcmp(first->b_rptr, "abcdef", 6) == 0 &&
+            msgdsize(first) == 8 && first->b_cont == second &&
+            second->b_cont == control &&
+            MBLKL(second) == 2 && memcmp(second->b_rptr, "gh", 2) == 0);
+        freemsg(first);
+}
+
 /* --- Queues. --- */
 
 static int srv_runs;
@@ -422,6 +462,7 @@ selftest_str(void)
 {
         failures = 0;
         test_messages();
+        test_pullup_prefix();
         test_queue_order();
         test_flow();
         test_syncq();

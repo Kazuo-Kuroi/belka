@@ -937,8 +937,8 @@ ip_input(struct ip_if *ifp, mblk_t *mp, int group)
                 goto bad;
         ip = (struct ip *)mp->b_rptr;
         hlen = IP_HLEN(ip);
-        if (IP_VERSION(ip) != 4 || hlen < IP_MINHLEN || !pullupmsg(mp,
-            (ssize_t)hlen))
+        if (IP_VERSION(ip) != 4 || hlen < IP_MINHLEN ||
+            (hlen > IP_MINHLEN && !pullupmsg(mp, (ssize_t)hlen)))
                 goto bad;
         ip = (struct ip *)mp->b_rptr;
         len = ntohs(ip->ip_len);
@@ -1622,7 +1622,7 @@ ip_usend(queue_t *q, mblk_t *mp)
         ip = (struct ip *)mp->b_rptr;
         hlen = IP_HLEN(ip);
         if (IP_VERSION(ip) != 4 || hlen < IP_MINHLEN || hlen > len ||
-            !pullupmsg(mp, (ssize_t)hlen)) {
+            (hlen > IP_MINHLEN && !pullupmsg(mp, (ssize_t)hlen))) {
                 freemsg(mp);
                 return;
         }

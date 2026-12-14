@@ -1836,7 +1836,7 @@ tcp_input_segment(mblk_t *mp, struct tcp_stack *stack, size_t hlen,
         th = mp->b_rptr + hlen;
         off = (size_t)(th[12] >> 4) * 4;
         if (off < TCP_HLEN || off > len - hlen ||
-            !pullupmsg(mp, (ssize_t)(hlen + off)))
+            (off > TCP_HLEN && !pullupmsg(mp, (ssize_t)(hlen + off))))
                 goto drop;
         th = mp->b_rptr + hlen;
         memset(&sg, 0, sizeof(sg));

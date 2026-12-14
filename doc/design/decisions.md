@@ -7356,3 +7356,15 @@ must find no Skylake GPU under QEMU. The dump of a real GPU can only be
 checked on the NUC. Once the GPU is claimed the kernel console stops
 drawing on the firmware's framebuffer, and ending the claim resets the
 GPU, so there it is run over SSH.
+
+## TCP and IPv4 limit STREAMS pullup checks to the header (2026-12-14)
+
+The checksum profile recorded about 196,600 IPv4 output packets in
+four uploads. Each TCP packet reached IPv4 with a private contiguous
+header block and could trigger three fixed-length pullup checks.
+Fixed-length checks now stop when the same-type prefix covers the
+requested bytes. They still copy an unaligned or shared first block.
+IPv4 and TCP input skip a second pullup when their validated header
+length equals the minimum already checked. IPv4 output applies the
+same rule to its IP header. Headers with options and full-message
+pullups keep their existing behavior.

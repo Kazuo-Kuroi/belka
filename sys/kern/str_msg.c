@@ -272,11 +272,13 @@ int
 pullupmsg(mblk_t *mp, ssize_t len)
 {
         unsigned char type = mp->b_datap->db_type;
-        size_t want = 0, have;
+        size_t first = MBLKL(mp), want = first, have;
         mblk_t *bp, *nmp;
         dblk_t *db;
 
-        for (bp = mp; bp != NULL && bp->b_datap->db_type == type;
+        /* A fixed prefix needs no inspection past the bytes it covers. */
+        for (bp = mp->b_cont; (len < 0 || want < (size_t)len) &&
+            bp != NULL && bp->b_datap->db_type == type;
             bp = bp->b_cont)
                 want += MBLKL(bp);
         if (len >= 0) {
@@ -284,7 +286,7 @@ pullupmsg(mblk_t *mp, ssize_t len)
                         return 0;
                 want = (size_t)len;
         }
-        if (MBLKL(mp) >= want && ((uintptr_t)mp->b_rptr & 7) == 0 &&
+        if (first >= want && ((uintptr_t)mp->b_rptr & 7) == 0 &&
             mp->b_datap->db_ref == 1)
                 return 1;
         if ((nmp = allocb(want, BPRI_MED)) == NULL)
