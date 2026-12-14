@@ -639,9 +639,6 @@ pch_ulp_off(struct e1000g_softc *sc)
                     name);
                 return;
         }
-        if (boot_option("e1000g_report"))
-                printf("%s: PHY CV_SMB_CTRL %#x ULP_CONFIG1 %#x as found\n",
-                    name, smb, ulp);
         smb &= (uint16_t)~PCH_CV_SMB_FORCE_SMBUS;
         (void)pch_phy_high(sc, PCH_CV_SMB_CTRL_PAGE, PCH_CV_SMB_CTRL,
             E1000_MDIC_OP_WRITE, &smb);
@@ -1205,10 +1202,8 @@ e1000g_attach(struct pci_dev *pd)
                 kmem_free(sc, sizeof(*sc));
                 return -1;
         }
-        if (boot_option("e1000g_report")) {
-                printf("%s: RAL0 %#x RAH0 %#x as loaded\n", name, ral, rah);
+        if (boot_option("e1000g_report"))
                 sc->e1k_trace[0] = sc->e1k_trace[1] = 12;
-        }
         /*
          * Written back whole: the address, valid, and RAH's other fields
          * (address select, pool) zero, so the filter matches it as the

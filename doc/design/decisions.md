@@ -7288,3 +7288,20 @@ setting `pch_k1` makes are still in place.
   With `e1000g_report`, the wake-up registers are printed as found, and
   each report prints the host wake-up, pointer gap and clock gate
   registers.
+- **Result of that (the same day):** the NUC leased an address on
+  every boot. PORT_GEN_CFG came out of reset as `0x383c`, with host
+  wake-up (bit 4) set, and reads `0x382c` once cleared. The other
+  wake-up registers were already as the driver leaves them (LPI_GPIO
+  `0x40c9`, MEMPWR `0x2fff`, CGFREG `0xff00`). So the cause was most
+  likely the PHY left in host wake-up by whatever ran before. In that
+  mode the PHY keeps its link and its receivers good but hands frames
+  to its own wake-up logic, not the MAC. That also explains why the
+  fault came and went between boots. The link-up clock gate and pointer
+  gap changed in the same commit, so they cannot be ruled out entirely,
+  but nothing pointed at them.
+- **Closed:** the fix stays as committed. The two one-off attach
+  prints are gone (RAL0 and RAH0 as loaded, the SMBus and ULP
+  registers as found), since neither was it. `e1000g_report` keeps the
+  frame trace, the wake-up registers as found and the PHY lines, and
+  `e1000g_promisc` stays, for the next network card that misbehaves.
+
