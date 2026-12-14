@@ -1,0 +1,52 @@
+.\" Copyright (c) 2026 Setsuna Software L.C.
+.\" Created: 2026-12-13
+.\" SPDX-License-Identifier: MIT
+.Dd December 13, 2026
+.Dt SKLD 8
+.Os Belka
+.Sh NAME
+.Nm skld
+.Nd a Skylake display driver in user mode
+.Sh SYNOPSIS
+.Nm
+.Op Fl dr
+.Op Ar /dev/pci/B:DD.F
+.Nm
+.Fl T
+.Sh DESCRIPTION
+.Nm
+drives the display of an Intel Skylake GPU (HD Graphics and Iris
+5xx) from user mode, through the GPU's PCI handle and libgfx.
+Given no handle, it takes the first Skylake GPU it finds.
+For now it only reads the display: modesetting is to come.
+.Pp
+It claims the GPU, maps its registers, sets the claim's watchdog, and
+says what the GPU is and which transcoders the firmware left running,
+with their sizes.
+.Bl -tag -width Ds
+.It Fl d
+Print the display's whole state: the power wells and who asked for
+them, the CD clock and DPLLs, the ports and the DPLL each is on, the
+transcoders with their ports, modes and timings, and each pipe's
+enabled planes with their sizes, formats, tiling, strides and
+surfaces.
+.It Fl r
+As
+.Fl d ,
+with every register read printed as its offset and value.
+.It Fl T
+Check the state dump against a made-up register file, with no GPU,
+and say how many checks failed.
+.El
+.Sh CAVEATS
+Once the GPU is claimed, the kernel console no longer draws on the
+firmware's framebuffer, and ending the claim resets the GPU.
+On a machine whose console is that framebuffer, run
+.Nm
+over the network or a serial line.
+.Sh SEE ALSO
+.Xr rv100d 8
+.Sh STANDARDS
+Register offsets and fields are from Intel's public Skylake
+Programmer's Reference Manuals, Volume 2c (Registers), Volume 4
+(Configurations) and Volume 12 (Display).

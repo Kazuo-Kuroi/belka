@@ -7305,3 +7305,44 @@ setting `pch_k1` makes are still in place.
   frame trace, the wake-up registers as found and the PHY lines, and
   `e1000g_promisc` stays, for the next network card that misbehaves.
 
+
+## skld: the Skylake driver's skeleton and state dump (2026-12-13)
+
+**Context:** stage 2 of the Skylake plan. Stage 1 starts the
+display-only VT-d unit when the GPU is claimed. The next stages program
+the display, so first the driver has to show what the firmware left:
+which power wells, clocks, ports, transcoders and planes are on.
+
+**Decision:** `usr/sbin/skld`, on libgfx, in the shape of rv100d:
+- **The program** (`skld.c`): the GPU found by the device IDs in
+  Volume 4's table, or named, and claimed. BAR 0 (16 MB: registers in
+  the first 2 MB, the global GTT in the last 8) is mapped uncached, and
+  the watchdog is set. It prints the device, revision, BAR sizes and
+  the transcoders that run. Memory decoding, which the firmware leaves
+  on for its framebuffer, is all reading needs. Only if it is off is
+  the claim enabled, which needs the IOMMU.
+- **The dump** (`skl_dump.c`, `-d`): the power wells with who asked for
+  each (firmware's PWR_WELL_CTL1, the driver's CTL2) and the fuse and
+  DC state registers. Then the CD clock and DPLL 0's VCO, and DPLLs 0
+  to 3: enabled, locked, and DP link rate or HDMI configuration. Then
+  the port straps, each DDI's buffer, lanes and the DPLL that clocks
+  it. Then transcoders A, B, C and EDP: running, port, HDMI, DVI or DP
+  mode, bits per colour and timings. Last, each pipe's source size,
+  frame counter and cursor, and its enabled planes' size, position,
+  format, tiling, stride in bytes, surface and offset. `-r` also prints
+  every register read. It only reads; a register in a power well that
+  is off reads zero.
+- Register offsets and fields are from Intel's public Skylake PRMs:
+  Volume 2c (Registers, parts 1 and 2), Volume 4 (Configurations) and
+  Volume 12 (Display), now at cdrdv2-public.intel.com. A field the PRM
+  text did not confirm is printed raw, not named (the cursor control,
+  the pixel formats it does not list).
+- The dump reads through a callback, so `-T` checks it against a
+  made-up register file: an HDMI 1920x1080 transcoder B on DDI B,
+  clocked by DPLL 1, with an X-tiled plane on pipe B.
+
+**Testing:** utiltest runs `skld -T` (no failures), and `skld`, which
+must find no Skylake GPU under QEMU. The dump of a real GPU can only be
+checked on the NUC. Once the GPU is claimed the kernel console stops
+drawing on the firmware's framebuffer, and ending the claim resets the
+GPU, so there it is run over SSH.

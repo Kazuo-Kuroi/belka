@@ -1,0 +1,136 @@
+/*
+ * Copyright (c) 2026 Setsuna Software L.C.
+ * Created: 2026-12-13
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
+ * Skylake display registers, as skld reads them. Offsets and fields
+ * are from Intel's public Skylake PRM: Volume 2c, Command Reference:
+ * Registers (parts 1 and 2), and Volume 12, Display. All are in the
+ * MMIO half of BAR 0 (GTTMMADR): 16 MB, registers in its first 2 MB,
+ * the global GTT in its last 8.
+ *
+ * A register in a power well that is off reads as zero.
+ */
+
+#ifndef _SKLREG_H_
+#define _SKLREG_H_
+
+#define SKL_BAR_MMIO            0       /* GTTMMADR */
+#define SKL_BAR_APERTURE        2       /* GMADR */
+#define SKL_MMIO_SIZE           0x200000
+
+/* Power. */
+#define SKL_FUSE_STATUS         0x42000
+#define SKL_PWR_WELL_CTL1       0x45400 /* the firmware's requests */
+#define SKL_PWR_WELL_CTL2       0x45404 /* the driver's */
+#define   SKL_PW2_REQ           (1u << 31)
+#define   SKL_PW2_STATE         (1u << 30)
+#define   SKL_PW1_REQ           (1u << 29)
+#define   SKL_PW1_STATE         (1u << 28)
+#define   SKL_PW_DDI_D_REQ      (1u << 9)
+#define   SKL_PW_DDI_D_STATE    (1u << 8)
+#define   SKL_PW_DDI_C_REQ      (1u << 7)
+#define   SKL_PW_DDI_C_STATE    (1u << 6)
+#define   SKL_PW_DDI_B_REQ      (1u << 5)
+#define   SKL_PW_DDI_B_STATE    (1u << 4)
+#define   SKL_PW_DDI_AE_REQ     (1u << 3)
+#define   SKL_PW_DDI_AE_STATE   (1u << 2)
+#define   SKL_PW_MISC_IO_REQ    (1u << 1)
+#define   SKL_PW_MISC_IO_STATE  (1u << 0)
+#define SKL_DC_STATE_EN         0x45504
+#define   SKL_DC_STATE_MASK     0x3     /* dynamic DC state enable */
+
+/* Clocks. */
+#define SKL_CDCLK_CTL           0x46000
+#define   SKL_CDCLK_FREQ_SEL(v) (((v) >> 26) & 0x3)
+#define   SKL_CDCLK_DECIMAL(v)  ((v) & 0x7ff)   /* U10.1, MHz less 1 */
+#define SKL_LCPLL1_CTL          0x46010 /* DPLL 0 */
+#define SKL_LCPLL2_CTL          0x46014 /* DPLL 1 */
+#define SKL_WRPLL_CTL1          0x46040 /* DPLL 2 */
+#define SKL_WRPLL_CTL2          0x46060 /* DPLL 3 */
+#define   SKL_PLL_ENABLE        (1u << 31)
+#define   SKL_LCPLL1_LOCK       (1u << 30)
+
+#define SKL_DPLL_CTRL1          0x6c058 /* six bits a DPLL, DPLL n at 6n */
+#define   SKL_DPLL_OVERRIDE(n)  (1u << (6 * (n)))
+#define   SKL_DPLL_RATE(v, n)   (((v) >> (6 * (n) + 1)) & 0x7)
+#define   SKL_DPLL_SSC(n)       (1u << (6 * (n) + 4))
+#define   SKL_DPLL_HDMI(n)      (1u << (6 * (n) + 5))
+#define SKL_DPLL_CTRL2          0x6c05c /* three bits a DDI, DDI n at 3n */
+#define   SKL_DDI_CLK_OFF(n)    (1u << (15 + (n)))
+#define   SKL_DDI_CLK_SEL(v, n) (((v) >> (3 * (n) + 1)) & 0x3)
+#define   SKL_DDI_SEL_OVERRIDE(n) (1u << (3 * (n)))
+#define SKL_DPLL_STATUS         0x6c060 /* eight bits a DPLL */
+#define   SKL_DPLL_LOCK(n)      (1u << (8 * (n)))
+#define SKL_DPLL_CFGCR1(n)      (0x6c040 + 8 * ((n) - 1))  /* DPLL 1-3 */
+#define SKL_DPLL_CFGCR2(n)      (0x6c044 + 8 * ((n) - 1))
+#define   SKL_CFGCR1_ENABLE     (1u << 31)
+
+/* Ports: DDI A to E (0-4). */
+#define SKL_DDI_BUF_CTL(d)      (0x64000 + 0x100 * (d))
+#define   SKL_DDI_BUF_ENABLE    (1u << 31)
+#define   SKL_DDI_BUF_IDLE      (1u << 7)
+#define   SKL_DDI_BUF_WIDTH(v)  (((v) >> 1) & 0x7)  /* lanes less 1 */
+#define   SKL_DDI_INIT_DETECTED (1u << 0)
+#define SKL_SFUSE_STRAP         0xc2014
+#define   SKL_STRAP_PORT_B      (1u << 2)
+#define   SKL_STRAP_PORT_C      (1u << 1)
+#define   SKL_STRAP_PORT_D      (1u << 0)
+
+/*
+ * Transcoders A, B, C (0-2) and EDP (3): timings at 0x60000 + 0x1000 t,
+ * EDP's at 0x6f000; the configuration at 0x70008 + 0x1000 t, EDP's at
+ * 0x7f008.
+ */
+#define SKL_TRANS_EDP           3
+#define SKL_TRANS_BASE(t)       ((t) == SKL_TRANS_EDP ? 0x6f000 : \
+                                    0x60000 + 0x1000 * (t))
+#define SKL_TRANS_HTOTAL(t)     (SKL_TRANS_BASE(t) + 0x00)
+#define SKL_TRANS_HBLANK(t)     (SKL_TRANS_BASE(t) + 0x04)
+#define SKL_TRANS_HSYNC(t)      (SKL_TRANS_BASE(t) + 0x08)
+#define SKL_TRANS_VTOTAL(t)     (SKL_TRANS_BASE(t) + 0x0c)
+#define SKL_TRANS_VBLANK(t)     (SKL_TRANS_BASE(t) + 0x10)
+#define SKL_TRANS_VSYNC(t)      (SKL_TRANS_BASE(t) + 0x14)
+#define   SKL_TIMING_LO(v)      ((v) & 0x1fff)          /* less 1 */
+#define   SKL_TIMING_HI(v)      (((v) >> 16) & 0x1fff)  /* less 1 */
+#define SKL_TRANS_DDI_FUNC_CTL(t) (SKL_TRANS_BASE(t) + 0x400)
+#define   SKL_DDI_FUNC_ENABLE   (1u << 31)
+#define   SKL_DDI_FUNC_PORT(v)  (((v) >> 28) & 0x7)     /* 0 none, 1 B .. */
+#define   SKL_DDI_FUNC_MODE(v)  (((v) >> 24) & 0x7)
+#define   SKL_DDI_FUNC_BPC(v)   (((v) >> 20) & 0x7)
+#define SKL_TRANS_CONF(t)       ((t) == SKL_TRANS_EDP ? 0x7f008 : \
+                                    0x70008 + 0x1000 * (t))
+#define   SKL_TRANS_CONF_ENABLE (1u << 31)
+#define   SKL_TRANS_CONF_STATE  (1u << 30)
+
+/* Pipes A, B, C (0-2). */
+#define SKL_PIPE_SRCSZ(p)       (0x6001c + 0x1000 * (p))
+#define   SKL_SRCSZ_W(v)        (((v) >> 16) & 0x1fff)  /* less 1 */
+#define   SKL_SRCSZ_H(v)        ((v) & 0xfff)           /* less 1 */
+#define SKL_PIPE_FRMCNT(p)      (0x70040 + 0x1000 * (p))
+#define SKL_CUR_CTL(p)          (0x70080 + 0x1000 * (p))
+#define SKL_CUR_BASE(p)         (0x70084 + 0x1000 * (p))
+#define SKL_CUR_POS(p)          (0x70088 + 0x1000 * (p))
+
+/* Universal planes 1-3 of each pipe. */
+#define SKL_PLANE(p, n, r)      (0x70000 + 0x1000 * (p) + 0x100 * (n) + (r))
+#define SKL_PLANE_CTL(p, n)     SKL_PLANE(p, n, 0x80)
+#define   SKL_PLANE_ENABLE      (1u << 31)
+#define   SKL_PLANE_FORMAT(v)   (((v) >> 24) & 0xf)
+#define   SKL_PLANE_TILING(v)   (((v) >> 10) & 0x7)
+#define SKL_PLANE_STRIDE(p, n)  SKL_PLANE(p, n, 0x88)
+#define   SKL_STRIDE(v)         ((v) & 0x3ff)   /* 64 B lines, or tiles */
+#define SKL_PLANE_POS(p, n)     SKL_PLANE(p, n, 0x8c)
+#define SKL_PLANE_SIZE(p, n)    SKL_PLANE(p, n, 0x90)
+#define   SKL_PSIZE_W(v)        ((v) & 0x1fff)          /* less 1 */
+#define   SKL_PSIZE_H(v)        (((v) >> 16) & 0xfff)   /* less 1 */
+#define SKL_PLANE_SURF(p, n)    SKL_PLANE(p, n, 0x9c)
+#define   SKL_SURF_ADDR(v)      ((v) & 0xfffff000u)     /* graphics address */
+#define SKL_PLANE_OFFSET(p, n)  SKL_PLANE(p, n, 0xa4)
+#define SKL_PLANE_BUF_CFG(p, n) SKL_PLANE(p, n, 0x7c)
+
+#define SKL_GMBUS0              0xc5100
+
+#endif /* _SKLREG_H_ */

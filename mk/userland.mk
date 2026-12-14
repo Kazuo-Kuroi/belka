@@ -995,7 +995,7 @@ TERM_PROGS      := $(addprefix $(SYS_DIR)/,tic infocmp tput ed) \
 
 SYS_PROGS       := $(addprefix $(SYS_DIR)/,init login getty reboot uadmin dmesg gpt mount rcorder \
                    netcfg spfctl newfs_msdos fsck_msdos mksh tcsh accounts nologin syslogd swap \
-                   uvnetd rv100d)
+                   uvnetd rv100d skld)
 
 sys-progs: $(SYS_PROGS) $(STAGE3_TOOLS)
 
@@ -1368,7 +1368,8 @@ ROOT_DEPS       := $(STAGE2_TOOLS) $(STAGE3_TOOLS) $(STAGE3_DOCS) \
                    contrib/zlib/README usr/bin/chsh/chsh.1 usr/sbin/accounts/accounts.8 \
                    usr/sbin/netcfg/netcfg.8 usr/sbin/spfctl/spfctl.8 \
                    usr/sbin/uvnetd/uvnetd.8 \
-                   usr/sbin/rv100d/rv100d.8 usr/sbin/uadmin/uadmin.8) \
+                   usr/sbin/rv100d/rv100d.8 usr/sbin/skld/skld.8 \
+                   usr/sbin/uadmin/uadmin.8) \
                    contrib/ucspi-tcp/README.belka contrib/dropbear/README.belka \
                    contrib/dropbear/LICENSE $(wildcard contrib/dropbear/manpages/*) \
                    $(wildcard etc/* etc/defaults/* etc/rc.d/* etc/routed/* etc/dnscache/* etc/dnscache/root/*/* \
@@ -1487,6 +1488,18 @@ $(SYS_OBJ)/rv100d/%.o: usr/sbin/rv100d/%.c usr/sbin/rv100d/rv100.h \
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
 $(SYS_DIR)/rv100d: $(RV100D_OBJS) $(GFX_LIB) $(SYS_DEPS)
 	$(call SYS_LINK,$(RV100D_OBJS) $(GFX_LIB))
+
+# skld (usr/sbin/skld): a Skylake display driver in user mode, on libgfx.
+SKLD_SRCS       := $(wildcard usr/sbin/skld/*.c)
+SKLD_OBJS       := $(patsubst usr/sbin/skld/%.c,$(SYS_OBJ)/skld/%.o,$(SKLD_SRCS))
+
+$(SYS_OBJ)/skld/%.o: usr/sbin/skld/%.c usr/sbin/skld/skl.h \
+                usr/sbin/skld/sklreg.h usr/lib/libgfx/gfx.h sys/sys/pciio.h \
+                $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/skld: $(SKLD_OBJS) $(GFX_LIB) $(SYS_DEPS)
+	$(call SYS_LINK,$(SKLD_OBJS) $(GFX_LIB))
 
 $(SYS_OBJ)/fbtest.o: usr/tests/fbtest.c sys/sys/pciio.h $(MLIBC)
 	@mkdir -p $(dir $@)
