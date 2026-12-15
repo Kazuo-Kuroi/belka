@@ -153,7 +153,9 @@ before
 exits.
 Each fence ends with a user interrupt, which wakes
 .Nm
-through the GPU's MSI; with no MSI, fences are polled.
+through the GPU's MSI; with no MSI, or if the blitter's own interrupt
+mask cannot be set (by the CPU, or failing that by the blitter
+itself), fences are polled.
 A blitter whose active head stops moving with commands left is hung;
 .Nm
 resets that engine alone; fences not yet passed then read as passed,

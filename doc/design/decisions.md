@@ -7843,3 +7843,17 @@ Skylake's, and its Volume 2a's blitter and MI commands are the ones
 Skylake's too, without a register-by-register comparison of the two
 display volumes. It accepts both and names which it found. Not run on
 a Kaby Lake machine.
+
+### The blitter's IMR, set by the engine (2026-12-15)
+
+On the NUC, `skld -t` found GT Interrupt 0's IER and IMR and the master
+enable as written, but the blitter's own IMR (0x220a8) still all ones
+after the CPU wrote 0xfffffffe to it: MI_USER_INTERRUPT set nothing,
+and no MSI came. Volume 6 lists that IMR among the engine's context
+registers. So `skld` now writes it from the CPU, and if that does not
+read back, has the engine load it with MI_LOAD_REGISTER_IMM (Volume
+2a: 0x22 << 23 | 1, the register offset, the value), and if neither
+takes, polls its fences. When the engine set it, the stop puts the
+found value back the same way, before the ring is stopped. `skld -t`
+says which way it was set and what the IMR read; whether the LRI
+takes on the NUC is not yet known.

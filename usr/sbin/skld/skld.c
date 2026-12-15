@@ -1043,6 +1043,14 @@ test_blitter(void)
             s.bcs.b_size / 1024, s.bcs.b_gring, s.bcs.b_woken ?
             "granted the wake" : "did not answer the wake, the ring runs "
             "all the same", s.bcs.b_irqwait != NULL ? "by MSI" : "polled");
+        if (s.bcs.b_imr_by != 0)
+                check(s.bcs.b_imr_by != SKL_IMR_BY_NONE, "blitter: its user "
+                    "interrupt unmasked %s (its IMR reads %#x)",
+                    s.bcs.b_imr_by == SKL_IMR_BY_CPU ? "by the CPU" :
+                    s.bcs.b_imr_by == SKL_IMR_BY_ENGINE ? "by the engine's "
+                    "own MI_LOAD_REGISTER_IMM, the CPU's write dropped" :
+                    "by neither the CPU nor the engine: fences polled",
+                    s.bcs.b_imr_read);
         ok = skl_bcs_fence(&s.d, &s.bcs, &seq) == 0 &&
             skl_bcs_wait(&s.d, &s.bcs, seq, 200) == 0;
         check(ok, "blitter: fence %u written back (head %#x, tail %#x, "
@@ -1680,6 +1688,8 @@ static struct {
         uint32_t        gring, gstatus;
         unsigned int    fills, copies, fences, users;
         int             straddled, bad, held, irq;
+        int             imr_cpu_ro;     /* CPU writes to its IMR dropped */
+        int             lri_ro;         /* and the engine's LRI too */
         uint32_t        last[10];       /* the last blit's DWords */
 } fb;
 
@@ -1699,7 +1709,14 @@ fake_bcs_run(uint32_t tail)
         while (head != tail && !fb.bad) {
                 uint32_t hdr = fb.ring[head / 4], n = 1;
 
-                if (hdr == SKL_MI_USER_INTERRUPT) {
+                if (hdr == (SKL_MI_LOAD_REGISTER_IMM | 1u)) {
+                        uint32_t reg = fb.ring[(head / 4 + 1) % (size / 4)];
+                        uint32_t *r = fake_reg(reg, 1);
+
+                        n = 3;
+                        if (r != NULL && !fb.lri_ro)
+                                *r = fb.ring[(head / 4 + 2) % (size / 4)];
+                } else if (hdr == SKL_MI_USER_INTERRUPT) {
                         uint32_t *iir = fake_reg(SKL_GT0_IIR, 1);
 
                         fb.users++;
@@ -1798,6 +1815,8 @@ fake_wr(void *arg, uint32_t off, uint32_t val)
                 fake_bcs_run(val);
                 return;
         }
+        if (off == SKL_BCS_IMR && fb.imr_cpu_ro)
+                return;
         if (off == SKL_GT0_IIR) {               /* a 1 clears */
                 if ((v = fake_reg(off, 1)) != NULL)
                         *v &= ~val;
@@ -2386,6 +2405,36 @@ test_bcs(void)
             (frd(SKL_MASTER_INT_CTL) & SKL_MASTER_ENABLE) == 0 &&
             frd(SKL_BCS_IMR) == ~0u, "blitter: stopped, the interrupt "
             "registers as found");
+        b.b_irqwait = NULL;
+
+        /* As the NUC: the CPU's write to the engine's IMR dropped. */
+        fb.imr_cpu_ro = 1;
+        b.b_irqwait = fake_irqwait;
+        fb.users = 0;
+        *fake_reg(SKL_GT0_IIR, 1) = 0;
+        ok = skl_bcs_start(&d, &b, &why) == 0;
+        tcheck(ok && b.b_imr_by == SKL_IMR_BY_ENGINE &&
+            b.b_irqwait != NULL && frd(SKL_BCS_IMR) == ~SKL_BCS_USER &&
+            skl_bcs_fence(&d, &b, &seq) == 0 &&
+            skl_bcs_wait(&d, &b, seq, 50) == 0 &&
+            (frd(SKL_GT0_IIR) & SKL_GT0_BCS_USER) != 0,
+            "blitter: its IMR set by MI_LOAD_REGISTER_IMM when the CPU's "
+            "write is dropped, and the interrupt raised");
+        tcheck(skl_bcs_stop(&d, &b) == 0 &&
+            skl_bcs_check(&d, &b, &got, &want) == 0,
+            "blitter: stopped, its IMR put back by MI_LOAD_REGISTER_IMM");
+        fb.lri_ro = 1;
+        b.b_irqwait = fake_irqwait;
+        ok = skl_bcs_start(&d, &b, &why) == 0;
+        tcheck(ok && b.b_imr_by == SKL_IMR_BY_NONE && b.b_irqwait == NULL &&
+            skl_bcs_fence(&d, &b, &seq) == 0 &&
+            skl_bcs_wait(&d, &b, seq, 50) == 0,
+            "blitter: its IMR set by neither, fences polled");
+        tcheck(skl_bcs_stop(&d, &b) == 0 &&
+            skl_bcs_check(&d, &b, &got, &want) == 0 &&
+            (frd(SKL_MASTER_INT_CTL) & SKL_MASTER_ENABLE) == 0,
+            "blitter: stopped, the GT's interrupt registers as found");
+        fb.imr_cpu_ro = fb.lri_ro = 0;
         b.b_irqwait = NULL;
 
         *fake_reg(SKL_BCS_GFX_MODE, 1) = SKL_GFX_MODE_EXECLIST;

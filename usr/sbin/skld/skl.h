@@ -286,6 +286,10 @@ void skl_mode_print(FILE *, const struct skl_mode *);
 /* --- The blitter's ring (skl_bcs.c). --- */
 
 typedef void skl_sync_t(void);
+/* b_imr_by: the engine's user interrupt unmasked by MMIO, by LRI, or not. */
+#define SKL_IMR_BY_CPU          1
+#define SKL_IMR_BY_ENGINE       2
+#define SKL_IMR_BY_NONE         3
 /* Wait up to ms for the GPU's interrupt: >0 if one came, 0, or -1. */
 typedef int skl_irqwait_t(unsigned int);
 
@@ -300,6 +304,9 @@ struct skl_bcs {
         skl_irqwait_t   *b_irqwait;     /* NULL: fences are polled */
         unsigned int    b_nirq;         /* user interrupts taken */
         unsigned int    b_resets;       /* engine resets */
+        int             b_irqs_set;     /* GT interrupt registers changed */
+        int             b_imr_by;       /* who unmasked the user interrupt */
+        uint32_t        b_imr_read;     /* the engine's IMR then */
         int             b_on, b_woken;  /* running; the GT granted waking */
         /* The interrupt registers as found. */
         uint32_t        b_s_master, b_s_gtimr, b_s_gtier, b_s_imr;

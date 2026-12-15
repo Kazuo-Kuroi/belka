@@ -338,6 +338,7 @@
 /* Commands: MI (client 0) and 2D (client 2). */
 #define SKL_MI_NOOP             0u
 #define SKL_MI_USER_INTERRUPT   (0x02u << 23)
+#define SKL_MI_LOAD_REGISTER_IMM (0x22u << 23) /* + 1: one register */
 #define SKL_MI_SEMAPHORE_WAIT   (0x1cu << 23)   /* 4 DWords */
 #define   SKL_SEM_GGTT          (1u << 22)
 #define   SKL_SEM_POLL          (1u << 15)

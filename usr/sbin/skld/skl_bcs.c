@@ -35,7 +35,11 @@
  * can sleep on the GPU's MSI (b_irqwait), the engine's user interrupt
  * is unmasked in its own IMR, enabled in GT Interrupt 0 (bit 16, the
  * blitter's half) and let through MASTER_INT_CTL, all saved first and
- * put back at the stop. A waiter checks its fence, sleeps, and on
+ * put back at the stop. The NUC's blitter drops the CPU's writes to its
+ * own IMR, so if the write does not read back, the engine loads it
+ * with MI_LOAD_REGISTER_IMM (and puts it back the same way at the
+ * stop); if that does not read back either, fences are polled. A
+ * waiter checks its fence, sleeps, and on
  * waking turns the master enable off, clears GT Interrupt 0's bit and
  * turns it on again, so that anything still pending raises a new MSI.
  *
@@ -147,10 +151,29 @@ advance(struct skl_disp *d, struct skl_bcs *b)
 }
 
 /*
+ * The engine's IMR loaded by the engine itself (MI_LOAD_REGISTER_IMM,
+ * Volume 2a), and the ring drained so that it has been.
+ */
+static void
+imr_lri(struct skl_disp *d, struct skl_bcs *b, uint32_t v)
+{
+        if (begin(d, b, 3) != 0)
+                return;
+        emit(b, SKL_MI_LOAD_REGISTER_IMM | 1u);
+        emit(b, SKL_BCS_IMR);
+        emit(b, v);
+        advance(d, b);
+        (void)wait_for(d, SKL_BCS_HEAD, SKL_RING_HEAD_MASK, b->b_tail,
+            IDLE_US);
+}
+
+/*
  * The ring empty and enabled at b_gring, its engine's user interrupt
  * unmasked if interrupts are taken: 0, or -1 if the registers do not
  * read back.
  */
+static void user_on(struct skl_disp *, struct skl_bcs *);
+
 static int
 ring_on(struct skl_disp *d, struct skl_bcs *b)
 {
@@ -164,12 +187,41 @@ ring_on(struct skl_disp *d, struct skl_bcs *b)
         wr(d, SKL_BCS_TAIL, 0);
         wr(d, SKL_BCS_START, b->b_gring);
         wr(d, SKL_BCS_CTL, ctl);
-        if (b->b_irqwait != NULL)
-                wr(d, SKL_BCS_IMR, ~SKL_BCS_USER);
         b->b_tail = 0;
-        return rd(d, SKL_BCS_START) != b->b_gring ||
+        if (rd(d, SKL_BCS_START) != b->b_gring ||
             (rd(d, SKL_BCS_CTL) & (SKL_RING_PAGES(512) | SKL_RING_ENABLE)) !=
-            ctl || head(d) != 0 ? -1 : 0;
+            ctl || head(d) != 0)
+                return -1;
+        if (b->b_irqwait != NULL)
+                user_on(d, b);
+        return 0;
+}
+
+/*
+ * The engine's user interrupt unmasked in its own IMR. Volume 6 lists
+ * that IMR among the engine's context registers, and the NUC's blitter
+ * kept it all ones when the CPU wrote it; so if the CPU's write does not
+ * read back, the engine loads it itself (MI_LOAD_REGISTER_IMM, Volume
+ * 2a), and if that does not either, fences are polled. b_imr_by says
+ * which.
+ */
+static void
+user_on(struct skl_disp *d, struct skl_bcs *b)
+{
+        wr(d, SKL_BCS_IMR, ~SKL_BCS_USER);
+        b->b_imr_read = rd(d, SKL_BCS_IMR);
+        if ((b->b_imr_read & SKL_BCS_USER) == 0) {
+                b->b_imr_by = SKL_IMR_BY_CPU;
+                return;
+        }
+        imr_lri(d, b, ~SKL_BCS_USER);
+        b->b_imr_read = rd(d, SKL_BCS_IMR);
+        if ((b->b_imr_read & SKL_BCS_USER) == 0) {
+                b->b_imr_by = SKL_IMR_BY_ENGINE;
+                return;
+        }
+        b->b_imr_by = SKL_IMR_BY_NONE;
+        b->b_irqwait = NULL;
 }
 
 /*
@@ -224,7 +276,9 @@ skl_bcs_start(struct skl_disp *d, struct skl_bcs *b, const char **why)
         b->b_nirq = 0;
         b->b_resets = 0;
         b->b_on = 1;
-        if (b->b_irqwait != NULL)
+        b->b_imr_by = 0;
+        b->b_irqs_set = b->b_irqwait != NULL;
+        if (b->b_irqs_set)
                 irq_on(d, b);
         if (ring_on(d, b) != 0) {
                 (void)skl_bcs_stop(d, b);
@@ -432,6 +486,8 @@ skl_bcs_stop(struct skl_disp *d, struct skl_bcs *b)
 
         if (!b->b_on)
                 return 0;
+        if (b->b_imr_by == SKL_IMR_BY_ENGINE)   /* the CPU cannot */
+                imr_lri(d, b, b->b_s_imr);
         if (wait_for(d, SKL_BCS_HEAD, SKL_RING_HEAD_MASK, b->b_tail,
             IDLE_US) != 0)
                 bad = 1;
@@ -444,7 +500,7 @@ skl_bcs_stop(struct skl_disp *d, struct skl_bcs *b)
         wr(d, SKL_BCS_TAIL, b->b_s_tail);
         wr(d, SKL_BCS_START, b->b_s_start);
         wr(d, SKL_BCS_MI_MODE, SKL_UNMASKED(SKL_MI_MODE_STOP));
-        if (b->b_irqwait != NULL)
+        if (b->b_irqs_set)
                 irq_off(d, b);
         wr(d, SKL_MULTIFORCEWAKE, SKL_UNMASKED(SKL_FORCEWAKE_KERNEL));
         b->b_on = 0;
@@ -469,7 +525,7 @@ skl_bcs_check(const struct skl_disp *d, const struct skl_bcs *b,
                 { SKL_GT0_IMR, b->b_s_gtimr, ~0u },
                 { SKL_GT0_IER, b->b_s_gtier, ~0u },
         };
-        size_t n = b->b_irqwait != NULL ? 8 : 4;
+        size_t n = b->b_irqs_set ? 8 : 4;
 
         for (size_t i = 0; i < n; i++) {
                 uint32_t v = rd(d, regs[i].off) & regs[i].mask;
