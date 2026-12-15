@@ -521,6 +521,9 @@ test_cursor(void)
         size_t at = (size_t)SKL_NBUF * s.d.sd_fbpages * PAGE;
         volatile const uint32_t *img =
             (volatile const uint32_t *)(s.store->gdm_va + at);
+        uint32_t f0, ev;
+        char text[80];
+        int bad;
 
         load_cursor();
         uncache(s.store->gdm_va + at, SKL_CUR_PAGES * PAGE);
@@ -534,6 +537,13 @@ test_cursor(void)
             reg(SKL_CUR_POS(p)) == (50u << 16 | 100) &&
             SKL_SURF_ADDR(reg(SKL_CUR_SURFLIVE(p))) == s.d.sd_cursor,
             "cursor: shown at (100, 50)");
+        (void)skl_disp_events(&s.d);
+        f0 = faults();
+        bad = skl_frame_wait(&s.d, 60, 2000) != 0;
+        ev = skl_disp_events(&s.d);
+        check(!bad && ev == 0 && faults() == f0, "cursor: shown for a "
+            "second (%s, %u IOMMU faults)", events_text(ev, text,
+            sizeof(text)), faults() - f0);
         skl_cursor_move(&s.d, -5, -7);
         check(reg(SKL_CUR_POS(p)) == (SKL_CUR_Y_NEG | 7u << 16 |
             SKL_CUR_X_NEG | 5), "cursor: off the top left corner");
@@ -778,6 +788,9 @@ static const struct fake fake_regs[] = {
         { SKL_PLANE_SIZE(1, 1), (1079u << 16) | 1919 },
         { SKL_PLANE_STRIDE(1, 1), 15 },
         { SKL_PLANE_SURF(1, 1), 0x00100000 },
+        /* Its share of the display buffer at the top, as level 0 asks. */
+        { SKL_BUF_CFG(1, 1), (891u << 16) | 446 },
+        { SKL_WM(1, 1, 0), SKL_WM_ENABLE | (1u << 14) | 5 },
         { SKL_CUR_BASE(1), 0x00a00000 },
         { SKL_CUR_POS(1), (300u << 16) | 200 },
 };
@@ -931,6 +944,20 @@ test_display(void)
             d.sd_fbpages == 2025, "display: pipe B found, 1920x1080");
         if (!ok)
                 return;
+        tcheck(d.sd_cbuf == ((445u << 16) | 414) && d.sd_cwm0 ==
+            (SKL_WM_ENABLE | (1u << 14) | 5), "cursor: the 32 blocks below "
+            "plane 1's, and its level 0 watermark");
+        fake_wr(NULL, SKL_BUF_CFG(1, 1), 445u << 16);
+        tcheck(skl_disp_find(&d, &io, &why) == 0 &&
+            d.sd_cbuf == ((477u << 16) | 446), "cursor: or the 32 above");
+        fake_wr(NULL, SKL_PLANE_CTL(0, 2), SKL_PLANE_ENABLE);
+        fake_wr(NULL, SKL_BUF_CFG(0, 2), (460u << 16) | 450);
+        tcheck(skl_disp_find(&d, &io, &why) == -1,
+            "cursor: no room, plane 1 at the bottom and the blocks above "
+            "in use");
+        fake_reset();
+        if (skl_disp_find(&d, &io, &why) != 0)
+                return;
         tcheck(skl_disp_layout(&d, 16u << 20, 4ull << 30, &why) == -1,
             "layout: no room in a 16 MB aperture");
         ok = skl_disp_layout(&d, 256u << 20, 4ull << 30, &why) == 0;
@@ -960,8 +987,11 @@ test_display(void)
             SKL_PLANE_XRGB8888) && fake_rd(NULL, SKL_PLANE_STRIDE(1, 1)) ==
             120 && fake_rd(NULL, SKL_PLANE_SIZE(1, 1)) == ((1079u << 16) |
             1919) && fake_rd(NULL, SKL_PLANE_SURF(1, 1)) == d.sd_buf[0] &&
-            fake_rd(NULL, SKL_CUR_CTL(1)) == 0,
-            "take: linear 8:8:8:8 on buffer 0, the cursor off");
+            fake_rd(NULL, SKL_CUR_CTL(1)) == 0 && fake_rd(NULL,
+            SKL_BUF_CFG(1, 0)) == d.sd_cbuf && fake_rd(NULL, SKL_WM(1, 0,
+            0)) == d.sd_cwm0 && fake_rd(NULL, SKL_WM(1, 0, 1)) == 0,
+            "take: linear 8:8:8:8 on buffer 0, the cursor off, with its "
+            "display buffer and watermark");
         skl_flip(&d, 1);
         tcheck(skl_flip_wait(&d, 10) == 0 &&
             fake_rd(NULL, SKL_PLANE_SURF(1, 1)) == 0xed00000,

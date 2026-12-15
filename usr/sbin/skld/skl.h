@@ -82,6 +82,10 @@ struct skl_disp {
         uint32_t        sd_s_offset, sd_s_surf;
         uint32_t        sd_s_cctl, sd_s_cbase, sd_s_cpos;
         uint32_t        sd_s_imr;       /* the pipe's interrupt mask */
+        uint32_t        sd_s_cbuf;      /* the cursor's display buffer, */
+        uint32_t        sd_s_cwm[SKL_WM_LEVELS];        /* watermarks */
+        uint32_t        sd_s_ctrans;    /* and transition watermark */
+        uint32_t        sd_cbuf, sd_cwm0;       /* skld's for the cursor */
 };
 
 int skl_disp_find(struct skl_disp *, const struct skl_io *, const char **);

@@ -87,6 +87,84 @@ surface_bytes(uint32_t ctl, uint32_t stride, uint32_t size)
             skl_stride_unit(SKL_PLANE_TILING(ctl)) * (SKL_PSIZE_H(size) + 1);
 }
 
+/* Whether blocks start to end of the display buffer are in no one's use. */
+static int
+ddb_free(const struct skl_disp *d, unsigned int start, unsigned int end)
+{
+        for (unsigned int p = 0; p < 3; p++) {
+                for (unsigned int n = 0; n <= 3; n++) {
+                        uint32_t on, b;
+
+                        if (n == 0)
+                                on = rd(d, SKL_CUR_CTL(p)) != 0;
+                        else
+                                on = (rd(d, SKL_PLANE_CTL(p, n)) &
+                                    SKL_PLANE_ENABLE) != 0;
+                        b = rd(d, SKL_BUF_CFG(p, n));
+                        if (on && SKL_BUF_END(b) >= start &&
+                            SKL_BUF_START(b) <= end)
+                                return 0;
+                }
+        }
+        return 1;
+}
+
+/*
+ * The firmware may leave the cursor with no share of the display buffer
+ * and its watermarks off, and a cursor shown so underruns the pipe. Its
+ * own: SKL_CUR_BLOCKS free blocks next to plane 1's, and plane 1's level
+ * 0 watermark. That depends only on the pixel rate, the pipe's for
+ * both, and the bytes a pixel, 4 for both (Volume 12, Watermark
+ * Calculations); the levels above, for low power states, stay off.
+ * The cursor's, as found, are saved. 0, or -1 with *why set.
+ */
+static int
+cursor_buffer(struct skl_disp *d, const char **why)
+{
+        unsigned int p = d->sd_pipe, at;
+        uint32_t b = rd(d, SKL_BUF_CFG(p, 1));
+        uint32_t wm0 = rd(d, SKL_WM(p, 1, 0));
+
+        d->sd_s_cbuf = rd(d, SKL_BUF_CFG(p, 0));
+        for (unsigned int l = 0; l < SKL_WM_LEVELS; l++)
+                d->sd_s_cwm[l] = rd(d, SKL_WM(p, 0, l));
+        d->sd_s_ctrans = rd(d, SKL_WM_TRANS(p, 0));
+        if ((wm0 & SKL_WM_ENABLE) == 0 ||
+            SKL_WM_BLOCKS(wm0) >= SKL_CUR_BLOCKS) {
+                *why = "plane 1's level 0 watermark is off, or too high "
+                    "for the cursor";
+                return -1;
+        }
+        at = SKL_BUF_END(b) + 1;
+        if (at + SKL_CUR_BLOCKS - 1 > SKL_DDB_LAST ||
+            !ddb_free(d, at, at + SKL_CUR_BLOCKS - 1)) {
+                at = SKL_BUF_START(b);
+                if (at < SKL_CUR_BLOCKS ||
+                    !ddb_free(d, at - SKL_CUR_BLOCKS, at - 1)) {
+                        *why = "no room in the display buffer for the "
+                            "cursor";
+                        return -1;
+                }
+                at -= SKL_CUR_BLOCKS;
+        }
+        d->sd_cbuf = (at + SKL_CUR_BLOCKS - 1) << 16 | at;
+        d->sd_cwm0 = wm0;
+        return 0;
+}
+
+/* The cursor's display buffer and watermarks: skld's, or as found. */
+static void
+cursor_wm(struct skl_disp *d, int ours)
+{
+        unsigned int p = d->sd_pipe;
+
+        wr(d, SKL_BUF_CFG(p, 0), ours ? d->sd_cbuf : d->sd_s_cbuf);
+        for (unsigned int l = 0; l < SKL_WM_LEVELS; l++)
+                wr(d, SKL_WM(p, 0, l), ours ? (l == 0 ? d->sd_cwm0 : 0) :
+                    d->sd_s_cwm[l]);
+        wr(d, SKL_WM_TRANS(p, 0), ours ? 0 : d->sd_s_ctrans);
+}
+
 /*
  * The first pipe whose plane 1 is on and whose frames are counting,
  * and its registers, saved. 0, or -1 with *why set.
@@ -137,7 +215,7 @@ skl_disp_find(struct skl_disp *d, const struct skl_io *io, const char **why)
                     SKL_PLANE_RGBX | SKL_PLANE_TILING_MASK |
                     SKL_PLANE_ALPHA_MASK | SKL_PLANE_ROT_MASK)) |
                     SKL_PLANE_ENABLE | SKL_PLANE_XRGB8888;
-                return 0;
+                return cursor_buffer(d, why);
         }
         return -1;
 }
@@ -295,6 +373,7 @@ skl_disp_take(struct skl_disp *d)
         d->sd_curon = 0;
         d->sd_curpos = 0;
         wr(d, SKL_CUR_CTL(p), 0);
+        cursor_wm(d, 1);
         wr(d, SKL_CUR_POS(p), 0);
         wr(d, SKL_CUR_BASE(p), d->sd_cursor);
         wr(d, SKL_DE_PIPE_IMR(p), d->sd_s_imr & ~SKL_DE_WATCH);
@@ -422,6 +501,7 @@ skl_disp_restore(struct skl_disp *d)
                         pause_ms();
         }
         (void)skl_frame_wait(d, 2, 200);
+        cursor_wm(d, 0);
         wr(d, SKL_DE_PIPE_IMR(p), d->sd_s_imr);
         wr(d, SKL_DE_PIPE_IIR(p), SKL_DE_WATCH);
         skl_ggtt_unmap(d);
@@ -449,6 +529,16 @@ skl_disp_check(const struct skl_disp *d, uint32_t *got, uint32_t *want)
                 { SKL_CUR_BASE(p), d->sd_s_cbase },
                 { SKL_CUR_POS(p), d->sd_s_cpos },
                 { SKL_DE_PIPE_IMR(p), d->sd_s_imr },
+                { SKL_BUF_CFG(p, 0), d->sd_s_cbuf },
+                { SKL_WM(p, 0, 0), d->sd_s_cwm[0] },
+                { SKL_WM(p, 0, 1), d->sd_s_cwm[1] },
+                { SKL_WM(p, 0, 2), d->sd_s_cwm[2] },
+                { SKL_WM(p, 0, 3), d->sd_s_cwm[3] },
+                { SKL_WM(p, 0, 4), d->sd_s_cwm[4] },
+                { SKL_WM(p, 0, 5), d->sd_s_cwm[5] },
+                { SKL_WM(p, 0, 6), d->sd_s_cwm[6] },
+                { SKL_WM(p, 0, 7), d->sd_s_cwm[7] },
+                { SKL_WM_TRANS(p, 0), d->sd_s_ctrans },
         };
 
         for (size_t i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {

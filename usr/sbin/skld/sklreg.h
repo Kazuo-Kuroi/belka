@@ -160,6 +160,8 @@
 #define   SKL_WM_LINES(v)       (((v) >> 14) & 0x1f)
 #define   SKL_WM_BLOCKS(v)      ((v) & 0x3ff)   /* 8 cache lines each */
 #define SKL_WM_LEVELS           8
+#define SKL_DDB_LAST            891     /* blocks 0-891 for planes and cursors */
+#define SKL_CUR_BLOCKS          32      /* a cursor's, as Volume 12 suggests */
 #define SKL_DBUF_CTL            0x45008
 #define   SKL_DBUF_REQ          (1u << 31)
 #define   SKL_DBUF_STATE        (1u << 30)

@@ -7480,3 +7480,40 @@ When it fails or is killed, the GPU is reset as before.
 claim, asks to keep it, and checks that the console says "the display
 is back". A third claim must then take the display again. Without an
 IOMMU, `PCIIOC_KEEP` must fail with EPERM.
+
+## skld gives the cursor its own display buffer and watermark (2026-12-15)
+
+On the NUC, `skld -s` showed its colour bars for about a second and
+then a black screen. `skld -s -v` reported an underrun on pipe A every
+second. `skld -t` held each buffer for a second with the cursor off and
+saw none. `skld -d` showed why the cursor matters: the firmware gives
+plane 1 blocks 0-445 of the display buffer and a level-0 watermark of 3
+blocks, but leaves the cursor with no blocks (0-0) and every watermark
+off. Volume 12 says a plane, and so the cursor, may not be enabled
+without a share of the buffer and watermarks. `-s` turns the cursor on
+from the start.
+
+What `skld` does now:
+
+- When it finds the pipe, it picks 32 blocks for the cursor, the fixed
+  amount Volume 12's basic allocation suggests. It takes them just
+  above plane 1's share, or else just below it, and checks them against
+  every enabled plane and cursor on all three pipes. Plane 1's share is
+  not changed. With no room, `skld` says so and does not take the
+  display.
+- The cursor gets plane 1's level-0 watermark, as the firmware
+  calculated it. In Volume 12's Watermark Calculations, level 0 depends
+  on the memory latency, the pixel rate and the bytes per pixel. The
+  latency is the same, the cursor runs at the pipe's pixel rate as plane
+  1 does, and both use 4 bytes a pixel. So `skld` does not read the
+  latencies from the firmware. Levels 1 to 7 and the transition
+  watermark stay off, as they are for plane 1, so the display has no
+  low-power states while `skld` holds it.
+- The cursor's buffer and watermarks are written while it is off, when
+  they take effect at once. The values as found are put back once the
+  cursor is off again, and `skld -t` checks them with the rest.
+
+**Testing:** `skld -T` checks the placement above and below plane 1,
+the refusal when neither is free, and the take's writes. `skld -t` now
+also holds the cursor on for a second and checks for underruns and GTT
+and IOMMU faults.
