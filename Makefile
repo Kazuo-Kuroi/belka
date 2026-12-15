@@ -301,6 +301,7 @@ QEMU_FLAGS      := $(QEMU_BASE) \
                    -device usb-kbd,bus=xhci.0,port=2.1 \
                    -device usb-hub,bus=xhci.0,port=2.2 \
                    -device usb-kbd,bus=xhci.0,port=2.2.3 \
+                   -device usb-mouse,bus=xhci.0,port=4 \
                    -drive file=$(DISK_USB),if=none,id=ud0,format=raw \
                    -device usb-storage,bus=xhci.0,port=3,drive=ud0 \
                    -nic none -netdev user,id=n0 \
@@ -651,6 +652,7 @@ test-reboot: $(REBOOT_ISO) $(LIBC_BINS)
 	    $(QEMU) $(QEMU_FLAGS) -cdrom $(REBOOT_ISO)
 
 # The system as booted: init, /etc/rc, getty, login and the shell, with
+# A USB keyboard and mouse, for usr/tests/inputtest.c's /dev/input.
 # usr/tests/boottest run from /etc/rc.local on the test root image. It
 # halts through uadmin, which must leave the image clean; the console
 # must have shown init's getty.
@@ -665,7 +667,8 @@ test-reboot: $(REBOOT_ISO) $(LIBC_BINS)
 # fourth root port, for rv100d -t (usr/sbin/rv100d).
 test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
                 $(SYS_DIR)/swaptest $(SYS_DIR)/waittest $(SYS_DIR)/proctest \
-                $(SYS_DIR)/pcitest $(SYS_DIR)/uvnettest $(SYS_DIR)/dlpromisc \
+                $(SYS_DIR)/pcitest $(SYS_DIR)/inputtest \
+                $(SYS_DIR)/uvnettest $(SYS_DIR)/dlpromisc \
                 $(SYS_DIR)/detachtest $(SYS_DIR)/fbtest $(SYS_DIR)/gfxtest \
                 $(SYS_DIR)/parfix usr/tests/partest.sh \
                 $(SWAP_TEST_IMG) \
@@ -696,7 +699,9 @@ test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
 	    -netdev user,id=un2,net=10.0.4.0/24 \
 	    -device virtio-net-pci,netdev=un2,mac=52:54:00:12:34:61,disable-legacy=on \
 	    -vga std -device pcie-root-port,id=rp4,chassis=4,slot=4 \
-	    -device ati-vga,model=rv100,bus=rp4
+	    -device ati-vga,model=rv100,bus=rp4 \
+	    -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0,port=1 \
+	    -device usb-mouse,bus=xhci.0,port=2
 	$(FSCK_FAT) -n $(FAT_TEST_IMG)
 	$(E2FSCK) -fn $(ROOT_TEST_IMG)
 	$(E2FSCK) -fn $(DATA_TEST_IMG)

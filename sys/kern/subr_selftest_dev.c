@@ -18,6 +18,7 @@
 #include <sys/blkdev.h>
 #include <sys/cred.h>
 #include <sys/buf.h>
+#include <sys/evdev.h>
 #include <sys/dirent.h>
 #include <sys/errno.h>
 #include <sys/fbcons.h>
@@ -42,6 +43,7 @@
 
 #include "dev/ic/pckbdvar.h"
 #include "dev/usb/ukbdvar.h"
+#include "dev/usb/usbvar.h"
 #include "dev/pci/pcivar.h"
 #include "fs/xfs/xfs.h"
 
@@ -298,15 +300,31 @@ out:
 
 /*
  * USB: the self-test boot's xHCI controller has a keyboard on a root
- * port, one on a hub on another, and one on a hub on that hub. All are
- * found as the controller attaches; the wait is in case they are not.
+ * port, one on a hub on another, and one on a hub on that hub, and a
+ * mouse on a root port. All are found as the controller attaches; the
+ * wait is in case they are not. Each is an input event device too: the
+ * keyboards' first three, the mouse's after, saying what it sends.
  */
 static void
 test_usb(void)
 {
-        for (int i = 0; i < 50 && ukbd_count() < 3; i++)
+        struct evdev *ev;
+        unsigned int mice = 0, kbds = 0;
+
+        for (int i = 0; i < 50 && (ukbd_count() < 3 || ums_count() < 1); i++)
                 delay(HZ / 10);
         CHECK(ukbd_count() == 3);
+        CHECK(ums_count() == 1);
+        for (unsigned int i = 0; (ev = evdev_unit(i)) != NULL; i++) {
+                if ((ev->ev_keys[BTN_LEFT / 8] >> (BTN_LEFT % 8) & 1) != 0 &&
+                    (ev->ev_rels[REL_X / 8] >> (REL_X % 8) & 1) != 0 &&
+                    ev->ev_id.bustype == BUS_USB)
+                        mice++;
+                else if ((ev->ev_keys[KEY_A / 8] >> (KEY_A % 8) & 1) != 0)
+                        kbds++;
+        }
+        CHECK(mice == 1);
+        CHECK(kbds == 3);
 }
 
 /* CRC-32 (libkern/crc32.c): the check value, and in two pieces. */
@@ -11272,6 +11290,8 @@ selftest_dev(void)
         failures += fbcons_selftest();
         failures += pckbd_selftest();
         failures += ukbd_selftest();
+        failures += evdev_selftest();
+        failures += ums_selftest();
         test_usb();
         /* The same disk image on each kind of disk (Makefile, QEMU_FLAGS). */
         for (size_t i = 0; i < sizeof(disks) / sizeof(disks[0]); i++) {

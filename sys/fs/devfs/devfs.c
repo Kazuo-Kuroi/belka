@@ -14,6 +14,8 @@
  *   tty        opens the caller's controlling terminal (ENXIO if none)
  *   ptmx       opens the master of a new pseudo-terminal (kern/tty_pty.c)
  *   pts/       pts/N: each pseudo-terminal slave whose master is open
+ *   input/     input/eventN: each keyboard and pointing device, as an
+ *              input event device (dev/input/evdev.c)
  *   mnttab     the mount table, as text (vfs_mnttab); /etc/mnttab links
  *              here, as Solaris makes the table the kernel's
  *   vd0, ...   each disk (blkdev), a block device that mount(2) is given;
@@ -32,6 +34,7 @@
 #include <sys/dirent.h>
 #include <sys/dnlc.h>
 #include <sys/errno.h>
+#include <sys/evdev.h>
 #include <sys/file.h>
 #include <sys/kmem.h>
 #include <sys/mkdev.h>
@@ -57,7 +60,7 @@
 
 enum { DV_ROOT, DV_PTS, DV_NULL, DV_ZERO, DV_TTY, DV_PTMX, DV_MNTTAB,
     DV_RANDOM, DV_URANDOM, DV_MSGBUF, DV_TRACE, DV_PCI, DV_UE0, DV_UE1,
-    DV_UE2, DV_UE3, DV_N };
+    DV_UE2, DV_UE3, DV_INPUT, DV_N };
 
 /* /dev/pci's nodes: a PCI function each (dev/pci/pci_user.c). */
 #define DV_MAXPCI       256
@@ -65,6 +68,10 @@ static struct specattr dv_pciattr[DV_MAXPCI];
 static struct vnode dv_pcivn[DV_MAXPCI];
 static unsigned int dv_npci;
 static void pci_node_name(unsigned int, char *, size_t);
+
+/* /dev/input's nodes: an input event device each (dev/input/evdev.c). */
+static struct specattr dv_inattr[EVDEV_MAX];
+static struct vnode dv_invn[EVDEV_MAX];
 
 static struct specattr dv_attr[DV_N];
 static struct vnode dv_vn[DV_N];
@@ -84,7 +91,7 @@ static unsigned int dv_traceopens;      /* /dev/trace's opens */
 
 static const struct vnodeops devfs_dirops, devfs_memops, devfs_cloneops,
     devfs_mntops, devfs_blkops, devfs_msgops, devfs_traceops, devfs_pciops,
-    devfs_ueops;
+    devfs_ueops, devfs_inops;
 
 /* The root's names, in order; NULL: the console's own vnode. */
 static const struct {
@@ -107,6 +114,7 @@ static const struct {
         { "uether1", DV_UE1 },
         { "uether2", DV_UE2 },
         { "uether3", DV_UE3 },
+        { "input", DV_INPUT },
 };
 #define NNAMES  (sizeof(devfs_names) / sizeof(devfs_names[0]))
 
@@ -123,6 +131,7 @@ devfs_mount(struct vfs *vfsp, const void *data __unused,
                 [DV_ROOT] = { VDIR, 0755, 0, &devfs_dirops },
                 [DV_PTS] = { VDIR, 0755, 0, &devfs_dirops },
                 [DV_PCI] = { VDIR, 0755, 0, &devfs_dirops },
+                [DV_INPUT] = { VDIR, 0755, 0, &devfs_dirops },
                 [DV_NULL] = { VCHR, 0666, makedev(DEV_MEM_MAJOR, 0),
                     &devfs_memops },
                 [DV_ZERO] = { VCHR, 0666, makedev(DEV_MEM_MAJOR, 1),
@@ -187,6 +196,13 @@ devfs_mount(struct vfs *vfsp, const void *data __unused,
                 vn_init(&dv_pcivn[dv_npci], vfsp, VCHR, &devfs_pciops,
                     &dv_pciattr[dv_npci]);
                 VN_HOLD(&dv_pcivn[dv_npci]);   /* never released */
+        }
+        for (unsigned int i = 0; i < EVDEV_MAX; i++) {
+                specattr_init(&dv_inattr[i], 0600, 0, 0,
+                    makedev(DEV_INPUT_MAJOR, i));
+                vn_init(&dv_invn[i], vfsp, VCHR, &devfs_inops,
+                    &dv_inattr[i]);
+                VN_HOLD(&dv_invn[i]);           /* never released */
         }
         dv_vn[DV_ROOT].v_flag |= VROOT;
         pty_setvfs(vfsp);
@@ -276,6 +292,28 @@ devfs_lookup(struct vnode *dvp, const char *nm, struct vnode **vpp,
                         n = n * 10 + (unsigned int)(*c - '0');
                 }
                 return pty_lookup(n, vpp);
+        }
+        if (dvp == &dv_vn[DV_INPUT]) {
+                unsigned int n = 0;
+
+                if (strcmp(nm, "..") == 0) {
+                        *vpp = &dv_vn[DV_ROOT];
+                        VN_HOLD(*vpp);
+                        return 0;
+                }
+                if (strncmp(nm, "event", 5) != 0 || nm[5] == '\0' ||
+                    (nm[5] == '0' && nm[6] != '\0'))
+                        return ENOENT;
+                for (const char *c = nm + 5; *c != '\0'; c++) {
+                        if (*c < '0' || *c > '9' || n >= EVDEV_MAX)
+                                return ENOENT;
+                        n = n * 10 + (unsigned int)(*c - '0');
+                }
+                if (n >= EVDEV_MAX || evdev_unit(n) == NULL)
+                        return ENOENT;
+                *vpp = &dv_invn[n];
+                VN_HOLD(*vpp);
+                return 0;
         }
         if (dvp == &dv_vn[DV_PCI]) {
                 char name[16];
@@ -392,6 +430,15 @@ devfs_readdir(struct vnode *vp, struct uio *uio, int *eofp,
                                 ino = devfs_names[k].node < 0 ? 1 :
                                     dv_attr[devfs_names[k].node].sa_ino;
                         }
+                } else if (vp == &dv_vn[DV_INPUT]) {
+                        if (idx - 2 >= EVDEV_MAX ||
+                            evdev_unit((unsigned int)(idx - 2)) == NULL) {
+                                *eofp = 1;
+                                break;
+                        }
+                        snprintf(name, sizeof(name), "event%u",
+                            (unsigned int)(idx - 2));
+                        ino = dv_inattr[idx - 2].sa_ino;
                 } else if (vp == &dv_vn[DV_PCI]) {
                         if ((size_t)(idx - 2) >= dv_npci) {
                                 *eofp = 1;
@@ -809,6 +856,80 @@ static const struct vnodeops devfs_pciops = {
         spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
         spec_putpage, spec_reclaim, spec_getpage, pcin_poll, pcin_ioctl,
         pcin_map
+};
+
+/* --- input: input event devices (dev/input/evdev.c). --- */
+
+static struct evdev *
+in_of(struct vnode *vp)
+{
+        return evdev_unit((unsigned int)(vp - dv_invn));
+}
+
+static int
+inn_open(struct vnode **vpp, int flags __unused, struct cred *cr __unused)
+{
+        struct evdev *ev = in_of(*vpp);
+
+        return ev == NULL ? ENXIO : evdev_open(ev);
+}
+
+static int
+inn_close(struct vnode *vp, int flags __unused, struct cred *cr __unused)
+{
+        struct evdev *ev = in_of(vp);
+
+        if (ev != NULL)
+                evdev_close(ev);
+        return 0;
+}
+
+static int
+inn_read(struct vnode *vp, struct uio *uio, int ioflag,
+    struct cred *cr __unused)
+{
+        struct evdev *ev = in_of(vp);
+
+        return ev == NULL ? ENXIO : evdev_read(ev, uio, ioflag);
+}
+
+static int
+inn_write(struct vnode *vp __unused, struct uio *uio __unused,
+    int ioflag __unused, struct cred *cr __unused)
+{
+        return EINVAL;
+}
+
+static int
+inn_ioctl(struct vnode *vp, unsigned long cmd, uint64_t arg,
+    int flags __unused, struct cred *cr __unused)
+{
+        struct evdev *ev = in_of(vp);
+
+        return ev == NULL ? ENXIO : evdev_ioctl(ev, cmd, arg);
+}
+
+static int
+inn_poll(struct vnode *vp, short events, short *reventsp,
+    struct pollhead **phpp, struct cred *cr __unused)
+{
+        struct evdev *ev = in_of(vp);
+
+        if (ev == NULL) {
+                *reventsp = POLLHUP;
+                *phpp = NULL;
+                return 0;
+        }
+        return evdev_poll(ev, events, reventsp, phpp);
+}
+
+static const struct vnodeops devfs_inops = {
+        inn_open, inn_close, inn_read, inn_write, spec_getattr,
+        spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
+        spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
+        spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
+        spec_putpage, spec_reclaim, spec_getpage, inn_poll, inn_ioctl,
+        NULL
 };
 
 /* --- the disks. --- */

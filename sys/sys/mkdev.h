@@ -42,5 +42,6 @@
 #define DEV_UDP6_MAJOR          21      /* IPv6 UDP (/dev/udp6) clone */
 #define DEV_TCP6_MAJOR          22      /* IPv6 TCP (/dev/tcp6) clone */
 #define DEV_IP6_MAJOR           20      /* IPv6 (/dev/ip6) clone */
+#define DEV_INPUT_MAJOR         23      /* /dev/input/eventN; minor: N */
 
 #endif /* _SYS_MKDEV_H_ */

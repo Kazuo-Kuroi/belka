@@ -12,6 +12,7 @@
 
 #include <sys/synch.h>
 
+struct evdev;
 struct usb_dev;
 
 /* A USB boot keyboard (ukbd.c). */
@@ -28,10 +29,12 @@ struct ukbd {
         int             k_caps;
         int             k_num;
         int             k_leds;         /* to be sent */
+        struct evdev    *k_ev;          /* its /dev/input/eventN, or NULL */
 };
 
 /*
- * A report (len bytes) to keyboard k: what it types given to k_input.
+ * A report (len bytes) to keyboard k: its keys' presses and releases to
+ * k_ev, and, unless a reader has grabbed k_ev, what it types to k_input.
  * Nonzero if the thread is wanted (a key to repeat, LEDs to send).
  */
 int ukbd_report(struct ukbd *, const uint8_t *, size_t);

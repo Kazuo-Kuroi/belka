@@ -1456,6 +1456,13 @@ $(SYS_OBJ)/pcitest.o: usr/tests/pcitest.c sys/sys/pciio.h $(MLIBC)
 $(SYS_DIR)/pcitest: $(SYS_OBJ)/pcitest.o $(SYS_DYNDEPS)
 	$(call SYS_DYNLINK,$<)
 
+$(SYS_OBJ)/inputtest.o: usr/tests/inputtest.c sys/sys/input.h \
+                sys/sys/input-event-codes.h $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/inputtest: $(SYS_OBJ)/inputtest.o $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$<)
+
 # libgfx (usr/lib/libgfx): what user-mode graphics drivers share, a
 # static library linked into each.
 GFX_SRCS        := $(wildcard usr/lib/libgfx/*.c)

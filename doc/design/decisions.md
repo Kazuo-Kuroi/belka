@@ -7869,3 +7869,71 @@ reports how the IMR was set as information, not as a failure. Not
 tried: execlist mode, where the IMR is part of the engine's context;
 other write forms; other forcewake domains. The interrupt path stays
 in place and is used wherever the IMR does take.
+
+## Input event devices and the USB boot mouse (2026-12-15)
+
+The first step toward a desktop: input for a display server in user
+mode. The display server in mind (Ukiyoe) reads input on Linux through
+libinput and maps keys with xkbcommon, whose keycodes are evdev's plus
+8. So Belka's input devices speak evdev: records of a time, a type, a
+code and a value (`struct input_event`), a frame of them ended by
+EV_SYN/SYN_REPORT, one device node per keyboard or mouse
+(`/dev/input/eventN`). Chosen with the user over Solaris's VUID
+firm_events (most System V, but every reader would need a table) and
+over a format of Belka's own.
+
+**The numbering.** `sys/sys/input-event-codes.h` is FreeBSD's
+`sys/dev/evdev/input-event-codes.h`, unchanged, with its BSD-2 notice:
+the types, codes and properties are a de facto interface, and taking
+them from a BSD-licensed file keeps Belka clear of GPL headers.
+`<sys/input.h>` is Belka's own: the record, `struct input_id`, and the
+ioctls a reader needs (EVIOCGVERSION, EVIOCGID, EVIOCGNAME, EVIOCGPROP,
+EVIOCGKEY, EVIOCGLED, EVIOCGBIT, EVIOCGRAB), numbered as the BSDs
+number them, the length a variable-length one moves in bits 28:16.
+
+**The device** (`sys/dev/input/evdev.c`, `<sys/evdev.h>`). A driver
+fills a `struct evdev` (name, ids, the events it may send), registers
+it, then sends events (`evdev_push`, from interrupt context too) and
+ends each frame (`evdev_sync`). Its queue is a ring of 512 records
+under a spin lock; readers see only whole frames. A full ring is
+emptied, the frame being sent let go to its end, and the next read
+starts with SYN_DROPPED. Keys' and LEDs' state is kept apart from the
+queue (EVIOCGKEY is right whatever was lost). Nothing is queued while
+nobody has the device open. The opens of one device share its queue,
+and the grab is the device's, not the open's: it ends with
+EVIOCGRAB 0 or the last close (vnode operations here do not see which
+open calls them). Read waits unless O_NONBLOCK (EAGAIN); poll says
+POLLIN while a frame is queued.
+
+**devfs** has `/dev/input`, its `eventN` nodes (major 23) made at the
+mount for all 32 units and shown once a device registers, so devices
+found after the mount appear.
+
+**The USB boot mouse** (`sys/dev/usb/ums.c`): HID class, boot subclass,
+mouse protocol. Its report's buttons (left, right, middle, and the side
+and extra buttons most mice add) become BTN_* presses and releases, its
+signed X and Y bytes REL_X and REL_Y, and a fourth byte, if sent,
+REL_WHEEL; it says INPUT_PROP_POINTER. A report with no change sends no
+frame.
+
+**USB keyboards** (`ukbd.c`) are input event devices too: each report's
+modifier changes, keys let go, then keys pressed, through a table from
+HID usages (page 7) to evdev keys. They still type on the console
+unless a reader has grabbed them; grabbed, the console sees nothing,
+not Caps Lock's LED nor the repeat, which the display server does for
+itself. Keys repeat on the console only; no EV_KEY value 2 is sent, as
+xkbcommon-based servers repeat for themselves.
+
+**Not done yet:** the HID report parser (non-boot mice, tablets,
+touchpads); the PS/2 keyboard and a PS/2 mouse as event devices; LEDs
+set by the reader (EV_LED written); per-open queues and grabs; the
+headers in the sysroot for programs built outside the tree (the tests
+include them by path, as pcitest does).
+
+**Tests.** The kernel self-test drives the event queue (frames, the
+state, an overrun, the grab), the mouse's reports and the keyboard's
+events (with the grab keeping them off the console), and the self-test
+boot finds its three USB keyboards and a USB mouse as event devices.
+`usr/tests/inputtest` on the test boot (now with a USB keyboard and
+mouse) opens each `/dev/input/eventN`, asks what it is, reads without
+blocking, polls and grabs.

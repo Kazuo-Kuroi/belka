@@ -117,6 +117,7 @@
 #define UICLASS_HUB             9
 #define UISUBCLASS_BOOT         1
 #define UIPROTO_KEYBOARD        1
+#define UIPROTO_MOUSE           2
 #define UICLASS_MASS            8
 #define UISUBCLASS_SCSI         6       /* transparent SCSI commands */
 #define UIPROTO_BBB             0x50    /* bulk-only transport */
@@ -184,6 +185,10 @@ int usb_fullspeed(const struct usb_dev *);
 /* Whether the device has been unplugged. */
 int usb_gone(const struct usb_dev *);
 
+/* Its device descriptor's idVendor and idProduct. */
+uint16_t usb_vendor(const struct usb_dev *);
+uint16_t usb_product(const struct usb_dev *);
+
 /* The device's name, for messages ("usb0.1": controller and slot). */
 const char *usb_name(const struct usb_dev *);
 
@@ -194,6 +199,9 @@ const char *usb_name(const struct usb_dev *);
  */
 int ukbd_probe(struct usb_dev *, const uint8_t *, size_t);
 int umass_probe(struct usb_dev *, const uint8_t *, size_t);
+int ums_probe(struct usb_dev *, const uint8_t *, size_t);
+int ums_count(void);
+int ums_selftest(void);
 int uaudio_probe(struct usb_dev *, const uint8_t *, size_t, int);
 
 #endif /* _DEV_USB_USBVAR_H_ */

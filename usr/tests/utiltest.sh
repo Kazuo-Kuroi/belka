@@ -626,6 +626,7 @@ status "truss -p" 0 sh -c '/bin/sleep 2 & p=$!; truss -o tr4 -p $p; grep -q "^ex
 # A PCI function driven from user mode through its handle: QEMU's edu
 # device, claimed, mapped, its DMA and interrupt, then revoked.
 check "pcitest" "pcitest: 0 failures" /usr/tests/pcitest
+check "inputtest" "inputtest: 0 failures" /usr/tests/inputtest
 
 # A user-mode virtio-net driver (the function the boot leaves to user
 # drivers): it asks QEMU's gateway for its address by ARP.

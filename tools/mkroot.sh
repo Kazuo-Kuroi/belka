@@ -441,6 +441,7 @@ if [ $test -eq 1 ]; then
         install_prog waittest usr/tests/waittest
         install_prog proctest usr/tests/proctest
         install_prog pcitest usr/tests/pcitest
+        install_prog inputtest usr/tests/inputtest
         install_prog uvnettest usr/tests/uvnettest
         install_prog dlpromisc usr/tests/dlpromisc
         install_prog detachtest usr/tests/detachtest

@@ -24,6 +24,7 @@
 #include <stdint.h>
 
 #include <sys/cons.h>
+#include <sys/evdev.h>
 #include <sys/kmem.h>
 #include <sys/kthread.h>
 #include <sys/param.h>
@@ -66,6 +67,58 @@ static const unsigned char plain[0x39][2] = {
         [0x30] = { ']', '}' }, [0x31] = { '\\', '|' }, [0x32] = { '#', '~' },
         [0x33] = { ';', ':' }, [0x34] = { '\'', '"' }, [0x35] = { '`', '~' },
         [0x36] = { ',', '<' }, [0x37] = { '.', '>' }, [0x38] = { '/', '?' },
+};
+
+/*
+ * HID keyboard usages (HID Usage Tables, page 7) as evdev keys; 0: none.
+ * The modifiers' usages, 0xe0 to 0xe7, are the report's first byte's
+ * bits 0 to 7.
+ */
+static const uint16_t ukbd_evkey[256] = {
+        [0x04] = KEY_A, [0x05] = KEY_B, [0x06] = KEY_C, [0x07] = KEY_D,
+        [0x08] = KEY_E, [0x09] = KEY_F, [0x0a] = KEY_G, [0x0b] = KEY_H,
+        [0x0c] = KEY_I, [0x0d] = KEY_J, [0x0e] = KEY_K, [0x0f] = KEY_L,
+        [0x10] = KEY_M, [0x11] = KEY_N, [0x12] = KEY_O, [0x13] = KEY_P,
+        [0x14] = KEY_Q, [0x15] = KEY_R, [0x16] = KEY_S, [0x17] = KEY_T,
+        [0x18] = KEY_U, [0x19] = KEY_V, [0x1a] = KEY_W, [0x1b] = KEY_X,
+        [0x1c] = KEY_Y, [0x1d] = KEY_Z,
+        [0x1e] = KEY_1, [0x1f] = KEY_2, [0x20] = KEY_3, [0x21] = KEY_4,
+        [0x22] = KEY_5, [0x23] = KEY_6, [0x24] = KEY_7, [0x25] = KEY_8,
+        [0x26] = KEY_9, [0x27] = KEY_0,
+        [0x28] = KEY_ENTER, [0x29] = KEY_ESC, [0x2a] = KEY_BACKSPACE,
+        [0x2b] = KEY_TAB, [0x2c] = KEY_SPACE, [0x2d] = KEY_MINUS,
+        [0x2e] = KEY_EQUAL, [0x2f] = KEY_LEFTBRACE, [0x30] = KEY_RIGHTBRACE,
+        [0x31] = KEY_BACKSLASH, [0x32] = KEY_BACKSLASH,
+        [0x33] = KEY_SEMICOLON, [0x34] = KEY_APOSTROPHE, [0x35] = KEY_GRAVE,
+        [0x36] = KEY_COMMA, [0x37] = KEY_DOT, [0x38] = KEY_SLASH,
+        [0x39] = KEY_CAPSLOCK,
+        [0x3a] = KEY_F1, [0x3b] = KEY_F2, [0x3c] = KEY_F3, [0x3d] = KEY_F4,
+        [0x3e] = KEY_F5, [0x3f] = KEY_F6, [0x40] = KEY_F7, [0x41] = KEY_F8,
+        [0x42] = KEY_F9, [0x43] = KEY_F10, [0x44] = KEY_F11, [0x45] = KEY_F12,
+        [0x46] = KEY_SYSRQ, [0x47] = KEY_SCROLLLOCK, [0x48] = KEY_PAUSE,
+        [0x49] = KEY_INSERT, [0x4a] = KEY_HOME, [0x4b] = KEY_PAGEUP,
+        [0x4c] = KEY_DELETE, [0x4d] = KEY_END, [0x4e] = KEY_PAGEDOWN,
+        [0x4f] = KEY_RIGHT, [0x50] = KEY_LEFT, [0x51] = KEY_DOWN,
+        [0x52] = KEY_UP, [0x53] = KEY_NUMLOCK,
+        [0x54] = KEY_KPSLASH, [0x55] = KEY_KPASTERISK, [0x56] = KEY_KPMINUS,
+        [0x57] = KEY_KPPLUS, [0x58] = KEY_KPENTER, [0x59] = KEY_KP1,
+        [0x5a] = KEY_KP2, [0x5b] = KEY_KP3, [0x5c] = KEY_KP4,
+        [0x5d] = KEY_KP5, [0x5e] = KEY_KP6, [0x5f] = KEY_KP7,
+        [0x60] = KEY_KP8, [0x61] = KEY_KP9, [0x62] = KEY_KP0,
+        [0x63] = KEY_KPDOT, [0x64] = KEY_102ND, [0x65] = KEY_COMPOSE,
+        [0x66] = KEY_POWER, [0x67] = KEY_KPEQUAL,
+        [0x68] = KEY_F13, [0x69] = KEY_F14, [0x6a] = KEY_F15,
+        [0x6b] = KEY_F16, [0x6c] = KEY_F17, [0x6d] = KEY_F18,
+        [0x6e] = KEY_F19, [0x6f] = KEY_F20, [0x70] = KEY_F21,
+        [0x71] = KEY_F22, [0x72] = KEY_F23, [0x73] = KEY_F24,
+        [0x7f] = KEY_MUTE, [0x80] = KEY_VOLUMEUP, [0x81] = KEY_VOLUMEDOWN,
+        [0x85] = KEY_KPCOMMA, [0x87] = KEY_RO, [0x88] = KEY_KATAKANAHIRAGANA,
+        [0x89] = KEY_YEN, [0x8a] = KEY_HENKAN, [0x8b] = KEY_MUHENKAN,
+        [0x8c] = KEY_KPJPCOMMA, [0x90] = KEY_HANGEUL, [0x91] = KEY_HANJA,
+        [0xe0] = KEY_LEFTCTRL, [0xe1] = KEY_LEFTSHIFT, [0xe2] = KEY_LEFTALT,
+        [0xe3] = KEY_LEFTMETA, [0xe4] = KEY_RIGHTCTRL,
+        [0xe5] = KEY_RIGHTSHIFT, [0xe6] = KEY_RIGHTALT,
+        [0xe7] = KEY_RIGHTMETA,
 };
 
 /* F1 to F12, as the PS/2 keyboard sends them. */
@@ -207,6 +260,43 @@ ukbd_has(const uint8_t *r, unsigned int u)
         return 0;
 }
 
+/*
+ * The report's frame of evdev events: the modifiers that changed, the
+ * keys let go, then the keys pressed. Nothing if nothing changed.
+ */
+static void
+ukbd_events(struct ukbd *k, const uint8_t *r)
+{
+        uint8_t mods = r[0] ^ k->k_last[0];
+        int any = 0;
+
+        for (unsigned int i = 0; i < 8; i++)
+                if ((mods >> i & 1) != 0) {
+                        evdev_push(k->k_ev, EV_KEY, ukbd_evkey[0xe0 + i],
+                            r[0] >> i & 1);
+                        any = 1;
+                }
+        for (int i = 2; i < UKBD_REPORT; i++) {
+                unsigned int u = k->k_last[i];
+
+                if (u >= U_A && ukbd_evkey[u] != 0 && !ukbd_has(r, u)) {
+                        evdev_push(k->k_ev, EV_KEY, ukbd_evkey[u], 0);
+                        any = 1;
+                }
+        }
+        for (int i = 2; i < UKBD_REPORT; i++) {
+                unsigned int u = r[i];
+
+                if (u >= U_A && ukbd_evkey[u] != 0 &&
+                    !ukbd_has(k->k_last, u)) {
+                        evdev_push(k->k_ev, EV_KEY, ukbd_evkey[u], 1);
+                        any = 1;
+                }
+        }
+        if (any)
+                evdev_sync(k->k_ev);
+}
+
 int
 ukbd_report(struct ukbd *k, const uint8_t *r, size_t len)
 {
@@ -214,6 +304,14 @@ ukbd_report(struct ukbd *k, const uint8_t *r, size_t len)
 
         if (len < UKBD_REPORT || r[2] == UKBD_ROLLOVER)
                 return 0;
+        if (k->k_ev != NULL) {
+                ukbd_events(k, r);
+                if (evdev_grabbed(k->k_ev)) {   /* not for the console */
+                        k->k_repeat = 0;
+                        memcpy(k->k_last, r, UKBD_REPORT);
+                        return 0;
+                }
+        }
         for (int i = 2; i < UKBD_REPORT; i++) {
                 unsigned int u = r[i];
 
@@ -297,6 +395,22 @@ ukbd_thread(void *arg)
 
 static unsigned int ukbd_nunits;
 
+/* An event device for keyboard k, saying every key it can send. */
+static struct evdev *
+ukbd_evdev(const char *name, uint16_t vendor, uint16_t product)
+{
+        struct evdev *ev = kmem_zalloc(sizeof(*ev), KM_SLEEP);
+
+        evdev_init(ev, name, BUS_USB, vendor, product);
+        for (unsigned int u = 0; u < 256; u++)
+                if (ukbd_evkey[u] != 0)
+                        evdev_support(ev, EV_KEY, ukbd_evkey[u]);
+        evdev_support(ev, EV_LED, LED_NUML);
+        evdev_support(ev, EV_LED, LED_CAPSL);
+        evdev_support(ev, EV_LED, LED_SCROLLL);
+        return ev;
+}
+
 int
 ukbd_probe(struct usb_dev *ud, const uint8_t *id, size_t len)
 {
@@ -337,9 +451,20 @@ ukbd_probe(struct usb_dev *ud, const uint8_t *id, size_t len)
                 kmem_free(k, sizeof(*k));
                 return -1;
         }
+        k->k_ev = ukbd_evdev("USB boot keyboard", usb_vendor(ud),
+            usb_product(ud));
+        if (evdev_register(k->k_ev) < 0) {
+                kmem_free(k->k_ev, sizeof(*k->k_ev));
+                k->k_ev = NULL;
+        }
         (void)kthread_create(ukbd_thread, k, PRI_KERNEL, "ukbd");
-        printf("ukbd%u: %s, boot keyboard, for the console\n", ukbd_nunits++,
-            usb_name(ud));
+        if (k->k_ev != NULL)
+                printf("ukbd%u: %s, boot keyboard, for the console and "
+                    "/dev/input/event%d\n", ukbd_nunits++, usb_name(ud),
+                    k->k_ev->ev_unit);
+        else
+                printf("ukbd%u: %s, boot keyboard, for the console\n",
+                    ukbd_nunits++, usb_name(ud));
         return 0;
 }
 
@@ -416,6 +541,52 @@ ukbd_selftest(void)
         if (k.k_repeat != 0) {
                 printf("selftest: ukbd: still repeating\n");
                 bad++;
+        }
+
+        /*
+         * Its events: Left Shift and a down, then a up and b down, then
+         * all up. Grabbed, the same events, and nothing typed.
+         */
+        {
+                struct input_event e[8];
+                size_t n;
+
+                k.k_ev = ukbd_evdev("selftest keyboard", 0, 0);
+                (void)evdev_open(k.k_ev);
+                UKT("A", { 0x02, 0, 0x04 });
+                n = evdev_take(k.k_ev, e, 8);
+                if (n != 3 || e[0].code != KEY_LEFTSHIFT || e[0].value != 1 ||
+                    e[1].code != KEY_A || e[1].value != 1 ||
+                    e[2].type != EV_SYN) {
+                        printf("selftest: ukbd: shift-a events (%zu)\n", n);
+                        bad++;
+                }
+                UKT("B", { 0x02, 0, 0x05 });
+                n = evdev_take(k.k_ev, e, 8);
+                if (n != 3 || e[0].code != KEY_A || e[0].value != 0 ||
+                    e[1].code != KEY_B || e[1].value != 1) {
+                        printf("selftest: ukbd: a up, b down (%zu)\n", n);
+                        bad++;
+                }
+                UKT("", { 0 });
+                n = evdev_take(k.k_ev, e, 8);
+                if (n != 3 || e[0].code != KEY_LEFTSHIFT || e[0].value != 0 ||
+                    e[1].code != KEY_B || e[1].value != 0) {
+                        printf("selftest: ukbd: all up (%zu)\n", n);
+                        bad++;
+                }
+                (void)evdev_ioctl(k.k_ev, EVIOCGRAB, 1);
+                UKT("", { 0, 0, 0x06 }, { 0 });
+                n = evdev_take(k.k_ev, e, 8);
+                if (n != 4 || e[0].code != KEY_C || e[0].value != 1 ||
+                    e[2].code != KEY_C || e[2].value != 0) {
+                        printf("selftest: ukbd: grabbed (%zu)\n", n);
+                        bad++;
+                }
+                evdev_close(k.k_ev);
+                UKT("d", { 0, 0, 0x07 }, { 0 });
+                kmem_free(k.k_ev, sizeof(*k.k_ev));
+                k.k_ev = NULL;
         }
 #undef UKT
         return bad;

@@ -136,6 +136,7 @@ struct usb_dev {
         unsigned int    ud_speed;
         int             ud_gone;
         char            ud_name[16];
+        uint16_t        ud_vendor, ud_product;
         uint8_t         *ud_out;        /* the device context */
         paddr_t         ud_outpa;
         uint8_t         *ud_in;         /* the input context */
@@ -1005,6 +1006,18 @@ usb_gone(const struct usb_dev *ud)
         return ud->ud_gone;
 }
 
+uint16_t
+usb_vendor(const struct usb_dev *ud)
+{
+        return ud->ud_vendor;
+}
+
+uint16_t
+usb_product(const struct usb_dev *ud)
+{
+        return ud->ud_product;
+}
+
 /* --- Bringing up devices, on the root ports and on hubs. --- */
 
 static const char *
@@ -1155,6 +1168,9 @@ xhci_new_device(struct xhci_softc *sc, struct usb_dev *hub, unsigned int port,
                 printf("%s: no device descriptor\n", ud->ud_name);
                 goto gone;
         }
+        ud->ud_vendor = (uint16_t)(dd[UDD_VENDOR] | dd[UDD_VENDOR + 1] << 8);
+        ud->ud_product = (uint16_t)(dd[UDD_PRODUCT] |
+            dd[UDD_PRODUCT + 1] << 8);
         if (hub == NULL)
                 printf("%s: port %u, %s, %04x:%04x\n", ud->ud_name, port,
                     xhci_speedname(speed),
@@ -1191,7 +1207,9 @@ xhci_new_device(struct xhci_softc *sc, struct usb_dev *hub, unsigned int port,
                     uaudio_probe(ud, cfg + off, (size_t)got - off,
                     sc->xh_boot_audio) == 0)
                         continue;
-                (void)ukbd_probe(ud, cfg + off, (size_t)got - off);
+                if (ukbd_probe(ud, cfg + off, (size_t)got - off) == 0)
+                        continue;
+                (void)ums_probe(ud, cfg + off, (size_t)got - off);
         }
         kmem_free(cfg, XHCI_MAXCONFIG);
         return;

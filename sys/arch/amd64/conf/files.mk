@@ -140,6 +140,8 @@ MI_SRCS         := sys/kern/init_main.c \
                    sys/dev/usb/xhci.c \
                    sys/dev/usb/uaudio.c \
                    sys/dev/usb/ukbd.c \
+                   sys/dev/usb/ums.c \
+                   sys/dev/input/evdev.c \
                    sys/dev/usb/umass.c \
                    sys/dev/virtio/virtio.c \
                    sys/dev/virtio/virtio_pci.c \
