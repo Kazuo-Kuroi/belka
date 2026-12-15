@@ -7696,10 +7696,11 @@ CVT tables.
 
 **Pipe scalers.** On the NUC the first `-m best` (2160x1440) showed the
 whole picture shrunk into a corner, while the monitor reported a
-2160x1440 input and 1280x1024 filled the screen. The likely cause, not
-yet confirmed by a dump: a pipe scaler the firmware left on at 1:1 for
-its 1280x1024, whose window then shrank the new pipe source into
-1280x1024. `skld` now saves the pipe's scalers (PS_CTRL, PS_WIN_POS,
+2160x1440 input and 1280x1024 filled the screen. The cause, confirmed
+by `skld -d` on the NUC (`scaler 1: on, the pipe into 1280x1024 at 0,0,
+control 0x90800000`, the 7x5 mode bound to the pipe): a pipe scaler the
+firmware left on at 1:1 for its 1280x1024, whose window then shrank the
+new pipe source into 1280x1024. With it off, 2160x1440 fills the screen. `skld` now saves the pipe's scalers (PS_CTRL, PS_WIN_POS,
 PS_WIN_SZ; Volume 2c), turns them off while its own mode is shown (a
 mode set here is shown 1:1), writes the window size last since that
 write arms them, and puts the firmware's back and checks them with the
