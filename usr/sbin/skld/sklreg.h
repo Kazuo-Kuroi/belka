@@ -160,7 +160,7 @@
 #define   SKL_WM_LINES(v)       (((v) >> 14) & 0x1f)
 #define   SKL_WM_BLOCKS(v)      ((v) & 0x3ff)   /* 8 cache lines each */
 #define SKL_WM_LEVELS           8
-#define SKL_DDB_LAST            891     /* blocks 0-891 for planes and cursors */
+#define SKL_DDB_LAST            891     /* blocks 0-891 for planes, cursors */
 #define SKL_CUR_BLOCKS          32      /* a cursor's, as Volume 12 suggests */
 #define SKL_DBUF_CTL            0x45008
 #define   SKL_DBUF_REQ          (1u << 31)
@@ -181,7 +181,48 @@
 #define   SKL_DE_WATCH          (SKL_DE_UNDERRUN | SKL_DE_CUR_FAULT | \
                                     SKL_DE_PLANE1_FAULT)
 
-#define SKL_GMBUS0              0xc5100
+/*
+ * GMBUS: the DDC (I2C) controller on the GPIO pin pairs. Always powered.
+ * GMBUS2's INUSE is a semaphore: read as 0, it is taken; 1 written
+ * gives it back.
+ */
+#define SKL_GMBUS0              0xc5100 /* rate and pin pair */
+#define   SKL_GMBUS_RATE_100K   (0u << 8)
+#define   SKL_GMBUS_PIN_DDIC    4
+#define   SKL_GMBUS_PIN_DDIB    5
+#define   SKL_GMBUS_PIN_DDID    6
+#define SKL_GMBUS1              0xc5104 /* command */
+#define   SKL_GMBUS_SW_CLR_INT  (1u << 31)
+#define   SKL_GMBUS_SW_RDY      (1u << 30)
+#define   SKL_GMBUS_ENT         (1u << 29)      /* slave stall timeout */
+#define   SKL_GMBUS_INDEX_STOP  (7u << 25)      /* index, then a stop */
+#define   SKL_GMBUS_COUNT(n)    ((uint32_t)(n) << 16)
+#define   SKL_GMBUS_INDEX(i)    ((uint32_t)(i) << 8)
+#define   SKL_GMBUS_READ(a)     ((uint32_t)(a) << 1 | 1)
+#define SKL_GMBUS2              0xc5108 /* status */
+#define   SKL_GMBUS_INUSE       (1u << 15)
+#define   SKL_GMBUS_STALL_TO    (1u << 13)
+#define   SKL_GMBUS_HW_RDY      (1u << 11)
+#define   SKL_GMBUS_NAK         (1u << 10)
+#define   SKL_GMBUS_ACTIVE      (1u << 9)
+#define SKL_GMBUS3              0xc510c /* data, byte 0 in bits 7:0 */
+
+/*
+ * The AUX channels of DDI A-D (0-3): A's in power well 1, the others'
+ * in power well 2. A message (header and data, 1-20 bytes) goes in
+ * AUX_DATA's five words, the first byte in each word's bits 31:24.
+ */
+#define SKL_AUX_CTL(port)       (0x64010 + 0x100 * (port))
+#define   SKL_AUX_BUSY          (1u << 31)      /* 1 written: send */
+#define   SKL_AUX_DONE          (1u << 30)      /* sticky; 1 clears */
+#define   SKL_AUX_TIMEOUT       (1u << 28)      /* sticky; 1 clears */
+#define   SKL_AUX_TIMEOUT_1600  (3u << 26)
+#define   SKL_AUX_RX_ERR        (1u << 25)      /* sticky; 1 clears */
+#define   SKL_AUX_SIZE(v)       (((v) >> 20) & 0x1f)
+#define   SKL_AUX_SET_SIZE(n)   ((uint32_t)(n) << 20)
+#define   SKL_AUX_SYNC          0x23f   /* the default: 18 and 32 pulses */
+#define SKL_AUX_DATA(port, i)   (0x64014 + 0x100 * (port) + 4 * (i))
+#define SKL_AUX_MAX             20
 
 /*
  * The global GTT (Volume 5, Memory Views): 8-byte entries, written

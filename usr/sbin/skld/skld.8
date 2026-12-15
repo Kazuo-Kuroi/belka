@@ -9,7 +9,7 @@
 .Nd a Skylake display driver in user mode
 .Sh SYNOPSIS
 .Nm
-.Op Fl drstv
+.Op Fl derstv
 .Op Ar /dev/pci/B:DD.F
 .Nm
 .Fl T
@@ -30,6 +30,15 @@ them, the CD clock and DPLLs, the ports and the DPLL each is on, the
 transcoders with their ports, modes and timings, and each pipe's
 enabled planes with their sizes, formats, tiling, strides and
 surfaces.
+.It Fl e
+Read the EDID of the monitor on each port: over GMBUS from the DDC pins
+of the ports the straps say are present, and over each DisplayPort
+AUX channel whose power well is on, after its receiver's capabilities
+(DPCD).
+Print the vendor, product, name, date, range limits, whether a CTA-861
+extension marks an HDMI sink, and each detailed timing, the first as
+the preferred mode.
+GMBUS reads only the first two blocks.
 .It Fl r
 As
 .Fl d ,
@@ -58,12 +67,18 @@ With
 say each second which buffer the pipe shows, whether its transcoder
 runs, and any underrun, plane or cursor GTT fault, or IOMMU fault
 since.
+With
+.Fl e ,
+print the EDID's bytes too.
 .It Fl T
 Check the state dump, and the register writes that
 .Fl s
 and
 .Fl t
-make, against a made-up register file, with no GPU, and say how many
+make, and the EDID reading of
+.Fl e
+(over a made-up DDC device and DisplayPort receiver, with a made-up
+EDID), against a made-up register file, with no GPU, and say how many
 checks failed.
 .El
 .Pp

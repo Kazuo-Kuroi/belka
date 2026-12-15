@@ -10,7 +10,10 @@
  *     mapped, the watchdog, -d and -T;
  *   - the state dump (skl_dump.c): the display as the firmware or a
  *     previous driver left it, read through a register callback so it
- *     can be checked against a made-up register file.
+ *     can be checked against a made-up register file;
+ *   - the display it takes over (skl_disp.c);
+ *   - a monitor's EDID (skl_edid.c), over GMBUS or a DisplayPort AUX
+ *     channel, decoded.
  */
 
 #ifndef _SKL_H_
@@ -105,5 +108,82 @@ void skl_cursor_show(struct skl_disp *, int);
 void skl_cons_show(const struct skl_disp *, unsigned int, struct pci_ioreg *);
 int skl_disp_restore(struct skl_disp *);
 uint32_t skl_disp_check(const struct skl_disp *, uint32_t *, uint32_t *);
+
+/* --- A monitor's EDID, over GMBUS or AUX (skl_edid.c). --- */
+
+#define SKL_EDID_ADDR   0x50            /* the EDID's I2C address */
+#define SKL_EDID_BLOCK  128
+#define SKL_EDID_BLOCKS 4               /* read at most: 512 bytes */
+#define SKL_EDID_MODES  16
+#define SKL_GMBUS_MAX   256
+
+struct skl_mode {
+        unsigned int    sm_khz;                 /* pixel clock */
+        unsigned int    sm_hdisp, sm_hss, sm_hse, sm_htot;
+        unsigned int    sm_vdisp, sm_vss, sm_vse, sm_vtot;
+        int             sm_hpos, sm_vpos;       /* sync polarity: 1 = + */
+        int             sm_interlaced;
+};
+
+struct skl_edid {
+        char            se_vendor[4];           /* the PNP ID */
+        uint16_t        se_product;
+        uint32_t        se_serial;
+        unsigned int    se_week, se_year;
+        unsigned int    se_version, se_revision;
+        int             se_digital;
+        unsigned int    se_hcm, se_vcm;         /* image size, cm */
+        char            se_name[14], se_serialtext[14];
+        int             se_range;               /* the range limits: */
+        unsigned int    se_vmin, se_vmax;       /* Hz */
+        unsigned int    se_hmin, se_hmax;       /* kHz */
+        unsigned int    se_maxmhz;
+        unsigned int    se_nexts, se_nread, se_badext;
+        int             se_cta, se_hdmi;
+        unsigned int    se_nbase;               /* modes from block 0 */
+        unsigned int    se_nmodes;              /* detailed timings */
+        struct skl_mode se_modes[SKL_EDID_MODES];
+};
+
+/*
+ * A read over GMBUS from I2C address addr, from index: len bytes (1 to
+ * 256) into buf, on a pin pair (SKL_GMBUS_PIN_*). 0, or -1 with *why.
+ */
+int skl_gmbus_read(const struct skl_io *, unsigned int, uint8_t, uint8_t,
+    uint8_t *, size_t, const char **);
+
+/*
+ * One AUX message on DDI port's channel (0-3): the request, 1 to 20
+ * bytes; the reply and its length. 0, or -1 with *why (no reply, or a
+ * bad one).
+ */
+int skl_aux_xfer(const struct skl_io *, unsigned int, const uint8_t *,
+    size_t, uint8_t *, size_t *, const char **);
+
+/* len bytes of the DPCD from addr, by native AUX reads. */
+int skl_dpcd_read(const struct skl_io *, unsigned int, uint32_t, uint8_t *,
+    size_t, const char **);
+
+/*
+ * EDID block (0 up) into buf (128 bytes): over AUX, I2C over AUX with
+ * the segment pointer; over GMBUS, blocks 0 and 1 only.
+ */
+int skl_aux_edid_read(const struct skl_io *, unsigned int, unsigned int,
+    uint8_t *, const char **);
+int skl_gmbus_edid_read(const struct skl_io *, unsigned int, unsigned int,
+    uint8_t *, const char **);
+
+/* Whether a 128-byte block's bytes sum to 0. */
+int skl_edid_sum_ok(const uint8_t *);
+
+/*
+ * The EDID in b (len bytes: block 0 and any extensions read), decoded.
+ * 0, or -1 with *why if block 0 is not an EDID.
+ */
+int skl_edid_parse(const uint8_t *, size_t, struct skl_edid *,
+    const char **);
+void skl_edid_print(FILE *, const struct skl_edid *);
+unsigned int skl_mode_mhz(const struct skl_mode *);     /* refresh, mHz */
+void skl_mode_print(FILE *, const struct skl_mode *);
 
 #endif /* _SKL_H_ */

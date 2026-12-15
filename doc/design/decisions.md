@@ -7517,3 +7517,73 @@ What `skld` does now:
 the refusal when neither is free, and the take's writes. `skld -t` now
 also holds the cursor on for a second and checks for underruns and GTT
 and IOMMU faults.
+
+## skld reads the monitor's EDID over GMBUS and AUX (2026-12-15)
+
+Stage 4 of the Skylake driver. Before `skld` can set a mode itself
+(Stage 5), it has to know what the monitor accepts. `skld -e` reads
+each port's EDID and decodes it.
+
+**Sources:** Intel's Volume 12 (the GMBUS controller programming
+interface, the GPIO pin table, and the AUX programming sequence) and
+Volume 2c (GMBUS0-3, DDI_AUX_CTL, DDI_AUX_DATA, DDI_AUX_MUTEX). The
+EDID layout is VESA E-EDID 1.3/1.4 and CTA-861's extension block. The
+AUX message formats are DisplayPort's: native and I2C-over-AUX
+requests, MOT, and the ACK/NACK/DEFER replies. No driver source was
+used.
+
+**GMBUS** (`skl_gmbus_read`): DDC on HDMI and DVI ports.
+- Pin pairs 5, 4 and 6 serve DDI B, C and D, at 100 kHz.
+- One indexed read with a STOP: the address, the index written, a
+  RESTART and the bytes read, 4 at a time as HW_RDY says they are ready.
+  A NAK or a slave-stall timeout fails the read; GMBUS is then reset
+  with SW_CLR_INT and its pins let go.
+- GMBUS2's INUSE is honoured as a semaphore: a read that finds it set
+  leaves GMBUS alone, and it is given back after each read.
+- GMBUS cannot write E-DDC's segment pointer without bit-banging the
+  GPIO pins, so over GMBUS only blocks 0 and 1 are read. A monitor with
+  more extensions says so in the output.
+
+**AUX** (`skl_aux_xfer`, `skl_dpcd_read`, `skl_aux_edid_read`):
+- One message of up to 20 bytes each way, the first byte in a data
+  word's top bits. The timeout is 1.6 ms (Volume 12 forbids 400 µs).
+- The AUX mutex is needed only with PSR or GTC in use, and `skld` uses
+  neither, so it is not taken.
+- The DPCD's first 16 bytes are read natively first: revision, maximum
+  link rate and lane count. Then the EDID comes over I2C-over-AUX: the
+  segment pointer (address 0x30) written for blocks 2 and up, the offset
+  written, 16-byte reads with MOT, and an address-only read without MOT
+  for the STOP, sent even after a failure.
+- A DEFER from the receiver or from the I2C device is retried up to 32
+  times, 500 µs apart. A NACK fails the read.
+- AUX A needs power well 1 and no DC5/DC6 (which may turn it off); AUX
+  B-D need power well 2. Ports whose wells are off are skipped.
+
+**Which ports:** GMBUS on B, C and D where SFUSE_STRAP says the port is
+present. AUX on the same ports, and on A where DDI_BUF_CTL A's init
+detected bit is set.
+
+**Decoding** (`skl_edid_parse`):
+- Block 0's header and checksum are required.
+- From block 0: the PNP vendor, product, serial, week and year,
+  version, input type, image size, the name and serial-number text
+  descriptors, range limits, and its detailed timings. The first of
+  those is the preferred mode.
+- Each extension's checksum is checked; one that fails is skipped and
+  counted.
+- From a CTA-861 extension: whether a vendor-specific data block
+  carries HDMI's OUI (00-0C-03), and the extension's detailed timings.
+  Short video descriptors (VICs) are not decoded yet.
+
+**Testing:** `skld -T` runs these against a made-up DDC device on DDI
+B's pins and a made-up DisplayPort receiver on DDI C, with a made-up
+two-block EDID. Its preferred mode carries the NUC's monitor's
+1280x1024 timings, and its extension has HDMI's block and 1920x1080.
+The checks cover:
+- GMBUS: both blocks, a NAK on the wrong pins, the bus given back, no
+  block 2, and GMBUS left alone while in use;
+- AUX: the DPCD, no receiver, both blocks after a DEFER, and the
+  segment pointer;
+- decoding: both modes' timings and refresh rates, range limits, HDMI,
+  a bad extension checksum, a bad base checksum and a missing header;
+- `-e` as a whole: two EDIDs found.

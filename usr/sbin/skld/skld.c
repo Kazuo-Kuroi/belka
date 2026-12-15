@@ -7,7 +7,7 @@
 /*
  * skld: drives a Skylake GPU's display from user mode.
  *
- *      skld [-drstv] [/dev/pci/B:DD.F]
+ *      skld [-derstv] [/dev/pci/B:DD.F]
  *      skld -T
  *
  * It claims the GPU (the first Skylake it finds, if none is named),
@@ -16,14 +16,19 @@
  * the display's whole state (skl_dump.c); -r adds every register read,
  * as offset and value.
  *
+ * With -e it reads each port's monitor's EDID, over GMBUS and over
+ * DisplayPort AUX (skl_edid.c), and decodes it; -v adds its bytes.
+ *
  * With -s it takes over the pipe the firmware set up, in the mode it
  * set (skl_disp.c): its own buffers in the GTT, a test scene flipped
  * between two of them each second, a cursor moving across, and the
  * third lent to the kernel console; until it is interrupted, when it
  * puts the display back as it was. With -v it says each second what
- * the pipe shows, and any underrun or GTT fault since. With -t it instead tests each of
- * those parts against the GPU and says how many failed. -T tests the
- * dump and the display's register programming against a made-up
+ * the pipe shows, and any underrun or GTT fault since. With -t it
+ * instead tests each of those parts against the GPU and says how many
+ * failed. -T tests the
+ * dump, the display's register programming and the EDID reading (a
+ * made-up DDC device and DisplayPort receiver) against a made-up
  * register file, with no GPU.
  *
  * The kernel console stops drawing on the firmware's framebuffer once
@@ -88,7 +93,7 @@ die(const char *fmt, ...)
 static void
 usage(void)
 {
-        fprintf(stderr, "usage: %s [-drstv] [/dev/pci/B:DD.F]\n"
+        fprintf(stderr, "usage: %s [-derstv] [/dev/pci/B:DD.F]\n"
             "       %s -T\n", prog, prog);
         exit(2);
 }
@@ -160,6 +165,108 @@ summary(const struct gfx_bar *mmio)
         }
         if (running == 0)
                 printf("%s: no transcoder runs\n", prog);
+}
+
+typedef int edid_rd_t(const struct skl_io *, unsigned int, unsigned int,
+    uint8_t *, const char **);
+
+/*
+ * The EDID on one port, read block by block (at most max of them) and
+ * decoded, to f; with hex, each block's bytes too. 1 if one was read.
+ */
+static int
+edid_one(FILE *f, const struct skl_io *io, const char *what, edid_rd_t *rdb,
+    unsigned int unit, unsigned int max, int hex)
+{
+        uint8_t b[SKL_EDID_BLOCKS * SKL_EDID_BLOCK];
+        struct skl_edid e;
+        const char *why = "";
+        unsigned int n = 1;
+
+        if (rdb(io, unit, 0, b, &why) != 0 ||
+            skl_edid_parse(b, SKL_EDID_BLOCK, &e, &why) != 0) {
+                fprintf(f, "%s: %s\n", what, why);
+                return 0;
+        }
+        while (n <= e.se_nexts && n < max &&
+            rdb(io, unit, n, b + n * SKL_EDID_BLOCK, &why) == 0)
+                n++;
+        if (n <= e.se_nexts && n < max)
+                fprintf(f, "%s: extension %u: %s\n", what, n, why);
+        (void)skl_edid_parse(b, (size_t)n * SKL_EDID_BLOCK, &e, &why);
+        fprintf(f, "%s: EDID\n", what);
+        skl_edid_print(f, &e);
+        for (unsigned int i = 0; hex && i < n * SKL_EDID_BLOCK; i++)
+                fprintf(f, "%s%02x%s", i % 16 == 0 ? "      " : "", b[i],
+                    i % 16 == 15 ? "\n" : " ");
+        return 1;
+}
+
+/*
+ * Each port's monitor: over GMBUS, the DDC pins of the ports the straps
+ * say are there (B, C and D); over AUX, the DisplayPort receivers on
+ * those ports and on DDI A if its buffer detected one, if their power
+ * wells are on (A's in power well 1, with no DC state that may turn it
+ * off; the others' in power well 2). How many EDIDs were read.
+ */
+static int
+edids(FILE *f, const struct skl_io *io, int hex)
+{
+        static const struct {
+                unsigned int    port, pin;
+                uint32_t        strap;
+        } ports[] = {
+                { 1, SKL_GMBUS_PIN_DDIB, SKL_STRAP_PORT_B },
+                { 2, SKL_GMBUS_PIN_DDIC, SKL_STRAP_PORT_C },
+                { 3, SKL_GMBUS_PIN_DDID, SKL_STRAP_PORT_D },
+        };
+        uint32_t strap = io->rd(io->arg, SKL_SFUSE_STRAP);
+        uint32_t pw = io->rd(io->arg, SKL_PWR_WELL_CTL1) |
+            io->rd(io->arg, SKL_PWR_WELL_CTL2);
+        char what[48];
+        int found = 0;
+
+        for (size_t i = 0; i < sizeof(ports) / sizeof(ports[0]); i++) {
+                if ((strap & ports[i].strap) == 0)
+                        continue;
+                snprintf(what, sizeof(what), "DDI %s over GMBUS",
+                    skl_ddi_name(ports[i].port));
+                found += edid_one(f, io, what, skl_gmbus_edid_read,
+                    ports[i].pin, 2, hex);
+        }
+        for (unsigned int port = 0; port < 4; port++) {
+                uint8_t dpcd[16];
+                const char *why = "";
+                int on;
+
+                if (port == 0)
+                        on = (io->rd(io->arg, SKL_DDI_BUF_CTL(0)) &
+                            SKL_DDI_INIT_DETECTED) != 0;
+                else
+                        on = (strap & ports[port - 1].strap) != 0;
+                if (!on)
+                        continue;
+                snprintf(what, sizeof(what), "DDI %s over AUX",
+                    skl_ddi_name(port));
+                if (port == 0 ? (pw & SKL_PW1_STATE) == 0 ||
+                    (io->rd(io->arg, SKL_DC_STATE_EN) & SKL_DC_STATE_MASK) !=
+                    0 : (pw & SKL_PW2_STATE) == 0) {
+                        fprintf(f, "%s: its power well is off, or may go "
+                            "off\n", what);
+                        continue;
+                }
+                if (skl_dpcd_read(io, port, 0, dpcd, sizeof(dpcd), &why) !=
+                    0) {
+                        fprintf(f, "%s: %s\n", what, why);
+                        continue;
+                }
+                fprintf(f, "%s: DPCD %u.%u, %u.%02u Gb/s a lane, %u "
+                    "lane(s)\n", what, dpcd[0] >> 4, dpcd[0] & 0xf,
+                    dpcd[1] * 27 / 100, dpcd[1] * 27 % 100, dpcd[2] & 0x1f);
+                found += edid_one(f, io, what, skl_aux_edid_read, port,
+                    SKL_EDID_BLOCKS, hex);
+        }
+        return found;
 }
 
 /* IOMMU faults by the GPU during the claim. */
@@ -822,12 +929,221 @@ fake_reg(uint32_t off, int make)
         return &fk.r[fk.n++].val;
 }
 
+/*
+ * A monitor on DDI B's DDC pins (GMBUS pin pair 5) and a DisplayPort
+ * receiver on DDI C's AUX channel, both with the made-up EDID of
+ * fake_edid_make: two blocks, the base and a CTA-861 extension. The
+ * receiver defers the first I2C read, once.
+ */
+static struct {
+        uint8_t         edid[2 * SKL_EDID_BLOCK];
+        unsigned int    gm_pin, gm_pos, gm_left;
+        int             gm_on, gm_nak, gm_inuse;
+        unsigned int    aux_seg, aux_off;
+        int             aux_deferred;
+} fd;
+
+static const uint8_t fake_dpcd[16] = { 0x12, 0x14, 0x84 };
+
+static void
+fake_sum(uint8_t *b)
+{
+        uint8_t sum = 0;
+
+        for (unsigned int i = 0; i < SKL_EDID_BLOCK - 1; i++)
+                sum = (uint8_t)(sum + b[i]);
+        b[SKL_EDID_BLOCK - 1] = (uint8_t)(0x100 - sum);
+}
+
+/* A detailed timing descriptor, in E-EDID's packing. */
+static void
+fake_dtd(uint8_t *t, unsigned int khz, unsigned int ha, unsigned int hb,
+    unsigned int hso, unsigned int hsw, unsigned int va, unsigned int vb,
+    unsigned int vso, unsigned int vsw)
+{
+        t[0] = (uint8_t)(khz / 10);
+        t[1] = (uint8_t)(khz / 10 >> 8);
+        t[2] = (uint8_t)ha;
+        t[3] = (uint8_t)hb;
+        t[4] = (uint8_t)((ha >> 8) << 4 | hb >> 8);
+        t[5] = (uint8_t)va;
+        t[6] = (uint8_t)vb;
+        t[7] = (uint8_t)((va >> 8) << 4 | vb >> 8);
+        t[8] = (uint8_t)hso;
+        t[9] = (uint8_t)hsw;
+        t[10] = (uint8_t)((vso & 0xf) << 4 | (vsw & 0xf));
+        t[11] = (uint8_t)((hso >> 8) << 6 | (hsw >> 8) << 4 |
+            (vso >> 4) << 2 | vsw >> 4);
+        t[17] = 0x1e;           /* digital, separate syncs, both + */
+}
+
+/*
+ * "SSL" product 0x1234, serial 42, week 10 of 2026, EDID 1.4, named
+ * "BELKA TEST": 1280x1024 at 60 Hz preferred, range limits; and an
+ * extension with HDMI's vendor block and 1920x1080 at 60 Hz.
+ */
+static void
+fake_edid_make(void)
+{
+        static const uint8_t head[8] = { 0, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0 };
+        uint8_t *b = fd.edid, *x = fd.edid + SKL_EDID_BLOCK, *t;
+        uint16_t id = ('S' - 'A' + 1) << 10 | ('S' - 'A' + 1) << 5 |
+            ('L' - 'A' + 1);
+
+        memset(fd.edid, 0, sizeof(fd.edid));
+        memcpy(b, head, 8);
+        b[8] = (uint8_t)(id >> 8);
+        b[9] = (uint8_t)id;
+        b[10] = 0x34;
+        b[11] = 0x12;
+        b[12] = 42;
+        b[16] = 10;
+        b[17] = 2026 - 1990;
+        b[18] = 1;
+        b[19] = 4;
+        b[20] = 0xa5;
+        b[21] = 34;
+        b[22] = 27;
+        fake_dtd(b + 54, 108000, 1280, 408, 48, 112, 1024, 42, 1, 3);
+        t = b + 72;
+        t[3] = 0xfc;
+        memcpy(t + 5, "BELKA TEST\n  ", 13);
+        t = b + 90;
+        t[3] = 0xfd;
+        t[5] = 50;
+        t[6] = 75;
+        t[7] = 30;
+        t[8] = 82;
+        t[9] = 14;
+        t = b + 108;
+        t[3] = 0x10;            /* a dummy descriptor */
+        b[126] = 1;
+        fake_sum(b);
+        x[0] = 0x02;
+        x[1] = 3;
+        x[2] = 10;
+        x[4] = 3 << 5 | 5;
+        x[5] = 0x03;
+        x[6] = 0x0c;
+        x[7] = 0x00;
+        x[8] = 0x10;
+        fake_dtd(x + 10, 148500, 1920, 280, 88, 44, 1080, 45, 4, 5);
+        fake_sum(x);
+}
+
+static uint32_t
+fake_gmbus_rd(uint32_t off)
+{
+        uint32_t v = 0;
+
+        if (off == SKL_GMBUS2) {
+                v = fd.gm_inuse ? SKL_GMBUS_INUSE : 0;
+                fd.gm_inuse = 1;
+                if (fd.gm_nak)
+                        return v | SKL_GMBUS_NAK;
+                return v | SKL_GMBUS_HW_RDY | (fd.gm_left > 0 ?
+                    SKL_GMBUS_ACTIVE : 0);
+        }
+        for (unsigned int k = 0; k < 4 && fd.gm_left > 0; k++) {
+                v |= (uint32_t)fd.edid[fd.gm_pos++ % sizeof(fd.edid)] << 8 * k;
+                fd.gm_left--;
+        }
+        return v;
+}
+
+static void
+fake_gmbus_wr(uint32_t off, uint32_t val)
+{
+        if (off == SKL_GMBUS0)
+                fd.gm_pin = val & 0x7;
+        else if (off == SKL_GMBUS2 && (val & SKL_GMBUS_INUSE) != 0)
+                fd.gm_inuse = 0;
+        else if (off == SKL_GMBUS1 && (val & SKL_GMBUS_SW_CLR_INT) != 0)
+                fd.gm_nak = 0, fd.gm_left = 0;
+        else if (off == SKL_GMBUS1 && (val & SKL_GMBUS_SW_RDY) != 0) {
+                fd.gm_pos = val >> 8 & 0xff;
+                fd.gm_left = val >> 16 & 0x1ff;
+                fd.gm_nak = fd.gm_pin != SKL_GMBUS_PIN_DDIB ||
+                    (val & 0xff) != SKL_GMBUS_READ(SKL_EDID_ADDR);
+        }
+}
+
+/* The reply to an AUX request on port, in rep: its length. */
+static size_t
+fake_aux_reply(unsigned int port, const uint8_t *req, size_t n, uint8_t *rep)
+{
+        unsigned int cmd = req[0] >> 4, addr = (unsigned int)req[1] << 8 |
+            req[2], len = n > 3 ? req[3] + 1u : 0;
+
+        rep[0] = 0;                                     /* ACK */
+        if (port != 2)
+                return 0;                               /* no receiver */
+        if (cmd == 0x9) {                               /* native read */
+                for (unsigned int i = 0; i < len; i++)
+                        rep[1 + i] = addr + i < 16 ? fake_dpcd[addr + i] : 0;
+                return 1 + len;
+        }
+        if ((cmd & 0x8) != 0 || (req[2] != SKL_EDID_ADDR && req[2] != 0x30)) {
+                rep[0] = 0x40;                          /* I2C NACK */
+                return 1;
+        }
+        if ((cmd & 0x3) == 0 && len == 1) {             /* write */
+                if (req[2] == 0x30)
+                        fd.aux_seg = req[4];
+                else
+                        fd.aux_off = req[4];
+                return 1;
+        }
+        if ((cmd & 0x3) == 1 && len > 0) {              /* read */
+                if (!fd.aux_deferred) {
+                        fd.aux_deferred = 1;
+                        rep[0] = 0x80;                  /* I2C DEFER */
+                        return 1;
+                }
+                if (fd.aux_seg != 0) {
+                        rep[0] = 0x40;
+                        return 1;
+                }
+                for (unsigned int i = 0; i < len; i++)
+                        rep[1 + i] = fd.edid[fd.aux_off++ % sizeof(fd.edid)];
+                return 1 + len;
+        }
+        return 1;                       /* the address only: a STOP */
+}
+
+static void
+fake_aux_wr(unsigned int port, uint32_t val)
+{
+        uint8_t req[SKL_AUX_MAX] = { 0 }, rep[SKL_AUX_MAX];
+        size_t n = SKL_AUX_SIZE(val), m;
+        uint32_t *v;
+
+        for (size_t k = 0; k < n; k++) {
+                v = fake_reg(SKL_AUX_DATA(port, k / 4), 1);
+                req[k] = (uint8_t)(*v >> (24 - 8 * (k % 4)));
+        }
+        m = fake_aux_reply(port, req, n, rep);
+        for (unsigned int i = 0; i < SKL_AUX_MAX / 4; i++) {
+                uint32_t w = 0;
+
+                for (unsigned int k = 0; k < 4; k++)
+                        if (4 * i + k < m)
+                                w |= (uint32_t)rep[4 * i + k] << (24 - 8 * k);
+                *fake_reg(SKL_AUX_DATA(port, i), 1) = w;
+        }
+        *fake_reg(SKL_AUX_CTL(port), 1) = SKL_AUX_DONE | (m == 0 ?
+            SKL_AUX_TIMEOUT : SKL_AUX_SET_SIZE(m));
+}
+
 static uint32_t
 fake_rd(void *arg, uint32_t off)
 {
         uint32_t *v;
 
         (void)arg;
+        if (off == SKL_GMBUS2 || off == SKL_GMBUS3)
+                return fake_gmbus_rd(off);
         if (off >= SKL_GGTT && off < SKL_GGTT + 4 * FAKE_GGTT_WORDS)
                 return fk.ggtt[(off - SKL_GGTT) / 4];
         for (unsigned int p = 0; p < 3; p++) {
@@ -847,6 +1163,16 @@ fake_wr(void *arg, uint32_t off, uint32_t val)
         uint32_t *v;
 
         (void)arg;
+        if (off >= SKL_GMBUS0 && off <= SKL_GMBUS3) {
+                fake_gmbus_wr(off, val);
+                return;
+        }
+        for (unsigned int port = 0; port < 4; port++) {
+                if (off == SKL_AUX_CTL(port) && (val & SKL_AUX_BUSY) != 0) {
+                        fake_aux_wr(port, val);
+                        return;
+                }
+        }
         if (off >= SKL_GGTT && off < SKL_GGTT + 4 * FAKE_GGTT_WORDS)
                 fk.ggtt[(off - SKL_GGTT) / 4] = val;
         else if ((v = fake_reg(off, 1)) != NULL)
@@ -1019,6 +1345,108 @@ test_display(void)
         free(pages);
 }
 
+/* Whether mode m has these timings: h and v as display, sync, total. */
+static int
+mode_is(const struct skl_mode *m, unsigned int khz, const unsigned int h[4],
+    const unsigned int v[4])
+{
+        return m->sm_khz == khz && m->sm_hdisp == h[0] && m->sm_hss == h[1] &&
+            m->sm_hse == h[2] && m->sm_htot == h[3] && m->sm_vdisp == v[0] &&
+            m->sm_vss == v[1] && m->sm_vse == v[2] && m->sm_vtot == v[3] &&
+            m->sm_hpos && m->sm_vpos && !m->sm_interlaced;
+}
+
+static void
+test_edid(void)
+{
+        static const unsigned int h0[4] = { 1280, 1328, 1440, 1688 };
+        static const unsigned int v0[4] = { 1024, 1025, 1028, 1066 };
+        static const unsigned int h1[4] = { 1920, 2008, 2052, 2200 };
+        static const unsigned int v1[4] = { 1080, 1084, 1089, 1125 };
+        struct skl_io io = { fake_rd, fake_wr, NULL };
+        uint8_t b[2 * SKL_EDID_BLOCK], dpcd[16];
+        struct skl_edid e;
+        const char *why = "";
+        FILE *f;
+        int ok;
+
+        fake_reset();
+        memset(&fd, 0, sizeof(fd));
+        fake_edid_make();
+        fake_wr(NULL, SKL_SFUSE_STRAP, SKL_STRAP_PORT_B | SKL_STRAP_PORT_C);
+
+        ok = skl_gmbus_edid_read(&io, SKL_GMBUS_PIN_DDIB, 0, b, &why) == 0 &&
+            skl_gmbus_edid_read(&io, SKL_GMBUS_PIN_DDIB, 1,
+            b + SKL_EDID_BLOCK, &why) == 0;
+        tcheck(ok && memcmp(b, fd.edid, sizeof(b)) == 0 && !fd.gm_inuse &&
+            fd.gm_pin == 0, "GMBUS: both blocks from DDI B's pins, the bus "
+            "given back");
+        why = "";
+        tcheck(skl_gmbus_edid_read(&io, SKL_GMBUS_PIN_DDIC, 0, b, &why) ==
+            -1 && strstr(why, "acknowledge") != NULL && !fd.gm_inuse &&
+            !fd.gm_nak, "GMBUS: no acknowledge on DDI C's, the bus reset and "
+            "given back");
+        tcheck(skl_gmbus_edid_read(&io, SKL_GMBUS_PIN_DDIB, 2, b, &why) ==
+            -1, "GMBUS: no block 2, with no segment pointer");
+        fd.gm_inuse = 1;
+        tcheck(skl_gmbus_edid_read(&io, SKL_GMBUS_PIN_DDIB, 0, b, &why) ==
+            -1 && strstr(why, "in use") != NULL, "GMBUS: left alone while "
+            "in use");
+        fd.gm_inuse = 0;
+
+        ok = skl_dpcd_read(&io, 2, 0, dpcd, sizeof(dpcd), &why) == 0;
+        tcheck(ok && dpcd[0] == 0x12 && dpcd[1] == 0x14 && dpcd[2] == 0x84,
+            "AUX: DDI C's DPCD");
+        tcheck(skl_dpcd_read(&io, 1, 0, dpcd, 1, &why) == -1 &&
+            strstr(why, "no reply") != NULL, "AUX: no receiver on DDI B");
+        memset(b, 0, sizeof(b));
+        ok = skl_aux_edid_read(&io, 2, 0, b, &why) == 0 &&
+            skl_aux_edid_read(&io, 2, 1, b + SKL_EDID_BLOCK, &why) == 0;
+        tcheck(ok && memcmp(b, fd.edid, sizeof(b)) == 0 && fd.aux_deferred,
+            "AUX: both blocks by I2C over AUX, after a DEFER");
+        tcheck(skl_aux_edid_read(&io, 2, 2, b, &why) == -1 &&
+            fd.aux_seg == 1, "AUX: block 2 asked of segment 1");
+        fd.aux_seg = 0;
+
+        ok = skl_edid_parse(fd.edid, sizeof(fd.edid), &e, &why) == 0;
+        tcheck(ok && strcmp(e.se_vendor, "SSL") == 0 && e.se_product ==
+            0x1234 && e.se_serial == 42 && e.se_week == 10 && e.se_year ==
+            2026 && e.se_version == 1 && e.se_revision == 4 && e.se_digital &&
+            e.se_hcm == 34 && strcmp(e.se_name, "BELKA TEST") == 0,
+            "EDID: vendor, product, serial, date, size and name");
+        tcheck(ok && e.se_range && e.se_vmin == 50 && e.se_vmax == 75 &&
+            e.se_hmin == 30 && e.se_hmax == 82 && e.se_maxmhz == 140 &&
+            e.se_nexts == 1 && e.se_nread == 1 && e.se_cta && e.se_hdmi,
+            "EDID: range limits, and a CTA-861 extension with HDMI's block");
+        tcheck(ok && e.se_nmodes == 2 && e.se_nbase == 1 &&
+            mode_is(&e.se_modes[0], 108000, h0, v0) &&
+            skl_mode_mhz(&e.se_modes[0]) == 60020,
+            "EDID: 1280x1024 at 60.020 Hz preferred, the NUC's timings");
+        tcheck(ok && e.se_nmodes == 2 &&
+            mode_is(&e.se_modes[1], 148500, h1, v1) &&
+            skl_mode_mhz(&e.se_modes[1]) == 60000,
+            "EDID: 1920x1080 at 60 Hz from the extension");
+
+        memcpy(b, fd.edid, sizeof(b));
+        b[SKL_EDID_BLOCK + 20] ^= 1;
+        tcheck(skl_edid_parse(b, sizeof(b), &e, &why) == 0 &&
+            e.se_badext == 1 && !e.se_cta && e.se_nmodes == 1,
+            "EDID: an extension with a bad checksum skipped");
+        b[20] ^= 1;
+        tcheck(skl_edid_parse(b, sizeof(b), &e, &why) == -1 &&
+            strstr(why, "checksum") != NULL, "EDID: a bad base checksum");
+        b[0] = 1;
+        tcheck(skl_edid_parse(b, sizeof(b), &e, &why) == -1 &&
+            strstr(why, "header") != NULL, "EDID: no header");
+
+        fd.aux_deferred = 0;
+        f = fopen("/dev/null", "w");
+        tcheck(f != NULL && edids(f, &io, 1) == 2, "-e: DDI B's EDID over "
+            "GMBUS and DDI C's over AUX");
+        if (f != NULL)
+                fclose(f);
+}
+
 static int
 self_test(void)
 {
@@ -1027,6 +1455,7 @@ self_test(void)
         fake_reset();
         test_dump();
         test_display();
+        test_edid();
         free(fk.ggtt);
         printf("%s: test: %d failures\n", prog, failures);
         return failures;
@@ -1038,11 +1467,15 @@ main(int argc, char **argv)
         static char found[64];
         const char *path;
         int c, dump = 0, raw = 0, scene = 0, test = 0, selftest = 0;
+        int edid = 0;
 
-        while ((c = getopt(argc, argv, "drstvT")) != -1) {
+        while ((c = getopt(argc, argv, "derstvT")) != -1) {
                 switch (c) {
                 case 'd':
                         dump = 1;
+                        break;
+                case 'e':
+                        edid = 1;
                         break;
                 case 'r':
                         dump = raw = 1;
@@ -1064,7 +1497,7 @@ main(int argc, char **argv)
                 }
         }
         if (argc - optind > 1 || scene + test + selftest > 1 ||
-            (selftest && (dump || argc > optind)))
+            (selftest && (dump || edid || argc > optind)))
                 usage();
         setvbuf(stdout, NULL, _IOLBF, 0);
         if (selftest)
@@ -1080,6 +1513,12 @@ main(int argc, char **argv)
         summary(s.mmio);
         if (dump)
                 skl_dump(stdout, mmio_rd, s.mmio, raw);
+        if (edid) {
+                struct skl_io io = { mmio_rd, mmio_wr, s.mmio };
+
+                if (edids(stdout, &io, verbose) == 0)
+                        printf("%s: no EDID read\n", prog);
+        }
         if (test) {
                 (void)hw_test();
                 printf("%s: test: %d failures\n", prog, failures);
