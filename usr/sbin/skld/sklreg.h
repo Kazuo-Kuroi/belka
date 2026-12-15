@@ -146,7 +146,23 @@
 #define   SKL_SURF_ADDR(v)      ((v) & 0xfffff000u)     /* graphics address */
 #define SKL_PLANE_OFFSET(p, n)  SKL_PLANE(p, n, 0xa4)
 #define SKL_PLANE_SURFLIVE(p, n) SKL_PLANE(p, n, 0xac)
-#define SKL_PLANE_BUF_CFG(p, n) SKL_PLANE(p, n, 0x7c)
+/*
+ * The display buffer (DDB) and watermarks: one set per plane n, and the
+ * cursor's as n = 0. Their registers sit 0x100 below the plane's own:
+ * plane 1 of pipe A's buffer at 0x7027c, the cursor's at 0x7017c.
+ */
+#define SKL_BUF_CFG(p, n)       (0x7017c + 0x1000 * (p) + 0x100 * (n))
+#define   SKL_BUF_START(v)      ((v) & 0x3ff)           /* blocks */
+#define   SKL_BUF_END(v)        (((v) >> 16) & 0x3ff)
+#define SKL_WM(p, n, l)         (0x70140 + 0x1000 * (p) + 0x100 * (n) + 4 * (l))
+#define SKL_WM_TRANS(p, n)      (0x70168 + 0x1000 * (p) + 0x100 * (n))
+#define   SKL_WM_ENABLE         (1u << 31)
+#define   SKL_WM_LINES(v)       (((v) >> 14) & 0x1f)
+#define   SKL_WM_BLOCKS(v)      ((v) & 0x3ff)   /* 8 cache lines each */
+#define SKL_WM_LEVELS           8
+#define SKL_DBUF_CTL            0x45008
+#define   SKL_DBUF_REQ          (1u << 31)
+#define   SKL_DBUF_STATE        (1u << 30)
 
 /*
  * The display engine's pipe interrupts: status (ISR), mask (IMR),

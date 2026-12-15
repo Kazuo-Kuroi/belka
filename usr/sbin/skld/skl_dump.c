@@ -278,9 +278,42 @@ transcoders(struct dump *d)
         }
 }
 
+/*
+ * Plane n's (or, n = 0, the cursor's) share of the display buffer, in
+ * blocks, and its watermarks: each level's blocks and lines, or off.
+ */
+static void
+buffer_wm(struct dump *d, unsigned int p, unsigned int n)
+{
+        uint32_t b = rd(d, SKL_BUF_CFG(p, n)), t;
+
+        fprintf(d->f, "    buffer %u-%u; watermarks", SKL_BUF_START(b),
+            SKL_BUF_END(b));
+        for (unsigned int l = 0; l < SKL_WM_LEVELS; l++) {
+                uint32_t w = rd(d, SKL_WM(p, n, l));
+
+                if ((w & SKL_WM_ENABLE) == 0)
+                        fprintf(d->f, " %u:off", l);
+                else
+                        fprintf(d->f, " %u:%u/%u", l, SKL_WM_BLOCKS(w),
+                            SKL_WM_LINES(w));
+        }
+        t = rd(d, SKL_WM_TRANS(p, n));
+        if ((t & SKL_WM_ENABLE) == 0)
+                fprintf(d->f, ", transition off\n");
+        else
+                fprintf(d->f, ", transition %u\n", SKL_WM_BLOCKS(t));
+}
+
 static void
 pipes(struct dump *d)
 {
+        uint32_t dbuf = rd(d, SKL_DBUF_CTL);
+
+        fprintf(d->f, "display buffer: power %s, %s (in blocks; watermarks "
+            "as level:blocks/lines)\n", (dbuf & SKL_DBUF_REQ) != 0 ?
+            "asked" : "not asked", (dbuf & SKL_DBUF_STATE) != 0 ? "on" :
+            "off");
         for (unsigned int p = 0; p < 3; p++) {
                 uint32_t src = rd(d, SKL_PIPE_SRCSZ(p));
                 uint32_t frm = rd(d, SKL_PIPE_FRMCNT(p));
@@ -297,9 +330,13 @@ pipes(struct dump *d)
                         fprintf(d->f, "  cursor control %#x, base %#x, "
                             "position %#x\n", cur, rd(d, SKL_CUR_BASE(p)),
                             rd(d, SKL_CUR_POS(p)));
+                if (src != 0) {
+                        fprintf(d->f, "  cursor:\n");
+                        buffer_wm(d, p, 0);
+                }
                 for (unsigned int n = 1; n <= 3; n++) {
                         uint32_t ctl = rd(d, SKL_PLANE_CTL(p, n));
-                        uint32_t sz, st, pos, surf, off, buf;
+                        uint32_t sz, st, pos, surf, off;
                         unsigned int til;
 
                         if ((ctl & SKL_PLANE_ENABLE) == 0)
@@ -309,7 +346,6 @@ pipes(struct dump *d)
                         pos = rd(d, SKL_PLANE_POS(p, n));
                         surf = rd(d, SKL_PLANE_SURF(p, n));
                         off = rd(d, SKL_PLANE_OFFSET(p, n));
-                        buf = rd(d, SKL_PLANE_BUF_CFG(p, n));
                         til = SKL_PLANE_TILING(ctl);
                         fprintf(d->f, "  plane %u: %ux%u at %u,%u, %s, %s, "
                             "stride %u bytes\n", n, SKL_PSIZE_W(sz) + 1,
@@ -319,8 +355,9 @@ pipes(struct dump *d)
                             tiling_name(til), SKL_STRIDE(st) *
                             skl_stride_unit(til));
                         fprintf(d->f, "    surface %#x, offset %u,%u, "
-                            "control %#x, buffer %#x\n", SKL_SURF_ADDR(surf),
-                            off & 0x1fff, (off >> 16) & 0x1fff, ctl, buf);
+                            "control %#x\n", SKL_SURF_ADDR(surf),
+                            off & 0x1fff, (off >> 16) & 0x1fff, ctl);
+                        buffer_wm(d, p, n);
                 }
         }
 }
