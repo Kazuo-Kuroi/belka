@@ -103,6 +103,13 @@ struct skl_io {
 #define SKL_CONS_BUF    2
 #define SKL_CUR_SIZE    64      /* the cursor: 64x64, 32 bits a pixel */
 #define SKL_CUR_PAGES   4
+/*
+ * The blitter's ring and its status page share the cursor's 64 KB slot,
+ * past the cursor's guard entries.
+ */
+#define SKL_RING_AT     (SKL_CUR_PAGES + SKL_CUR_GUARD)
+#define SKL_RING_NPAGES 4
+#define SKL_STATUS_AT   (SKL_RING_AT + SKL_RING_NPAGES)
 #define SKL_CONS_NSHOW  8       /* the writes that show the console */
 
 /*
@@ -136,6 +143,7 @@ struct skl_disp {
         uint32_t        sd_npte;        /* graphics address, its entries */
         uint32_t        sd_buf[SKL_NBUF];       /* graphics addresses */
         uint32_t        sd_cursor;
+        uint32_t        sd_ring, sd_status;     /* the blitter's */
         uint64_t        *sd_old;        /* the range's entries, as found */
         int             sd_mapped;
         uint32_t        sd_ctl;         /* PLANE_CTL, as skld sets it */
@@ -273,5 +281,35 @@ int skl_edid_parse(const uint8_t *, size_t, struct skl_edid *,
 void skl_edid_print(FILE *, const struct skl_edid *);
 unsigned int skl_mode_mhz(const struct skl_mode *);     /* refresh, mHz */
 void skl_mode_print(FILE *, const struct skl_mode *);
+
+
+/* --- The blitter's ring (skl_bcs.c). --- */
+
+typedef void skl_sync_t(void);
+
+struct skl_bcs {
+        volatile uint32_t *b_ring;      /* the ring, as the CPU writes it */
+        volatile uint32_t *b_status;    /* the fences' page */
+        skl_sync_t      *b_sync;        /* the CPU's writes sent on */
+        uint32_t        b_gring, b_gstatus;     /* graphics addresses */
+        uint32_t        b_size;         /* bytes */
+        uint32_t        b_tail;         /* bytes, where the next goes */
+        uint32_t        b_seq;          /* the last fence asked for */
+        int             b_on, b_woken;  /* running; the GT granted waking */
+        /* The ring's registers as found. */
+        uint32_t        b_s_ctl, b_s_start, b_s_head, b_s_tail;
+};
+
+int skl_bcs_start(struct skl_disp *, struct skl_bcs *, const char **);
+int skl_bcs_fill(struct skl_disp *, struct skl_bcs *, uint32_t, uint32_t,
+    int, int, int, int, uint32_t);
+int skl_bcs_copy(struct skl_disp *, struct skl_bcs *, uint32_t, uint32_t,
+    int, int, uint32_t, uint32_t, int, int, int, int);
+int skl_bcs_fence(struct skl_disp *, struct skl_bcs *, uint32_t *);
+int skl_bcs_wait(struct skl_disp *, struct skl_bcs *, uint32_t, unsigned int);
+uint32_t skl_bcs_done(const struct skl_bcs *);
+int skl_bcs_stop(struct skl_disp *, struct skl_bcs *);
+uint32_t skl_bcs_check(const struct skl_disp *, const struct skl_bcs *,
+    uint32_t *, uint32_t *);
 
 #endif /* _SKL_H_ */

@@ -7725,3 +7725,73 @@ IOMMU faults, and the user's eyes.
   back and plane 1 as it was;
 - refusals: a clock past the port's, a DPLL shared with DDI C, and
   another transcoder running.
+
+## skld drives the blitter's ring (2026-12-15)
+
+Stage 6: `skld` gives the blitter (the BCS, Skylake's copy engine)
+commands through a ring, and uses it to draw. `skl_bcs.c`.
+
+**Sources.** Intel's public Skylake manuals: Volume 6 (Command Stream
+Programming) for the BCS and ring buffer scheduling, Volume 2c for the
+registers (the ring's four at 0x22030-0x2203c, ACTHD 0x22074, HWS_PGA
+0x22080, MI_MODE 0x2209c, GFX_MODE 0x2229c), Volume 11 (Blitter) for
+the pitch rules. Skylake's Volume 2a (Instructions) is not on Intel's
+site nor on x.org's mirror; the command layouts (XY_COLOR_BLT,
+XY_SRC_COPY_BLT, MI_FLUSH_DW) are from the Kaby Lake Volume 2a on
+x.org's mirror of Intel's manuals, Kaby Lake being the same Gen9
+blitter. No driver source was used.
+
+**Ring buffer mode, not execlists.** Volume 6: with Execlist Enable
+(GFX_MODE bit 15) clear, the copy engine has no context, and is driven
+by the ring's start, control, head and tail registers. Volume 2c says
+that bit must change only after a full reset, before any command; so
+`skld` does not change it, and refuses if it finds it set. It also
+refuses a ring found enabled (someone else's).
+
+**Commands in the ring.** No batch buffers: commands in the ring are
+privileged, so every address is a GGTT address (`skld`'s own buffers,
+and its status page). A fence is MI_FLUSH_DW with a QWord post-sync
+write of the fence's number to the status page; the flush waits for
+the blits before it and leaves memory coherent (Volume 2a). The QWord
+address is 64-byte aligned, which keeps clear of Volume 2a's note
+against QWord writes with address bit 5 set.
+
+**The ring.** 16 KB (4 pages), and a status page, in the cursor's 64
+KB slot past the cursor's guard entries, so the layout and the GTT
+range are unchanged; the rest of the slot maps the scratch page. A
+command never straddles the ring's end (the end is padded with
+MI_NOOPs), the tail always lands on a QWord, and a QWord is kept free
+so that a full ring never reads as empty. The CPU writes the ring and
+reads the status page through the aperture.
+
+**Waking the GT.** The Skylake manuals say only that MULTIFORCEWAKE
+(0xa188, masked) is the request and GTSP1's low half (0x130044) the
+status. `skld` asks with bit 0, waits up to 50 ms for the grant, and
+goes on either way: the ring's registers reading back what was written
+is the real test, and on a GPU whose firmware never enabled RC6 (as
+on the NUC; nothing in Belka enables it) the GT is awake anyway. `-t`
+says which.
+
+**Stopping.** Before `skld` exits, or dies: wait for the head to
+reach the tail, set MI_MODE's Stop Rings and wait for Rings Idle, put
+the ring's four registers back as found (disabled), clear Stop Rings,
+release the wake. Only then is the GTT put back and the claim's
+memory freed, so the engine never fetches from memory the kernel has
+taken back.
+
+**Not done.** No engine reset (GDRST): a hung blitter is left to the
+claim's end, which resets the GPU unless `skld` restored everything.
+No interrupts: fences are polled. No tiling: surfaces are linear.
+
+**Tests.** `skld -t` on the GPU: the ring started (and whether the GT
+granted the wake), a fence written back, a 200x100 fill exact to the
+pixel on the unshown console buffer, a copy, a copy onto itself
+overlapping (the engine's backwards case), a fill a pixel along a row
+through the ring several times, no IOMMU faults, stopped with the
+registers as found; and the GTT check covers the ring and status
+pages. `skld -T`: a made-up blitter that runs the ring at each tail
+write checks the commands DWord for DWord against Volume 2a's layouts,
+fences, 2000 fills round the ring with none across its end, the stop,
+and the refusals (execlist mode, a ring found enabled). `skld -s` draws
+its colour bars with the blitter, or with the CPU, saying why, if the
+ring does not start.

@@ -283,4 +283,48 @@
 #define SKL_CUR_ALIGN           0x10000
 #define SKL_CUR_GUARD           2
 
+/*
+ * The blitter's command streamer (BCS), in ring buffer mode (Volume 6;
+ * the registers from Volume 2c, the commands from Volume 2a).
+ */
+#define SKL_BCS_TAIL            0x22030
+#define   SKL_RING_TAIL_MASK    0x1ffff8        /* bits 20:3, a QWord */
+#define SKL_BCS_HEAD            0x22034
+#define   SKL_RING_HEAD_MASK    0x1ffffc        /* bits 20:2; 31:21 wraps */
+#define SKL_BCS_START           0x22038         /* 4 KB aligned, GGTT */
+#define SKL_BCS_CTL             0x2203c
+#define   SKL_RING_ENABLE       1u
+#define   SKL_RING_PAGES(n)     (((uint32_t)(n) - 1) << 12)
+#define SKL_BCS_ACTHD           0x22074
+#define SKL_BCS_HWS_PGA         0x22080
+#define SKL_BCS_MI_MODE         0x2209c         /* masked */
+#define   SKL_MI_MODE_STOP      (1u << 8)
+#define   SKL_MI_MODE_IDLE      (1u << 9)       /* read only */
+#define SKL_BCS_GFX_MODE        0x2229c         /* masked */
+#define   SKL_GFX_MODE_EXECLIST (1u << 15)
+#define SKL_MASKED(b)           ((uint32_t)(b) << 16 | (b))
+#define SKL_UNMASKED(b)         ((uint32_t)(b) << 16)
+
+/*
+ * Waking the GT: MULTIFORCEWAKE (0xa188, masked) asks, and GTSP1's low
+ * half (0x130044) says what the GT has granted (Volume 2c gives only
+ * these two references).
+ */
+#define SKL_MULTIFORCEWAKE      0xa188
+#define SKL_GTSP1               0x130044
+#define   SKL_FORCEWAKE_KERNEL  1u
+
+/* Commands: MI (client 0) and 2D (client 2). */
+#define SKL_MI_NOOP             0u
+#define SKL_MI_FLUSH_DW         (0x26u << 23)
+#define   SKL_FLUSH_POST_QWORD  (1u << 14)      /* write the immediate data */
+#define   SKL_FLUSH_LEN_QWORD   3u              /* 5 DWords in all */
+#define SKL_XY_COLOR_BLT        (2u << 29 | 0x50u << 22 | 5u)   /* 7 */
+#define SKL_XY_SRC_COPY_BLT     (2u << 29 | 0x53u << 22 | 8u)   /* 10 */
+#define   SKL_BLT_WRITE_ARGB    (3u << 20)      /* 32 bpp: alpha and RGB */
+#define   SKL_BR13_32BPP        (3u << 24)
+#define   SKL_BR13_ROP(r)       ((uint32_t)(r) << 16)
+#define   SKL_ROP_PATCOPY       0xf0
+#define   SKL_ROP_SRCCOPY       0xcc
+
 #endif /* _SKLREG_H_ */

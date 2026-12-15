@@ -24,12 +24,13 @@
  * between two of them each second, a cursor moving across, and the
  * third lent to the kernel console; until it is interrupted, when it
  * puts the display back as it was. With -v it says each second what
- * the pipe shows, and any underrun or GTT fault since. With -t it
- * instead tests each of those parts against the GPU and says how many
- * failed. -T tests the
- * dump, the display's register programming and the EDID reading (a
- * made-up DDC device and DisplayPort receiver) against a made-up
- * register file, with no GPU.
+ * the pipe shows, and any underrun or GTT fault since. The blitter
+ * draws the scene, through a ring skld gives it (skl_bcs.c). With -t
+ * it instead tests each of those parts, the blitter's among them,
+ * against the GPU and says how many failed. -T tests the dump, the
+ * display's register programming, the EDID reading (a made-up DDC
+ * device and DisplayPort receiver) and the blitter's ring (a made-up
+ * blitter that runs it) against a made-up register file, with no GPU.
  *
  * The kernel console stops drawing on the firmware's framebuffer once
  * the GPU is claimed, so on a machine whose console is that
@@ -69,6 +70,7 @@ static struct skld {
         volatile uint8_t *ap;           /* the aperture, write-combining */
         struct gfx_dma  *store;         /* the buffers' pages */
         struct skl_disp d;
+        struct skl_bcs  bcs;
         int             taken, lent;
         int             restored;       /* the display as found */
 } s = { .restored = 1 };
@@ -86,6 +88,8 @@ die(const char *fmt, ...)
         if (e != 0)
                 fprintf(stderr, ": %s", strerror(e));
         fputc('\n', stderr);
+        if (s.bcs.b_on)
+                (void)skl_bcs_stop(&s.d, &s.bcs);
         if (s.taken)
                 (void)skl_disp_restore(&s.d);
         (void)skl_out_restore(&s.d);
@@ -729,6 +733,10 @@ test_ggtt(void)
                     pte(s.d.sd_buf[b] + (s.d.sd_fbpages + SKL_SURF_GUARD - 1) *
                     PAGE) == scratch;
         ok = ok && pte(s.d.sd_cursor + SKL_CUR_PAGES * PAGE) == scratch;
+        for (uint32_t k = 0; k <= SKL_RING_NPAGES && ok; k++)
+                ok = pte(s.d.sd_ring + k * PAGE) ==
+                    (pg[nfb + SKL_CUR_PAGES + k] | SKL_PTE_PRESENT);
+        ok = ok && pte(s.d.sd_status + PAGE) == scratch;
         check(ok, "GTT: %u entries from %#x, each page where it belongs",
             s.d.sd_npte, s.d.sd_base);
 }
@@ -899,6 +907,132 @@ test_console(void)
         skl_cursor_show(&s.d, 1);
 }
 
+/* The blitter's ring and status page, as skld's aperture shows them. */
+static int
+bcs_start(const char **why)
+{
+        s.bcs.b_ring = (volatile uint32_t *)(s.ap + s.d.sd_ring);
+        s.bcs.b_status = (volatile uint32_t *)(s.ap + s.d.sd_status);
+        s.bcs.b_sync = ap_sync;
+        s.bcs.b_gring = s.d.sd_ring;
+        s.bcs.b_gstatus = s.d.sd_status;
+        s.bcs.b_size = SKL_RING_NPAGES * PAGE;
+        return skl_bcs_start(&s.d, &s.bcs, why);
+}
+
+static int
+bcs_sync(void)
+{
+        uint32_t seq;
+
+        return skl_bcs_fence(&s.d, &s.bcs, &seq) == 0 &&
+            skl_bcs_wait(&s.d, &s.bcs, seq, 200) == 0 ? 0 : -1;
+}
+
+/* The red pixels of buffer b, as memory holds them. */
+static size_t
+count_red(unsigned int b)
+{
+        size_t n = 0;
+
+        uncache(mem_buf(b), (size_t)s.d.sd_fbpages * PAGE);
+        for (unsigned int y = 0; y < s.d.sd_height; y++)
+                for (unsigned int x = 0; x < s.d.sd_width; x++)
+                        n += (mem_pixel(b, x, y) & 0xffffff) == 0xc00000;
+        return n;
+}
+
+#define RED     0xffc00000u
+
+/*
+ * The blitter, on the console's buffer (not shown yet): a fence, a fill
+ * to the pixel, a copy, an overlapping copy, and the ring round several
+ * times; then drained and stopped as found.
+ */
+static void
+test_blitter(void)
+{
+        const char *why = "";
+        unsigned int b = SKL_CONS_BUF, w = s.d.sd_width, row;
+        uint32_t dst = s.d.sd_buf[b], pitch = s.d.sd_pitch, seq = 0;
+        uint32_t got = 0, want = 0, off;
+        size_t n, bad = 0;
+        int ok;
+
+        ok = bcs_start(&why) == 0;
+        if (!ok) {
+                check(0, "blitter: %s", why);
+                return;
+        }
+        check(1, "blitter: a %u KB ring at %#x; the GT %s", s.bcs.b_size /
+            1024, s.bcs.b_gring, s.bcs.b_woken ? "granted the wake" :
+            "did not answer the wake, the ring runs all the same");
+        ok = skl_bcs_fence(&s.d, &s.bcs, &seq) == 0 &&
+            skl_bcs_wait(&s.d, &s.bcs, seq, 200) == 0;
+        check(ok, "blitter: fence %u written back (head %#x, tail %#x, "
+            "active %#x)", seq, reg(SKL_BCS_HEAD), reg(SKL_BCS_TAIL),
+            reg(SKL_BCS_ACTHD));
+        if (!ok) {
+                (void)skl_bcs_stop(&s.d, &s.bcs);
+                return;
+        }
+
+        ok = skl_bcs_fill(&s.d, &s.bcs, dst, pitch, 0, 0, (int)w,
+            (int)s.d.sd_height, 0xff000000u) == 0 &&
+            skl_bcs_fill(&s.d, &s.bcs, dst, pitch, 100, 50, 200, 100,
+            RED) == 0 && bcs_sync() == 0;
+        n = count_red(b);
+        check(ok && n == 20000 && (mem_pixel(b, 100, 50) & 0xffffff) ==
+            0xc00000 && (mem_pixel(b, 299, 149) & 0xffffff) == 0xc00000 &&
+            (mem_pixel(b, 99, 50) & 0xffffff) == 0 &&
+            (mem_pixel(b, 300, 149) & 0xffffff) == 0 &&
+            (mem_pixel(b, 299, 150) & 0xffffff) == 0 &&
+            (mem_pixel(b, 100, 49) & 0xffffff) == 0,
+            "blitter: a 200x100 fill, each pixel and none past it (%zu red)",
+            n);
+
+        ok = skl_bcs_copy(&s.d, &s.bcs, dst, pitch, 400, 300, dst, pitch,
+            100, 50, 200, 100) == 0 && bcs_sync() == 0;
+        n = count_red(b);
+        check(ok && n == 40000 && (mem_pixel(b, 400, 300) & 0xffffff) ==
+            0xc00000 && (mem_pixel(b, 599, 399) & 0xffffff) == 0xc00000 &&
+            (mem_pixel(b, 600, 399) & 0xffffff) == 0 &&
+            (mem_pixel(b, 599, 400) & 0xffffff) == 0,
+            "blitter: a 200x100 copy (%zu red)", n);
+
+        /* Down and right by (10, 5) onto itself: copied from the end. */
+        ok = skl_bcs_copy(&s.d, &s.bcs, dst, pitch, 410, 305, dst, pitch,
+            400, 300, 200, 100) == 0 && bcs_sync() == 0;
+        n = count_red(b);
+        check(ok && n == 20000 + 21950 &&
+            (mem_pixel(b, 609, 404) & 0xffffff) == 0xc00000 &&
+            (mem_pixel(b, 610, 404) & 0xffffff) == 0 &&
+            (mem_pixel(b, 609, 405) & 0xffffff) == 0 &&
+            (mem_pixel(b, 400, 300) & 0xffffff) == 0xc00000,
+            "blitter: a copy onto itself, overlapping (%zu red)", n);
+
+        /* A pixel a fill along a row: 32 bytes each, round the ring. */
+        row = s.d.sd_height - 2;
+        ok = 1;
+        for (unsigned int x = 0; x < w && ok; x++)
+                ok = skl_bcs_fill(&s.d, &s.bcs, dst, pitch, (int)x,
+                    (int)row, 1, 1, 0xff000000u | (x + 1)) == 0;
+        ok = ok && bcs_sync() == 0;
+        uncache(mem_buf(b), (size_t)s.d.sd_fbpages * PAGE);
+        for (unsigned int x = 0; x < w; x++)
+                bad += (mem_pixel(b, x, row) & 0xffffff) != x + 1;
+        check(ok && bad == 0, "blitter: %u fills, the ring round %u times, "
+            "each pixel its own (%zu not)", w, w * 32 / s.bcs.b_size, bad);
+        check(faults() == 0, "IOMMU: no faults from the blitter");
+
+        ok = skl_bcs_stop(&s.d, &s.bcs) == 0;
+        off = skl_bcs_check(&s.d, &s.bcs, &got, &want);
+        if (off == 0)
+                check(ok, "blitter: drained and stopped, its ring as found");
+        else
+                check(0, "blitter: %#x reads %#x, was %#x", off, got, want);
+}
+
 static int
 hw_test(void)
 {
@@ -921,6 +1055,7 @@ hw_test(void)
             "plane: buffer 0 shown, linear 8:8:8:8");
         test_flips();
         test_cursor();
+        test_blitter();
         (void)skl_frame_wait(&s.d, 30, 1000);
         check(faults() == 0, "IOMMU: no faults, 30 frames on");
         test_console();
@@ -963,6 +1098,28 @@ say_status(unsigned int frames)
             events_text(skl_disp_events(&s.d), ev, sizeof(ev)), faults());
 }
 
+/* draw_scene(), by the blitter: 0, or -1 if a fill or the fence fails. */
+static int
+draw_scene_blt(unsigned int b)
+{
+        static const uint32_t bars[] = {
+                0xc0c0c0, 0xc0c000, 0x00c0c0, 0x00c000,
+                0xc000c0, 0xc00000, 0x0000c0, 0x101010,
+        };
+        int w = (int)s.d.sd_width, h = (int)s.d.sd_height, bad = 0;
+        uint32_t dst = s.d.sd_buf[b], pitch = s.d.sd_pitch;
+
+        for (int i = 0; i < 8; i++)
+                bad |= skl_bcs_fill(&s.d, &s.bcs, dst, pitch, i * w / 8, 0,
+                    (i + 1) * w / 8 - i * w / 8, h, 0xff000000u |
+                    (b != 0 ? bars[7 - i] : bars[i]));
+        bad |= skl_bcs_fill(&s.d, &s.bcs, dst, pitch, 0, 0, w, 4, ~0u);
+        bad |= skl_bcs_fill(&s.d, &s.bcs, dst, pitch, 0, h - 4, w, 4, ~0u);
+        bad |= skl_bcs_fill(&s.d, &s.bcs, dst, pitch, 0, 0, 4, h, ~0u);
+        bad |= skl_bcs_fill(&s.d, &s.bcs, dst, pitch, w - 4, 0, 4, h, ~0u);
+        return bad != 0 ? -1 : bcs_sync();
+}
+
 static void
 show(const char *path)
 {
@@ -974,8 +1131,19 @@ show(const char *path)
         if (prepare(&why) != 0)
                 die("%s: %s", path, why);
         say_display();
-        draw_scene(0);
-        draw_scene(1);
+        if (bcs_start(&why) != 0)
+                printf("%s: the CPU draws: %s\n", prog, why);
+        else if (draw_scene_blt(0) != 0 || draw_scene_blt(1) != 0) {
+                printf("%s: the CPU draws: the blitter did not finish\n",
+                    prog);
+                (void)skl_bcs_stop(&s.d, &s.bcs);
+        } else
+                printf("%s: the blitter draws, fence %u\n", prog,
+                    skl_bcs_done(&s.bcs));
+        if (!s.bcs.b_on) {
+                draw_scene(0);
+                draw_scene(1);
+        }
         load_cursor();
         fill(SKL_CONS_BUF, 0, 0, s.d.sd_width, s.d.sd_height, 0);
         ap_sync();
@@ -1016,6 +1184,8 @@ show(const char *path)
                 skl_flip(&s.d, (s.d.sd_front + 1) % 2);
         }
         (void)cons_reclaim();
+        if (s.bcs.b_on && skl_bcs_stop(&s.d, &s.bcs) != 0)
+                fprintf(stderr, "%s: the blitter did not drain\n", prog);
         if (skl_disp_restore(&s.d) != 0) {
                 s.restored = 0;
                 fprintf(stderr, "%s: the display did not take the "
@@ -1378,12 +1548,98 @@ fake_rd(void *arg, uint32_t off)
         return (v = fake_reg(off, 0)) != NULL ? *v : 0;
 }
 
+/*
+ * The blitter: its ring and status page as the made-up GPU sees them,
+ * and what it has run. It runs the ring to the tail at each write of
+ * the tail register.
+ */
+static struct {
+        uint32_t        ring[SKL_RING_NPAGES * PAGE / 4];
+        uint32_t        status[PAGE / 4];
+        uint32_t        gring, gstatus;
+        unsigned int    fills, copies, fences;
+        int             straddled, bad;
+        uint32_t        last[10];       /* the last blit's DWords */
+} fb;
+
+static void
+fake_bcs_run(uint32_t tail)
+{
+        uint32_t *h = fake_reg(SKL_BCS_HEAD, 1), *ctl = fake_reg(SKL_BCS_CTL,
+            1), *start = fake_reg(SKL_BCS_START, 1);
+        uint32_t size = sizeof(fb.ring), head;
+
+        if (h == NULL || ctl == NULL || start == NULL ||
+            (*ctl & SKL_RING_ENABLE) == 0 || *start != fb.gring)
+                return;
+        head = *h & SKL_RING_HEAD_MASK;
+        while (head != tail && !fb.bad) {
+                uint32_t hdr = fb.ring[head / 4], n = 1;
+
+                if (hdr >> 29 == 0 && hdr != SKL_MI_NOOP) {
+                        n = (hdr & 0x3f) + 2;
+                        if ((hdr >> 23 & 0x3f) != 0x26)
+                                fb.bad = 1;
+                        else if ((hdr >> 14 & 3) == 1 && head / 4 + 3 <
+                            size / 4 && fb.ring[head / 4 + 1] == fb.gstatus) {
+                                fb.status[0] = fb.ring[head / 4 + 3];
+                                fb.fences++;
+                        }
+                } else if (hdr >> 29 == 2) {
+                        n = (hdr & 0xff) + 2;
+                        if ((hdr >> 22 & 0x7f) == 0x50)
+                                fb.fills++;
+                        else if ((hdr >> 22 & 0x7f) == 0x53)
+                                fb.copies++;
+                        else
+                                fb.bad = 1;
+                        for (uint32_t i = 0; i < n && i < 10 &&
+                            head / 4 + i < size / 4; i++)
+                                fb.last[i] = fb.ring[head / 4 + i];
+                } else if (hdr != SKL_MI_NOOP) {
+                        fb.bad = 1;
+                }
+                if (head + n * 4 > size)
+                        fb.straddled = 1;
+                head = (head + n * 4) % size;
+        }
+        *h = (*h & ~SKL_RING_HEAD_MASK) | head;
+}
+
+static void
+fake_sync(void)
+{
+}
+
 static void
 fake_wr(void *arg, uint32_t off, uint32_t val)
 {
         uint32_t *v;
 
         (void)arg;
+        if (off == SKL_BCS_MI_MODE || off == SKL_BCS_GFX_MODE ||
+            off == SKL_MULTIFORCEWAKE) {
+                uint32_t m = val >> 16;
+
+                if ((v = fake_reg(off, 1)) == NULL)
+                        return;
+                *v = (*v & ~m) | (val & m);
+                if (off == SKL_BCS_MI_MODE)
+                        *v |= SKL_MI_MODE_IDLE;
+                if (off == SKL_MULTIFORCEWAKE) {
+                        uint32_t fw = *v & 0xffff;
+
+                        if ((v = fake_reg(SKL_GTSP1, 1)) != NULL)
+                                *v = fw;        /* granted at once */
+                }
+                return;
+        }
+        if (off == SKL_BCS_TAIL) {
+                if ((v = fake_reg(off, 1)) != NULL)
+                        *v = val;
+                fake_bcs_run(val);
+                return;
+        }
         if (off >= SKL_GMBUS0 && off <= SKL_GMBUS3) {
                 fake_gmbus_wr(off, val);
                 return;
@@ -1529,6 +1785,13 @@ test_display(void)
             1) && fake_pte(d.sd_cursor + 3 * PAGE) == (pages[3 * 2025 + 3] |
             1) && fake_pte(d.sd_cursor + 4 * PAGE) == (pages[np - 1] | 1),
             "GTT: buffers, cursor, and the scratch page past each");
+        tcheck(ok && d.sd_ring == 0xff06000 && d.sd_status == 0xff0a000 &&
+            fake_pte(d.sd_ring) == (pages[3 * 2025 + 4] | 1) &&
+            fake_pte(d.sd_ring + 3 * PAGE) == (pages[3 * 2025 + 7] | 1) &&
+            fake_pte(d.sd_status) == (pages[3 * 2025 + 8] | 1) &&
+            fake_pte(d.sd_status + PAGE) == (pages[np - 1] | 1) &&
+            np == 3 * 2025 + 10, "GTT: the blitter's ring and status page "
+            "in the cursor's slot");
 
         ok = skl_disp_take(&d) == 0;
         tcheck(ok && fake_rd(NULL, SKL_PLANE_CTL(1, 1)) == (SKL_PLANE_ENABLE |
@@ -1817,6 +2080,87 @@ test_mode(void)
         fake_reset();
 }
 
+/*
+ * The blitter's ring on the made-up GPU: started, a fill, a fence and a
+ * copy as Volume 2a lays them out, the ring round several times with no
+ * command across its end, stopped as found; and two refusals.
+ */
+static void
+test_bcs(void)
+{
+        static const uint32_t fill[7] = { 0x54300005, 0x03f01400, 0x00320064,
+            0x0096012c, 0x200000, 0, 0xffc00000 };
+        static const uint32_t copy[10] = { 0x54f00008, 0x03cc1400,
+            0x012c0190, 0x01900258, 0x200000, 0, 0x0014000a, 0x2000,
+            0x300000, 0 };
+        struct skl_io io = { fake_rd, fake_wr, NULL };
+        struct skl_disp d;
+        struct skl_bcs b;
+        const char *why = "";
+        uint32_t seq = 0, got, want;
+        int ok;
+
+        fake_reset();
+        memset(&fb, 0, sizeof(fb));
+        memset(&d, 0, sizeof(d));
+        memset(&b, 0, sizeof(b));
+        d.sd_io = io;
+        fb.gring = 0xff06000;
+        fb.gstatus = 0xff0a000;
+        *fake_reg(SKL_BCS_START, 1) = 0x5000;   /* as found: off */
+        *fake_reg(SKL_BCS_HEAD, 1) = 0x40;
+        *fake_reg(SKL_BCS_TAIL, 1) = 0x40;
+        b.b_ring = fb.ring;
+        b.b_status = fb.status;
+        b.b_sync = fake_sync;
+        b.b_gring = fb.gring;
+        b.b_gstatus = fb.gstatus;
+        b.b_size = sizeof(fb.ring);
+        fb.status[0] = 77;
+
+        ok = skl_bcs_start(&d, &b, &why) == 0;
+        tcheck(ok && frd(SKL_BCS_CTL) == (3u << 12 | SKL_RING_ENABLE) &&
+            frd(SKL_BCS_START) == fb.gring && frd(SKL_BCS_HEAD) == 0 &&
+            b.b_woken && (frd(SKL_GTSP1) & 1) != 0 && fb.status[0] == 0,
+            ok ? "blitter: the ring started, 4 pages, the GT woken" : why);
+        if (!ok)
+                return;
+        tcheck(skl_bcs_fill(&d, &b, 0x200000, 5120, 100, 50, 200, 100,
+            0xffc00000u) == 0 && fb.fills == 1 &&
+            memcmp(fb.last, fill, sizeof(fill)) == 0,
+            "blitter: XY_COLOR_BLT as Volume 2a lays it out");
+        tcheck(skl_bcs_fence(&d, &b, &seq) == 0 && seq == 1 &&
+            skl_bcs_wait(&d, &b, seq, 10) == 0 && fb.status[0] == 1 &&
+            fb.fences == 1 && (frd(SKL_BCS_TAIL) & 7) == 0,
+            "blitter: a fence, MI_FLUSH_DW writing 1, the tail on a QWord");
+        tcheck(skl_bcs_copy(&d, &b, 0x200000, 5120, 400, 300, 0x300000,
+            8192, 10, 20, 200, 100) == 0 && fb.copies == 1 &&
+            memcmp(fb.last, copy, sizeof(copy)) == 0,
+            "blitter: XY_SRC_COPY_BLT as Volume 2a lays it out");
+        ok = 1;
+        for (int i = 0; i < 2000 && ok; i++)
+                ok = skl_bcs_fill(&d, &b, 0x200000, 5120, i % 1280, 1000, 1,
+                    1, (uint32_t)i) == 0;
+        tcheck(ok && skl_bcs_fence(&d, &b, &seq) == 0 && seq == 2 &&
+            skl_bcs_wait(&d, &b, seq, 10) == 0 && fb.fills == 2001 &&
+            !fb.straddled && !fb.bad && frd(SKL_BCS_HEAD) == b.b_tail,
+            "blitter: 2000 fills, the ring round 3 times, none across "
+            "its end");
+        tcheck(skl_bcs_stop(&d, &b) == 0 && !b.b_on &&
+            skl_bcs_check(&d, &b, &got, &want) == 0 &&
+            (frd(SKL_BCS_MI_MODE) & SKL_MI_MODE_STOP) == 0 &&
+            (frd(SKL_GTSP1) & 1) == 0,
+            "blitter: stopped, its ring as found, the wake released");
+
+        *fake_reg(SKL_BCS_GFX_MODE, 1) = SKL_GFX_MODE_EXECLIST;
+        tcheck(skl_bcs_start(&d, &b, &why) == -1 && strstr(why, "execlist")
+            != NULL, "blitter: refused in execlist mode");
+        *fake_reg(SKL_BCS_GFX_MODE, 1) = 0;
+        *fake_reg(SKL_BCS_CTL, 1) = SKL_RING_ENABLE;
+        tcheck(skl_bcs_start(&d, &b, &why) == -1 && strstr(why, "in use")
+            != NULL, "blitter: refused with its ring found enabled");
+}
+
 static int
 self_test(void)
 {
@@ -1827,6 +2171,7 @@ self_test(void)
         test_display();
         test_edid();
         test_mode();
+        test_bcs();
         free(fk.ggtt);
         printf("%s: test: %d failures\n", prog, failures);
         return failures;

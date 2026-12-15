@@ -86,6 +86,11 @@ scene from
 .Nm Ns 's
 own memory: colour bars flipped between two buffers each second, and
 a cursor moving across.
+The blitter draws the bars, through a ring of commands
+.Nm
+gives it; if the ring cannot be started, the CPU draws them, and
+.Nm
+says why.
 A third buffer is lent to the kernel console, which draws on it and
 shows it should the system panic.
 When interrupted,
@@ -95,8 +100,11 @@ puts the plane, the cursor and the GTT back as it found them.
 Instead, test each part against the GPU: the GTT entries, writes
 through the aperture reaching memory, flips, each of the two buffers
 shown for a second with no underrun or GTT fault, the cursor (and it
-shown for a second likewise), the console
-lent and taken back, no IOMMU faults, and the display restored; then
+shown for a second likewise), the blitter (a fence written back, a
+fill exact to the pixel, a copy, an overlapping copy, and a fill a
+pixel round the ring several times, then stopped as found), the
+console lent and taken back, no IOMMU faults, and the display
+restored; then
 say how many checks failed.
 .It Fl v
 With
@@ -114,6 +122,7 @@ and
 .Fl t
 make, the EDID reading of
 .Fl e ,
+the blitter's commands and ring (a made-up blitter that runs it),
 and the modes, DPLL settings and register writes of
 .Fl m
 (over a made-up DDC device and DisplayPort receiver, with a made-up
@@ -129,6 +138,13 @@ Each buffer is linear, 32 bits a pixel, and the GTT entries past each
 buffer point at a scratch page, so that the display reads nothing that
 is not
 .Nm Ns 's .
+The blitter's 16 KB ring and the page its fences write to share the
+cursor's 64 KB of the GTT.
+The blitter runs in ring buffer mode, its commands in the ring
+itself; it is drained and stopped, and its ring registers put back,
+before
+.Nm
+exits.
 .Sh CAVEATS
 Only plane 1 of a pipe the firmware left running is used; a pipe it
 did not set up stays off.
@@ -150,6 +166,9 @@ over the network or a serial line.
 .Sh STANDARDS
 Register offsets and fields are from Intel's public Skylake
 Programmer's Reference Manuals: Volume 2c (Registers), Volume 4
-(Configurations), Volume 5 (Memory Views) and Volume 12 (Display).
+(Configurations), Volume 5 (Memory Views), Volume 6 (Command Stream
+Programming), Volume 11 (Blitter) and Volume 12 (Display); the
+commands' layouts are from the Kaby Lake Volume 2a (Instructions),
+whose blitter and MI commands Skylake shares.
 The EDID is read as VESA's E-EDID standard describes, and the timings
 of CTA-861 video codes are the CTA-861 standard's.

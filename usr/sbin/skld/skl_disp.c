@@ -220,11 +220,15 @@ skl_disp_find(struct skl_disp *d, const struct skl_io *io, const char **why)
         return -1;
 }
 
-/* The pages the buffers, the cursor and the scratch page take. */
+/*
+ * The pages the buffers, the cursor, the blitter's ring and status
+ * page, and the scratch page take, in that order.
+ */
 size_t
 skl_disp_npages(const struct skl_disp *d)
 {
-        return (size_t)SKL_NBUF * d->sd_fbpages + SKL_CUR_PAGES + 1;
+        return (size_t)SKL_NBUF * d->sd_fbpages + SKL_CUR_PAGES +
+            SKL_RING_NPAGES + 1 + 1;
 }
 
 /*
@@ -239,7 +243,7 @@ skl_disp_layout(struct skl_disp *d, uint64_t aperture, uint64_t gmsize,
         uint64_t fw = SKL_SURF_ADDR(d->sd_s_surf) + surface_bytes(d->sd_s_ctl,
             d->sd_s_stride, d->sd_s_size);
         uint32_t slot = round_up((d->sd_fbpages + SKL_SURF_GUARD) * PAGE, MB);
-        uint32_t curslot = round_up((SKL_CUR_PAGES + SKL_CUR_GUARD) * PAGE,
+        uint32_t curslot = round_up((SKL_STATUS_AT + 1) * PAGE,
             SKL_CUR_ALIGN);
         uint64_t total = (uint64_t)SKL_NBUF * slot + curslot;
 
@@ -256,6 +260,8 @@ skl_disp_layout(struct skl_disp *d, uint64_t aperture, uint64_t gmsize,
         for (unsigned int i = 0; i < SKL_NBUF; i++)
                 d->sd_buf[i] = d->sd_base + i * slot;
         d->sd_cursor = d->sd_base + SKL_NBUF * slot;
+        d->sd_ring = d->sd_cursor + SKL_RING_AT * PAGE;
+        d->sd_status = d->sd_cursor + SKL_STATUS_AT * PAGE;
         return 0;
 }
 
@@ -286,8 +292,13 @@ skl_ggtt_map(struct skl_disp *d, const uint64_t *pages, size_t npages)
                 uint64_t a = scratch;
 
                 if (idx >= curfirst) {
+                        size_t at = (size_t)SKL_NBUF * d->sd_fbpages;
+
                         if ((k = idx - curfirst) < SKL_CUR_PAGES)
-                                a = pages[(size_t)SKL_NBUF * d->sd_fbpages + k];
+                                a = pages[at + k];
+                        else if (k >= SKL_RING_AT && k <= SKL_STATUS_AT)
+                                a = pages[at + SKL_CUR_PAGES + k -
+                                    SKL_RING_AT];
                 } else if ((k = i % slotpages) < d->sd_fbpages) {
                         a = pages[(size_t)(i / slotpages) * d->sd_fbpages + k];
                 }
