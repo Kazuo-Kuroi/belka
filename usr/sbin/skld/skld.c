@@ -984,6 +984,39 @@ count_red(unsigned int b)
 #define RED     0xffc00000u
 
 /*
+ * The interrupt's path, a link at a time: a fence waited on by polling,
+ * so that nothing acknowledges it; then whether MI_USER_INTERRUPT set
+ * GT Interrupt 0's bit, and whether the GPU's MSI came. Acknowledged
+ * after, as skl_bcs_wait does.
+ */
+static void
+test_irq_path(void)
+{
+        uint64_t count = 0;
+        uint32_t seq = 0, iir;
+        int ok, n;
+
+        (void)gfx_irq_wait(s.gd, 0, &count, 1);         /* counts emptied */
+        s.bcs.b_irqwait = NULL;
+        ok = skl_bcs_fence(&s.d, &s.bcs, &seq) == 0 &&
+            skl_bcs_wait(&s.d, &s.bcs, seq, 200) == 0;
+        s.bcs.b_irqwait = irq_wait;
+        iir = reg(SKL_GT0_IIR);
+        count = 0;
+        n = gfx_irq_wait(s.gd, 100, &count, 1);
+        check(ok && (iir & SKL_GT0_BCS_USER) != 0, "blitter: "
+            "MI_USER_INTERRUPT sets GT Interrupt 0's bit 16 (ISR %#x, IIR "
+            "%#x, IER %#x, IMR %#x; the engine's IMR %#x; master %#x)",
+            reg(SKL_GT0_ISR), iir, reg(SKL_GT0_IER), reg(SKL_GT0_IMR),
+            reg(SKL_BCS_IMR), reg(SKL_MASTER_INT_CTL));
+        check(n > 0, "blitter: the GPU's MSI came (%d, count %llu)", n,
+            (unsigned long long)count);
+        mmio_wr(s.mmio, SKL_MASTER_INT_CTL, 0);
+        mmio_wr(s.mmio, SKL_GT0_IIR, iir & SKL_GT0_BCS_USER);
+        mmio_wr(s.mmio, SKL_MASTER_INT_CTL, SKL_MASTER_ENABLE);
+}
+
+/*
  * The blitter, on the console's buffer (not shown yet): a fence, a fill
  * to the pixel, a copy, an overlapping copy, and the ring round several
  * times; then drained and stopped as found.
@@ -997,6 +1030,7 @@ test_blitter(void)
         uint32_t got = 0, want = 0, off;
         volatile uint32_t *word;
         unsigned int irqs;
+        int held;
         size_t n, bad = 0;
         int ok;
 
@@ -1018,6 +1052,8 @@ test_blitter(void)
                 (void)skl_bcs_stop(&s.d, &s.bcs);
                 return;
         }
+        if (s.bcs.b_irqwait != NULL)
+                test_irq_path();
 
         ok = skl_bcs_fill(&s.d, &s.bcs, dst, pitch, 0, 0, (int)w,
             (int)s.d.sd_height, 0xff000000u) == 0 &&
@@ -1076,11 +1112,13 @@ test_blitter(void)
             skl_bcs_wait(&s.d, &s.bcs, seq, 50) == -1;
         *word = 1;
         ap_sync();
+        held = ok;
         ok = ok && skl_bcs_wait(&s.d, &s.bcs, seq, 500) == 0;
         if (s.bcs.b_irqwait != NULL)
                 check(ok && s.bcs.b_nirq > irqs, "blitter: held 50 ms by "
-                    "MI_SEMAPHORE_WAIT, let go by the CPU, and skld woken "
-                    "by its interrupt (%u in all)", s.bcs.b_nirq);
+                    "MI_SEMAPHORE_WAIT (%s), let go by the CPU (%s), and "
+                    "skld woken by its interrupt (%u in all)", held ? "yes" :
+                    "no", ok ? "yes" : "no", s.bcs.b_nirq);
         else
                 check(ok, "blitter: held 50 ms by MI_SEMAPHORE_WAIT, let go "
                     "by the CPU (fences polled: the GPU has no MSI)");
