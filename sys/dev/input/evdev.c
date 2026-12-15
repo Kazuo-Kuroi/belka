@@ -95,6 +95,20 @@ evdev_support(struct evdev *ev, unsigned int type, unsigned int code)
 }
 
 void
+evdev_abs(struct evdev *ev, unsigned int code, int32_t min, int32_t max,
+    int32_t res)
+{
+        if (code > ABS_MAX)
+                return;
+        bit_set(ev->ev_types, EV_ABS);
+        bit_set(ev->ev_abss, code);
+        ev->ev_abs[code].minimum = min;
+        ev->ev_abs[code].maximum = max;
+        ev->ev_abs[code].resolution = res;
+        ev->ev_abs[code].value = min;
+}
+
+void
 evdev_prop(struct evdev *ev, unsigned int prop)
 {
         if (prop <= INPUT_PROP_MAX)
@@ -171,7 +185,9 @@ evdev_push(struct evdev *ev, unsigned int type, unsigned int code,
             (type == EV_REL && (code > REL_MAX ||
             !bit_isset(ev->ev_rels, code))) ||
             (type == EV_LED && (code > LED_MAX ||
-            !bit_isset(ev->ev_leds, code))))
+            !bit_isset(ev->ev_leds, code))) ||
+            (type == EV_ABS && (code > ABS_MAX ||
+            !bit_isset(ev->ev_abss, code))))
                 return;                 /* not one it said it sends */
         s = spin_lock(&ev->ev_lock);
         if (type == EV_KEY && code <= KEY_MAX) {
@@ -184,6 +200,8 @@ evdev_push(struct evdev *ev, unsigned int type, unsigned int code,
                         bit_set(ev->ev_ledon, code);
                 else
                         bit_clr(ev->ev_ledon, code);
+        } else if (type == EV_ABS) {
+                ev->ev_abs[code].value = value;
         }
         if (ev->ev_opens > 0)
                 enqueue(ev, type, code, value);
@@ -368,6 +386,16 @@ evdev_ioctl(struct evdev *ev, unsigned long cmd, uint64_t arg)
                 return give(arg, cmd, state, nr == 0x18 ?
                     sizeof(ev->ev_keydown) : sizeof(ev->ev_ledon));
         }
+        if (nr >= 0x40 && nr <= 0x40 + ABS_MAX) {       /* EVIOCGABS */
+                struct input_absinfo ai;
+
+                if (!bit_isset(ev->ev_abss, nr - 0x40))
+                        return EINVAL;
+                s = spin_lock(&ev->ev_lock);
+                ai = ev->ev_abs[nr - 0x40];
+                spin_unlock(&ev->ev_lock, s);
+                return give(arg, cmd, &ai, sizeof(ai));
+        }
         if (nr >= 0x20 && nr <= 0x20 + EV_MAX) {        /* EVIOCGBIT */
                 switch (nr - 0x20) {
                 case 0:
@@ -382,6 +410,9 @@ evdev_ioctl(struct evdev *ev, unsigned long cmd, uint64_t arg)
                 case EV_LED:
                         return give(arg, cmd, ev->ev_leds,
                             sizeof(ev->ev_leds));
+                case EV_ABS:
+                        return give(arg, cmd, ev->ev_abss,
+                            sizeof(ev->ev_abss));
                 default:
                         memset(state, 0, sizeof(state));
                         return give(arg, cmd, state, EVIOC_LEN(cmd) <

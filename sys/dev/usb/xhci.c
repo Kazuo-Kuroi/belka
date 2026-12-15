@@ -1209,7 +1209,9 @@ xhci_new_device(struct xhci_softc *sc, struct usb_dev *hub, unsigned int port,
                         continue;
                 if (ukbd_probe(ud, cfg + off, (size_t)got - off) == 0)
                         continue;
-                (void)ums_probe(ud, cfg + off, (size_t)got - off);
+                if (ums_probe(ud, cfg + off, (size_t)got - off) == 0)
+                        continue;
+                (void)uhid_probe(ud, cfg + off, (size_t)got - off);
         }
         kmem_free(cfg, XHCI_MAXCONFIG);
         return;

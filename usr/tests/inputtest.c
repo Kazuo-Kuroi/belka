@@ -6,12 +6,12 @@
 
 /*
  * inputtest: the input event devices (<sys/input.h>) as a program sees
- * them. The test boot has a USB keyboard and a USB mouse; each is a
+ * them. The test boot has a USB keyboard, mouse and tablet; each is a
  * /dev/input/eventN, which this finds, asks what it is (EVIOCGVERSION,
- * EVIOCGID, EVIOCGNAME, EVIOCGBIT, EVIOCGPROP, EVIOCGKEY), and reads
- * without blocking (nothing is typed or moved, so EAGAIN, and poll
- * says nothing to read), and grabs (once at a time). It prints only
- * "inputtest: N failures".
+ * EVIOCGID, EVIOCGNAME, EVIOCGBIT, EVIOCGPROP, EVIOCGKEY, EVIOCGABS),
+ * and reads without blocking (nothing is typed or moved, so EAGAIN,
+ * and poll says nothing to read), and grabs (once at a time). It
+ * prints only "inputtest: N failures".
  */
 
 #include <dirent.h>
@@ -43,12 +43,14 @@ bit(const unsigned char *b, unsigned int n)
         return b[n / 8] >> (n % 8) & 1;
 }
 
-/* One device: 1 if a mouse, 2 if a keyboard, 0 if neither. */
+/* One device: 1 if a mouse, 2 if a keyboard, 3 if a tablet, or 0. */
 static int
 device(const char *path)
 {
         unsigned char types[EV_MAX / 8 + 1], keys[KEY_MAX / 8 + 1];
         unsigned char rels[REL_MAX / 8 + 1], props[INPUT_PROP_MAX / 8 + 1];
+        unsigned char abss[ABS_MAX / 8 + 1];
+        struct input_absinfo ai;
         struct input_event ev[4];
         struct input_id id;
         struct pollfd p;
@@ -79,13 +81,23 @@ device(const char *path)
             "EVIOCGBIT: relative axes", path);
         check(ioctl(fd, EVIOCGPROP(sizeof(props)), props) == 0,
             "EVIOCGPROP", path);
-        if (bit(keys, BTN_LEFT) && bit(rels, REL_X) && bit(rels, REL_Y) &&
+        memset(abss, 0, sizeof(abss));
+        check(ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(abss)), abss) == 0,
+            "EVIOCGBIT: absolute axes", path);
+        memset(&ai, 0, sizeof(ai));
+        if (bit(types, EV_ABS) && bit(abss, ABS_X) && bit(abss, ABS_Y) &&
+            bit(keys, BTN_LEFT)) {
+                check(ioctl(fd, EVIOCGABS(ABS_X), &ai) == 0 &&
+                    ai.maximum > ai.minimum, "EVIOCGABS: X's extent", path);
+                kind = 3;
+        } else if (bit(keys, BTN_LEFT) && bit(rels, REL_X) &&
+            bit(rels, REL_Y) &&
             bit(types, EV_REL) && bit(props, INPUT_PROP_POINTER))
                 kind = 1;
         else if (bit(keys, KEY_A) && bit(keys, KEY_ENTER) &&
             bit(keys, KEY_LEFTSHIFT))
                 kind = 2;
-        check(kind != 0, "a mouse or a keyboard", path);
+        check(kind != 0, "a mouse, a keyboard or a tablet", path);
         memset(keys, 0xff, sizeof(keys));
         check(ioctl(fd, EVIOCGKEY(sizeof(keys)), keys) == 0 &&
             !bit(keys, KEY_A) && !bit(keys, BTN_LEFT),
@@ -126,7 +138,7 @@ main(void)
 {
         DIR *d;
         struct dirent *de;
-        int mice = 0, kbds = 0;
+        int mice = 0, kbds = 0, tablets = 0;
 
         if ((d = opendir("/dev/input")) == NULL) {
                 check(0, "opendir", "/dev/input");
@@ -142,12 +154,14 @@ main(void)
                         k = device(path);
                         mice += k == 1;
                         kbds += k == 2;
+                        tablets += k == 3;
                 }
                 closedir(d);
         }
         errno = 0;
         check(mice >= 1, "a mouse found", "/dev/input");
         check(kbds >= 1, "a keyboard found", "/dev/input");
+        check(tablets >= 1, "a tablet found (report protocol)", "/dev/input");
         errno = 0;
         check(open("/dev/input/event31", O_RDONLY) < 0 && errno == ENOENT,
             "an unused node: ENOENT", "/dev/input/event31");

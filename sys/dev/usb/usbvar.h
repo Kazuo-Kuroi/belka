@@ -202,6 +202,9 @@ int umass_probe(struct usb_dev *, const uint8_t *, size_t);
 int ums_probe(struct usb_dev *, const uint8_t *, size_t);
 int ums_count(void);
 int ums_selftest(void);
+int uhid_probe(struct usb_dev *, const uint8_t *, size_t);
+int uhid_count(void);
+int uhid_selftest(void);
 int uaudio_probe(struct usb_dev *, const uint8_t *, size_t, int);
 
 #endif /* _DEV_USB_USBVAR_H_ */

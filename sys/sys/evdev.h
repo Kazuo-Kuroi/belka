@@ -37,6 +37,7 @@ struct evdev {
         uint8_t         ev_keys[EVDEV_BITS(KEY_MAX)];
         uint8_t         ev_rels[EVDEV_BITS(REL_MAX)];
         uint8_t         ev_leds[EVDEV_BITS(LED_MAX)];
+        uint8_t         ev_abss[EVDEV_BITS(ABS_MAX)];
         uint8_t         ev_props[EVDEV_BITS(INPUT_PROP_MAX)];
         int             ev_unit;        /* -1 until registered */
 
@@ -44,6 +45,7 @@ struct evdev {
         struct spinlock ev_lock;
         uint8_t         ev_keydown[EVDEV_BITS(KEY_MAX)];
         uint8_t         ev_ledon[EVDEV_BITS(LED_MAX)];
+        struct input_absinfo ev_abs[ABS_MAX + 1];       /* values too */
         struct input_event ev_q[EVDEV_QLEN];
         unsigned int    ev_head;        /* the oldest */
         unsigned int    ev_ready;       /* in whole frames, for readers */
@@ -62,6 +64,8 @@ void evdev_init(struct evdev *, const char *, uint16_t, uint16_t, uint16_t);
 /* The device may send type with code (for EV_KEY, EV_REL, EV_LED). */
 void evdev_support(struct evdev *, unsigned int, unsigned int);
 void evdev_prop(struct evdev *, unsigned int);
+/* An absolute axis it may send, from min to max (units per mm, or 0). */
+void evdev_abs(struct evdev *, unsigned int, int32_t, int32_t, int32_t);
 /* /dev/input/eventN from now on: N, or -1 if there are EVDEV_MAX. */
 int evdev_register(struct evdev *);
 void evdev_push(struct evdev *, unsigned int, unsigned int, int32_t);

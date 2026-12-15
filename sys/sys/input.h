@@ -51,6 +51,16 @@ struct input_id {
         uint16_t        version;
 };
 
+/* An absolute axis: its value now, its extent, its noise and dead zone. */
+struct input_absinfo {
+        int32_t         value;
+        int32_t         minimum;
+        int32_t         maximum;
+        int32_t         fuzz;
+        int32_t         flat;
+        int32_t         resolution;     /* units per mm, or 0 */
+};
+
 #define BUS_USB                 0x03
 #define BUS_I8042               0x11
 
@@ -73,6 +83,8 @@ struct input_id {
 #define EVIOCGKEY(len)          EVIOC(EVIOC_OUT, 0x18, len)
 #define EVIOCGLED(len)          EVIOC(EVIOC_OUT, 0x19, len)
 #define EVIOCGBIT(ev, len)      EVIOC(EVIOC_OUT, 0x20 + (ev), len)
+#define EVIOCGABS(abs)          EVIOC(EVIOC_OUT, 0x40 + (abs), \
+                                    sizeof(struct input_absinfo))
 #define EVIOCGRAB               EVIOC(EVIOC_VOID, 0x90, 0)
 
 #endif /* _SYS_INPUT_H_ */

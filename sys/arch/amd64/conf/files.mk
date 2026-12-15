@@ -141,6 +141,8 @@ MI_SRCS         := sys/kern/init_main.c \
                    sys/dev/usb/uaudio.c \
                    sys/dev/usb/ukbd.c \
                    sys/dev/usb/ums.c \
+                   sys/dev/usb/uhid.c \
+                   sys/dev/hid/hid.c \
                    sys/dev/input/evdev.c \
                    sys/dev/usb/umass.c \
                    sys/dev/virtio/virtio.c \

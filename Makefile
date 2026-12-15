@@ -302,6 +302,7 @@ QEMU_FLAGS      := $(QEMU_BASE) \
                    -device usb-hub,bus=xhci.0,port=2.2 \
                    -device usb-kbd,bus=xhci.0,port=2.2.3 \
                    -device usb-mouse,bus=xhci.0,port=4 \
+                   -device usb-tablet,bus=xhci.0,port=2.3 \
                    -drive file=$(DISK_USB),if=none,id=ud0,format=raw \
                    -device usb-storage,bus=xhci.0,port=3,drive=ud0 \
                    -nic none -netdev user,id=n0 \
@@ -652,7 +653,7 @@ test-reboot: $(REBOOT_ISO) $(LIBC_BINS)
 	    $(QEMU) $(QEMU_FLAGS) -cdrom $(REBOOT_ISO)
 
 # The system as booted: init, /etc/rc, getty, login and the shell, with
-# A USB keyboard and mouse, for usr/tests/inputtest.c's /dev/input.
+# A USB keyboard, mouse and tablet, for usr/tests/inputtest.c's /dev/input.
 # usr/tests/boottest run from /etc/rc.local on the test root image. It
 # halts through uadmin, which must leave the image clean; the console
 # must have shown init's getty.
@@ -701,7 +702,8 @@ test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
 	    -vga std -device pcie-root-port,id=rp4,chassis=4,slot=4 \
 	    -device ati-vga,model=rv100,bus=rp4 \
 	    -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0,port=1 \
-	    -device usb-mouse,bus=xhci.0,port=2
+	    -device usb-mouse,bus=xhci.0,port=2 \
+	    -device usb-tablet,bus=xhci.0,port=3
 	$(FSCK_FAT) -n $(FAT_TEST_IMG)
 	$(E2FSCK) -fn $(ROOT_TEST_IMG)
 	$(E2FSCK) -fn $(DATA_TEST_IMG)

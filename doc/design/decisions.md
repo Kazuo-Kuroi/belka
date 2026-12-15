@@ -7937,3 +7937,51 @@ boot finds its three USB keyboards and a USB mouse as event devices.
 `usr/tests/inputtest` on the test boot (now with a USB keyboard and
 mouse) opens each `/dev/input/eventN`, asks what it is, reads without
 blocking, polls and grabs.
+
+## HID report descriptors, and USB HID in the report protocol (2026-12-15)
+
+The boot drivers (ukbd, ums) cover keyboards and mice in the boot
+protocol. Everything else HID says what its reports hold in a report
+descriptor: `sys/dev/hid/hid.c` parses one (HID 1.11, 6.2.2) into
+fields, apart from USB so that I2C HID (laptop touchpads) can use it.
+
+**The parser.** Short items (main, global, local; long items skipped),
+Push and Pop, report IDs, usages of 1, 2 or 4 bytes (a 4-byte one
+carries its page), usage ranges. A variable main item becomes one
+field per value, each with its usage (the list, then the range, then
+the last usage again, as HID says); an array item one field of slots,
+with its usages kept as a list or as a range's two ends. Each field
+knows its report, bit position, size, logical extent (unsigned when the
+minimum is not negative: 0xff in one byte is 255), and its innermost
+and application collections. Each input report's length is kept.
+`hid_get` reads a value, sign-extended if the extent is signed. A
+collection left open or an item cut short is refused. The keyboard
+usage table moved here from ukbd.c, for both drivers.
+
+**The driver** (`sys/dev/usb/uhid.c`) takes the HID interfaces the boot
+drivers leave (probed after them), reads the report descriptor
+(GET_DESCRIPTOR, type 0x22, the length from the HID descriptor), and
+gives each application collection it knows an event device of its own:
+Mouse and Pointer (buttons, relative X/Y, the wheel; absolute X/Y for a
+tablet), Keyboard and Keypad, Consumer Control (media keys; AC Pan as
+REL_HWHEEL), Digitizer Pen and Touch Screen/Touchpad (tip, in range,
+barrel, pressure, X/Y). One device per application, as a receiver with
+a keyboard and a mouse behind one interface is two devices to a
+display server. Variables that are keys send on a change; relative
+axes when not 0; absolute axes on a change. Arrays send releases, then
+presses, and a keyboard's ErrorRollOver changes nothing. Event devices
+gained absolute axes (`evdev_abs`, `EVIOCGABS`, `struct input_absinfo`).
+
+**Not done:** multi-touch (contact IDs and counts; a touch device sends
+its first finger only), so touchpads are not yet usable as libinput
+expects them; output reports (keyboard LEDs) for report-protocol
+keyboards; report-protocol keyboards do not type on the console (the
+boot keyboards still do); boot mice are still taken by ums, losing a
+horizontal wheel or more buttons that only their report protocol has.
+
+**Tests.** The kernel self-test parses made-up descriptors (Push/Pop,
+an extended usage, an unsigned maximum, a long item, 12-bit signed
+axes, a consumer array, a keyboard with ErrorRollOver, a tablet) and
+checks the events their reports give. QEMU's usb-tablet (report
+protocol, absolute) is attached in both test boots; the self-test boot
+counts it, and inputtest reads its X extent with EVIOCGABS.
