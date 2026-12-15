@@ -1736,6 +1736,9 @@ test_mode(void)
             lat[1] == 6 && lat[3] == 17 && lat[7] == 62,
             "latency: level 0 of 0 us gets 2 us added to each level");
         fake_lat0 = 0x0f0a0402;
+        /* The firmware's mode through a 1:1 pipe scaler, as GOP may. */
+        *fake_reg(SKL_PS_CTRL(1, 0), 1) = SKL_PS_ENABLE;
+        *fake_reg(SKL_PS_WIN_SZ(1, 0), 1) = 1920u << 16 | 1080;
         i = choose_mode(&d, "best", list, &n, &why);
         tcheck(i >= 0 && list[i].sm_src == 'P' && list[i].sm_hdisp == 1280 &&
             list[i].sm_vdisp == 1024, "modes: the preferred, 1280x1024, "
@@ -1755,6 +1758,8 @@ test_mode(void)
         m = list[1];
         ok = skl_out_set(&d, &m, &why) == 0;
         tcheck(ok, ok ? "modeset: 1280x1024 on DDI B, DPLL 1" : why);
+        tcheck(frd(SKL_PS_CTRL(1, 0)) == 0 && frd(SKL_PS_WIN_SZ(1, 0)) == 0,
+            "modeset: the firmware's pipe scaler off");
         tcheck(frd(SKL_TRANS_HTOTAL(1)) == (1687u << 16 | 1279) &&
             frd(SKL_TRANS_HSYNC(1)) == (1439u << 16 | 1327) &&
             frd(SKL_TRANS_VTOTAL(1)) == (1065u << 16 | 1023) &&
@@ -1788,8 +1793,11 @@ test_mode(void)
         tcheck(skl_out_restore(&d) == 0 &&
             skl_out_check(&d, &got, &want) == 0 &&
             frd(SKL_PLANE_CTL(1, 1)) == fwplane &&
-            frd(SKL_BUF_CFG(1, 1)) == (891u << 16 | 446),
-            "modeset: the mode found back, plane 1 as it was");
+            frd(SKL_BUF_CFG(1, 1)) == (891u << 16 | 446) &&
+            frd(SKL_PS_CTRL(1, 0)) == SKL_PS_ENABLE &&
+            frd(SKL_PS_WIN_SZ(1, 0)) == (1920u << 16 | 1080),
+            "modeset: the mode found back, plane 1 and the scaler as "
+            "they were");
 
         m.sm_khz = 400000;
         if (skl_out_save(&d, &why) == 0) {

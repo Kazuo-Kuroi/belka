@@ -195,6 +195,11 @@ skl_out_save(struct skl_disp *d, const char **why)
         for (unsigned int l = 0; l < SKL_WM_LEVELS; l++)
                 o->so_pwm[l] = rd(d, SKL_WM(p, 1, l));
         o->so_ptrans = rd(d, SKL_WM_TRANS(p, 1));
+        for (unsigned int s = 0; s < SKL_PS_N(p); s++) {
+                o->so_ps[s][0] = rd(d, SKL_PS_CTRL(p, s));
+                o->so_ps[s][1] = rd(d, SKL_PS_WIN_POS(p, s));
+                o->so_ps[s][2] = rd(d, SKL_PS_WIN_SZ(p, s));
+        }
         decode(o, &o->so_fw);
         if (o->so_fw.sm_khz == 0) {
                 *why = "the DPLL's dividers are not valid";
@@ -257,7 +262,7 @@ out_off(struct skl_disp *d)
 static int
 out_on(struct skl_disp *d, uint32_t cfgcr1, uint32_t cfgcr2,
     const uint32_t *t, uint32_t srcsz, uint32_t linetime, uint32_t pbuf,
-    const uint32_t *pwm, uint32_t ptrans, uint32_t syncs)
+    const uint32_t *pwm, uint32_t ptrans, uint32_t syncs, int scalers)
 {
         struct skl_out *o = &d->sd_out;
         unsigned int p = d->sd_pipe, n = o->so_dpll;
@@ -283,6 +288,15 @@ out_on(struct skl_disp *d, uint32_t cfgcr1, uint32_t cfgcr2,
         for (unsigned int i = 0; i < 6; i++)
                 wr(d, SKL_TRANS_HTOTAL(p) + 4 * i, t[i]);
         wr(d, SKL_PIPE_SRCSZ(p), srcsz);
+        /*
+         * The scalers: the firmware's at its mode, else off (a mode set
+         * here is shown 1:1). The window size write arms them, last.
+         */
+        for (unsigned int s = 0; s < SKL_PS_N(p); s++) {
+                wr(d, SKL_PS_CTRL(p, s), scalers ? o->so_ps[s][0] : 0);
+                wr(d, SKL_PS_WIN_POS(p, s), scalers ? o->so_ps[s][1] : 0);
+                wr(d, SKL_PS_WIN_SZ(p, s), scalers ? o->so_ps[s][2] : 0);
+        }
         wr(d, SKL_WM_LINETIME(p), linetime);
         wr(d, SKL_BUF_CFG(p, 1), pbuf);
         for (unsigned int l = 0; l < SKL_WM_LEVELS; l++)
@@ -363,7 +377,7 @@ skl_out_set(struct skl_disp *d, const struct skl_mode *m, const char **why)
         if (out_on(d, cfgcr1, cfgcr2, t, timing(m->sm_vdisp,
             m->sm_hdisp), skl_linetime(m), (uint32_t)(cstart - 1) << 16,
             pwm, 0, (m->sm_hpos ? SKL_DDI_FUNC_HS_HIGH : 0) |
-            (m->sm_vpos ? SKL_DDI_FUNC_VS_HIGH : 0)) != 0) {
+            (m->sm_vpos ? SKL_DDI_FUNC_VS_HIGH : 0), 0) != 0) {
                 *why = "the DPLL did not lock or the transcoder did not "
                     "start";
                 (void)skl_out_restore(d);
@@ -390,7 +404,7 @@ skl_out_restore(struct skl_disp *d)
         (void)out_off(d);
         bad = out_on(d, o->so_cfgcr1, o->so_cfgcr2, o->so_t, o->so_srcsz,
             o->so_linetime, o->so_pbuf, o->so_pwm, o->so_ptrans,
-            o->so_func & (SKL_DDI_FUNC_VS_HIGH | SKL_DDI_FUNC_HS_HIGH)) != 0;
+            o->so_func & (SKL_DDI_FUNC_VS_HIGH | SKL_DDI_FUNC_HS_HIGH), 1) != 0;
         wr(d, SKL_BUF_CFG(p, 0), d->sd_s_cbuf);
         for (unsigned int l = 0; l < SKL_WM_LEVELS; l++)
                 wr(d, SKL_WM(p, 0, l), d->sd_s_cwm[l]);
@@ -418,7 +432,7 @@ skl_out_check(const struct skl_disp *d, uint32_t *got, uint32_t *want)
 {
         const struct skl_out *o = &d->sd_out;
         unsigned int p = d->sd_pipe;
-        struct reg regs[11 + 6 + SKL_WM_LEVELS] = {
+        struct reg regs[11 + 6 + SKL_WM_LEVELS + 6] = {
                 { SKL_DPLL_CTRL1, o->so_ctrl1, SKL_DPLL_MASK(o->so_dpll) },
                 { SKL_DPLL_CTRL2, o->so_ctrl2, SKL_DDI_SEL_MASK(o->so_ddi) },
                 { SKL_DPLL_CFGCR1(o->so_dpll), o->so_cfgcr1, ~0u },
@@ -439,6 +453,11 @@ skl_out_check(const struct skl_disp *d, uint32_t *got, uint32_t *want)
         for (unsigned int l = 0; l < SKL_WM_LEVELS; l++)
                 regs[n++] = (struct reg){ SKL_WM(p, 1, l),
                     o->so_pwm[l], ~0u };
+        for (unsigned int s = 0; s < SKL_PS_N(p); s++)
+                for (unsigned int i = 0; i < 3; i++)
+                        regs[n++] = (struct reg){ SKL_PS_CTRL(p, s) -
+                            (i == 0 ? 0 : i == 1 ? 0x10 : 0x0c),
+                            o->so_ps[s][i], ~0u };
         for (size_t i = 0; o->so_saved && i < n; i++) {
                 uint32_t v = rd(d, regs[i].off) & regs[i].mask;
 

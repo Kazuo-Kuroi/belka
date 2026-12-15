@@ -119,6 +119,7 @@ struct skl_out {
         uint32_t        so_func, so_conf, so_clksel, so_buf;
         uint32_t        so_srcsz, so_linetime;
         uint32_t        so_pbuf, so_pwm[SKL_WM_LEVELS], so_ptrans;
+        uint32_t        so_ps[2][3];    /* scalers: control, position, size */
         struct skl_mode so_fw;          /* the mode found */
         struct skl_mode so_mode;        /* the mode set */
         unsigned int    so_latency;     /* memory latency level 0, us */

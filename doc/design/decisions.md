@@ -7694,6 +7694,17 @@ largest at 50 Hz or more, the faster among equals. EDID standard and
 established timings are not decoded: they would need the VESA DMT and
 CVT tables.
 
+**Pipe scalers.** On the NUC the first `-m best` (2160x1440) showed the
+whole picture shrunk into a corner, while the monitor reported a
+2160x1440 input and 1280x1024 filled the screen. The likely cause, not
+yet confirmed by a dump: a pipe scaler the firmware left on at 1:1 for
+its 1280x1024, whose window then shrank the new pipe source into
+1280x1024. `skld` now saves the pipe's scalers (PS_CTRL, PS_WIN_POS,
+PS_WIN_SZ; Volume 2c), turns them off while its own mode is shown (a
+mode set here is shown 1:1), writes the window size last since that
+write arms them, and puts the firmware's back and checks them with the
+rest of the mode. `skld -d` prints each enabled scaler.
+
 **Not verified here:** pipe CRCs are not documented in the public
 Skylake manuals, so a mode is checked by what `skld` can read: the DPLL
 locked, the transcoder running, the frame counter, underruns, GTT and

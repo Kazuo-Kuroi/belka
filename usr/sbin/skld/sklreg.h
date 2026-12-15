@@ -136,6 +136,16 @@
 
 /* Pipes A, B, C (0-2). */
 #define SKL_PIPE_SRCSZ(p)       (0x6001c + 0x1000 * (p))
+
+/* Pipe scalers (Volume 2c): 2 on pipes A and B, 1 on C. */
+#define SKL_PS_N(p)             ((p) == 2 ? 1u : 2u)
+#define SKL_PS_CTRL(p, s)       (0x68180 + 0x800 * (p) + 0x100 * (s))
+#define SKL_PS_WIN_POS(p, s)    (SKL_PS_CTRL(p, s) - 0x10)
+#define SKL_PS_WIN_SZ(p, s)     (SKL_PS_CTRL(p, s) - 0x0c)  /* arms */
+#define SKL_PS_ENABLE           (1u << 31)
+#define SKL_PS_BIND(v)          ((v) >> 25 & 0x7)   /* 0 pipe, n plane n */
+#define SKL_PS_HI(v)            ((v) >> 16 & 0x1fff)  /* X pos, X size */
+#define SKL_PS_LO(v)            ((v) & 0xfff)         /* Y pos, Y size */
 #define   SKL_SRCSZ_W(v)        (((v) >> 16) & 0x1fff)  /* less 1 */
 #define   SKL_SRCSZ_H(v)        ((v) & 0xfff)           /* less 1 */
 #define SKL_PIPE_FRMCNT(p)      (0x70040 + 0x1000 * (p))

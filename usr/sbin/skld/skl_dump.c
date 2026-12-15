@@ -326,6 +326,22 @@ pipes(struct dump *d)
                             SKL_SRCSZ_W(src) + 1, SKL_SRCSZ_H(src) + 1);
                 fprintf(d->f, ", frame %u, cursor %s\n", frm,
                     cur != 0 ? "on" : "off");
+                for (unsigned int s = 0; s < SKL_PS_N(p); s++) {
+                        uint32_t c = rd(d, SKL_PS_CTRL(p, s));
+                        uint32_t wp = rd(d, SKL_PS_WIN_POS(p, s));
+                        uint32_t ws = rd(d, SKL_PS_WIN_SZ(p, s));
+
+                        if ((c & SKL_PS_ENABLE) == 0)
+                                continue;
+                        fprintf(d->f, "  scaler %u: on, ", s + 1);
+                        if (SKL_PS_BIND(c) == 0)
+                                fprintf(d->f, "the pipe");
+                        else
+                                fprintf(d->f, "plane %u", SKL_PS_BIND(c));
+                        fprintf(d->f, " into %ux%u at %u,%u, control %#x\n",
+                            SKL_PS_HI(ws), SKL_PS_LO(ws), SKL_PS_HI(wp),
+                            SKL_PS_LO(wp), c);
+                }
                 if (cur != 0)
                         fprintf(d->f, "  cursor control %#x, base %#x, "
                             "position %#x\n", cur, rd(d, SKL_CUR_BASE(p)),
