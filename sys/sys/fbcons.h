@@ -26,11 +26,20 @@ void fbcons_init(volatile uint32_t *, size_t, size_t, size_t, unsigned int,
 int fbcons_within(uint64_t, uint64_t);
 
 /*
- * The console lets the display go, for good: it draws no more, and its
- * mapping goes. Messages go on on the other consoles and in the message
- * buffer; the display, reset or driven by another, is not taken back.
+ * The console lets the display go: it draws no more, and its mapping
+ * goes. Messages go on on the other consoles and in the message buffer.
+ * The display, reset or driven by another, is not taken back, unless
+ * the device it is in is left running as the firmware set it up.
  */
 void fbcons_release(void);
+
+/*
+ * The boot display, let go, taken back if it lies in [base, base +
+ * size): the device that has it is left running as the firmware set it
+ * up (its claimant said so, PCIIOC_KEEP). The console draws on it
+ * again, from a clear screen. 1 if it did.
+ */
+int fbcons_restore(uint64_t, uint64_t);
 
 /*
  * A driver lends the console its display: width by height pixels of

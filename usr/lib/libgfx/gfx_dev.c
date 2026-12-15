@@ -107,6 +107,12 @@ gfx_enable(struct gfx_dev *gd)
         return ioctl(gd->gd_fd, PCIIOC_ENABLE, 0);
 }
 
+int
+gfx_keep(struct gfx_dev *gd)
+{
+        return ioctl(gd->gd_fd, PCIIOC_KEEP, 0);
+}
+
 volatile uint8_t *
 gfx_map(struct gfx_dev *gd, int n, int flags)
 {

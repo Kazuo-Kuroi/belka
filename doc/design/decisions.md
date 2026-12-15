@@ -7443,3 +7443,40 @@ flip, cursor, console writes and restore against a writable fake
 register file. In the fake, each read of a frame counter is a new frame
 and the live registers show what was last armed. QEMU has no Skylake
 GPU, so `skld -t` and `skld -s` can only run on the NUC.
+
+## A claim may end with its device left running (2026-12-14)
+
+On the NUC, `skld -t` passed, but a following `skld -s` found no pipe
+running. The end of the `-t` claim had reset the GPU, and the reset
+turned the display off. Every claim end stops the device, so that a
+claimant cannot leave DMA running after it is gone. A display driver
+that has put the display back as the firmware set it would rather the
+picture stayed, with the console drawing on it again.
+
+`PCIIOC_KEEP` (libgfx's `gfx_keep`) asks for that at the close. It
+needs the device's DMA remapped, else EPERM. A close after it ends the
+claim in the usual order, with these differences:
+
+- The command register's decoding and mastering bits go back to their
+  values at the open, rather than off.
+- The device's DMA is not blocked at the IOMMU, and it is not reset.
+- The claim's DMA memory is still unloaded from the IOMMU before it is
+  freed, as before. After the close the device can reach only what it
+  could before the claim: for the GPU, its RMRR (the firmware's stolen
+  memory, where the GTT and the boot framebuffer live). A device left
+  in a bad state can fault there, but it cannot reach memory the
+  kernel has given to anyone else.
+- The kernel console takes back its boot display if that lies in one
+  of the device's BARs. `fbcons_release` now records the length it let
+  go, and `fbcons_restore` maps the same range again, clears it and
+  draws on it.
+
+A revoke, a watchdog expiry, or reaching the fault limit ends the claim
+with the full stop and reset, whatever was asked. `skld` asks only when
+it has put the plane, the cursor and the GTT back and checked them.
+When it fails or is killed, the GPU is reset as before.
+
+**Testing:** `fbtest` claims QEMU's standard VGA again after its first
+claim, asks to keep it, and checks that the console says "the display
+is back". A third claim must then take the display again. Without an
+IOMMU, `PCIIOC_KEEP` must fail with EPERM.

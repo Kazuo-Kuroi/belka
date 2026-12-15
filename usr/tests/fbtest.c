@@ -11,7 +11,9 @@
  * console (which says so, once); its registers (the Bochs interface, in
  * BAR 2) mapped uncached and its identity read; a mode set, 640 by 480
  * at 32 bits; and the framebuffer (BAR 0, write-combining) drawn on and
- * read back. Prints "fbtest: N failures"; without such a function
+ * read back. Then, claimed again and left running at the close
+ * (PCIIOC_KEEP), the console takes its display back, and a third claim
+ * takes it again. Prints "fbtest: N failures"; without such a function
  * "fbtest: no display function".
  */
 
@@ -99,13 +101,16 @@ find_display(char *path, size_t len)
         return found;
 }
 
-/* How many times the message buffer says the console let a display go. */
+/* How many lines of the message buffer say what. */
 static int
-taken(void)
+said(const char *what)
 {
-        FILE *f = popen("/sbin/dmesg | grep -c 'the display is taken'", "r");
+        char cmd[128];
+        FILE *f;
         int n = -1;
 
+        snprintf(cmd, sizeof(cmd), "/sbin/dmesg | grep -c '%s'", what);
+        f = popen(cmd, "r");
         if (f != NULL) {
                 if (fscanf(f, "%d", &n) != 1)
                         n = -1;
@@ -114,13 +119,26 @@ taken(void)
         return n;
 }
 
+/* How many times the console let a display go, and took one back. */
+static int
+taken(void)
+{
+        return said("the display is taken");
+}
+
+static int
+back(void)
+{
+        return said("the display is back");
+}
+
 int
 main(void)
 {
         struct pci_ioinfo pi;
         volatile uint32_t *fb;
         char path[300];
-        int fd, before;
+        int fd, before, nback;
         uint16_t id;
 
         if (find_display(path, sizeof(path)) != 0) {
@@ -128,6 +146,7 @@ main(void)
                 return 0;
         }
         before = taken();
+        nback = back();
         fd = open(path, O_RDWR);
         CHECK(fd >= 0);
         if (fd < 0)
@@ -175,7 +194,33 @@ main(void)
         close(fd);
         fd = -1;
         /* The display is not given back to the console. */
-        CHECK(taken() == (before > 0 ? before : 1));
+        CHECK(taken() == (before > 0 ? before : 1) && back() == nback);
+        before = taken();
+
+        /*
+         * Claimed again (no display to take), and left running at the
+         * close (PCIIOC_KEEP): the console takes its boot display back,
+         * and a third claim takes it again. Without the IOMMU the kernel
+         * will not leave the function running.
+         */
+        fd = open(path, O_RDWR);
+        CHECK(fd >= 0 && taken() == before);
+        if (fd < 0)
+                goto out;
+        if ((pi.pi_flags & PCI_INFO_REMAPPED) == 0) {
+                CHECK(ioctl(fd, PCIIOC_KEEP, 0) == -1 && errno == EPERM);
+                goto out;
+        }
+        CHECK(ioctl(fd, PCIIOC_KEEP, 0) == 0);
+        close(fd);
+        CHECK(back() == nback + 1 &&
+            said("left running, as its claimant asked") > 0);
+        fd = open(path, O_RDWR);
+        CHECK(fd >= 0 && taken() == before + 1);
+        if (fd >= 0)
+                close(fd);
+        fd = -1;
+        CHECK(back() == nback + 1);
 out:
         if (fd >= 0)
                 close(fd);

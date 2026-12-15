@@ -71,7 +71,13 @@ is not
 Only plane 1 of a pipe the firmware left running is used; a pipe it
 did not set up stays off.
 Once the GPU is claimed, the kernel console no longer draws on the
-firmware's framebuffer, and ending the claim resets the GPU.
+firmware's framebuffer.
+When
+.Nm
+has put the display back as it found it, it asks that the GPU be left
+running when the claim ends, and the console draws on the firmware's
+framebuffer again; otherwise, as when it fails or is killed, ending
+the claim resets the GPU, and the screen stays dark until a reboot.
 On a machine whose console is that framebuffer, run
 .Nm
 over the network or a serial line.

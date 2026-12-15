@@ -25,10 +25,12 @@
  * dump and the display's register programming against a made-up
  * register file, with no GPU.
  *
- * Ending the claim resets the GPU (pci_user.c), and the kernel console
- * stops drawing on the firmware's framebuffer once the GPU is claimed,
- * so on a machine whose console is that framebuffer, run it over the
- * network or a serial line.
+ * The kernel console stops drawing on the firmware's framebuffer once
+ * the GPU is claimed, so on a machine whose console is that
+ * framebuffer, run it over the network or a serial line. Having put the
+ * display back as it found it, skld asks that the GPU be left running
+ * when the claim ends (gfx_keep), and the console takes the firmware's
+ * framebuffer back; else ending the claim resets the GPU (pci_user.c).
  */
 
 #define _XOPEN_SOURCE 700
@@ -61,7 +63,8 @@ static struct skld {
         struct gfx_dma  *store;         /* the buffers' pages */
         struct skl_disp d;
         int             taken, lent;
-} s;
+        int             restored;       /* the display as found */
+} s = { .restored = 1 };
 
 static void
 die(const char *fmt, ...)
@@ -606,9 +609,12 @@ hw_test(void)
         check(skl_disp_restore(&s.d) == 0, "restore: the firmware's surface "
             "shown again");
         s.taken = 0;
+        s.restored = 0;
         off = skl_disp_check(&s.d, &got, &want);
-        if (off == 0)
+        if (off == 0) {
+                s.restored = 1;
                 check(1, "restore: the plane, the cursor and the GTT as found");
+        }
         else
                 check(0, "restore: %#x reads %#x, was %#x", off, got, want);
         check(faults() == 0, "IOMMU: no faults");
@@ -668,9 +674,11 @@ show(const char *path)
                         skl_flip(&s.d, (s.d.sd_front + 1) % 2);
         }
         (void)cons_reclaim();
-        if (skl_disp_restore(&s.d) != 0)
+        if (skl_disp_restore(&s.d) != 0) {
+                s.restored = 0;
                 fprintf(stderr, "%s: the display did not take the "
                     "firmware's surface back\n", prog);
+        }
         s.taken = 0;
         skl_disp_free(&s.d);
         printf("%s: %u frames; IOMMU faults %u\n", prog, frames, faults());
@@ -990,6 +998,13 @@ main(int argc, char **argv)
         } else if (scene) {
                 show(path);
         }
+        /*
+         * The display as the firmware left it: running still once the
+         * claim ends, not reset, the console drawing on it again.
+         */
+        if (s.restored && gfx_keep(s.gd) != 0)
+                fprintf(stderr, "%s: the GPU will be reset at the claim's "
+                    "end: %s\n", prog, strerror(errno));
         gfx_close(s.gd);
         return test && failures != 0 ? 1 : 0;
 }

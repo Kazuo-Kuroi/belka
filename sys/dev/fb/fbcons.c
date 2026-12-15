@@ -39,6 +39,7 @@
 
 #include <machine/atomic.h>
 
+#include <vm/hat.h>
 #include <vm/kva.h>
 
 #include <misc-fixed/ascii8x13.h>
@@ -127,6 +128,7 @@ static struct fbdisp fb_boot, fb_lent;
 /* The boot display's physical range, and its length; 0 once let go. */
 static uint64_t fb_pa;
 static size_t fb_len;
+static size_t fb_kept;                 /* its length, let go: for a restore */
 
 /* The graphics set's characters: line pieces, or an ASCII stand-in. */
 static unsigned int
@@ -886,10 +888,39 @@ fbcons_release(void)
         if (len == 0)
                 return;
         cons_locked(fb_drop_boot, NULL);  /* not drawn on, from here */
+        fb_kept = len;
         fb_len = 0;
         kva_unmap_phys((void *)(uintptr_t)pixels, len);
         printf("fbcons: the display is taken; the console goes on "
             "without it\n");
+}
+
+static void
+fb_take_boot(void *arg)
+{
+        fb_boot.fd_pixels = arg;
+        if (fb_lent.fd_pixels == NULL)
+                fb_switch(NULL);
+}
+
+int
+fbcons_restore(uint64_t base, uint64_t size)
+{
+        struct fbdisp d = fb_boot;
+        size_t len = fb_kept;
+
+        if (len == 0 || fb_len != 0 || base >= fb_pa + len ||
+            fb_pa >= base + size)
+                return 0;
+        d.fd_pixels = kva_map_phys(fb_pa, len, HAT_WRITE | HAT_WCOMBINE);
+        if (d.fd_pixels == NULL)
+                return 0;
+        fb_clear(&d);                   /* no one draws on it yet */
+        fb_kept = 0;
+        fb_len = len;
+        cons_locked(fb_take_boot, (void *)(uintptr_t)d.fd_pixels);
+        printf("fbcons: the display is back\n");
+        return 1;
 }
 
 static void

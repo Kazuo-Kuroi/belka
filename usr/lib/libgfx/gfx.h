@@ -71,6 +71,12 @@ int64_t gfx_cfg_read(struct gfx_dev *, unsigned int, unsigned int);
 /* Memory decoding and bus mastering (needs the IOMMU). */
 int gfx_enable(struct gfx_dev *);
 
+/*
+ * The device put back as it was found, its DMA done: left running when
+ * the claim ends (PCIIOC_KEEP), not reset. Needs the IOMMU.
+ */
+int gfx_keep(struct gfx_dev *);
+
 /* BAR n mapped (uncached if uc, else as the kernel chooses): its va. */
 #define GFX_MAP_UC      1
 volatile uint8_t *gfx_map(struct gfx_dev *, int, int);

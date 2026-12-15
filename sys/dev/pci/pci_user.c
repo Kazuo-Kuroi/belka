@@ -35,6 +35,10 @@
  * from the IOMMU and freed. After a revoke the claim's file answers
  * EIO, and the function cannot be claimed again until that file is
  * closed.
+ * A close after the claimant's PCIIOC_KEEP leaves out the steps that
+ * stop the function (decoding and mastering go back to how the open
+ * found them, its DMA is not blocked and it is not reset) and gives the
+ * console back its boot display if that is in the function's BARs.
  *
  * Locking: po_lock (a mutex) covers the claim, the DMA list and the
  * vectors' setting up and letting go; po_irqlock (a spin lock) the
@@ -133,6 +137,8 @@ struct pciown {
         uint64_t        po_lastpet;     /* lbolt at the last pet */
         uint64_t        po_pinned;      /* bytes of DMA memory, pinned */
         uint64_t        po_pinlimit;    /* the claim's cap (0: the system's) */
+        uint32_t        po_cmd0;        /* the command register at the open */
+        int             po_keep;        /* left running at the close */
 };
 
 static struct mutex pciu_lock;          /* making the pciowns */
@@ -166,7 +172,7 @@ pciu_pinlimit(const struct pciown *po)
 #define PCIU_DOOM_WATCHDOG      2
 static int pciu_ready;
 
-static void pciu_teardown(struct pciown *);
+static void pciu_teardown(struct pciown *, int);
 static void pciu_watch(void *);
 static void pciu_wdtick(void *);
 static int pciu_dmaexport(struct pciown *, struct pci_ioexport *);
@@ -526,7 +532,7 @@ pciu_watch(void *arg __unused)
                                             "faults: its claim is revoked\n",
                                             pd->pd_bus, pd->pd_dev,
                                             pd->pd_fn, po->po_faults);
-                                pciu_teardown(po);
+                                pciu_teardown(po, 0);
                         }
                         po->po_doomed = 0;
                         mutex_unlock(&po->po_lock);
@@ -827,18 +833,28 @@ pciu_console(struct pciown *po, const struct pci_iocons *pc)
         return 0;
 }
 
-/* The claim's end, as the comment at the top says. po_lock held. */
+/*
+ * The claim's end, as the comment at the top says; with keep (the
+ * claimant's PCIIOC_KEEP, at a close), the function left running: its
+ * DMA not blocked, no reset, decoding and bus mastering as at the open,
+ * and the console's boot display taken back if it is in the function.
+ * Its DMA memory is taken from the IOMMU, page by page, before it is
+ * freed, either way. po_lock held.
+ */
 static void
-pciu_teardown(struct pciown *po)
+pciu_teardown(struct pciown *po, int keep)
 {
         struct pci_dev *pd = po->po_pd;
+        const uint32_t bits = PCI_COMMAND_MASTER | PCI_COMMAND_MEM |
+            PCI_COMMAND_IO;
         int s;
 
         pciu_cons_end(po);              /* before it stops decoding */
 
-        pciu_cmd(po, 0, PCI_COMMAND_MASTER | PCI_COMMAND_MEM |
-            PCI_COMMAND_IO);
-        pci_dma_block(pd, 1);           /* whatever it still has mapped */
+        if (!keep) {
+                pciu_cmd(po, 0, bits);
+                pci_dma_block(pd, 1);   /* whatever it still has mapped */
+        }
         pciu_wd_set(po, 0);
         pciu_irq_free(po);
         if (po->po_dm != NULL) {
@@ -846,12 +862,22 @@ pciu_teardown(struct pciown *po)
                 devmap_rele(po->po_dm);
                 po->po_dm = NULL;
         }
-        po->po_lastreset = pciu_reset(pd);
+        po->po_lastreset = keep ? PCI_RESET_NONE : pciu_reset(pd);
         while (po->po_dma != NULL) {
                 struct pci_dmaobj *o = po->po_dma;
 
                 po->po_dma = o->dmo_next;
                 dmaobj_free(po, o);
+        }
+        if (keep) {
+                pciu_cmd(po, po->po_cmd0 & bits, ~po->po_cmd0 & bits);
+                printf("pci %u:%02u.%u: left running, as its claimant "
+                    "asked\n", pd->pd_bus, pd->pd_dev, pd->pd_fn);
+                for (int i = 0; i < PCI_NBARS; i++)
+                        if (pd->pd_bar[i].pb_addr != 0 &&
+                            !pd->pd_bar[i].pb_io)
+                                (void)fbcons_restore(pd->pd_bar[i].pb_addr,
+                                    pd->pd_bar[i].pb_size);
         }
         s = spin_lock(&po->po_irqlock);
         po->po_revoked = 1;
@@ -904,6 +930,8 @@ pciu_open(struct pci_dev *pd, int fflag, struct cred *cr)
                 spin_unlock(&po->po_irqlock, s);
                 po->po_dm = devmap_alloc();
                 po->po_pinlimit = 0;
+                po->po_cmd0 = pci_conf_read(pd, PCI_COMMAND_STATUS_REG, 2);
+                po->po_keep = 0;
         }
         mutex_unlock(&po->po_lock);
         return error;
@@ -918,7 +946,7 @@ pciu_close(struct pci_dev *pd, int fflag)
                 return;
         mutex_lock(&po->po_lock);
         if (po->po_claimed && !po->po_revoked)
-                pciu_teardown(po);
+                pciu_teardown(po, po->po_keep);
         po->po_claimed = 0;
         if (pd->pd_detached != NULL) {
                 /* Its kernel driver takes it back, through the IOMMU. */
@@ -1253,7 +1281,7 @@ pciu_ioctl(struct pci_dev *pd, unsigned long cmd, uint64_t arg, int fflag,
                 mutex_lock(&po->po_lock);
                 error = po->po_claimed && !po->po_revoked ? 0 : EINVAL;
                 if (error == 0)
-                        pciu_teardown(po);
+                        pciu_teardown(po, 0);
                 mutex_unlock(&po->po_lock);
                 return error;
         default:
@@ -1268,6 +1296,12 @@ pciu_ioctl(struct pci_dev *pd, unsigned long cmd, uint64_t arg, int fflag,
                 return error;
         }
         switch (cmd) {
+        case PCIIOC_KEEP:
+                /* Only where the IOMMU keeps what it may reach in. */
+                error = pci_dma_remapped(pd) ? 0 : EPERM;
+                if (error == 0)
+                        po->po_keep = 1;
+                break;
         case PCIIOC_ENABLE:
                 /*
                  * Bus mastering only where the IOMMU keeps both its DMA

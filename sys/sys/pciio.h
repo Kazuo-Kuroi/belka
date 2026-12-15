@@ -68,6 +68,18 @@
  * from the device and freed. A revoked claim's file answers EIO, and
  * poll() POLLHUP.
  *
+ * A claimant that has put the function back as it found it, its DMA
+ * done, may ask that it be left running when its file is closed
+ * (PCIIOC_KEEP), as a display driver does to leave the firmware's
+ * picture on the screen. Only with its DMA remapped (else EPERM). Then
+ * the close ends the claim as above, but leaves decoding and bus
+ * mastering as they were at the open, does not block its DMA and does
+ * not reset it; its DMA memory is taken from the IOMMU before it is
+ * freed, so the function can reach only what it could before the
+ * claim (a display's reserved memory). The kernel console takes back
+ * a boot display in its BARs. A revoke, a watchdog or faults end the
+ * claim as above whatever was asked.
+ *
  * This header is shared with user programs and uses no kernel types.
  */
 
@@ -203,6 +215,7 @@ struct pci_iocons {
 #define PCIIOC_DMAPAGES (PCIIOC | 13)   /* struct pci_iopages */
 #define PCIIOC_IRQUNMASK (PCIIOC | 14)  /* the line again, its cause cleared */
 #define PCIIOC_CONSOLE  (PCIIOC | 15)   /* struct pci_iocons */
+#define PCIIOC_KEEP     (PCIIOC | 16)   /* left running at the close */
 
 /* mmap offsets: a BAR, or a DMA allocation, from its start. */
 #define PCI_MAP_SHIFT   40
