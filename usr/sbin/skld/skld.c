@@ -321,8 +321,10 @@ prepare(const char **why)
         uint64_t gmsize = ggms == 0 ? 0 : (uint64_t)1 << (29 + ggms);
 
         if (skl_disp_find(&s.d, &io, why) != 0 ||
-            skl_disp_layout(&s.d, aperture, gmsize, why) != 0)
+            skl_disp_layout(&s.d, aperture, gmsize, why) != 0) {
+                errno = 0;      /* not a system error */
                 return -1;
+        }
         *why = "bus mastering cannot be enabled (is DMA remapped?)";
         if (gfx_enable(s.gd) != 0)
                 return -1;
