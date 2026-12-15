@@ -27,8 +27,9 @@
  *
  * The EDID layout is VESA E-EDID's (version 1.3 and 1.4): the 128-byte
  * base block, its detailed timing and display descriptors, and the
- * CTA-861 extension, whose vendor-specific data block with the IEEE OUI
- * 00-0C-03 marks an HDMI sink.
+ * CTA-861 extension: its video data block's codes, and its
+ * vendor-specific data block with the IEEE OUI 00-0C-03, which marks an
+ * HDMI sink.
  */
 
 #define _XOPEN_SOURCE 700
@@ -66,8 +67,8 @@
 
 #define DDC_SEGMENT     0x30            /* E-DDC's segment pointer */
 
-static uint64_t
-now_us(void)
+uint64_t
+skl_now_us(void)
 {
         struct timespec ts;
 
@@ -78,9 +79,9 @@ now_us(void)
 static void
 spin_us(uint64_t us)
 {
-        uint64_t until = now_us() + us;
+        uint64_t until = skl_now_us() + us;
 
-        while (now_us() < until)
+        while (skl_now_us() < until)
                 ;
 }
 
@@ -129,7 +130,7 @@ gmbus_wait(const struct skl_io *io, uint32_t want, int clear,
                 }
                 if (clear ? (v & want) == 0 : (v & want) != 0)
                         return 1;
-                if (now_us() >= until) {
+                if (skl_now_us() >= until) {
                         snprintf(text, sizeof(text), "GMBUS timed out "
                             "waiting for %s: GMBUS0 %#x GMBUS1 %#x GMBUS2 "
                             "%#x", clear ? "idle" : "data",
@@ -148,7 +149,7 @@ skl_gmbus_read(const struct skl_io *io, unsigned int pin, uint8_t addr,
                 *why = "a GMBUS read is 1 to 256 bytes";
                 return -1;
         }
-        uint64_t until = now_us() + GMBUS_US;
+        uint64_t until = skl_now_us() + GMBUS_US;
 
         if ((rd(io, SKL_GMBUS2) & SKL_GMBUS_INUSE) != 0) {
                 *why = "GMBUS is in use";
@@ -203,10 +204,10 @@ skl_aux_xfer(const struct skl_io *io, unsigned int port, const uint8_t *req,
         wr(io, SKL_AUX_CTL(port), SKL_AUX_BUSY | SKL_AUX_DONE |
             SKL_AUX_TIMEOUT | SKL_AUX_RX_ERR | SKL_AUX_TIMEOUT_1600 |
             SKL_AUX_SET_SIZE(rlen) | SKL_AUX_SYNC);
-        until = now_us() + AUX_US;
+        until = skl_now_us() + AUX_US;
         do
                 ctl = rd(io, SKL_AUX_CTL(port));
-        while ((ctl & SKL_AUX_BUSY) != 0 && now_us() < until);
+        while ((ctl & SKL_AUX_BUSY) != 0 && skl_now_us() < until);
         if ((ctl & SKL_AUX_BUSY) != 0) {
                 *why = "the AUX channel stayed busy";
                 return -1;
@@ -471,6 +472,14 @@ cta(struct skl_edid *e, const uint8_t *x)
                 if (tag == 3 && len >= 3 && x[i + 1] == 0x03 &&
                     x[i + 2] == 0x0c && x[i + 3] == 0x00)
                         e->se_hdmi = 1;
+                for (unsigned int k = 1; tag == 2 && k <= len; k++) {
+                        /* 129-192: codes 1-64, marked native */
+                        unsigned int b = x[i + k], vic = b >= 129 &&
+                            b <= 192 ? b & 0x7f : b;
+
+                        if (vic != 0 && e->se_nvics < SKL_EDID_VICS)
+                                e->se_vics[e->se_nvics++] = vic;
+                }
                 i += 1 + len;
         }
         if (x[2] < 4)
@@ -580,6 +589,9 @@ skl_edid_print(FILE *f, const struct skl_edid *e)
                 fprintf(f, ", %u with a bad checksum", e->se_badext);
         if (e->se_cta)
                 fprintf(f, "; CTA-861%s", e->se_hdmi ? ", HDMI" : "");
+        for (unsigned int i = 0; i < e->se_nvics; i++)
+                fprintf(f, "%s%u", i == 0 ? "; video codes " : " ",
+                    e->se_vics[i]);
         fprintf(f, "\n");
         if (e->se_range)
                 fprintf(f, "    range: %u-%u Hz, %u-%u kHz, clock to %u MHz\n",

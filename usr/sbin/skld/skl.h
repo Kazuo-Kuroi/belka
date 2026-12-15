@@ -47,6 +47,47 @@ const char *skl_ddi_name(unsigned int);         /* 0-4: "A".."E" */
 const char *skl_trans_name(unsigned int);       /* 0-3: "A".."EDP" */
 const char *skl_format_name(unsigned int);      /* PLANE_CTL's format */
 
+/* --- Modes and EDIDs (skl_mode.c, skl_edid.c). --- */
+
+#define SKL_EDID_ADDR   0x50            /* the EDID's I2C address */
+#define SKL_EDID_BLOCK  128
+#define SKL_EDID_BLOCKS 4               /* read at most: 512 bytes */
+#define SKL_EDID_MODES  16
+#define SKL_EDID_VICS   32
+#define SKL_GMBUS_MAX   256
+
+struct skl_mode {
+        unsigned int    sm_khz;                 /* pixel clock */
+        unsigned int    sm_hdisp, sm_hss, sm_hse, sm_htot;
+        unsigned int    sm_vdisp, sm_vss, sm_vse, sm_vtot;
+        int             sm_hpos, sm_vpos;       /* sync polarity: 1 = + */
+        int             sm_interlaced;
+        char            sm_src;         /* F firmware, P preferred, D, V */
+        unsigned int    sm_vic;         /* its CTA-861 code, or 0 */
+};
+
+struct skl_edid {
+        char            se_vendor[4];           /* the PNP ID */
+        uint16_t        se_product;
+        uint32_t        se_serial;
+        unsigned int    se_week, se_year;
+        unsigned int    se_version, se_revision;
+        int             se_digital;
+        unsigned int    se_hcm, se_vcm;         /* image size, cm */
+        char            se_name[14], se_serialtext[14];
+        int             se_range;               /* the range limits: */
+        unsigned int    se_vmin, se_vmax;       /* Hz */
+        unsigned int    se_hmin, se_hmax;       /* kHz */
+        unsigned int    se_maxmhz;
+        unsigned int    se_nexts, se_nread, se_badext;
+        int             se_cta, se_hdmi;
+        unsigned int    se_nvics;               /* CTA-861 video codes */
+        unsigned int    se_vics[SKL_EDID_VICS];
+        unsigned int    se_nbase;               /* modes from block 0 */
+        unsigned int    se_nmodes;              /* detailed timings */
+        struct skl_mode se_modes[SKL_EDID_MODES];
+};
+
 /* --- The display skld takes over (skl_disp.c). --- */
 
 /* A register write: v at offset off. */
@@ -63,6 +104,26 @@ struct skl_io {
 #define SKL_CUR_SIZE    64      /* the cursor: 64x64, 32 bits a pixel */
 #define SKL_CUR_PAGES   4
 #define SKL_CONS_NSHOW  8       /* the writes that show the console */
+
+/*
+ * The output a pipe drives, as found and as skld sets it (skl_out.c):
+ * an HDMI or DVI port, its transcoder, the DPLL that clocks it, and the
+ * pipe's and planes' registers a mode changes.
+ */
+struct skl_out {
+        int             so_saved, so_set;
+        unsigned int    so_ddi, so_dpll;        /* DDI B-D (1-3), DPLL 1-3 */
+        uint32_t        so_ctrl1, so_ctrl2;     /* DPLL_CTRL1, DPLL_CTRL2 */
+        uint32_t        so_cfgcr1, so_cfgcr2, so_pllctl;
+        uint32_t        so_t[6];        /* H total, blank, sync; V's */
+        uint32_t        so_func, so_conf, so_clksel, so_buf;
+        uint32_t        so_srcsz, so_linetime;
+        uint32_t        so_pbuf, so_pwm[SKL_WM_LEVELS], so_ptrans;
+        struct skl_mode so_fw;          /* the mode found */
+        struct skl_mode so_mode;        /* the mode set */
+        unsigned int    so_latency;     /* memory latency level 0, us */
+        unsigned int    so_wm0;         /* blocks, for plane 1 and cursor */
+};
 
 struct skl_disp {
         struct skl_io   sd_io;
@@ -89,6 +150,7 @@ struct skl_disp {
         uint32_t        sd_s_cwm[SKL_WM_LEVELS];        /* watermarks */
         uint32_t        sd_s_ctrans;    /* and transition watermark */
         uint32_t        sd_cbuf, sd_cwm0;       /* skld's for the cursor */
+        struct skl_out  sd_out;
 };
 
 int skl_disp_find(struct skl_disp *, const struct skl_io *, const char **);
@@ -109,41 +171,63 @@ void skl_cons_show(const struct skl_disp *, unsigned int, struct pci_ioreg *);
 int skl_disp_restore(struct skl_disp *);
 uint32_t skl_disp_check(const struct skl_disp *, uint32_t *, uint32_t *);
 
+/* --- Modes (skl_mode.c) and setting one (skl_out.c). --- */
+
+/* A CTA-861 video code's mode (progressive ones): 0, or -1 if unknown. */
+int skl_vic_mode(unsigned int, struct skl_mode *);
+
+/*
+ * The modes to choose from: the one found (fw, if not NULL), and the
+ * EDID's detailed timings and the CTA-861 codes it lists; no
+ * duplicates, no interlaced. How many, at most max.
+ */
+unsigned int skl_mode_list(const struct skl_edid *, const struct skl_mode *,
+    struct skl_mode *, unsigned int);
+
+/*
+ * The index of the mode w by h (at hz, if not 0), or with w 0 the best
+ * one, its clock within maxkhz; or -1.
+ */
+int skl_mode_pick(const struct skl_mode *, unsigned int, unsigned int,
+    unsigned int, unsigned int, unsigned int);
+
+/* DPLL_CFGCR1 and CFGCR2 for an HDMI clock in kHz: 0, or -1 with *why. */
+int skl_hdmi_dpll(unsigned int, uint32_t *, uint32_t *, const char **);
+
+/* A linear plane's level 0 watermark: latency us, kHz, bytes a pixel. */
+unsigned int skl_wm0_blocks(unsigned int, unsigned int, unsigned int);
+unsigned int skl_linetime(const struct skl_mode *);     /* WM_LINETIME */
+
+/* The memory latencies, levels 0-7 in us, from pcode: 0, or -1. */
+int skl_pcode_latency(const struct skl_io *, unsigned int *);
+
+/*
+ * The output the found pipe drives, saved: 0, or -1 with *why if skld
+ * cannot set its mode (not HDMI or DVI on DDI B-D with DPLL 1-3 its
+ * own, or another pipe on). Its mode decoded in sd_out.so_fw.
+ */
+int skl_out_save(struct skl_disp *, const char **);
+
+/* The highest pixel clock the saved output takes, in kHz. */
+unsigned int skl_out_maxkhz(const struct skl_disp *);
+
+/*
+ * The output set to mode m, plane 1 and the cursor left off, and the
+ * display's size and buffers sized to it: 0, or -1 with *why (the
+ * found mode put back, if it can be).
+ */
+int skl_out_set(struct skl_disp *, const struct skl_mode *, const char **);
+
+/*
+ * The output as found, plane 1 showing what it showed: 0, or -1 if the
+ * transcoder or the DPLL does not come back.
+ */
+int skl_out_restore(struct skl_disp *);
+
+/* As skl_disp_check, for the output's registers. */
+uint32_t skl_out_check(const struct skl_disp *, uint32_t *, uint32_t *);
+
 /* --- A monitor's EDID, over GMBUS or AUX (skl_edid.c). --- */
-
-#define SKL_EDID_ADDR   0x50            /* the EDID's I2C address */
-#define SKL_EDID_BLOCK  128
-#define SKL_EDID_BLOCKS 4               /* read at most: 512 bytes */
-#define SKL_EDID_MODES  16
-#define SKL_GMBUS_MAX   256
-
-struct skl_mode {
-        unsigned int    sm_khz;                 /* pixel clock */
-        unsigned int    sm_hdisp, sm_hss, sm_hse, sm_htot;
-        unsigned int    sm_vdisp, sm_vss, sm_vse, sm_vtot;
-        int             sm_hpos, sm_vpos;       /* sync polarity: 1 = + */
-        int             sm_interlaced;
-};
-
-struct skl_edid {
-        char            se_vendor[4];           /* the PNP ID */
-        uint16_t        se_product;
-        uint32_t        se_serial;
-        unsigned int    se_week, se_year;
-        unsigned int    se_version, se_revision;
-        int             se_digital;
-        unsigned int    se_hcm, se_vcm;         /* image size, cm */
-        char            se_name[14], se_serialtext[14];
-        int             se_range;               /* the range limits: */
-        unsigned int    se_vmin, se_vmax;       /* Hz */
-        unsigned int    se_hmin, se_hmax;       /* kHz */
-        unsigned int    se_maxmhz;
-        unsigned int    se_nexts, se_nread, se_badext;
-        int             se_cta, se_hdmi;
-        unsigned int    se_nbase;               /* modes from block 0 */
-        unsigned int    se_nmodes;              /* detailed timings */
-        struct skl_mode se_modes[SKL_EDID_MODES];
-};
 
 /*
  * A read over GMBUS from I2C address addr, from index: len bytes (1 to
@@ -172,6 +256,9 @@ int skl_aux_edid_read(const struct skl_io *, unsigned int, unsigned int,
     uint8_t *, const char **);
 int skl_gmbus_edid_read(const struct skl_io *, unsigned int, unsigned int,
     uint8_t *, const char **);
+
+/* The monotonic clock, in microseconds. */
+uint64_t skl_now_us(void);
 
 /* Whether a 128-byte block's bytes sum to 0. */
 int skl_edid_sum_ok(const uint8_t *);

@@ -1,7 +1,7 @@
 .\" Copyright (c) 2026 Setsuna Software L.C.
 .\" Created: 2026-12-13
 .\" SPDX-License-Identifier: MIT
-.Dd December 14, 2026
+.Dd December 15, 2026
 .Dt SKLD 8
 .Os Belka
 .Sh NAME
@@ -9,7 +9,8 @@
 .Nd a Skylake display driver in user mode
 .Sh SYNOPSIS
 .Nm
-.Op Fl derstv
+.Op Fl delrstv
+.Op Fl m Ar mode
 .Op Ar /dev/pci/B:DD.F
 .Nm
 .Fl T
@@ -18,7 +19,9 @@
 drives the display of an Intel Skylake GPU (HD Graphics and Iris
 5xx) from user mode, through the GPU's PCI handle and libgfx.
 Given no handle, it takes the first Skylake GPU it finds.
-It keeps the mode the firmware set: modesetting is to come.
+It keeps the mode the firmware set, or with
+.Fl m
+sets another on the same HDMI or DVI port.
 .Pp
 It claims the GPU, maps its registers, sets the claim's watchdog, and
 says what the GPU is and which transcoders the firmware left running,
@@ -39,6 +42,40 @@ Print the vendor, product, name, date, range limits, whether a CTA-861
 extension marks an HDMI sink, and each detailed timing, the first as
 the preferred mode.
 GMBUS reads only the first two blocks.
+.It Fl l
+List the modes the output the firmware set up can take: the one it
+set, and those of the EDID on its port (each detailed timing, and the
+CTA-861 video codes
+.Nm
+knows), with no duplicates or interlaced modes.
+The mode
+.Fl m
+would set (or
+.Cm best )
+is marked.
+.It Fl m Ar mode
+With
+.Fl s
+or
+.Fl t ,
+first set
+.Ar mode
+on the output the firmware set up:
+.Cm best
+(the preferred mode, else the largest at 50 Hz or more),
+.Ar W Ns Cm x Ns Ar H ,
+or
+.Ar W Ns Cm x Ns Ar H Ns Cm @ Ns Ar Hz ,
+from the list
+.Fl l
+prints, within the port's clock: 300 MHz for HDMI.
+The port must be HDMI or DVI on DDI B, C or D, clocked by a DPLL of
+its own, with no other pipe running.
+The DPLL is set for the mode's clock, the transcoder's timings and
+the pipe's size for its size, and the display buffer and level 0
+watermarks for its pixel rate, with the memory latency the power
+controller gives; the port and its power wells are left as they were.
+The mode found is set again on exit, before the claim ends.
 .It Fl r
 As
 .Fl d ,
@@ -75,8 +112,10 @@ Check the state dump, and the register writes that
 .Fl s
 and
 .Fl t
-make, and the EDID reading of
-.Fl e
+make, the EDID reading of
+.Fl e ,
+and the modes, DPLL settings and register writes of
+.Fl m
 (over a made-up DDC device and DisplayPort receiver, with a made-up
 EDID), against a made-up register file, with no GPU, and say how many
 checks failed.
@@ -93,6 +132,8 @@ is not
 .Sh CAVEATS
 Only plane 1 of a pipe the firmware left running is used; a pipe it
 did not set up stays off.
+A mode is set only on the output the firmware set up; there is no
+DisplayPort link training yet.
 Once the GPU is claimed, the kernel console no longer draws on the
 firmware's framebuffer.
 When
@@ -110,3 +151,5 @@ over the network or a serial line.
 Register offsets and fields are from Intel's public Skylake
 Programmer's Reference Manuals: Volume 2c (Registers), Volume 4
 (Configurations), Volume 5 (Memory Views) and Volume 12 (Display).
+The EDID is read as VESA's E-EDID standard describes, and the timings
+of CTA-861 video codes are the CTA-861 standard's.

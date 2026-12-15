@@ -62,6 +62,9 @@
 #define   SKL_DDI_CLK_OFF(n)    (1u << (15 + (n)))
 #define   SKL_DDI_CLK_SEL(v, n) (((v) >> (3 * (n) + 1)) & 0x3)
 #define   SKL_DDI_SEL_OVERRIDE(n) (1u << (3 * (n)))
+#define   SKL_DPLL_MASK(n)      (0x3fu << (6 * (n)))
+#define   SKL_DDI_SEL_MASK(n)   ((7u << (3 * (n))) | SKL_DDI_CLK_OFF(n))
+#define   SKL_DDI_SEL(n, pll)   ((uint32_t)(pll) << (3 * (n) + 1))
 #define SKL_DPLL_STATUS         0x6c060 /* eight bits a DPLL */
 #define   SKL_DPLL_LOCK(n)      (1u << (8 * (n)))
 #define SKL_DPLL_CFGCR1(n)      (0x6c040 + 8 * ((n) - 1))  /* DPLL 1-3 */
@@ -73,6 +76,18 @@
 #define   SKL_CFGCR2_QMODE      (1u << 7)       /* else Q is 1 */
 #define   SKL_CFGCR2_KDIV(v)    (((v) >> 5) & 0x3)      /* 5, 2, 3, 1 */
 #define   SKL_CFGCR2_PDIV(v)    (((v) >> 2) & 0x7)      /* 1, 2, 3, -, 7 */
+
+/*
+ * The GT driver mailbox to the power controller (pcode): command 6
+ * reads the memory latencies, four levels a set, a byte each in us.
+ */
+#define SKL_MBOX                0x138124
+#define   SKL_MBOX_BUSY         (1u << 31)
+#define   SKL_MBOX_ERR(v)       ((v) & 0xff)
+#define   SKL_MBOX_READ_MEM_LATENCY 0x6
+#define SKL_MBOX_DATA0          0x138128
+#define SKL_MBOX_DATA1          0x13812c
+#define SKL_HDMI_MAX_KHZ        300000  /* HDMI's 3 GHz, 10 bits a pixel */
 
 /* Ports: DDI A to E (0-4). */
 #define SKL_DDI_BUF_CTL(d)      (0x64000 + 0x100 * (d))
@@ -106,6 +121,14 @@
 #define   SKL_DDI_FUNC_PORT(v)  (((v) >> 28) & 0x7)     /* 0 none, 1 B .. */
 #define   SKL_DDI_FUNC_MODE(v)  (((v) >> 24) & 0x7)
 #define   SKL_DDI_FUNC_BPC(v)   (((v) >> 20) & 0x7)
+#define   SKL_DDI_FUNC_PORT_MASK (7u << 28)
+#define   SKL_DDI_FUNC_VS_HIGH  (1u << 17)
+#define   SKL_DDI_FUNC_HS_HIGH  (1u << 16)
+#define   SKL_DDI_FUNC_MODE_HDMI 0
+#define   SKL_DDI_FUNC_MODE_DVI 1
+#define SKL_TRANS_CLK_SEL(t)    (0x46140 + 4 * (t))     /* A-C */
+#define   SKL_TRANS_CLK_DDI(d)  ((uint32_t)((d) + 1) << 29)  /* DDI B-E */
+#define SKL_WM_LINETIME(p)      (0x45270 + 4 * (p))     /* 1/8 us units */
 #define SKL_TRANS_CONF(t)       ((t) == SKL_TRANS_EDP ? 0x7f008 : \
                                     0x70008 + 0x1000 * (t))
 #define   SKL_TRANS_CONF_ENABLE (1u << 31)

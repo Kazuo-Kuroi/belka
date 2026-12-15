@@ -59,6 +59,7 @@
 
 static const char *prog = "skld";
 static int failures, verbose;
+static const char *modespec;    /* -m: "best", WxH or WxH@Hz */
 static volatile sig_atomic_t stopping;
 
 /* The claim, and what skld has made of it. */
@@ -87,14 +88,16 @@ die(const char *fmt, ...)
         fputc('\n', stderr);
         if (s.taken)
                 (void)skl_disp_restore(&s.d);
+        (void)skl_out_restore(&s.d);
         exit(1);
 }
 
 static void
 usage(void)
 {
-        fprintf(stderr, "usage: %s [-derstv] [/dev/pci/B:DD.F]\n"
-            "       %s -T\n", prog, prog);
+        fprintf(stderr, "usage: %s [-delrstv] [-m mode] [/dev/pci/B:DD.F]\n"
+            "       %s -T\n"
+            "mode: best, WxH or WxH@Hz\n", prog, prog);
         exit(2);
 }
 
@@ -432,12 +435,154 @@ attach(const char *path)
             (size_t)(s.gd->gd_info.pi_bar[SKL_BAR_APERTURE].pb_size >> 20));
 }
 
+/* --- Modes (-l, -m). --- */
+
+/* "best", WxH or WxH@Hz: 0 and *w 0 for best; or -1. */
+static int
+parse_mode(const char *spec, unsigned int *w, unsigned int *h,
+    unsigned int *hz)
+{
+        char tail;
+
+        *w = *h = *hz = 0;
+        if (strcmp(spec, "best") == 0)
+                return 0;
+        if (sscanf(spec, "%ux%u@%u%c", w, h, hz, &tail) == 3 ||
+            (sscanf(spec, "%ux%u%c", w, h, &tail) == 2 &&
+            strchr(spec, '@') == NULL))
+                return *w != 0 && *h != 0 ? 0 : -1;
+        return -1;
+}
+
+static const unsigned int ddi_pin[4] = { 0, SKL_GMBUS_PIN_DDIB,
+    SKL_GMBUS_PIN_DDIC, SKL_GMBUS_PIN_DDID };
+
 /*
- * The display found, skld's pages allocated and mapped into the GTT,
- * the aperture mapped: 0, or -1 with *why set.
+ * The output's modes into list (n of them), from the mode found and the
+ * EDID on its port; the index of the one spec asks for, or -1 with *why.
  */
 static int
-prepare(const char **why)
+choose_mode(struct skl_disp *d, const char *spec, struct skl_mode *list,
+    unsigned int *n, const char **why)
+{
+        uint8_t b[2 * SKL_EDID_BLOCK];
+        struct skl_edid e;
+        const struct skl_io *io = &d->sd_io;
+        unsigned int w, h, hz, nb = 1;
+        int got, i;
+
+        if (skl_out_save(d, why) != 0)
+                return -1;
+        pet();
+        got = skl_gmbus_edid_read(io, ddi_pin[d->sd_out.so_ddi], 0, b,
+            why) == 0 && skl_edid_parse(b, SKL_EDID_BLOCK, &e, why) == 0;
+        if (got && e.se_nexts > 0) {
+                pet();
+                if (skl_gmbus_edid_read(io, ddi_pin[d->sd_out.so_ddi], 1,
+                    b + SKL_EDID_BLOCK, why) == 0)
+                        nb = 2;
+                (void)skl_edid_parse(b, (size_t)nb * SKL_EDID_BLOCK, &e, why);
+        }
+        if (!got)
+                fprintf(stderr, "%s: DDI %s: no EDID (%s); the mode found "
+                    "only\n", prog, skl_ddi_name(d->sd_out.so_ddi), *why);
+        *n = skl_mode_list(got ? &e : NULL, &d->sd_out.so_fw, list,
+            SKL_EDID_MODES + SKL_EDID_VICS + 1);
+        if (parse_mode(spec, &w, &h, &hz) != 0) {
+                *why = "the mode is not best, WxH or WxH@Hz";
+                return -1;
+        }
+        if ((i = skl_mode_pick(list, *n, w, h, hz, skl_out_maxkhz(d))) < 0)
+                *why = "no such mode within the port's clock";
+        return i;
+}
+
+static void
+list_modes(const char *path)
+{
+        struct skl_io io = { mmio_rd, mmio_wr, s.mmio };
+        struct skl_mode list[SKL_EDID_MODES + SKL_EDID_VICS + 1];
+        const char *why = "";
+        unsigned int n = 0;
+        int pick;
+
+        if (skl_disp_find(&s.d, &io, &why) != 0) {
+                errno = 0;
+                die("%s: %s", path, why);
+        }
+        pick = choose_mode(&s.d, modespec != NULL ? modespec : "best", list,
+            &n, &why);
+        if (n == 0) {
+                errno = 0;
+                die("%s: %s", path, why);
+        }
+        printf("%s: DDI %s on DPLL %u, clocks to %u.%03u MHz; F found, "
+            "P preferred, D detailed, V CTA-861 code\n", prog,
+            skl_ddi_name(s.d.sd_out.so_ddi), s.d.sd_out.so_dpll,
+            skl_out_maxkhz(&s.d) / 1000, skl_out_maxkhz(&s.d) % 1000);
+        for (unsigned int i = 0; i < n; i++) {
+                printf("%s %c ", (int)i == pick ? "*" : " ", list[i].sm_src);
+                skl_mode_print(stdout, &list[i]);
+        }
+        if (pick < 0)
+                printf("%s: %s\n", prog, why);
+}
+
+/* The mode -m asks for, set: 0, or -1 with *why. */
+static int
+set_mode(const char **why)
+{
+        struct skl_mode list[SKL_EDID_MODES + SKL_EDID_VICS + 1];
+        const struct skl_out *o = &s.d.sd_out;
+        unsigned int n = 0;
+        int i = choose_mode(&s.d, modespec, list, &n, why);
+
+        if (i < 0)
+                return -1;
+        printf("%s: setting ", prog);
+        skl_mode_print(stdout, &list[i]);
+        pet();
+        if (skl_out_set(&s.d, &list[i], why) != 0) {
+                s.restored = skl_out_check(&s.d, &(uint32_t){ 0 },
+                    &(uint32_t){ 0 }) == 0;
+                return -1;
+        }
+        printf("%s: DDI %s, DPLL %u: CFGCR1 %#x CFGCR2 %#x; memory latency "
+            "%u us, level 0 watermark %u blocks\n", prog,
+            skl_ddi_name(o->so_ddi), o->so_dpll,
+            s.d.sd_io.rd(s.d.sd_io.arg, SKL_DPLL_CFGCR1(o->so_dpll)),
+            s.d.sd_io.rd(s.d.sd_io.arg, SKL_DPLL_CFGCR2(o->so_dpll)),
+            o->so_latency, o->so_wm0);
+        return 0;
+}
+
+/*
+ * The mode as found again, after skl_disp_restore: 0, or -1 (and the
+ * GPU reset at the claim's end) if it does not read back as it was.
+ */
+static int
+restore_mode(void)
+{
+        uint32_t got = 0, want = 0, off;
+
+        if (!s.d.sd_out.so_set)
+                return 0;
+        (void)skl_out_restore(&s.d);
+        if ((off = skl_out_check(&s.d, &got, &want)) != 0) {
+                s.restored = 0;
+                fprintf(stderr, "%s: the mode found did not come back: %#x "
+                    "reads %#x, was %#x\n", prog, off, got, want);
+                return -1;
+        }
+        return 0;
+}
+
+/*
+ * The display found (and with -m, its mode set), skld's pages allocated
+ * and mapped into the GTT, the aperture mapped: 0, or -1 with *why set.
+ */
+static int
+prepare_display(const char **why)
 {
         struct skl_io io = { mmio_rd, mmio_wr, s.mmio };
         uint64_t aperture = s.gd->gd_info.pi_bar[SKL_BAR_APERTURE].pb_size;
@@ -445,6 +590,7 @@ prepare(const char **why)
         uint64_t gmsize = ggms == 0 ? 0 : (uint64_t)1 << (29 + ggms);
 
         if (skl_disp_find(&s.d, &io, why) != 0 ||
+            (modespec != NULL && set_mode(why) != 0) ||
             skl_disp_layout(&s.d, aperture, gmsize, why) != 0) {
                 errno = 0;      /* not a system error */
                 return -1;
@@ -465,6 +611,15 @@ prepare(const char **why)
                 return -1;
         }
         return 0;
+}
+
+static int
+prepare(const char **why)
+{
+        if (prepare_display(why) == 0)
+                return 0;
+        (void)restore_mode();
+        return -1;
 }
 
 static void
@@ -772,6 +927,8 @@ hw_test(void)
         check(skl_disp_restore(&s.d) == 0, "restore: the firmware's surface "
             "shown again");
         s.taken = 0;
+        if (s.d.sd_out.so_set)
+                check(restore_mode() == 0, "restore: the mode as found");
         s.restored = 0;
         off = skl_disp_check(&s.d, &got, &want);
         if (off == 0) {
@@ -865,6 +1022,7 @@ show(const char *path)
                     "firmware's surface back\n", prog);
         }
         s.taken = 0;
+        (void)restore_mode();
         skl_disp_free(&s.d);
         printf("%s: %u frames; IOMMU faults %u\n", prog, frames, faults());
 }
@@ -915,7 +1073,7 @@ static const struct fake fake_regs[] = {
         { SKL_CUR_POS(1), (300u << 16) | 200 },
 };
 
-#define FAKE_MAX        128
+#define FAKE_MAX        256
 #define FAKE_GGTT_WORDS (2u << 20)      /* 8 MB of entries: 4 GB */
 
 /*
@@ -993,7 +1151,8 @@ fake_dtd(uint8_t *t, unsigned int khz, unsigned int ha, unsigned int hb,
 /*
  * "SSL" product 0x1234, serial 42, week 10 of 2026, EDID 1.4, named
  * "BELKA TEST": 1280x1024 at 60 Hz preferred, range limits; and an
- * extension with HDMI's vendor block and 1920x1080 at 60 Hz.
+ * extension with HDMI's vendor block, CTA-861 codes 16 and 4 (1080p60
+ * and 720p60, marked native), and 1920x1080 at 60 Hz.
  */
 static void
 fake_edid_make(void)
@@ -1035,13 +1194,16 @@ fake_edid_make(void)
         fake_sum(b);
         x[0] = 0x02;
         x[1] = 3;
-        x[2] = 10;
+        x[2] = 13;
         x[4] = 3 << 5 | 5;
         x[5] = 0x03;
         x[6] = 0x0c;
         x[7] = 0x00;
         x[8] = 0x10;
-        fake_dtd(x + 10, 148500, 1920, 280, 88, 44, 1080, 45, 4, 5);
+        x[10] = 2 << 5 | 2;    /* video: 1080p60, and 720p60 native */
+        x[11] = 16;
+        x[12] = 0x80 | 4;
+        fake_dtd(x + 13, 148500, 1920, 280, 88, 44, 1080, 45, 4, 5);
         fake_sum(x);
 }
 
@@ -1151,6 +1313,47 @@ fake_aux_wr(unsigned int port, uint32_t val)
             SKL_AUX_TIMEOUT : SKL_AUX_SET_SIZE(m));
 }
 
+/*
+ * What the hardware does at a write: transcoders, DPLLs and port buffers
+ * follow their enables; pcode answers the memory latency command with
+ * levels 0-7 of 2, 4, 10, 15, 20, 30, 45 and 60 us.
+ */
+static void
+fake_hw(uint32_t off, uint32_t val)
+{
+        static const uint32_t pll[3] = { SKL_LCPLL2_CTL, SKL_WRPLL_CTL1,
+            SKL_WRPLL_CTL2 };
+        uint32_t *st;
+
+        for (unsigned int t = 0; t < 3; t++) {
+                if (off == SKL_TRANS_CONF(t) && (st = fake_reg(off, 1)) !=
+                    NULL)
+                        *st = (val & SKL_TRANS_CONF_ENABLE) != 0 ?
+                            val | SKL_TRANS_CONF_STATE :
+                            val & ~SKL_TRANS_CONF_STATE;
+        }
+        for (unsigned int n = 1; n <= 3; n++) {
+                if (off == pll[n - 1] && (st = fake_reg(SKL_DPLL_STATUS,
+                    1)) != NULL)
+                        *st = (val & SKL_PLL_ENABLE) != 0 ?
+                            *st | SKL_DPLL_LOCK(n) : *st & ~SKL_DPLL_LOCK(n);
+        }
+        for (unsigned int d = 0; d < 5; d++) {
+                if (off == SKL_DDI_BUF_CTL(d) && (st = fake_reg(off, 1)) !=
+                    NULL)
+                        *st = (val & SKL_DDI_BUF_ENABLE) != 0 ?
+                            val & ~SKL_DDI_BUF_IDLE : val | SKL_DDI_BUF_IDLE;
+        }
+        if (off == SKL_MBOX && (val & SKL_MBOX_BUSY) != 0 &&
+            (val & 0xff) == SKL_MBOX_READ_MEM_LATENCY) {
+                uint32_t *d0 = fake_reg(SKL_MBOX_DATA0, 1);
+
+                if (d0 != NULL)
+                        *d0 = *d0 == 0 ? 0x0f0a0402 : 0x3c2d1e14;
+                *fake_reg(SKL_MBOX, 1) = 0;
+        }
+}
+
 static uint32_t
 fake_rd(void *arg, uint32_t off)
 {
@@ -1192,6 +1395,7 @@ fake_wr(void *arg, uint32_t off, uint32_t val)
                 fk.ggtt[(off - SKL_GGTT) / 4] = val;
         else if ((v = fake_reg(off, 1)) != NULL)
                 *v = val;
+        fake_hw(off, val);
 }
 
 static void
@@ -1470,6 +1674,133 @@ test_edid(void)
                 fclose(f);
 }
 
+static uint32_t
+frd(uint32_t off)
+{
+        return fake_rd(NULL, off);
+}
+
+static void
+test_mode(void)
+{
+        static const unsigned int clocks[] = { 25175, 27000, 65000, 74250,
+            108000, 148500, 206000, 241500, 297000 };
+        struct skl_io io = { fake_rd, fake_wr, NULL };
+        struct skl_mode list[SKL_EDID_MODES + SKL_EDID_VICS + 1], m;
+        struct skl_disp d;
+        const char *why = "";
+        uint32_t c1, c2, got, want, fwplane;
+        unsigned int n = 0, dco, div;
+        int i, ok = 1;
+
+        tcheck(skl_hdmi_dpll(108000, &c1, &c2, &why) == 0 &&
+            c1 == 0x80000168 && c2 == 0x4a5, "HDMI DPLL: 108 MHz set as "
+            "the NUC's firmware set it");
+        tcheck(skl_hdmi_dpll(206000, &c1, &c2, &why) == 0 &&
+            SKL_CFGCR1_INT(c1) == 343 && c2 == 0x2a7,
+            "HDMI DPLL: 206 MHz from 8240 MHz near 8400, divided by 8");
+        for (size_t k = 0; k < sizeof(clocks) / sizeof(clocks[0]); k++) {
+                unsigned int khz;
+
+                if (skl_hdmi_dpll(clocks[k], &c1, &c2, &why) != 0) {
+                        ok = 0;
+                        continue;
+                }
+                khz = skl_hdmi_khz(c1, c2, &dco, &div);
+                ok &= khz + 1 >= clocks[k] && khz <= clocks[k] + 1;
+                ok &= ((c2 & SKL_CFGCR2_QMODE) == 0 ||
+                    SKL_CFGCR2_KDIV(c2) == 1);  /* Q only with K 2 */
+        }
+        tcheck(ok, "HDMI DPLL: 25.175 to 297 MHz, each read back within "
+            "1 kHz");
+        tcheck(skl_vic_mode(16, &m) == 0 && m.sm_htot == 2200 &&
+            m.sm_vtot == 1125 && skl_mode_mhz(&m) == 60000 &&
+            skl_vic_mode(200, &m) == -1, "CTA-861: code 16 is 1080p60");
+        tcheck(skl_wm0_blocks(2, 108000, 4) == 2 &&
+            skl_wm0_blocks(10, 206000, 4) == 17, "watermark: level 0 by "
+            "method 1");
+
+        fake_reset();
+        memset(&fd, 0, sizeof(fd));
+        fake_edid_make();
+        fwplane = frd(SKL_PLANE_CTL(1, 1));
+        if (skl_disp_find(&d, &io, &why) != 0) {
+                tcheck(0, why);
+                return;
+        }
+        i = choose_mode(&d, "best", list, &n, &why);
+        tcheck(i >= 0 && list[i].sm_src == 'P' && list[i].sm_hdisp == 1280 &&
+            list[i].sm_vdisp == 1024, "modes: the preferred, 1280x1024, "
+            "the best");
+        tcheck(n == 4 && list[0].sm_src == 'F' && list[0].sm_hdisp == 1920 &&
+            list[3].sm_src == 'V' && list[3].sm_vic == 4,
+            "modes: the one found, two detailed, and code 4 (16 a "
+            "duplicate)");
+        i = skl_mode_pick(list, n, 1920, 1080, 0, 300000);
+        tcheck(i == 2 && list[i].sm_khz == 148500, "modes: 1920x1080, "
+            "the faster of two");
+        tcheck(skl_mode_pick(list, n, 1280, 720, 60, 300000) == 3 &&
+            skl_mode_pick(list, n, 800, 600, 0, 300000) == -1 &&
+            skl_mode_pick(list, n, 0, 0, 0, 100000) == 3,
+            "modes: 1280x720@60; no 800x600; best under 100 MHz");
+
+        m = list[1];
+        ok = skl_out_set(&d, &m, &why) == 0;
+        tcheck(ok, ok ? "modeset: 1280x1024 on DDI B, DPLL 1" : why);
+        tcheck(frd(SKL_TRANS_HTOTAL(1)) == (1687u << 16 | 1279) &&
+            frd(SKL_TRANS_HSYNC(1)) == (1439u << 16 | 1327) &&
+            frd(SKL_TRANS_VTOTAL(1)) == (1065u << 16 | 1023) &&
+            frd(SKL_TRANS_VSYNC(1)) == (1027u << 16 | 1024) &&
+            frd(SKL_PIPE_SRCSZ(1)) == (1279u << 16 | 1023) &&
+            d.sd_width == 1280 && d.sd_height == 1024 &&
+            d.sd_pitch == 5120, "modeset: timings and source size");
+        tcheck(frd(SKL_DPLL_CFGCR1(1)) == 0x80000168 &&
+            frd(SKL_DPLL_CFGCR2(1)) == 0x4a5 &&
+            (frd(SKL_DPLL_STATUS) & SKL_DPLL_LOCK(1)) != 0 &&
+            SKL_DDI_CLK_SEL(frd(SKL_DPLL_CTRL2), 1) == 1 &&
+            (frd(SKL_DPLL_CTRL2) & SKL_DDI_CLK_OFF(1)) == 0,
+            "modeset: DPLL 1 locked, DDI B clocked from it");
+        tcheck((frd(SKL_TRANS_CONF(1)) & SKL_TRANS_CONF_STATE) != 0 &&
+            (frd(SKL_TRANS_DDI_FUNC_CTL(1)) & (SKL_DDI_FUNC_ENABLE |
+            SKL_DDI_FUNC_HS_HIGH | SKL_DDI_FUNC_VS_HIGH)) ==
+            (SKL_DDI_FUNC_ENABLE | SKL_DDI_FUNC_HS_HIGH |
+            SKL_DDI_FUNC_VS_HIGH) && SKL_DDI_FUNC_PORT(
+            frd(SKL_TRANS_DDI_FUNC_CTL(1))) == 1 &&
+            (frd(SKL_DDI_BUF_CTL(1)) & SKL_DDI_BUF_ENABLE) != 0 &&
+            (frd(SKL_PLANE_CTL(1, 1)) & SKL_PLANE_ENABLE) == 0,
+            "modeset: transcoder B running, +syncs, DDI B on, plane off");
+        tcheck(frd(SKL_BUF_CFG(1, 1)) == 859u << 16 &&
+            d.sd_cbuf == (891u << 16 | 860) &&
+            frd(SKL_WM(1, 1, 0)) == (SKL_WM_ENABLE | 1u << 14 | 5) &&
+            d.sd_cwm0 == frd(SKL_WM(1, 1, 0)) &&
+            frd(SKL_WM(1, 1, 1)) == 0 &&
+            frd(SKL_WM_LINETIME(1)) == 126 && d.sd_out.so_latency == 2,
+            "modeset: buffer 0-859 and 860-891, watermark 5 (the "
+            "firmware's), line time 126");
+        tcheck(skl_out_restore(&d) == 0 &&
+            skl_out_check(&d, &got, &want) == 0 &&
+            frd(SKL_PLANE_CTL(1, 1)) == fwplane &&
+            frd(SKL_BUF_CFG(1, 1)) == (891u << 16 | 446),
+            "modeset: the mode found back, plane 1 as it was");
+
+        m.sm_khz = 400000;
+        if (skl_out_save(&d, &why) == 0) {
+                ok = skl_out_set(&d, &m, &why) == -1 &&
+                    strstr(why, "beyond") != NULL;
+                tcheck(ok, "modeset: a clock past the port's refused");
+        }
+        fake_wr(NULL, SKL_DPLL_CTRL2, (frd(SKL_DPLL_CTRL2) &
+            ~SKL_DDI_SEL_MASK(2)) | SKL_DDI_SEL_OVERRIDE(2) |
+            SKL_DDI_SEL(2, 1));
+        tcheck(skl_out_save(&d, &why) == -1 && strstr(why, "shares") !=
+            NULL, "modeset: refused, DDI C on the same DPLL");
+        fake_reset();
+        fake_wr(NULL, SKL_TRANS_CONF(0), SKL_TRANS_CONF_ENABLE);
+        tcheck(skl_out_save(&d, &why) == -1 && strstr(why, "another "
+            "transcoder") != NULL, "modeset: refused, another pipe on");
+        fake_reset();
+}
+
 static int
 self_test(void)
 {
@@ -1479,6 +1810,7 @@ self_test(void)
         test_dump();
         test_display();
         test_edid();
+        test_mode();
         free(fk.ggtt);
         printf("%s: test: %d failures\n", prog, failures);
         return failures;
@@ -1490,15 +1822,21 @@ main(int argc, char **argv)
         static char found[64];
         const char *path;
         int c, dump = 0, raw = 0, scene = 0, test = 0, selftest = 0;
-        int edid = 0;
+        int edid = 0, list = 0;
 
-        while ((c = getopt(argc, argv, "derstvT")) != -1) {
+        while ((c = getopt(argc, argv, "delm:rstvT")) != -1) {
                 switch (c) {
                 case 'd':
                         dump = 1;
                         break;
                 case 'e':
                         edid = 1;
+                        break;
+                case 'l':
+                        list = 1;
+                        break;
+                case 'm':
+                        modespec = optarg;
                         break;
                 case 'r':
                         dump = raw = 1;
@@ -1520,7 +1858,9 @@ main(int argc, char **argv)
                 }
         }
         if (argc - optind > 1 || scene + test + selftest > 1 ||
-            (selftest && (dump || edid || argc > optind)))
+            (selftest && (dump || edid || list || modespec != NULL ||
+            argc > optind)) ||
+            (modespec != NULL && !list && !scene && !test))
                 usage();
         setvbuf(stdout, NULL, _IOLBF, 0);
         if (selftest)
@@ -1542,6 +1882,8 @@ main(int argc, char **argv)
                 if (edids(stdout, &io, verbose) == 0)
                         printf("%s: no EDID read\n", prog);
         }
+        if (list)
+                list_modes(path);
         if (test) {
                 (void)hw_test();
                 printf("%s: test: %d failures\n", prog, failures);

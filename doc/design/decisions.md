@@ -7573,7 +7573,7 @@ detected bit is set.
   counted.
 - From a CTA-861 extension: whether a vendor-specific data block
   carries HDMI's OUI (00-0C-03), and the extension's detailed timings.
-  Short video descriptors (VICs) are not decoded yet.
+  (Short video descriptors were decoded later, for Stage 5.)
 
 **Testing:** `skld -T` runs these against a made-up DDC device on DDI
 B's pins and a made-up DisplayPort receiver on DDI C, with a made-up
@@ -7608,3 +7608,107 @@ Volume 12 mentions a GMBUS unit-level clock-gating setting, but the
 sentence naming its register did not survive the text extraction.
 `skld -T` adds a GMBUS that never becomes ready: the read must give up
 within its time and give the bus back.
+
+**On the NUC** `skld -e -v` then read the BenQ RD280U on DDI B over
+GMBUS, both blocks, and found no device on DDI C or either AUX
+channel; the decode was checked against the raw bytes.
+
+## skld sets an HDMI mode (2026-12-15)
+
+Stage 5 of the Skylake driver. `skld -l` lists the modes the output
+the firmware set up can take; `skld -m mode` with `-s` or `-t` sets
+one first, and puts the firmware's back on exit.
+
+**Sources:** Intel's Volume 12 (Sequences for HDMI and DVI; HDMI and
+DVI PLL enable and disable; Formula and Algorithm for HDMI and DVI DPLL
+Programming; Display Buffer Allocation; Watermark Calculations) and
+Volume 2c (DPLL_CTRL1/2, DPLL_CFGCR1/2, LCPLL2_CTL, WRPLL_CTL1/2,
+TRANS_CLK_SEL, TRANS_DDI_FUNC_CTL, WM_LINETIME, the GT driver mailbox).
+CTA-861's timings for the video codes. No driver source was used.
+
+**What is changed, and what is not.** Only the output the firmware set
+up: an HDMI or DVI port on DDI B-D, the transcoder of the pipe `skld`
+found, and the DPLL (1-3) that clocks the port. The DPLL may be used
+by no other port, and no other transcoder may run. The port, its
+power wells, the CD clock, the port's buffer translations, the
+transcoder's clock select and its DDI function (but for the sync
+polarities) are left as the firmware set them, since the port already
+runs. What changes: the DPLL's frequency and dividers, the transcoder's
+six timing registers, the pipe's source size, WM_LINETIME, and plane 1's
+and the cursor's display buffer and watermarks.
+
+**The sequence** is Volume 12's, cut to those registers:
+- off: plane 1 and the cursor off (armed, a frame waited); TRANS_CONF
+  off and waited on; the DDI function off with no port; the
+  transcoder's clock none; the port's buffer off and waited on to
+  idle; the port's clock off in DPLL_CTRL2; the DPLL off and waited on
+  to unlock.
+- on: DPLL_CTRL1's six bits for the DPLL (override, HDMI mode, no SSC);
+  CFGCR1 and CFGCR2; all three read back; the DPLL enabled and waited
+  on to lock; DPLL_CTRL2 maps the port to it with its clock on; the
+  transcoder's clock select; timings, source size, line time, plane
+  1's buffer and watermarks; the DDI function with the mode's syncs;
+  TRANS_CONF, waited on; the port's buffer on.
+- Restoring runs the same two halves with every register as found,
+  then plane 1 and the cursor as found. `skl_out_check` compares them
+  all; if any differs, `skld` does not ask to keep the GPU running, so
+  the claim's end resets it.
+
+**The DPLL** (`skl_hdmi_dpll`): Volume 12's algorithm. The AFE clock is
+5 times the pixel clock; the DCO is a divider times that, within +1%
+and -6% of a central frequency of 8400, 9000 or 9600 MHz. Even
+dividers are tried first, odd only if no even one fits; among them the
+one with the least deviation wins, positive and negative counted
+apart. A divider is split into P0, P1 (Q) and P2 (K) as Volume 12's
+getMultiplier does. The start of Volume 12's list of dividers was lost
+in the text extraction; the list used is every divider up to 98 that
+getMultiplier can split, which reproduces the visible end of Volume
+12's list exactly. For 108 MHz this gives the NUC firmware's own
+CFGCR1 0x80000168 and CFGCR2 0x4a5, and for 206 MHz (2160x1440 at 60
+Hz) DCO 8240 MHz near 8400, divided by 8.
+
+**The port's limit** is 300 MHz for HDMI (its 3 GHz link at 10 bits a
+pixel), and never above the CD clock (one pixel a clock).
+
+**Display buffer and watermarks.** Volume 12's basic single-pipe
+layout: the cursor's 32 blocks at the top (860-891) and plane 1's below
+(0-859); hence no other pipe may run. The level 0 watermark, for plane
+1 and the cursor alike (the same pixel rate, 4 bytes a pixel), is
+method 1 with the level 0 memory latency from pcode (mailbox command
+6), and never less than the firmware's own, scaled to the new pixel
+rate. Method 1 is what Volume 12 selects when the buffer holds less
+than a line, and is otherwise never less than what it selects, so it
+can only fetch early. The lines field is the watermark over the blocks
+a line takes. The levels above 0 and the transition watermark stay
+off, as the firmware left them. WM_LINETIME is a line's time in eighths
+of a microsecond, rounded up.
+
+**Modes** (`skl_mode_list`, `skl_mode_pick`): the mode found (decoded
+from the transcoder's timings, the DPLL and the syncs), the EDID's
+detailed timings, and the CTA-861 video codes the EDID lists (the
+decoder now keeps them) that `skld` has timings for: the common 480p,
+576p, 720p, 1080p and 2160p ones. Duplicates and interlaced modes are
+dropped. `best` is the preferred mode if it fits the port, else the
+largest at 50 Hz or more, the faster among equals. EDID standard and
+established timings are not decoded: they would need the VESA DMT and
+CVT tables.
+
+**Not verified here:** pipe CRCs are not documented in the public
+Skylake manuals, so a mode is checked by what `skld` can read: the DPLL
+locked, the transcoder running, the frame counter, underruns, GTT and
+IOMMU faults, and the user's eyes.
+
+**Testing:** `skld -T` checks:
+- the DPLL: 108 MHz gives the NUC's registers; 206 MHz the expected
+  dividers; nine clocks from 25.175 to 297 MHz read back within 1 kHz;
+- CTA-861 code 16, and method 1;
+- the list from the made-up EDID (now with codes 16 and 4) and the
+  picks: best, by size, by size and rate, none, and under a clock
+  limit;
+- a modeset on the made-up GPU (whose transcoders, DPLLs, port buffers
+  and pcode now answer as hardware would): timings, source size, DPLL
+  lock and mapping, transcoder running with its syncs, port on, plane
+  off, display buffer, watermarks and line time; then the mode found
+  back and plane 1 as it was;
+- refusals: a clock past the port's, a DPLL shared with DDI C, and
+  another transcoder running.
