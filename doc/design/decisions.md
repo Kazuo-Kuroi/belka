@@ -7857,3 +7857,15 @@ takes, polls its fences. When the engine set it, the stop puts the
 found value back the same way, before the ring is stopped. `skld -t`
 says which way it was set and what the IMR read; whether the LRI
 takes on the NUC is not yet known.
+
+### Outcome: the NUC's blitter fences are polled (2026-12-15)
+
+On the NUC neither the CPU nor the blitter's own MI_LOAD_REGISTER_IMM
+changes its IMR (it reads 0xffffffff after both; the LRI did run), so
+its user interrupt never reaches GT Interrupt 0 and fences are polled.
+Polling costs only the CPU's time while a fence is outstanding, and
+the blitter's fences pass in microseconds. Accepted for now; `skld -t`
+reports how the IMR was set as information, not as a failure. Not
+tried: execlist mode, where the IMR is part of the engine's context;
+other write forms; other forcewake domains. The interrupt path stays
+in place and is used wherever the IMR does take.

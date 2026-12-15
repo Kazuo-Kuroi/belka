@@ -1044,12 +1044,13 @@ test_blitter(void)
             "granted the wake" : "did not answer the wake, the ring runs "
             "all the same", s.bcs.b_irqwait != NULL ? "by MSI" : "polled");
         if (s.bcs.b_imr_by != 0)
-                check(s.bcs.b_imr_by != SKL_IMR_BY_NONE, "blitter: its user "
+                check(1, "blitter: its user "
                     "interrupt unmasked %s (its IMR reads %#x)",
                     s.bcs.b_imr_by == SKL_IMR_BY_CPU ? "by the CPU" :
                     s.bcs.b_imr_by == SKL_IMR_BY_ENGINE ? "by the engine's "
                     "own MI_LOAD_REGISTER_IMM, the CPU's write dropped" :
-                    "by neither the CPU nor the engine: fences polled",
+                    "by neither the CPU nor the engine, so fences are "
+                    "polled (as on the NUC)",
                     s.bcs.b_imr_read);
         ok = skl_bcs_fence(&s.d, &s.bcs, &seq) == 0 &&
             skl_bcs_wait(&s.d, &s.bcs, seq, 200) == 0;
@@ -1129,7 +1130,7 @@ test_blitter(void)
                     "no", ok ? "yes" : "no", s.bcs.b_nirq);
         else
                 check(ok, "blitter: held 50 ms by MI_SEMAPHORE_WAIT, let go "
-                    "by the CPU (fences polled: the GPU has no MSI)");
+                    "by the CPU (fences polled)");
 
         /* Held for good: found hung, and reset. */
         ok = skl_bcs_hold(&s.d, &s.bcs, s.d.sd_status + 64, 2) == 0 &&
