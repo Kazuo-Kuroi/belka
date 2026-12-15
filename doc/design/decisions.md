@@ -7389,3 +7389,57 @@ the feature and packets that cannot use an indirect table use the
 contiguous transmit buffer. The caller releases those chains after
 submission, keeping external buffer callbacks outside the queue lock.
 [Virtio 1.2, §2.7.5.3](https://docs.oasis-open.org/virtio/virtio/v1.2/cs01/virtio-v1.2-cs01.html)
+
+## skld shows its own buffers on the firmware's mode (2026-12-14)
+
+Stage 3 of the Skylake driver. `skld -s` takes over plane 1 of a pipe
+the firmware left running and keeps its mode; modesetting is Stage 5.
+`skld -t` tests the same parts against the GPU. The facts come from
+Intel's public Skylake PRMs: Volume 2c for the plane, cursor and live
+surface registers, Volume 5 (Memory Views) for the global GTT, and
+Volume 12 for the HDMI DPLL formula.
+
+- **The pipe:** the first with plane 1 on whose frame counter moves.
+  That needs no knowledge of which transcoder feeds which pipe, which
+  the eDP transcoder chooses through a field the extracted Volume 2c
+  text does not describe.
+- **Memory:** one scattered DMA allocation holds three framebuffers
+  (two to flip between, one for the console), a 64x64 ARGB cursor and a
+  scratch page. The GTT maps them at the top of the graphics memory
+  aperture, so the CPU draws through BAR 2 (write-combining), as the
+  kernel console does. The display engine does not snoop the CPU's
+  caches, and DMA memory is mapped cacheable, so drawing through the
+  aperture also avoids flushing caches. Reading the DMA memory, as the
+  tests do, flushes the lines first.
+- **The GTT range:** each buffer has a 1 MB slot, which also meets the
+  PRM's 256 KB surface alignment. The 136 entries the PRM requires past
+  a surface, and the cursor's 2, point at the scratch page. Every entry
+  in the range is skld's, so no display read can reach memory outside
+  the claim and fault in the IOMMU; 8 faults revoke the claim. The
+  entries found there are saved and put back.
+- **The GTT entries** are 64-bit: bits 38:12 the page, bit 0 present.
+  They are written through BAR 0 from 8 MB, high half first, so an entry
+  is never present with half an address. The GPU snoops those writes
+  to invalidate its TLBs.
+- **Flips and the cursor:** the plane's registers are written, then
+  armed by PLANE_SURF; the cursor's are armed by CUR_BASE. Flips are
+  polled through PLANE_SURFLIVE and the frame counter, with no
+  interrupt. The plane is set to linear X:R:G:B with alpha and rotation
+  off; its buffer allocation and watermarks stay the firmware's, which
+  is safe while the size and format match a linear 32-bit plane.
+- **The console** is lent the third buffer through BAR 2. Its eight
+  panic writes set the plane as skld does, turn the cursor off, and
+  write the surface last, which arms the rest.
+- **Restoring:** the found plane and cursor registers are written back,
+  the found surface last. Once it is live and two more frames have
+  passed, the GTT entries are put back.
+- **The dump** now decodes an HDMI DPLL: the DCO is 24 MHz times
+  CFGCR1's integer and fraction, and the symbol clock is the DCO over
+  P, Q and K, over 5. The NUC's DPLL 1 decodes to 108 MHz, VESA
+  1280x1024 at 60 Hz. A pipe whose source size reads 0 is "not set".
+
+**Testing:** `skld -T` now also runs the GTT layout, entries, take,
+flip, cursor, console writes and restore against a writable fake
+register file. In the fake, each read of a frame counter is a new frame
+and the live registers show what was last armed. QEMU has no Skylake
+GPU, so `skld -t` and `skld -s` can only run on the NUC.

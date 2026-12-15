@@ -1,7 +1,7 @@
 .\" Copyright (c) 2026 Setsuna Software L.C.
 .\" Created: 2026-12-13
 .\" SPDX-License-Identifier: MIT
-.Dd December 13, 2026
+.Dd December 14, 2026
 .Dt SKLD 8
 .Os Belka
 .Sh NAME
@@ -9,7 +9,7 @@
 .Nd a Skylake display driver in user mode
 .Sh SYNOPSIS
 .Nm
-.Op Fl dr
+.Op Fl drst
 .Op Ar /dev/pci/B:DD.F
 .Nm
 .Fl T
@@ -18,7 +18,7 @@
 drives the display of an Intel Skylake GPU (HD Graphics and Iris
 5xx) from user mode, through the GPU's PCI handle and libgfx.
 Given no handle, it takes the first Skylake GPU it finds.
-For now it only reads the display: modesetting is to come.
+It keeps the mode the firmware set: modesetting is to come.
 .Pp
 It claims the GPU, maps its registers, sets the claim's watchdog, and
 says what the GPU is and which transcoders the firmware left running,
@@ -34,11 +34,42 @@ surfaces.
 As
 .Fl d ,
 with every register read printed as its offset and value.
+.It Fl s
+Take over the pipe the firmware set up, in its mode, and show a test
+scene from
+.Nm Ns 's
+own memory: colour bars flipped between two buffers each second, and
+a cursor moving across.
+A third buffer is lent to the kernel console, which draws on it and
+shows it should the system panic.
+When interrupted,
+.Nm
+puts the plane, the cursor and the GTT back as it found them.
+.It Fl t
+Instead, test each part against the GPU: the GTT entries, writes
+through the aperture reaching memory, flips, the cursor, the console
+lent and taken back, no IOMMU faults, and the display restored; then
+say how many checks failed.
 .It Fl T
-Check the state dump against a made-up register file, with no GPU,
-and say how many checks failed.
+Check the state dump, and the register writes that
+.Fl s
+and
+.Fl t
+make, against a made-up register file, with no GPU, and say how many
+checks failed.
 .El
+.Pp
+The buffers are pages
+.Nm
+allocates for DMA, mapped through the global GTT at the top of the
+graphics memory aperture, where they can be drawn on through BAR 2.
+Each buffer is linear, 32 bits a pixel, and the GTT entries past each
+buffer point at a scratch page, so that the display reads nothing that
+is not
+.Nm Ns 's .
 .Sh CAVEATS
+Only plane 1 of a pipe the firmware left running is used; a pipe it
+did not set up stays off.
 Once the GPU is claimed, the kernel console no longer draws on the
 firmware's framebuffer, and ending the claim resets the GPU.
 On a machine whose console is that framebuffer, run
@@ -48,5 +79,5 @@ over the network or a serial line.
 .Xr rv100d 8
 .Sh STANDARDS
 Register offsets and fields are from Intel's public Skylake
-Programmer's Reference Manuals, Volume 2c (Registers), Volume 4
-(Configurations) and Volume 12 (Display).
+Programmer's Reference Manuals: Volume 2c (Registers), Volume 4
+(Configurations), Volume 5 (Memory Views) and Volume 12 (Display).

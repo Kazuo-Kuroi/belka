@@ -80,8 +80,8 @@ tiling_name(unsigned int t)
 }
 
 /* Bytes in a stride unit: a 64-byte line, or a tile's width. */
-static unsigned int
-stride_unit(unsigned int tiling)
+unsigned int
+skl_stride_unit(unsigned int tiling)
 {
         switch (tiling) {
         case 0: return 64;
@@ -125,6 +125,29 @@ power(struct dump *d)
                     ((fw | drv) & w[i].req) == 0 ? " none" : "");
 }
 
+/*
+ * An HDMI DPLL's symbol clock in kHz (the pixel clock at 8 bpc), from
+ * Volume 12: the DCO, 24 MHz times CFGCR1's integer and fraction, over
+ * the dividers P, Q and K, over 5. 0 if a divider is reserved.
+ */
+unsigned int
+skl_hdmi_khz(uint32_t cf1, uint32_t cf2, unsigned int *dcokhz,
+    unsigned int *div)
+{
+        static const unsigned int pdiv[] = { 1, 2, 3, 0, 7, 0, 0, 0 };
+        static const unsigned int kdiv[] = { 5, 2, 3, 1 };
+        uint64_t dco = (uint64_t)SKL_CFGCR1_INT(cf1) * 24000 +
+            (uint64_t)SKL_CFGCR1_FRAC(cf1) * 24000 / 32768;
+        unsigned int q = (cf2 & SKL_CFGCR2_QMODE) != 0 ?
+            SKL_CFGCR2_QRATIO(cf2) : 1;
+        unsigned int d = pdiv[SKL_CFGCR2_PDIV(cf2)] * q *
+            kdiv[SKL_CFGCR2_KDIV(cf2)];
+
+        *dcokhz = (unsigned int)dco;
+        *div = d;
+        return d == 0 ? 0 : (unsigned int)(dco / d / 5);
+}
+
 /* CD clock in kHz, from CDCLK_CTL's decimal field (MHz less 1, U10.1). */
 static unsigned int
 cdclk_khz(uint32_t v)
@@ -161,10 +184,18 @@ clocks(struct dump *d)
                     (st & SKL_DPLL_LOCK(n)) != 0 ? "locked" : "unlocked");
                 if ((c1 & SKL_DPLL_OVERRIDE(n)) == 0)
                         fprintf(d->f, ", not programmed here");
-                else if (hdmi)
-                        fprintf(d->f, ", HDMI: CFGCR1 %#x CFGCR2 %#x", cf1,
-                            cf2);
-                else
+                else if (hdmi) {
+                        unsigned int dco, div;
+                        unsigned int khz = skl_hdmi_khz(cf1, cf2, &dco, &div);
+
+                        if (khz == 0)
+                                fprintf(d->f, ", HDMI, a reserved divider: "
+                                    "CFGCR1 %#x CFGCR2 %#x", cf1, cf2);
+                        else
+                                fprintf(d->f, ", HDMI, DCO %u.%03u MHz / %u, "
+                                    "symbol clock %u.%03u MHz", dco / 1000,
+                                    dco % 1000, div, khz / 1000, khz % 1000);
+                } else
                         fprintf(d->f, ", DP link %u MHz%s",
                             rate[SKL_DPLL_RATE(c1, n)],
                             (c1 & SKL_DPLL_SSC(n)) != 0 ? " SSC" : "");
@@ -255,8 +286,12 @@ pipes(struct dump *d)
                 uint32_t frm = rd(d, SKL_PIPE_FRMCNT(p));
                 uint32_t cur = rd(d, SKL_CUR_CTL(p));
 
-                fprintf(d->f, "pipe %c: source %ux%u, frame %u, cursor %s\n",
-                    'A' + p, SKL_SRCSZ_W(src) + 1, SKL_SRCSZ_H(src) + 1, frm,
+                if (src == 0)
+                        fprintf(d->f, "pipe %c: source not set", 'A' + p);
+                else
+                        fprintf(d->f, "pipe %c: source %ux%u", 'A' + p,
+                            SKL_SRCSZ_W(src) + 1, SKL_SRCSZ_H(src) + 1);
+                fprintf(d->f, ", frame %u, cursor %s\n", frm,
                     cur != 0 ? "on" : "off");
                 if (cur != 0)
                         fprintf(d->f, "  cursor control %#x, base %#x, "
@@ -282,7 +317,7 @@ pipes(struct dump *d)
                             (pos >> 16) & 0x1fff,
                             skl_format_name(SKL_PLANE_FORMAT(ctl)),
                             tiling_name(til), SKL_STRIDE(st) *
-                            stride_unit(til));
+                            skl_stride_unit(til));
                         fprintf(d->f, "    surface %#x, offset %u,%u, "
                             "control %#x, buffer %#x\n", SKL_SURF_ADDR(surf),
                             off & 0x1fff, (off >> 16) & 0x1fff, ctl, buf);

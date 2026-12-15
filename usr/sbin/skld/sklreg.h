@@ -67,6 +67,12 @@
 #define SKL_DPLL_CFGCR1(n)      (0x6c040 + 8 * ((n) - 1))  /* DPLL 1-3 */
 #define SKL_DPLL_CFGCR2(n)      (0x6c044 + 8 * ((n) - 1))
 #define   SKL_CFGCR1_ENABLE     (1u << 31)
+#define   SKL_CFGCR1_FRAC(v)    (((v) >> 9) & 0x7fff)   /* of 2^15 */
+#define   SKL_CFGCR1_INT(v)     ((v) & 0x1ff)   /* DCO / 24 MHz */
+#define   SKL_CFGCR2_QRATIO(v)  (((v) >> 8) & 0xff)
+#define   SKL_CFGCR2_QMODE      (1u << 7)       /* else Q is 1 */
+#define   SKL_CFGCR2_KDIV(v)    (((v) >> 5) & 0x3)      /* 5, 2, 3, 1 */
+#define   SKL_CFGCR2_PDIV(v)    (((v) >> 2) & 0x7)      /* 1, 2, 3, -, 7 */
 
 /* Ports: DDI A to E (0-4). */
 #define SKL_DDI_BUF_CTL(d)      (0x64000 + 0x100 * (d))
@@ -113,6 +119,10 @@
 #define SKL_CUR_CTL(p)          (0x70080 + 0x1000 * (p))
 #define SKL_CUR_BASE(p)         (0x70084 + 0x1000 * (p))
 #define SKL_CUR_POS(p)          (0x70088 + 0x1000 * (p))
+#define   SKL_CUR_MODE_ARGB64   0x27    /* 64x64, 32 bits, A:R:G:B */
+#define   SKL_CUR_Y_NEG         (1u << 31)      /* sign and magnitude */
+#define   SKL_CUR_X_NEG         (1u << 15)
+#define SKL_CUR_SURFLIVE(p)     (0x700ac + 0x1000 * (p))
 
 /* Universal planes 1-3 of each pipe. */
 #define SKL_PLANE(p, n, r)      (0x70000 + 0x1000 * (p) + 0x100 * (n) + (r))
@@ -120,6 +130,12 @@
 #define   SKL_PLANE_ENABLE      (1u << 31)
 #define   SKL_PLANE_FORMAT(v)   (((v) >> 24) & 0xf)
 #define   SKL_PLANE_TILING(v)   (((v) >> 10) & 0x7)
+#define   SKL_PLANE_FORMAT_MASK (0xfu << 24)
+#define   SKL_PLANE_XRGB8888    (4u << 24)
+#define   SKL_PLANE_RGBX        (1u << 20)      /* else X:R:G:B from the MSB */
+#define   SKL_PLANE_TILING_MASK (7u << 10)      /* 0: linear */
+#define   SKL_PLANE_ALPHA_MASK  (3u << 4)       /* 0: alpha ignored */
+#define   SKL_PLANE_ROT_MASK    3u
 #define SKL_PLANE_STRIDE(p, n)  SKL_PLANE(p, n, 0x88)
 #define   SKL_STRIDE(v)         ((v) & 0x3ff)   /* 64 B lines, or tiles */
 #define SKL_PLANE_POS(p, n)     SKL_PLANE(p, n, 0x8c)
@@ -129,8 +145,35 @@
 #define SKL_PLANE_SURF(p, n)    SKL_PLANE(p, n, 0x9c)
 #define   SKL_SURF_ADDR(v)      ((v) & 0xfffff000u)     /* graphics address */
 #define SKL_PLANE_OFFSET(p, n)  SKL_PLANE(p, n, 0xa4)
+#define SKL_PLANE_SURFLIVE(p, n) SKL_PLANE(p, n, 0xac)
 #define SKL_PLANE_BUF_CFG(p, n) SKL_PLANE(p, n, 0x7c)
 
 #define SKL_GMBUS0              0xc5100
+
+/*
+ * The global GTT (Volume 5, Memory Views): 8-byte entries, written
+ * through BAR 0 from 8 MB, each the physical address of a 4 KB page
+ * (bits 38:12) and bit 0 for present. The graphics memory aperture
+ * (BAR 2) shows graphics addresses from 0 through it. Its size, as
+ * the GTT stolen memory, is GGC's field (config 0x50, bits 7:6): 0,
+ * 2, 4 or 8 MB, a GB of graphics memory for each 2 MB.
+ */
+#define SKL_GGTT                0x800000
+#define SKL_GGTT_PTE(i)         (SKL_GGTT + 8 * (uint32_t)(i))
+#define   SKL_PTE_PRESENT       1u
+#define   SKL_PTE_ADDR          0x7ffffff000ULL /* bits 38:12 */
+#define SKL_GGC                 0x50
+#define   SKL_GGC_GGMS(v)       (((v) >> 6) & 0x3)
+
+/*
+ * A plane's surface must be 256 KB aligned (linear or X-tiled), and
+ * 136 entries past its end must be mapped, though their pages are
+ * never read; a cursor's, 64 KB aligned with 2 past its end (the
+ * PRM's workaround for false VT-d faults).
+ */
+#define SKL_SURF_ALIGN          0x40000
+#define SKL_SURF_GUARD          136
+#define SKL_CUR_ALIGN           0x10000
+#define SKL_CUR_GUARD           2
 
 #endif /* _SKLREG_H_ */
