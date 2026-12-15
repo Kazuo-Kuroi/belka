@@ -7675,7 +7675,8 @@ layout: the cursor's 32 blocks at the top (860-891) and plane 1's below
 (0-859); hence no other pipe may run. The level 0 watermark, for plane
 1 and the cursor alike (the same pixel rate, 4 bytes a pixel), is
 method 1 with the level 0 memory latency from pcode (mailbox command
-6), and never less than the firmware's own, scaled to the new pixel
+6; Volume 12: when level 0 reads 0 us, as on the NUC, 2 us is added to
+each valid level), and never less than the firmware's own, scaled to the new pixel
 rate. Method 1 is what Volume 12 selects when the buffer holds less
 than a line, and is otherwise never less than what it selects, so it
 can only fetch early. The lines field is the watermark over the blocks

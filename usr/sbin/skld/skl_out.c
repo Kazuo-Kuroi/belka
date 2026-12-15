@@ -105,6 +105,15 @@ skl_pcode_latency(const struct skl_io *io, unsigned int *lat)
                 for (unsigned int k = 0; k < 4; k++)
                         lat[4 * set + k] = v >> (8 * k) & 0xff;
         }
+        /*
+         * Volume 12: pcode may leave out the memory read latency;
+         * when level 0 reads 0 us, add 2 us to each valid level
+         * (level 0, and those above it up to the first 0).
+         */
+        if (lat[0] == 0)
+                for (unsigned int k = 0; k < 8 && (k == 0 || lat[k] != 0);
+                    k++)
+                        lat[k] += 2;
         return 0;
 }
 

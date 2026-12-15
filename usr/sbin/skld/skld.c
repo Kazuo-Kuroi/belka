@@ -1316,8 +1316,11 @@ fake_aux_wr(unsigned int port, uint32_t val)
 /*
  * What the hardware does at a write: transcoders, DPLLs and port buffers
  * follow their enables; pcode answers the memory latency command with
- * levels 0-7 of 2, 4, 10, 15, 20, 30, 45 and 60 us.
+ * levels 0-7 of 2, 4, 10, 15, 20, 30, 45 and 60 us (levels 0-3 from
+ * fake_lat0, which a test sets to give level 0 as 0 us).
  */
+static uint32_t fake_lat0 = 0x0f0a0402;
+
 static void
 fake_hw(uint32_t off, uint32_t val)
 {
@@ -1349,7 +1352,7 @@ fake_hw(uint32_t off, uint32_t val)
                 uint32_t *d0 = fake_reg(SKL_MBOX_DATA0, 1);
 
                 if (d0 != NULL)
-                        *d0 = *d0 == 0 ? 0x0f0a0402 : 0x3c2d1e14;
+                        *d0 = *d0 == 0 ? fake_lat0 : 0x3c2d1e14;
                 *fake_reg(SKL_MBOX, 1) = 0;
         }
 }
@@ -1690,7 +1693,7 @@ test_mode(void)
         struct skl_disp d;
         const char *why = "";
         uint32_t c1, c2, got, want, fwplane;
-        unsigned int n = 0, dco, div;
+        unsigned int n = 0, dco, div, lat[8];
         int i, ok = 1;
 
         tcheck(skl_hdmi_dpll(108000, &c1, &c2, &why) == 0 &&
@@ -1728,6 +1731,11 @@ test_mode(void)
                 tcheck(0, why);
                 return;
         }
+        fake_lat0 = 0x0f0a0400;
+        tcheck(skl_pcode_latency(&io, lat) == 0 && lat[0] == 2 &&
+            lat[1] == 6 && lat[3] == 17 && lat[7] == 62,
+            "latency: level 0 of 0 us gets 2 us added to each level");
+        fake_lat0 = 0x0f0a0402;
         i = choose_mode(&d, "best", list, &n, &why);
         tcheck(i >= 0 && list[i].sm_src == 'P' && list[i].sm_hdisp == 1280 &&
             list[i].sm_vdisp == 1024, "modes: the preferred, 1280x1024, "
