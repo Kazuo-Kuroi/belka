@@ -81,6 +81,7 @@ struct skl_disp {
         uint32_t        sd_s_ctl, sd_s_stride, sd_s_pos, sd_s_size;
         uint32_t        sd_s_offset, sd_s_surf;
         uint32_t        sd_s_cctl, sd_s_cbase, sd_s_cpos;
+        uint32_t        sd_s_imr;       /* the pipe's interrupt mask */
 };
 
 int skl_disp_find(struct skl_disp *, const struct skl_io *, const char **);
@@ -93,6 +94,7 @@ int skl_disp_take(struct skl_disp *);
 int skl_frame_wait(const struct skl_disp *, unsigned int, unsigned int);
 void skl_flip(struct skl_disp *, unsigned int);
 int skl_flip_wait(const struct skl_disp *, unsigned int);
+uint32_t skl_disp_events(const struct skl_disp *);
 uint32_t skl_cursor_pos(int, int);
 void skl_cursor_move(struct skl_disp *, int, int);
 void skl_cursor_show(struct skl_disp *, int);

@@ -9,7 +9,7 @@
 .Nd a Skylake display driver in user mode
 .Sh SYNOPSIS
 .Nm
-.Op Fl drst
+.Op Fl drstv
 .Op Ar /dev/pci/B:DD.F
 .Nm
 .Fl T
@@ -47,9 +47,17 @@ When interrupted,
 puts the plane, the cursor and the GTT back as it found them.
 .It Fl t
 Instead, test each part against the GPU: the GTT entries, writes
-through the aperture reaching memory, flips, the cursor, the console
+through the aperture reaching memory, flips, each of the two buffers
+shown for a second with no underrun or GTT fault, the cursor, the
+console
 lent and taken back, no IOMMU faults, and the display restored; then
 say how many checks failed.
+.It Fl v
+With
+.Fl s ,
+say each second which buffer the pipe shows, whether its transcoder
+runs, and any underrun, plane or cursor GTT fault, or IOMMU fault
+since.
 .It Fl T
 Check the state dump, and the register writes that
 .Fl s

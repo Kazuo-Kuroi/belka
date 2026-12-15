@@ -148,6 +148,21 @@
 #define SKL_PLANE_SURFLIVE(p, n) SKL_PLANE(p, n, 0xac)
 #define SKL_PLANE_BUF_CFG(p, n) SKL_PLANE(p, n, 0x7c)
 
+/*
+ * The display engine's pipe interrupts: status (ISR), mask (IMR),
+ * identity (IIR, sticky for the unmasked, a 1 written clears) and
+ * enable (IER). With IER left alone, an unmasked event is latched in
+ * IIR without raising an interrupt.
+ */
+#define SKL_DE_PIPE_ISR(p)      (0x44400 + 0x10 * (p))
+#define SKL_DE_PIPE_IMR(p)      (0x44404 + 0x10 * (p))
+#define SKL_DE_PIPE_IIR(p)      (0x44408 + 0x10 * (p))
+#define   SKL_DE_UNDERRUN       (1u << 31)
+#define   SKL_DE_CUR_FAULT      (1u << 11)      /* GTT faults */
+#define   SKL_DE_PLANE1_FAULT   (1u << 7)
+#define   SKL_DE_WATCH          (SKL_DE_UNDERRUN | SKL_DE_CUR_FAULT | \
+                                    SKL_DE_PLANE1_FAULT)
+
 #define SKL_GMBUS0              0xc5100
 
 /*

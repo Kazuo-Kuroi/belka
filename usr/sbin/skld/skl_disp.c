@@ -132,6 +132,7 @@ skl_disp_find(struct skl_disp *d, const struct skl_io *io, const char **why)
                 d->sd_s_cctl = rd(d, SKL_CUR_CTL(p));
                 d->sd_s_cbase = rd(d, SKL_CUR_BASE(p));
                 d->sd_s_cpos = rd(d, SKL_CUR_POS(p));
+                d->sd_s_imr = rd(d, SKL_DE_PIPE_IMR(p));
                 d->sd_ctl = (d->sd_s_ctl & ~(SKL_PLANE_FORMAT_MASK |
                     SKL_PLANE_RGBX | SKL_PLANE_TILING_MASK |
                     SKL_PLANE_ALPHA_MASK | SKL_PLANE_ROT_MASK)) |
@@ -277,7 +278,8 @@ skl_flip_wait(const struct skl_disp *d, unsigned int ms)
 
 /*
  * The plane on buffer 0, linear X:R:G:B, the whole pipe, the cursor
- * off: 0 once shown, or -1 if the flip is not taken.
+ * off, the pipe's underruns and GTT faults latched (skl_disp_events):
+ * 0 once shown, or -1 if the flip is not taken.
  */
 int
 skl_disp_take(struct skl_disp *d)
@@ -295,8 +297,24 @@ skl_disp_take(struct skl_disp *d)
         wr(d, SKL_CUR_CTL(p), 0);
         wr(d, SKL_CUR_POS(p), 0);
         wr(d, SKL_CUR_BASE(p), d->sd_cursor);
+        wr(d, SKL_DE_PIPE_IMR(p), d->sd_s_imr & ~SKL_DE_WATCH);
+        wr(d, SKL_DE_PIPE_IIR(p), SKL_DE_WATCH);
         skl_flip(d, 0);
         return skl_flip_wait(d, 200);
+}
+
+/*
+ * The pipe's underruns and its plane's and cursor's GTT faults since
+ * the last call (or the take): SKL_DE_* bits, cleared as they are read.
+ */
+uint32_t
+skl_disp_events(const struct skl_disp *d)
+{
+        uint32_t v = rd(d, SKL_DE_PIPE_IIR(d->sd_pipe)) & SKL_DE_WATCH;
+
+        if (v != 0)
+                wr(d, SKL_DE_PIPE_IIR(d->sd_pipe), v);
+        return v;
 }
 
 /* CUR_POS for a top left corner at (x, y): sign and magnitude. */
@@ -404,6 +422,8 @@ skl_disp_restore(struct skl_disp *d)
                         pause_ms();
         }
         (void)skl_frame_wait(d, 2, 200);
+        wr(d, SKL_DE_PIPE_IMR(p), d->sd_s_imr);
+        wr(d, SKL_DE_PIPE_IIR(p), SKL_DE_WATCH);
         skl_ggtt_unmap(d);
         return bad ? -1 : 0;
 }
@@ -428,6 +448,7 @@ skl_disp_check(const struct skl_disp *d, uint32_t *got, uint32_t *want)
                 { SKL_CUR_CTL(p), d->sd_s_cctl },
                 { SKL_CUR_BASE(p), d->sd_s_cbase },
                 { SKL_CUR_POS(p), d->sd_s_cpos },
+                { SKL_DE_PIPE_IMR(p), d->sd_s_imr },
         };
 
         for (size_t i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {

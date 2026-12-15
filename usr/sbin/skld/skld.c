@@ -7,7 +7,7 @@
 /*
  * skld: drives a Skylake GPU's display from user mode.
  *
- *      skld [-drst] [/dev/pci/B:DD.F]
+ *      skld [-drstv] [/dev/pci/B:DD.F]
  *      skld -T
  *
  * It claims the GPU (the first Skylake it finds, if none is named),
@@ -20,7 +20,8 @@
  * set (skl_disp.c): its own buffers in the GTT, a test scene flipped
  * between two of them each second, a cursor moving across, and the
  * third lent to the kernel console; until it is interrupted, when it
- * puts the display back as it was. With -t it instead tests each of
+ * puts the display back as it was. With -v it says each second what
+ * the pipe shows, and any underrun or GTT fault since. With -t it instead tests each of
  * those parts against the GPU and says how many failed. -T tests the
  * dump and the display's register programming against a made-up
  * register file, with no GPU.
@@ -52,7 +53,7 @@
 #define PAGE            4096u
 
 static const char *prog = "skld";
-static int failures;
+static int failures, verbose;
 static volatile sig_atomic_t stopping;
 
 /* The claim, and what skld has made of it. */
@@ -87,7 +88,7 @@ die(const char *fmt, ...)
 static void
 usage(void)
 {
-        fprintf(stderr, "usage: %s [-drst] [/dev/pci/B:DD.F]\n"
+        fprintf(stderr, "usage: %s [-drstv] [/dev/pci/B:DD.F]\n"
             "       %s -T\n", prog, prog);
         exit(2);
 }
@@ -410,6 +411,19 @@ reg(uint32_t off)
         return gfx_rd32(s.mmio, off);
 }
 
+/* SKL_DE_* events, in words, into buf. */
+static const char *
+events_text(uint32_t ev, char *buf, size_t len)
+{
+        snprintf(buf, len, "%s%s%s%s", ev == 0 ? "no underrun or GTT fault" :
+            "", (ev & SKL_DE_UNDERRUN) != 0 ? "an underrun " : "",
+            (ev & SKL_DE_PLANE1_FAULT) != 0 ? "a plane GTT fault " : "",
+            (ev & SKL_DE_CUR_FAULT) != 0 ? "a cursor GTT fault " : "");
+        if (ev != 0 && strlen(buf) > 0)
+                buf[strlen(buf) - 1] = '\0';
+        return buf;
+}
+
 static uint64_t
 pte(uint32_t gaddr)
 {
@@ -479,6 +493,25 @@ test_flips(void)
                     reg(SKL_PIPE_FRMCNT(s.d.sd_pipe)) == f0;
         }
         check(!bad, "flip: 10 flips, each taken at a new frame");
+
+        /* Each buffer shown for a second, with nothing going wrong. */
+        for (unsigned int b = 0; b < 2; b++) {
+                uint32_t f0 = faults(), ev;
+                char text[80];
+
+                skl_flip(&s.d, b);
+                bad = skl_flip_wait(&s.d, 100) != 0;
+                (void)skl_disp_events(&s.d);
+                bad |= skl_frame_wait(&s.d, 60, 2000) != 0;
+                ev = skl_disp_events(&s.d);
+                check(!bad && ev == 0 && faults() == f0 &&
+                    SKL_SURF_ADDR(reg(SKL_PLANE_SURFLIVE(s.d.sd_pipe, 1))) ==
+                    s.d.sd_buf[b], "flip: buffer %u shown for a second (%s, "
+                    "%u IOMMU faults)", b, events_text(ev, text,
+                    sizeof(text)), faults() - f0);
+        }
+        skl_flip(&s.d, 0);
+        (void)skl_flip_wait(&s.d, 100);
 }
 
 static void
@@ -624,6 +657,25 @@ hw_test(void)
 
 /* --- Showing the scene (-s). --- */
 
+/*
+ * What the pipe shows, and what went wrong since the last time: for
+ * -v, each second.
+ */
+static void
+say_status(unsigned int frames)
+{
+        unsigned int p = s.d.sd_pipe;
+        char ev[80];
+
+        printf("%s: frame %u: buffer %u, live %#x, plane control %#x, "
+            "transcoder %s; %s; IOMMU faults %u\n", prog, frames,
+            s.d.sd_front, SKL_SURF_ADDR(reg(SKL_PLANE_SURFLIVE(p, 1))),
+            reg(SKL_PLANE_CTL(p, 1)),
+            (reg(SKL_TRANS_CONF(p)) & SKL_TRANS_CONF_STATE) != 0 ?
+            "running" : "stopped",
+            events_text(skl_disp_events(&s.d), ev, sizeof(ev)), faults());
+}
+
 static void
 show(const char *path)
 {
@@ -670,8 +722,11 @@ show(const char *path)
                         x += 2 * dx;
                 }
                 skl_cursor_move(&s.d, x, (int)s.d.sd_height / 2);
-                if (++frames % 60 == 0)
-                        skl_flip(&s.d, (s.d.sd_front + 1) % 2);
+                if (++frames % 60 != 0)
+                        continue;
+                if (verbose)
+                        say_status(frames);
+                skl_flip(&s.d, (s.d.sd_front + 1) % 2);
         }
         (void)cons_reclaim();
         if (skl_disp_restore(&s.d) != 0) {
@@ -954,7 +1009,7 @@ main(int argc, char **argv)
         const char *path;
         int c, dump = 0, raw = 0, scene = 0, test = 0, selftest = 0;
 
-        while ((c = getopt(argc, argv, "drstT")) != -1) {
+        while ((c = getopt(argc, argv, "drstvT")) != -1) {
                 switch (c) {
                 case 'd':
                         dump = 1;
@@ -967,6 +1022,9 @@ main(int argc, char **argv)
                         break;
                 case 't':
                         test = 1;
+                        break;
+                case 'v':
+                        verbose = 1;
                         break;
                 case 'T':
                         selftest = 1;
