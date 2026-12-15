@@ -39,10 +39,17 @@
 
 #include "skl.h"
 
-#define POLL_US         100             /* between polls */
-#define GMBUS_POLLS     1000            /* 100 ms for each 4 bytes */
-#define AUX_POLLS       100             /* 10 ms: the timeout is 1.6 */
-#define AUX_TRIES       32              /* for a DEFER */
+/*
+ * Waits spin on the status registers against the monotonic clock: a
+ * sleep would last a clock tick (10 ms), longer than a whole AUX
+ * transaction, and a 128-byte GMBUS read takes about 12 ms at 100 kHz.
+ * Each wait is bounded, so that a GPU that never answers cannot keep
+ * skld past its claim's watchdog.
+ */
+#define GMBUS_US        250000          /* for a whole GMBUS read */
+#define AUX_US          10000           /* for one AUX message: 1.6 ms */
+#define AUX_DEFER_US    500             /* between tries after a DEFER */
+#define AUX_TRIES       32
 
 /* AUX request commands, in the header's first byte's bits 7:4. */
 #define AUX_I2C_WRITE   0x0
@@ -59,12 +66,22 @@
 
 #define DDC_SEGMENT     0x30            /* E-DDC's segment pointer */
 
-static void
-pause_us(long us)
+static uint64_t
+now_us(void)
 {
-        struct timespec ts = { 0, us * 1000L };
+        struct timespec ts;
 
-        (void)nanosleep(&ts, NULL);
+        (void)clock_gettime(CLOCK_MONOTONIC, &ts);
+        return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000;
+}
+
+static void
+spin_us(uint64_t us)
+{
+        uint64_t until = now_us() + us;
+
+        while (now_us() < until)
+                ;
 }
 
 static uint32_t
@@ -89,12 +106,17 @@ gmbus_end(const struct skl_io *io)
         wr(io, SKL_GMBUS2, SKL_GMBUS_INUSE);
 }
 
-/* Till the bits of want are set: GMBUS2, or 0 with *why on a NAK or stall. */
-static uint32_t
+/*
+ * Till the bits of want are set (or, with clear, clear), or until: 1, or
+ * 0 with *why on a NAK, a stall, or the time up (with what GMBUS says).
+ */
+static int
 gmbus_wait(const struct skl_io *io, uint32_t want, int clear,
-    const char **why)
+    uint64_t until, const char **why)
 {
-        for (unsigned int i = 0; i < GMBUS_POLLS; i++) {
+        static char text[96];
+
+        for (;;) {
                 uint32_t v = rd(io, SKL_GMBUS2);
 
                 if ((v & SKL_GMBUS_NAK) != 0) {
@@ -106,11 +128,16 @@ gmbus_wait(const struct skl_io *io, uint32_t want, int clear,
                         return 0;
                 }
                 if (clear ? (v & want) == 0 : (v & want) != 0)
-                        return v | 1;
-                pause_us(POLL_US);
+                        return 1;
+                if (now_us() >= until) {
+                        snprintf(text, sizeof(text), "GMBUS timed out "
+                            "waiting for %s: GMBUS0 %#x GMBUS1 %#x GMBUS2 "
+                            "%#x", clear ? "idle" : "data",
+                            rd(io, SKL_GMBUS0), rd(io, SKL_GMBUS1), v);
+                        *why = text;
+                        return 0;
+                }
         }
-        *why = "GMBUS timed out";
-        return 0;
 }
 
 int
@@ -121,6 +148,8 @@ skl_gmbus_read(const struct skl_io *io, unsigned int pin, uint8_t addr,
                 *why = "a GMBUS read is 1 to 256 bytes";
                 return -1;
         }
+        uint64_t until = now_us() + GMBUS_US;
+
         if ((rd(io, SKL_GMBUS2) & SKL_GMBUS_INUSE) != 0) {
                 *why = "GMBUS is in use";
                 return -1;
@@ -134,7 +163,7 @@ skl_gmbus_read(const struct skl_io *io, unsigned int pin, uint8_t addr,
         for (size_t got = 0; got < len; got += 4) {
                 uint32_t v;
 
-                if (gmbus_wait(io, SKL_GMBUS_HW_RDY, 0, why) == 0) {
+                if (gmbus_wait(io, SKL_GMBUS_HW_RDY, 0, until, why) == 0) {
                         gmbus_end(io);
                         return -1;
                 }
@@ -142,7 +171,7 @@ skl_gmbus_read(const struct skl_io *io, unsigned int pin, uint8_t addr,
                 for (size_t k = 0; k < 4 && got + k < len; k++)
                         buf[got + k] = (uint8_t)(v >> (8 * k));
         }
-        if (gmbus_wait(io, SKL_GMBUS_ACTIVE, 1, why) == 0) {
+        if (gmbus_wait(io, SKL_GMBUS_ACTIVE, 1, until, why) == 0) {
                 gmbus_end(io);
                 return -1;
         }
@@ -156,6 +185,7 @@ skl_aux_xfer(const struct skl_io *io, unsigned int port, const uint8_t *req,
     size_t rlen, uint8_t *rep, size_t *replen, const char **why)
 {
         uint32_t ctl;
+        uint64_t until;
         size_t n;
 
         if (rlen == 0 || rlen > SKL_AUX_MAX) {
@@ -173,12 +203,10 @@ skl_aux_xfer(const struct skl_io *io, unsigned int port, const uint8_t *req,
         wr(io, SKL_AUX_CTL(port), SKL_AUX_BUSY | SKL_AUX_DONE |
             SKL_AUX_TIMEOUT | SKL_AUX_RX_ERR | SKL_AUX_TIMEOUT_1600 |
             SKL_AUX_SET_SIZE(rlen) | SKL_AUX_SYNC);
-        ctl = rd(io, SKL_AUX_CTL(port));
-        for (unsigned int i = 0; i < AUX_POLLS && (ctl & SKL_AUX_BUSY) != 0;
-            i++) {
-                pause_us(POLL_US);
+        until = now_us() + AUX_US;
+        do
                 ctl = rd(io, SKL_AUX_CTL(port));
-        }
+        while ((ctl & SKL_AUX_BUSY) != 0 && now_us() < until);
         if ((ctl & SKL_AUX_BUSY) != 0) {
                 *why = "the AUX channel stayed busy";
                 return -1;
@@ -220,7 +248,7 @@ aux_req(const struct skl_io *io, unsigned int port, const uint8_t *req,
                 }
                 if (AUX_REPLY(r[0]) == AUX_DEFER ||
                     AUX_I2C_REPLY(r[0]) == AUX_DEFER) {
-                        pause_us(500);
+                        spin_us(AUX_DEFER_US);
                         continue;
                 }
                 if (AUX_I2C_REPLY(r[0]) == AUX_NACK) {

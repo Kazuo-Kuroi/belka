@@ -170,6 +170,14 @@ summary(const struct gfx_bar *mmio)
 typedef int edid_rd_t(const struct skl_io *, unsigned int, unsigned int,
     uint8_t *, const char **);
 
+/* The claim's watchdog petted, if there is a claim (not under -T). */
+static void
+pet(void)
+{
+        if (s.gd != NULL)
+                (void)gfx_pet(s.gd);
+}
+
 /*
  * The EDID on one port, read block by block (at most max of them) and
  * decoded, to f; with hex, each block's bytes too. 1 if one was read.
@@ -183,14 +191,18 @@ edid_one(FILE *f, const struct skl_io *io, const char *what, edid_rd_t *rdb,
         const char *why = "";
         unsigned int n = 1;
 
+        pet();
         if (rdb(io, unit, 0, b, &why) != 0 ||
             skl_edid_parse(b, SKL_EDID_BLOCK, &e, &why) != 0) {
                 fprintf(f, "%s: %s\n", what, why);
                 return 0;
         }
-        while (n <= e.se_nexts && n < max &&
-            rdb(io, unit, n, b + n * SKL_EDID_BLOCK, &why) == 0)
+        while (n <= e.se_nexts && n < max) {
+                pet();
+                if (rdb(io, unit, n, b + n * SKL_EDID_BLOCK, &why) != 0)
+                        break;
                 n++;
+        }
         if (n <= e.se_nexts && n < max)
                 fprintf(f, "%s: extension %u: %s\n", what, n, why);
         (void)skl_edid_parse(b, (size_t)n * SKL_EDID_BLOCK, &e, &why);
@@ -255,6 +267,7 @@ edids(FILE *f, const struct skl_io *io, int hex)
                             "off\n", what);
                         continue;
                 }
+                pet();
                 if (skl_dpcd_read(io, port, 0, dpcd, sizeof(dpcd), &why) !=
                     0) {
                         fprintf(f, "%s: %s\n", what, why);
@@ -938,7 +951,7 @@ fake_reg(uint32_t off, int make)
 static struct {
         uint8_t         edid[2 * SKL_EDID_BLOCK];
         unsigned int    gm_pin, gm_pos, gm_left;
-        int             gm_on, gm_nak, gm_inuse;
+        int             gm_on, gm_nak, gm_inuse, gm_hang;
         unsigned int    aux_seg, aux_off;
         int             aux_deferred;
 } fd;
@@ -1042,6 +1055,8 @@ fake_gmbus_rd(uint32_t off)
                 fd.gm_inuse = 1;
                 if (fd.gm_nak)
                         return v | SKL_GMBUS_NAK;
+                if (fd.gm_hang)
+                        return v | SKL_GMBUS_ACTIVE;
                 return v | SKL_GMBUS_HW_RDY | (fd.gm_left > 0 ?
                     SKL_GMBUS_ACTIVE : 0);
         }
@@ -1367,6 +1382,7 @@ test_edid(void)
         uint8_t b[2 * SKL_EDID_BLOCK], dpcd[16];
         struct skl_edid e;
         const char *why = "";
+        time_t t0;
         FILE *f;
         int ok;
 
@@ -1393,6 +1409,13 @@ test_edid(void)
             -1 && strstr(why, "in use") != NULL, "GMBUS: left alone while "
             "in use");
         fd.gm_inuse = 0;
+        fd.gm_hang = 1;
+        t0 = time(NULL);
+        tcheck(skl_gmbus_edid_read(&io, SKL_GMBUS_PIN_DDIB, 0, b, &why) ==
+            -1 && strstr(why, "timed out") != NULL && strstr(why, "GMBUS2") !=
+            NULL && time(NULL) - t0 <= 2 && !fd.gm_inuse,
+            "GMBUS: never ready, given up within its time, the bus given back");
+        fd.gm_hang = 0;
 
         ok = skl_dpcd_read(&io, 2, 0, dpcd, sizeof(dpcd), &why) == 0;
         tcheck(ok && dpcd[0] == 0x12 && dpcd[1] == 0x14 && dpcd[2] == 0x84,

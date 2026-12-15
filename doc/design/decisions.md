@@ -7587,3 +7587,24 @@ The checks cover:
 - decoding: both modes' timings and refresh rates, range limits, HDMI,
   a bad extension checksum, a bad base checksum and a missing header;
 - `-e` as a whole: two EDIDs found.
+
+### skld -e's waits are bounded by the clock (2026-12-15)
+
+On the NUC, `skld -e -v` died with SIGSEGV before printing any EDID,
+during the first GMBUS read (DDI B). The waits counted loop passes:
+1000 polls with a 100 µs sleep between them, meant as 100 ms. On Belka
+a sleep lasts at least one clock tick (10 ms at HZ 100), so a GMBUS
+that never set HW_RDY was waited on for about 10 s. `-e` did not pet
+the claim's watchdog (5 s), so the kernel revoked the claim and the
+next register read faulted.
+
+The waits now spin on the status register against CLOCK_MONOTONIC: a
+whole GMBUS read gets 250 ms (a 128-byte read takes about 12 ms at
+100 kHz), one AUX message 10 ms (its own timeout is 1.6 ms), and a
+DEFER 500 µs. `-e` pets the watchdog before each port and each block.
+A GMBUS that times out reports GMBUS0, GMBUS1 and GMBUS2, to show where
+it stopped. Why GMBUS did not answer on the NUC is not known yet.
+Volume 12 mentions a GMBUS unit-level clock-gating setting, but the
+sentence naming its register did not survive the text extraction.
+`skld -T` adds a GMBUS that never becomes ready: the read must give up
+within its time and give the bus back.
