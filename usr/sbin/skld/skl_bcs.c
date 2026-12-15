@@ -31,6 +31,22 @@
  * registers reading back what was written is the real test. On a
  * GPU whose firmware never enabled RC6, as here, the GT is awake.
  *
+ * Interrupts: each fence ends with MI_USER_INTERRUPT. When the caller
+ * can sleep on the GPU's MSI (b_irqwait), the engine's user interrupt
+ * is unmasked in its own IMR, enabled in GT Interrupt 0 (bit 16, the
+ * blitter's half) and let through MASTER_INT_CTL, all saved first and
+ * put back at the stop. A waiter checks its fence, sleeps, and on
+ * waking turns the master enable off, clears GT Interrupt 0's bit and
+ * turns it on again, so that anything still pending raises a new MSI.
+ *
+ * Hangs: commands left (the head short of the tail) and the active
+ * head not moving for 100 ms. The reset is Volume 2c's: RESET_CTRL's
+ * Request Reset, waited on for Ready for Reset, then GDRST's blitter
+ * bit, which the hardware clears when done; the ring is set up again,
+ * empty, and the fences not yet passed read as passed (their work is
+ * lost; b_resets counts the resets), so that no waiter waits for
+ * ever.
+ *
  * Stopping: wait for the head to reach the tail, set MI_MODE's Stop
  * Rings and wait for Rings Idle, then put the four registers back as
  * found (the ring disabled), clear Stop Rings, and release the wake.
@@ -43,6 +59,7 @@
 #define WAKE_US         50000           /* the GT's grant */
 #define IDLE_US         100000          /* a ring of blits drained */
 #define SPACE_US        1000000         /* room in the ring */
+#define HANG_MS         100             /* the active head not moving */
 
 static uint32_t
 rd(const struct skl_disp *d, uint32_t off)
@@ -129,11 +146,62 @@ advance(struct skl_disp *d, struct skl_bcs *b)
         wr(d, SKL_BCS_TAIL, b->b_tail);
 }
 
-int
-skl_bcs_start(struct skl_disp *d, struct skl_bcs *b, const char **why)
+/*
+ * The ring empty and enabled at b_gring, its engine's user interrupt
+ * unmasked if interrupts are taken: 0, or -1 if the registers do not
+ * read back.
+ */
+static int
+ring_on(struct skl_disp *d, struct skl_bcs *b)
 {
         uint32_t ctl = SKL_RING_PAGES(b->b_size / 4096) | SKL_RING_ENABLE;
 
+        for (uint32_t i = 0; i < b->b_size / 4; i++)
+                b->b_ring[i] = SKL_MI_NOOP;
+        b->b_sync();
+        wr(d, SKL_BCS_CTL, 0);
+        wr(d, SKL_BCS_HEAD, 0);
+        wr(d, SKL_BCS_TAIL, 0);
+        wr(d, SKL_BCS_START, b->b_gring);
+        wr(d, SKL_BCS_CTL, ctl);
+        if (b->b_irqwait != NULL)
+                wr(d, SKL_BCS_IMR, ~SKL_BCS_USER);
+        b->b_tail = 0;
+        return rd(d, SKL_BCS_START) != b->b_gring ||
+            (rd(d, SKL_BCS_CTL) & (SKL_RING_PAGES(512) | SKL_RING_ENABLE)) !=
+            ctl || head(d) != 0 ? -1 : 0;
+}
+
+/*
+ * The blitter's user interrupt let through to the GPU's MSI (Volume 2c,
+ * GT Interrupt 0 and MASTER_INT_CTL), the registers saved first.
+ */
+static void
+irq_on(struct skl_disp *d, struct skl_bcs *b)
+{
+        b->b_s_master = rd(d, SKL_MASTER_INT_CTL) & SKL_MASTER_ENABLE;
+        b->b_s_gtimr = rd(d, SKL_GT0_IMR);
+        b->b_s_gtier = rd(d, SKL_GT0_IER);
+        b->b_s_imr = rd(d, SKL_BCS_IMR);
+        wr(d, SKL_GT0_IIR, SKL_GT0_BCS_USER);
+        wr(d, SKL_GT0_IER, b->b_s_gtier | SKL_GT0_BCS_USER);
+        wr(d, SKL_GT0_IMR, b->b_s_gtimr & ~SKL_GT0_BCS_USER);
+        wr(d, SKL_MASTER_INT_CTL, SKL_MASTER_ENABLE);
+}
+
+static void
+irq_off(struct skl_disp *d, struct skl_bcs *b)
+{
+        wr(d, SKL_MASTER_INT_CTL, b->b_s_master);
+        wr(d, SKL_BCS_IMR, b->b_s_imr);
+        wr(d, SKL_GT0_IMR, b->b_s_gtimr);
+        wr(d, SKL_GT0_IER, b->b_s_gtier);
+        wr(d, SKL_GT0_IIR, SKL_GT0_BCS_USER);
+}
+
+int
+skl_bcs_start(struct skl_disp *d, struct skl_bcs *b, const char **why)
+{
         b->b_on = 0;
         if ((rd(d, SKL_BCS_GFX_MODE) & SKL_GFX_MODE_EXECLIST) != 0) {
                 *why = "the blitter is in execlist mode";
@@ -151,21 +219,14 @@ skl_bcs_start(struct skl_disp *d, struct skl_bcs *b, const char **why)
         b->b_woken = wait_for(d, SKL_GTSP1, SKL_FORCEWAKE_KERNEL,
             SKL_FORCEWAKE_KERNEL, WAKE_US) == 0;
 
-        for (uint32_t i = 0; i < b->b_size / 4; i++)
-                b->b_ring[i] = SKL_MI_NOOP;
         b->b_status[0] = 0;
-        b->b_sync();
-        wr(d, SKL_BCS_CTL, 0);
-        wr(d, SKL_BCS_HEAD, 0);
-        wr(d, SKL_BCS_TAIL, 0);
-        wr(d, SKL_BCS_START, b->b_gring);
-        wr(d, SKL_BCS_CTL, ctl);
-        b->b_tail = 0;
         b->b_seq = 0;
+        b->b_nirq = 0;
+        b->b_resets = 0;
         b->b_on = 1;
-        if (rd(d, SKL_BCS_START) != b->b_gring ||
-            (rd(d, SKL_BCS_CTL) & (SKL_RING_PAGES(512) | SKL_RING_ENABLE)) !=
-            ctl || head(d) != 0) {
+        if (b->b_irqwait != NULL)
+                irq_on(d, b);
+        if (ring_on(d, b) != 0) {
                 (void)skl_bcs_stop(d, b);
                 *why = "the blitter's ring registers do not read back (is "
                     "the GT asleep?)";
@@ -234,7 +295,7 @@ skl_bcs_copy(struct skl_disp *d, struct skl_bcs *b, uint32_t dst,
 int
 skl_bcs_fence(struct skl_disp *d, struct skl_bcs *b, uint32_t *seq)
 {
-        if (begin(d, b, 5) != 0)
+        if (begin(d, b, 6) != 0)
                 return -1;
         b->b_seq++;
         emit(b, SKL_MI_FLUSH_DW | SKL_FLUSH_POST_QWORD | SKL_FLUSH_LEN_QWORD);
@@ -242,6 +303,7 @@ skl_bcs_fence(struct skl_disp *d, struct skl_bcs *b, uint32_t *seq)
         emit(b, 0);
         emit(b, b->b_seq);
         emit(b, 0);
+        emit(b, SKL_MI_USER_INTERRUPT);
         advance(d, b);
         *seq = b->b_seq;
         return 0;
@@ -254,20 +316,108 @@ skl_bcs_done(const struct skl_bcs *b)
         return b->b_status[0];
 }
 
-/* Wait up to ms for fence seq: 0, or -1 if the engine has not passed it. */
+/*
+ * Wait up to ms for fence seq: 0, or -1 if the engine has not passed it.
+ * With interrupts, sleep till the blitter's user interrupt (each fence
+ * ends with one), then acknowledge it: the master enable off, GT
+ * Interrupt 0's blitter bits cleared, and the enable back, so that one
+ * still pending makes a fresh edge for the MSI. Else, poll.
+ */
 int
 skl_bcs_wait(struct skl_disp *d, struct skl_bcs *b, uint32_t seq,
     unsigned int ms)
 {
-        uint64_t until = skl_now_us() + (uint64_t)ms * 1000;
+        uint64_t now, until = skl_now_us() + (uint64_t)ms * 1000;
 
-        (void)d;
         for (;;) {
+                uint32_t iir;
+                int n;
+
                 if ((int32_t)(skl_bcs_done(b) - seq) >= 0)
                         return 0;
-                if (skl_now_us() >= until)
+                if ((now = skl_now_us()) >= until)
                         return -1;
+                if (b->b_irqwait == NULL)
+                        continue;
+                n = b->b_irqwait((unsigned int)((until - now + 999) / 1000));
+                if (n < 0)
+                        return -1;
+                if (n == 0)
+                        continue;
+                wr(d, SKL_MASTER_INT_CTL, 0);
+                iir = rd(d, SKL_GT0_IIR) & SKL_GT0_BCS_USER;
+                if (iir != 0) {
+                        wr(d, SKL_GT0_IIR, iir);
+                        b->b_nirq++;
+                }
+                wr(d, SKL_MASTER_INT_CTL, SKL_MASTER_ENABLE);
         }
+}
+
+/*
+ * The engine held till the 32-bit word at graphics address at equals
+ * val: MI_SEMAPHORE_WAIT, polling, on a GGTT address. 0, or -1 if the
+ * ring has no room.
+ */
+int
+skl_bcs_hold(struct skl_disp *d, struct skl_bcs *b, uint32_t at, uint32_t val)
+{
+        if (begin(d, b, 4) != 0)
+                return -1;
+        emit(b, SKL_MI_SEMAPHORE_WAIT | SKL_SEM_GGTT | SKL_SEM_POLL |
+            SKL_SEM_EQUAL | 2u);
+        emit(b, val);
+        emit(b, at);
+        emit(b, 0);
+        advance(d, b);
+        return 0;
+}
+
+/*
+ * Hung: commands left to parse, and the active head not moving in
+ * HANG_MS. 1 if so, else 0.
+ */
+int
+skl_bcs_hung(struct skl_disp *d, struct skl_bcs *b)
+{
+        uint32_t a = rd(d, SKL_BCS_ACTHD);
+        uint64_t until = skl_now_us() + HANG_MS * 1000;
+
+        while (skl_now_us() < until)
+                if (head(d) == b->b_tail || rd(d, SKL_BCS_ACTHD) != a)
+                        return 0;
+        return head(d) != b->b_tail;
+}
+
+/*
+ * The blitter reset by itself (Volume 2c, RESET_CTRL and GDRST): the
+ * engine asked to get ready, its soft reset begun and waited on, then
+ * the ring set up again, empty. Fences not yet passed never will be:
+ * the last asked for becomes the last passed. 0, or -1 (why says).
+ */
+int
+skl_bcs_reset(struct skl_disp *d, struct skl_bcs *b, const char **why)
+{
+        wr(d, SKL_BCS_RESET_CTRL, SKL_MASKED(SKL_RESET_REQUEST));
+        if (wait_for(d, SKL_BCS_RESET_CTRL, SKL_RESET_READY, SKL_RESET_READY,
+            IDLE_US) != 0) {
+                wr(d, SKL_BCS_RESET_CTRL, SKL_UNMASKED(SKL_RESET_REQUEST));
+                *why = "the blitter did not get ready for its reset";
+                return -1;
+        }
+        wr(d, SKL_GDRST, SKL_GDRST_BLITTER);
+        if (wait_for(d, SKL_GDRST, SKL_GDRST_BLITTER, 0, IDLE_US) != 0) {
+                *why = "the blitter's reset did not finish";
+                return -1;
+        }
+        b->b_resets++;
+        b->b_status[0] = b->b_seq;
+        if (ring_on(d, b) != 0) {
+                *why = "the blitter's ring registers do not read back after "
+                    "its reset";
+                return -1;
+        }
+        return 0;
 }
 
 /*
@@ -294,6 +444,8 @@ skl_bcs_stop(struct skl_disp *d, struct skl_bcs *b)
         wr(d, SKL_BCS_TAIL, b->b_s_tail);
         wr(d, SKL_BCS_START, b->b_s_start);
         wr(d, SKL_BCS_MI_MODE, SKL_UNMASKED(SKL_MI_MODE_STOP));
+        if (b->b_irqwait != NULL)
+                irq_off(d, b);
         wr(d, SKL_MULTIFORCEWAKE, SKL_UNMASKED(SKL_FORCEWAKE_KERNEL));
         b->b_on = 0;
         return bad ? -1 : 0;
@@ -312,9 +464,14 @@ skl_bcs_check(const struct skl_disp *d, const struct skl_bcs *b,
                 { SKL_BCS_START, b->b_s_start, ~0u },
                 { SKL_BCS_HEAD, b->b_s_head, SKL_RING_HEAD_MASK },
                 { SKL_BCS_TAIL, b->b_s_tail, SKL_RING_TAIL_MASK },
+                { SKL_MASTER_INT_CTL, b->b_s_master, SKL_MASTER_ENABLE },
+                { SKL_BCS_IMR, b->b_s_imr, ~0u },
+                { SKL_GT0_IMR, b->b_s_gtimr, ~0u },
+                { SKL_GT0_IER, b->b_s_gtier, ~0u },
         };
+        size_t n = b->b_irqwait != NULL ? 8 : 4;
 
-        for (size_t i = 0; i < sizeof(regs) / sizeof(regs[0]); i++) {
+        for (size_t i = 0; i < n; i++) {
                 uint32_t v = rd(d, regs[i].off) & regs[i].mask;
 
                 if (v != (regs[i].val & regs[i].mask)) {

@@ -7795,3 +7795,51 @@ fences, 2000 fills round the ring with none across its end, the stop,
 and the refusals (execlist mode, a ring found enabled). `skld -s` draws
 its colour bars with the blitter, or with the CPU, saying why, if the
 ring does not start.
+
+## skld: blitter interrupts, hangs and resets; Kaby Lake (2026-12-15)
+
+Stage 7: the two parts of Stage 6's plan left out, then Kaby Lake.
+
+**Interrupts.** Each fence (MI_FLUSH_DW's QWord write) is followed by
+MI_USER_INTERRUPT (Volume 2a). `skld` opens the GPU's MSI
+(`gfx_irq_open`); if it has one, `skl_bcs_start` saves and then sets
+the blitter's IMR (0x220a8, bit 0 unmasked), GT Interrupt 0's IER and
+IMR (0x4430c, 0x44304: bit 16, the user interrupt in the blitter's
+half, bits 31:16) and MASTER_INT_CTL's enable (0x44200 bit 31), all
+from Volume 2c, and puts them back at the stop. A fence wait checks
+the status page, then sleeps on the MSI (`gfx_irq_wait`); on waking
+it turns the master enable off, clears GT Interrupt 0's IIR bit
+(0x44308) and turns it on again, so that an interrupt still pending
+gives the MSI a new edge. With no MSI (or only INTx), fences are
+polled as before. Display interrupts left enabled by the firmware may
+also wake the waiter; it rechecks its fence each time, so they cost a
+loop, not a wrong answer.
+
+**Hangs.** A blitter is hung when the head is short of the tail and
+ACTHD has not moved in 100 ms. The reset is Volume 2c's: RESET_CTRL
+(0x220d0, masked) Request Reset, wait for Ready for Reset, then GDRST
+(0x941c) bit 3, the blitter's soft reset, which the hardware clears
+when done. The ring is then set up again, empty, with the engine's
+IMR unmasked again. The fences not yet passed read as passed, so no
+waiter blocks for ever; their work is lost, and `b_resets` counts the
+resets so a caller can tell.
+
+**Testing a hang.** MI_SEMAPHORE_WAIT (Volume 2a: polling mode, as its
+workaround requires; a GGTT address, which the privileged ring may
+use) holds the engine until a word of the status page equals a value.
+`skld -t` holds it on the value 1 for 50 ms, lets it go by writing 1
+from the CPU, and checks the MSI woke it; then holds it on 2, which
+never comes: the fence times out, the hang is found, the engine reset,
+and a fill after the reset checked to the pixel. `skld -T`'s made-up
+blitter raises GT Interrupt 0's bit only as the masks allow, honours
+the semaphore, and clears the ring's registers and the engine's IMR
+on GDRST.
+
+**Kaby Lake.** Its Volume 4 (x.org's mirror of Intel's manuals) lists
+the GPU device IDs 0x5902, 0x5906, 0x5912, 0x5916, 0x591a, 0x591b,
+0x591d, 0x591e, 0x5926 and 0x5927. Kaby Lake's GPU is Gen9 like
+Skylake's, and its Volume 2a's blitter and MI commands are the ones
+`skld` already uses; `skld` assumes the display registers it uses are
+Skylake's too, without a register-by-register comparison of the two
+display volumes. It accepts both and names which it found. Not run on
+a Kaby Lake machine.

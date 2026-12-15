@@ -286,6 +286,8 @@ void skl_mode_print(FILE *, const struct skl_mode *);
 /* --- The blitter's ring (skl_bcs.c). --- */
 
 typedef void skl_sync_t(void);
+/* Wait up to ms for the GPU's interrupt: >0 if one came, 0, or -1. */
+typedef int skl_irqwait_t(unsigned int);
 
 struct skl_bcs {
         volatile uint32_t *b_ring;      /* the ring, as the CPU writes it */
@@ -295,7 +297,12 @@ struct skl_bcs {
         uint32_t        b_size;         /* bytes */
         uint32_t        b_tail;         /* bytes, where the next goes */
         uint32_t        b_seq;          /* the last fence asked for */
+        skl_irqwait_t   *b_irqwait;     /* NULL: fences are polled */
+        unsigned int    b_nirq;         /* user interrupts taken */
+        unsigned int    b_resets;       /* engine resets */
         int             b_on, b_woken;  /* running; the GT granted waking */
+        /* The interrupt registers as found. */
+        uint32_t        b_s_master, b_s_gtimr, b_s_gtier, b_s_imr;
         /* The ring's registers as found. */
         uint32_t        b_s_ctl, b_s_start, b_s_head, b_s_tail;
 };
@@ -308,6 +315,9 @@ int skl_bcs_copy(struct skl_disp *, struct skl_bcs *, uint32_t, uint32_t,
 int skl_bcs_fence(struct skl_disp *, struct skl_bcs *, uint32_t *);
 int skl_bcs_wait(struct skl_disp *, struct skl_bcs *, uint32_t, unsigned int);
 uint32_t skl_bcs_done(const struct skl_bcs *);
+int skl_bcs_hold(struct skl_disp *, struct skl_bcs *, uint32_t, uint32_t);
+int skl_bcs_hung(struct skl_disp *, struct skl_bcs *);
+int skl_bcs_reset(struct skl_disp *, struct skl_bcs *, const char **);
 int skl_bcs_stop(struct skl_disp *, struct skl_bcs *);
 uint32_t skl_bcs_check(const struct skl_disp *, const struct skl_bcs *,
     uint32_t *, uint32_t *);

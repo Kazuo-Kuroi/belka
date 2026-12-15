@@ -5,12 +5,12 @@
  */
 
 /*
- * skld: drives a Skylake GPU's display from user mode.
+ * skld: drives a Skylake or Kaby Lake GPU's display from user mode.
  *
  *      skld [-derstv] [/dev/pci/B:DD.F]
  *      skld -T
  *
- * It claims the GPU (the first Skylake it finds, if none is named),
+ * It claims the GPU (the first it finds, if none is named),
  * maps its registers and sets the claim's watchdog, then says what the
  * GPU is and which pipes the firmware left running. With -d it prints
  * the display's whole state (skl_dump.c); -r adds every register read,
@@ -25,7 +25,8 @@
  * third lent to the kernel console; until it is interrupted, when it
  * puts the display back as it was. With -v it says each second what
  * the pipe shows, and any underrun or GTT fault since. The blitter
- * draws the scene, through a ring skld gives it (skl_bcs.c). With -t
+ * draws the scene, through a ring skld gives it (skl_bcs.c), its
+ * fences waited on by the GPU's MSI. With -t
  * it instead tests each of those parts, the blitter's among them,
  * against the GPU and says how many failed. -T tests the dump, the
  * display's register programming, the EDID reading (a made-up DDC
@@ -112,28 +113,45 @@ on_signal(int sig)
         stopping = 1;
 }
 
-/* Skylake's graphics device IDs (Volume 4, Configurations). */
-static const uint16_t ids[] = {
-        0x1902, 0x1906, 0x190b, 0x1912, 0x1916, 0x191b, 0x191d, 0x191e,
-        0x1923, 0x1926, 0x1927, 0x192d, 0x193b, 0x193d,
+/*
+ * The graphics device IDs of Skylake and of Kaby Lake (each one's
+ * Volume 4, Configurations). Kaby Lake's GPU is Skylake's generation
+ * (Gen9), its blitter commands the same; skld takes its display
+ * registers to be Skylake's too (not yet run on one).
+ */
+static const struct {
+        uint16_t        id;
+        const char      *gen;
+} ids[] = {
+        { 0x1902, "Skylake" }, { 0x1906, "Skylake" }, { 0x190b, "Skylake" },
+        { 0x1912, "Skylake" }, { 0x1916, "Skylake" }, { 0x191b, "Skylake" },
+        { 0x191d, "Skylake" }, { 0x191e, "Skylake" }, { 0x1923, "Skylake" },
+        { 0x1926, "Skylake" }, { 0x1927, "Skylake" }, { 0x192d, "Skylake" },
+        { 0x193b, "Skylake" }, { 0x193d, "Skylake" },
+        { 0x5902, "Kaby Lake" }, { 0x5906, "Kaby Lake" },
+        { 0x5912, "Kaby Lake" }, { 0x5916, "Kaby Lake" },
+        { 0x591a, "Kaby Lake" }, { 0x591b, "Kaby Lake" },
+        { 0x591d, "Kaby Lake" }, { 0x591e, "Kaby Lake" },
+        { 0x5926, "Kaby Lake" }, { 0x5927, "Kaby Lake" },
 };
 #define NIDS    (sizeof(ids) / sizeof(ids[0]))
 
-static int
-is_skylake(const struct pci_ioinfo *pi)
+/* "Skylake" or "Kaby Lake", or NULL if it is neither. */
+static const char *
+gen_name(const struct pci_ioinfo *pi)
 {
         for (size_t i = 0; pi->pi_vendor == INTEL_VENDOR && i < NIDS; i++)
-                if (pi->pi_device == ids[i])
-                        return 1;
-        return 0;
+                if (pi->pi_device == ids[i].id)
+                        return ids[i].gen;
+        return NULL;
 }
 
-/* The first display controller that is a Skylake GPU, into path. */
+/* The first display controller that is one of them, into path. */
 static int
 find(char *path, size_t len)
 {
         for (size_t i = 0; i < NIDS; i++)
-                if (gfx_find(INTEL_VENDOR, ids[i], 0x03, path, len) == 0)
+                if (gfx_find(INTEL_VENDOR, ids[i].id, 0x03, path, len) == 0)
                         return 0;
         errno = ENODEV;
         return -1;
@@ -409,9 +427,9 @@ attach(const char *path)
 {
         if ((s.gd = gfx_open(path)) == NULL)
                 die("%s", path);
-        if (!is_skylake(&s.gd->gd_info)) {
+        if (gen_name(&s.gd->gd_info) == NULL) {
                 errno = 0;
-                die("%s: not a Skylake GPU (%04x:%04x)", path,
+                die("%s: not a Skylake or Kaby Lake GPU (%04x:%04x)", path,
                     s.gd->gd_info.pi_vendor, s.gd->gd_info.pi_device);
         }
 
@@ -432,8 +450,9 @@ attach(const char *path)
         }
         if (gfx_watchdog(s.gd, WATCHDOG_MS) != 0)
                 die("%s: cannot set its watchdog", path);
-        printf("%s: Skylake %04x rev %u at %s, registers %zu MB, aperture "
-            "%zu MB\n", prog, s.gd->gd_info.pi_device,
+        printf("%s: %s %04x rev %u at %s, registers %zu MB, aperture "
+            "%zu MB\n", prog, gen_name(&s.gd->gd_info),
+            s.gd->gd_info.pi_device,
             (unsigned int)gfx_cfg_read(s.gd, 0x08, 1), path,
             s.mmio->gb_size >> 20,
             (size_t)(s.gd->gd_info.pi_bar[SKL_BAR_APERTURE].pb_size >> 20));
@@ -907,10 +926,30 @@ test_console(void)
         skl_cursor_show(&s.d, 1);
 }
 
-/* The blitter's ring and status page, as skld's aperture shows them. */
+/* The GPU's interrupt, for the blitter's fences: >0, 0 on a timeout, -1. */
+static int
+irq_wait(unsigned int ms)
+{
+        uint64_t count;
+        int n = gfx_irq_wait(s.gd, (int)ms, &count, 1);
+
+        if (n > 0 && s.gd->gd_intx && gfx_irq_unmask(s.gd) != 0)
+                return -1;
+        return n;
+}
+
+/*
+ * The blitter's ring and status page, as skld's aperture shows them;
+ * its fences waited on by the GPU's MSI if it has one, else polled.
+ */
 static int
 bcs_start(const char **why)
 {
+        static int irq = -1;
+
+        if (irq < 0)
+                irq = gfx_irq_open(s.gd, 1, 0) == 1 && !s.gd->gd_intx;
+        s.bcs.b_irqwait = irq ? irq_wait : NULL;
         s.bcs.b_ring = (volatile uint32_t *)(s.ap + s.d.sd_ring);
         s.bcs.b_status = (volatile uint32_t *)(s.ap + s.d.sd_status);
         s.bcs.b_sync = ap_sync;
@@ -956,6 +995,8 @@ test_blitter(void)
         unsigned int b = SKL_CONS_BUF, w = s.d.sd_width, row;
         uint32_t dst = s.d.sd_buf[b], pitch = s.d.sd_pitch, seq = 0;
         uint32_t got = 0, want = 0, off;
+        volatile uint32_t *word;
+        unsigned int irqs;
         size_t n, bad = 0;
         int ok;
 
@@ -964,9 +1005,10 @@ test_blitter(void)
                 check(0, "blitter: %s", why);
                 return;
         }
-        check(1, "blitter: a %u KB ring at %#x; the GT %s", s.bcs.b_size /
-            1024, s.bcs.b_gring, s.bcs.b_woken ? "granted the wake" :
-            "did not answer the wake, the ring runs all the same");
+        check(1, "blitter: a %u KB ring at %#x; the GT %s; fences %s",
+            s.bcs.b_size / 1024, s.bcs.b_gring, s.bcs.b_woken ?
+            "granted the wake" : "did not answer the wake, the ring runs "
+            "all the same", s.bcs.b_irqwait != NULL ? "by MSI" : "polled");
         ok = skl_bcs_fence(&s.d, &s.bcs, &seq) == 0 &&
             skl_bcs_wait(&s.d, &s.bcs, seq, 200) == 0;
         check(ok, "blitter: fence %u written back (head %#x, tail %#x, "
@@ -1023,6 +1065,47 @@ test_blitter(void)
                 bad += (mem_pixel(b, x, row) & 0xffffff) != x + 1;
         check(ok && bad == 0, "blitter: %u fills, the ring round %u times, "
             "each pixel its own (%zu not)", w, w * 32 / s.bcs.b_size, bad);
+
+        /* Held on a word of the status page, then let go by the CPU. */
+        word = s.bcs.b_status + 16;
+        *word = 0;
+        ap_sync();
+        irqs = s.bcs.b_nirq;
+        ok = skl_bcs_hold(&s.d, &s.bcs, s.d.sd_status + 64, 1) == 0 &&
+            skl_bcs_fence(&s.d, &s.bcs, &seq) == 0 &&
+            skl_bcs_wait(&s.d, &s.bcs, seq, 50) == -1;
+        *word = 1;
+        ap_sync();
+        ok = ok && skl_bcs_wait(&s.d, &s.bcs, seq, 500) == 0;
+        if (s.bcs.b_irqwait != NULL)
+                check(ok && s.bcs.b_nirq > irqs, "blitter: held 50 ms by "
+                    "MI_SEMAPHORE_WAIT, let go by the CPU, and skld woken "
+                    "by its interrupt (%u in all)", s.bcs.b_nirq);
+        else
+                check(ok, "blitter: held 50 ms by MI_SEMAPHORE_WAIT, let go "
+                    "by the CPU (fences polled: the GPU has no MSI)");
+
+        /* Held for good: found hung, and reset. */
+        ok = skl_bcs_hold(&s.d, &s.bcs, s.d.sd_status + 64, 2) == 0 &&
+            skl_bcs_fence(&s.d, &s.bcs, &seq) == 0 &&
+            skl_bcs_wait(&s.d, &s.bcs, seq, 50) == -1 &&
+            skl_bcs_hung(&s.d, &s.bcs);
+        check(ok, "blitter: a hang found (head %#x, active %#x, tail %#x)",
+            reg(SKL_BCS_HEAD), reg(SKL_BCS_ACTHD), reg(SKL_BCS_TAIL));
+        if (ok) {
+                ok = skl_bcs_reset(&s.d, &s.bcs, &why) == 0;
+                check(ok, "blitter: %s", ok ? "reset by GDRST, its ring set "
+                    "up again" : why);
+        }
+        if (ok) {
+                ok = skl_bcs_fill(&s.d, &s.bcs, dst, pitch, 50, 600, 10, 10,
+                    0xff00c000u) == 0 && bcs_sync() == 0;
+                uncache(mem_buf(b), (size_t)s.d.sd_fbpages * PAGE);
+                check(ok && (mem_pixel(b, 50, 600) & 0xffffff) == 0xc000 &&
+                    (mem_pixel(b, 59, 609) & 0xffffff) == 0xc000 &&
+                    (mem_pixel(b, 60, 609) & 0xffffff) == 0,
+                    "blitter: a fill after the reset");
+        }
         check(faults() == 0, "IOMMU: no faults from the blitter");
 
         ok = skl_bcs_stop(&s.d, &s.bcs) == 0;
@@ -1557,10 +1640,12 @@ static struct {
         uint32_t        ring[SKL_RING_NPAGES * PAGE / 4];
         uint32_t        status[PAGE / 4];
         uint32_t        gring, gstatus;
-        unsigned int    fills, copies, fences;
-        int             straddled, bad;
+        unsigned int    fills, copies, fences, users;
+        int             straddled, bad, held, irq;
         uint32_t        last[10];       /* the last blit's DWords */
 } fb;
+
+static uint32_t frd(uint32_t);
 
 static void
 fake_bcs_run(uint32_t tail)
@@ -1576,7 +1661,30 @@ fake_bcs_run(uint32_t tail)
         while (head != tail && !fb.bad) {
                 uint32_t hdr = fb.ring[head / 4], n = 1;
 
-                if (hdr >> 29 == 0 && hdr != SKL_MI_NOOP) {
+                if (hdr == SKL_MI_USER_INTERRUPT) {
+                        uint32_t *iir = fake_reg(SKL_GT0_IIR, 1);
+
+                        fb.users++;
+                        if ((frd(SKL_BCS_IMR) & SKL_BCS_USER) == 0 &&
+                            iir != NULL)
+                                *iir |= SKL_GT0_BCS_USER;
+                        if (iir != NULL && (*iir & frd(SKL_GT0_IER) &
+                            ~frd(SKL_GT0_IMR) & SKL_GT0_BCS_USER) != 0 &&
+                            (frd(SKL_MASTER_INT_CTL) & SKL_MASTER_ENABLE) !=
+                            0)
+                                fb.irq = 1;
+                } else if ((hdr & ~0xffffu) == (SKL_MI_SEMAPHORE_WAIT |
+                    SKL_SEM_GGTT)) {
+                        uint32_t at = fb.ring[(head / 4 + 2) % (size / 4)];
+
+                        n = (hdr & 0xff) + 2;
+                        if (at < fb.gstatus || at >= fb.gstatus + PAGE ||
+                            fb.status[(at - fb.gstatus) / 4] !=
+                            fb.ring[(head / 4 + 1) % (size / 4)]) {
+                                fb.held = 1;    /* parsing stops here */
+                                break;
+                        }
+                } else if (hdr >> 29 == 0 && hdr != SKL_MI_NOOP) {
                         n = (hdr & 0x3f) + 2;
                         if ((hdr >> 23 & 0x3f) != 0x26)
                                 fb.bad = 1;
@@ -1611,6 +1719,18 @@ fake_sync(void)
 {
 }
 
+/* The MSI, as the made-up blitter raises it: taken at once, or none. */
+static int
+fake_irqwait(unsigned int ms)
+{
+        (void)ms;
+        fake_bcs_run(frd(SKL_BCS_TAIL));        /* it runs while we sleep */
+        if (!fb.irq)
+                return 0;
+        fb.irq = 0;
+        return 1;
+}
+
 static void
 fake_wr(void *arg, uint32_t off, uint32_t val)
 {
@@ -1638,6 +1758,37 @@ fake_wr(void *arg, uint32_t off, uint32_t val)
                 if ((v = fake_reg(off, 1)) != NULL)
                         *v = val;
                 fake_bcs_run(val);
+                return;
+        }
+        if (off == SKL_GT0_IIR) {               /* a 1 clears */
+                if ((v = fake_reg(off, 1)) != NULL)
+                        *v &= ~val;
+                return;
+        }
+        if (off == SKL_BCS_RESET_CTRL) {        /* ready when asked */
+                uint32_t m = val >> 16;
+
+                if ((v = fake_reg(off, 1)) != NULL) {
+                        *v = (*v & ~m) | (val & m);
+                        *v = (*v & SKL_RESET_REQUEST) != 0 ?
+                            *v | SKL_RESET_READY : *v & ~SKL_RESET_READY;
+                }
+                return;
+        }
+        if (off == SKL_GDRST) {                 /* done at once */
+                if ((val & SKL_GDRST_BLITTER) != 0) {
+                        static const uint32_t gone[] = { SKL_BCS_CTL,
+                            SKL_BCS_START, SKL_BCS_HEAD, SKL_BCS_TAIL,
+                            SKL_BCS_RESET_CTRL, SKL_BCS_ACTHD };
+
+                        for (size_t i = 0; i < sizeof(gone) /
+                            sizeof(gone[0]); i++)
+                                if ((v = fake_reg(gone[i], 0)) != NULL)
+                                        *v = 0;
+                        if ((v = fake_reg(SKL_BCS_IMR, 1)) != NULL)
+                                *v = ~0u;
+                        fb.held = 0;
+                }
                 return;
         }
         if (off >= SKL_GMBUS0 && off <= SKL_GMBUS3) {
@@ -2152,6 +2303,53 @@ test_bcs(void)
             (frd(SKL_GTSP1) & 1) == 0,
             "blitter: stopped, its ring as found, the wake released");
 
+        /* Again, by interrupt: a fence, a hold let go, a hang reset. */
+        *fake_reg(SKL_GT0_IMR, 1) = ~0u;
+        *fake_reg(SKL_BCS_IMR, 1) = ~0u;
+        b.b_irqwait = fake_irqwait;
+        ok = skl_bcs_start(&d, &b, &why) == 0;
+        tcheck(ok && (frd(SKL_MASTER_INT_CTL) & SKL_MASTER_ENABLE) != 0 &&
+            (frd(SKL_GT0_IER) & SKL_GT0_BCS_USER) != 0 &&
+            (frd(SKL_GT0_IMR) & SKL_GT0_BCS_USER) == 0 &&
+            frd(SKL_BCS_IMR) == ~SKL_BCS_USER, ok ? "blitter: its user "
+            "interrupt let through to the MSI" : why);
+        if (!ok)
+                return;
+        fb.users = 0;
+        tcheck(skl_bcs_fence(&d, &b, &seq) == 0 && fb.users == 1 &&
+            skl_bcs_wait(&d, &b, seq, 50) == 0,
+            "blitter: a fence, and MI_USER_INTERRUPT after it");
+        *fake_reg(SKL_GT0_IIR, 1) = 0;
+        b.b_nirq = 0;
+        fb.status[16] = 0;
+        ok = skl_bcs_hold(&d, &b, fb.gstatus + 64, 1) == 0 &&
+            skl_bcs_fence(&d, &b, &seq) == 0 && fb.held &&
+            skl_bcs_wait(&d, &b, seq, 5) == -1 && b.b_nirq == 0;
+        fb.status[16] = 1;              /* the engine finds it at its poll */
+        fb.held = 0;
+        tcheck(ok && skl_bcs_wait(&d, &b, seq, 50) == 0 && b.b_nirq == 1 &&
+            (frd(SKL_GT0_IIR) & SKL_GT0_BCS_USER) == 0,
+            "blitter: held by MI_SEMAPHORE_WAIT till the word is 1, then "
+            "woken by its interrupt, acknowledged");
+        ok = skl_bcs_hold(&d, &b, fb.gstatus + 64, 2) == 0 &&
+            skl_bcs_fence(&d, &b, &seq) == 0 &&
+            skl_bcs_wait(&d, &b, seq, 5) == -1 && skl_bcs_hung(&d, &b);
+        tcheck(ok && skl_bcs_reset(&d, &b, &why) == 0 && b.b_resets == 1 &&
+            skl_bcs_done(&b) == seq && frd(SKL_BCS_START) == fb.gring &&
+            (frd(SKL_BCS_CTL) & SKL_RING_ENABLE) != 0 &&
+            frd(SKL_BCS_IMR) == ~SKL_BCS_USER && !fb.held,
+            "blitter: a hang found, the engine reset by GDRST, the ring "
+            "set up again");
+        tcheck(skl_bcs_fence(&d, &b, &seq) == 0 &&
+            skl_bcs_wait(&d, &b, seq, 50) == 0 && !skl_bcs_hung(&d, &b),
+            "blitter: a fence passed after the reset");
+        tcheck(skl_bcs_stop(&d, &b) == 0 &&
+            skl_bcs_check(&d, &b, &got, &want) == 0 &&
+            (frd(SKL_MASTER_INT_CTL) & SKL_MASTER_ENABLE) == 0 &&
+            frd(SKL_BCS_IMR) == ~0u, "blitter: stopped, the interrupt "
+            "registers as found");
+        b.b_irqwait = NULL;
+
         *fake_reg(SKL_BCS_GFX_MODE, 1) = SKL_GFX_MODE_EXECLIST;
         tcheck(skl_bcs_start(&d, &b, &why) == -1 && strstr(why, "execlist")
             != NULL, "blitter: refused in execlist mode");
@@ -2232,7 +2430,7 @@ main(int argc, char **argv)
         else if (find(found, sizeof(found)) == 0)
                 path = found;
         else
-                die("no Skylake GPU");
+                die("no Skylake or Kaby Lake GPU");
         attach(path);
         summary(s.mmio);
         if (dump)

@@ -6,7 +6,7 @@
 .Os Belka
 .Sh NAME
 .Nm skld
-.Nd a Skylake display driver in user mode
+.Nd a Skylake and Kaby Lake display driver in user mode
 .Sh SYNOPSIS
 .Nm
 .Op Fl delrstv
@@ -17,8 +17,12 @@
 .Sh DESCRIPTION
 .Nm
 drives the display of an Intel Skylake GPU (HD Graphics and Iris
-5xx) from user mode, through the GPU's PCI handle and libgfx.
-Given no handle, it takes the first Skylake GPU it finds.
+5xx) or Kaby Lake GPU (HD and UHD Graphics 6xx, Iris Plus 6xx) from
+user mode, through the GPU's PCI handle and libgfx.
+Kaby Lake's GPU is Skylake's generation, and
+.Nm
+drives both alike.
+Given no handle, it takes the first such GPU it finds.
 It keeps the mode the firmware set, or with
 .Fl m
 sets another on the same HDMI or DVI port.
@@ -101,8 +105,10 @@ Instead, test each part against the GPU: the GTT entries, writes
 through the aperture reaching memory, flips, each of the two buffers
 shown for a second with no underrun or GTT fault, the cursor (and it
 shown for a second likewise), the blitter (a fence written back, a
-fill exact to the pixel, a copy, an overlapping copy, and a fill a
-pixel round the ring several times, then stopped as found), the
+fill exact to the pixel, a copy, an overlapping copy, a fill a pixel
+round the ring several times, the engine held by a semaphore and let
+go by the CPU, a hang found and the engine reset, a fill after it,
+then stopped as found), the
 console lent and taken back, no IOMMU faults, and the display
 restored; then
 say how many checks failed.
@@ -145,6 +151,13 @@ itself; it is drained and stopped, and its ring registers put back,
 before
 .Nm
 exits.
+Each fence ends with a user interrupt, which wakes
+.Nm
+through the GPU's MSI; with no MSI, fences are polled.
+A blitter whose active head stops moving with commands left is hung;
+.Nm
+resets that engine alone; fences not yet passed then read as passed,
+and the work before them is lost.
 .Sh CAVEATS
 Only plane 1 of a pipe the firmware left running is used; a pipe it
 did not set up stays off.
@@ -169,6 +182,7 @@ Programmer's Reference Manuals: Volume 2c (Registers), Volume 4
 (Configurations), Volume 5 (Memory Views), Volume 6 (Command Stream
 Programming), Volume 11 (Blitter) and Volume 12 (Display); the
 commands' layouts are from the Kaby Lake Volume 2a (Instructions),
-whose blitter and MI commands Skylake shares.
+whose blitter and MI commands Skylake shares, and the Kaby Lake device
+IDs from its Volume 4.
 The EDID is read as VESA's E-EDID standard describes, and the timings
 of CTA-861 video codes are the CTA-861 standard's.

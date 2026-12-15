@@ -675,10 +675,10 @@ status "gfxtest: a claim of the RV100" 0 sh -c 'p=$(dmesg | sed -n "s/^pci \([0-
 # Without the IOMMU the chip may not be claimed, which is right.
 status "rv100d: the RV100 driver's own test" 0 sh -c '/usr/sbin/rv100d -t >/tmp/rv100d.log 2>&1; r=$?; cat /tmp/rv100d.log; [ $r -eq 0 ] && grep -q "rv100d: test: 0 failures" /tmp/rv100d.log && exit 0; grep -q "cannot enable" /tmp/rv100d.log && ! dmesg | grep -q "interrupt remapping on" && exit 0; exit 1'
 
-# skld, the Skylake display driver: its state dump checked against a
-# made-up register file, and, QEMU having no Skylake GPU, none found.
+# skld, the Skylake and Kaby Lake display driver: its own test against
+# a made-up register file, and, QEMU having no such GPU, none found.
 status "skld: the state dump's own test" 0 sh -c '/usr/sbin/skld -T 2>&1 | tee /tmp/skld.log; grep -q "skld: test: 0 failures" /tmp/skld.log'
-status "skld: no Skylake GPU here" 0 sh -c 'o=$(/usr/sbin/skld 2>&1); r=$?; echo "$o"; [ $r -eq 1 ] && echo "$o" | grep -q "no Skylake GPU"'
+status "skld: no Skylake or Kaby Lake GPU here" 0 sh -c 'o=$(/usr/sbin/skld 2>&1); r=$?; echo "$o"; [ $r -eq 1 ] && echo "$o" | grep -q "no Skylake or Kaby Lake GPU"'
 
 # par: the reports of made traces (partest), then live: a command's
 # calls with their data, a capture saved and replayed, the whole

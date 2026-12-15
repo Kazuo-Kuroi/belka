@@ -302,6 +302,11 @@
 #define   SKL_MI_MODE_IDLE      (1u << 9)       /* read only */
 #define SKL_BCS_GFX_MODE        0x2229c         /* masked */
 #define   SKL_GFX_MODE_EXECLIST (1u << 15)
+#define SKL_BCS_IMR             0x220a8         /* the engine's own mask */
+#define   SKL_BCS_USER          1u              /* MI_USER_INTERRUPT */
+#define SKL_BCS_RESET_CTRL      0x220d0         /* masked */
+#define   SKL_RESET_REQUEST     1u
+#define   SKL_RESET_READY       2u
 #define SKL_MASKED(b)           ((uint32_t)(b) << 16 | (b))
 #define SKL_UNMASKED(b)         ((uint32_t)(b) << 16)
 
@@ -314,8 +319,29 @@
 #define SKL_GTSP1               0x130044
 #define   SKL_FORCEWAKE_KERNEL  1u
 
+/* A soft reset of one domain; the bit clears when it is done. */
+#define SKL_GDRST               0x941c
+#define   SKL_GDRST_BLITTER     (1u << 3)
+
+/*
+ * Interrupts: GT Interrupt 0's ISR, IMR, IIR and IER (bits 31:16 the
+ * blitter's, as its engine's bits 15:0), and the master enable.
+ */
+#define SKL_MASTER_INT_CTL      0x44200
+#define   SKL_MASTER_ENABLE     (1u << 31)
+#define SKL_GT0_ISR             0x44300
+#define SKL_GT0_IMR             0x44304
+#define SKL_GT0_IIR             0x44308
+#define SKL_GT0_IER             0x4430c
+#define   SKL_GT0_BCS_USER      (1u << 16)
+
 /* Commands: MI (client 0) and 2D (client 2). */
 #define SKL_MI_NOOP             0u
+#define SKL_MI_USER_INTERRUPT   (0x02u << 23)
+#define SKL_MI_SEMAPHORE_WAIT   (0x1cu << 23)   /* 4 DWords */
+#define   SKL_SEM_GGTT          (1u << 22)
+#define   SKL_SEM_POLL          (1u << 15)
+#define   SKL_SEM_EQUAL         (4u << 12)      /* go on when equal */
 #define SKL_MI_FLUSH_DW         (0x26u << 23)
 #define   SKL_FLUSH_POST_QWORD  (1u << 14)      /* write the immediate data */
 #define   SKL_FLUSH_LEN_QWORD   3u              /* 5 DWords in all */
