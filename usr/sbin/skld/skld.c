@@ -8,6 +8,8 @@
  * skld: drives a Skylake or Kaby Lake GPU's display from user mode.
  *
  *      skld [-derstv] [/dev/pci/B:DD.F]
+ *      skld -S [-m mode] [-p socket] [-g group] [/dev/pci/B:DD.F]
+ *      skld -S -F [-p socket] [-g group]
  *      skld -T
  *
  * It claims the GPU (the first it finds, if none is named),
@@ -33,6 +35,12 @@
  * device and DisplayPort receiver) and the blitter's ring (a made-up
  * blitter that runs it) against a made-up register file, with no GPU.
  *
+ * With -S it serves the display protocol (usr/lib/libdisplay) to a
+ * display server, as a display manager starts it (skl_serve.c): the
+ * display taken on a buffer lent to the console, then the client's
+ * modes, buffers (GPU memory, passed by descriptor), presents and
+ * cursor. -F serves a made-up GPU instead, for the protocol's test.
+ *
  * The kernel console stops drawing on the firmware's framebuffer once
  * the GPU is claimed, so on a machine whose console is that
  * framebuffer, run it over the network or a serial line. Having put the
@@ -52,8 +60,16 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+
+#include <fcntl.h>
+#include <grp.h>
 
 #include "skl.h"
+#include "../../lib/libdisplay/display.h"
 
 #define INTEL_VENDOR    0x8086
 #define WATCHDOG_MS     5000
@@ -62,6 +78,9 @@
 static const char *prog = "skld";
 static int failures, verbose;
 static const char *modespec;    /* -m: "best", WxH or WxH@Hz */
+static int modeidx = -1;        /* -S: a mode of the list, chosen */
+static struct skl_edid edid_found;      /* choose_mode's, if have_edid */
+static int have_edid;
 static volatile sig_atomic_t stopping;
 
 /* The claim, and what skld has made of it. */
@@ -101,8 +120,11 @@ static void
 usage(void)
 {
         fprintf(stderr, "usage: %s [-delrstv] [-m mode] [/dev/pci/B:DD.F]\n"
+            "       %s -S [-m mode] [-p socket] [-g group] "
+            "[/dev/pci/B:DD.F]\n"
+            "       %s -S -F [-p socket] [-g group]\n"
             "       %s -T\n"
-            "mode: best, WxH or WxH@Hz\n", prog, prog);
+            "mode: best, WxH or WxH@Hz\n", prog, prog, prog, prog);
         exit(2);
 }
 
@@ -509,6 +531,8 @@ choose_mode(struct skl_disp *d, const char *spec, struct skl_mode *list,
         if (!got)
                 fprintf(stderr, "%s: DDI %s: no EDID (%s); the mode found "
                     "only\n", prog, skl_ddi_name(d->sd_out.so_ddi), *why);
+        if ((have_edid = got) != 0)
+                edid_found = e;
         *n = skl_mode_list(got ? &e : NULL, &d->sd_out.so_fw, list,
             SKL_EDID_MODES + SKL_EDID_VICS + 1);
         if (parse_mode(spec, &w, &h, &hz) != 0) {
@@ -558,8 +582,11 @@ set_mode(const char **why)
         struct skl_mode list[SKL_EDID_MODES + SKL_EDID_VICS + 1];
         const struct skl_out *o = &s.d.sd_out;
         unsigned int n = 0;
-        int i = choose_mode(&s.d, modespec, list, &n, why);
+        int i = choose_mode(&s.d, modespec != NULL ? modespec : "best", list,
+            &n, why);
 
+        if (modeidx >= 0)
+                i = modeidx < (int)n ? modeidx : -1;
         if (i < 0)
                 return -1;
         printf("%s: setting ", prog);
@@ -613,7 +640,7 @@ prepare_display(const char **why)
         uint64_t gmsize = ggms == 0 ? 0 : (uint64_t)1 << (29 + ggms);
 
         if (skl_disp_find(&s.d, &io, why) != 0 ||
-            (modespec != NULL && set_mode(why) != 0) ||
+            ((modespec != NULL || modeidx >= 0) && set_mode(why) != 0) ||
             skl_disp_layout(&s.d, aperture, gmsize, why) != 0) {
                 errno = 0;      /* not a system error */
                 return -1;
@@ -2463,16 +2490,426 @@ self_test(void)
         return failures;
 }
 
+/* --- The display service (-S; with -F on the made-up GPU). --- */
+
+static const char *sockpath = DSP_SOCKET;
+static const char *sockgroup;
+static struct skl_host host;
+
+/* The output's name and size, from its port and monitor. */
+static void
+host_name(struct skl_host *h)
+{
+        snprintf(h->h_name, sizeof(h->h_name), "DDI-%s%s%s",
+            skl_ddi_name(h->h_d->sd_out.so_ddi), have_edid &&
+            edid_found.se_name[0] != '\0' ? ": " : "",
+            have_edid ? edid_found.se_name : "");
+        h->h_mmw = have_edid ? edid_found.se_hcm * 10 : 0;
+        h->h_mmh = have_edid ? edid_found.se_vcm * 10 : 0;
+}
+
+/*
+ * The modes to offer, and the preferred and current ones: the list
+ * -m chooses from, before any mode is set.
+ */
+static int
+host_modes(struct skl_host *h, const char **why)
+{
+        int i = choose_mode(h->h_d, modespec != NULL ? modespec : "best",
+            h->h_modes, &h->h_nmodes, why);
+
+        h->h_pref = h->h_cur = -1;
+        for (unsigned int k = 0; k < h->h_nmodes; k++) {
+                if (h->h_modes[k].sm_src == 'P' && h->h_pref < 0)
+                        h->h_pref = (int)k;
+                if (h->h_modes[k].sm_src == 'F' && h->h_cur < 0)
+                        h->h_cur = (int)k;
+        }
+        if (modespec != NULL) {
+                if (i < 0)
+                        return -1;
+                h->h_cur = i;
+        }
+        if (h->h_pref < 0)
+                h->h_pref = h->h_cur;
+        host_name(h);
+        return h->h_nmodes > 0 ? 0 : -1;
+}
+
+/* The real GPU's: */
+
+static void
+real_pet(struct skl_host *h)
+{
+        (void)h;
+        pet();
+}
+
+/*
+ * The display taken on the console's buffer, lent to the console: in
+ * the mode modeidx chooses (-1: as found, or -m's). 0, or -1 with *why.
+ */
+static int
+display_up(const char **why)
+{
+        if (prepare(why) != 0)
+                return -1;
+        for (unsigned int b = 0; b < SKL_NBUF; b++)
+                fill(b, 0, 0, s.d.sd_width, s.d.sd_height, 0);
+        memset((void *)(uintptr_t)(s.ap + s.d.sd_cursor), 0,
+            (size_t)SKL_CUR_PAGES * PAGE);
+        ap_sync();
+        s.taken = 1;
+        if (skl_disp_take(&s.d) != 0) {
+                *why = "the display did not take skld's buffer";
+                return -1;
+        }
+        skl_flip(&s.d, SKL_CONS_BUF);
+        if (skl_flip_wait(&s.d, 200) != 0) {
+                *why = "the display did not take the console's buffer";
+                return -1;
+        }
+        if (cons_lend(0) != 0)
+                fprintf(stderr, "%s: the console keeps its display: %s\n",
+                    prog, strerror(errno));
+        say_display();
+        return 0;
+}
+
+/* The display as found, skld's pages freed. */
+static void
+display_down(void)
+{
+        (void)cons_reclaim();
+        if (s.taken && skl_disp_restore(&s.d) != 0) {
+                s.restored = 0;
+                fprintf(stderr, "%s: the display did not take the "
+                    "firmware's surface back\n", prog);
+        }
+        s.taken = 0;
+        (void)restore_mode();
+        skl_ggtt_unmap(&s.d);
+        skl_disp_free(&s.d);
+        if (s.store != NULL)
+                gfx_dma_free(s.gd, s.store);
+        s.store = NULL;
+}
+
+static int
+real_setmode(struct skl_host *h, unsigned int i, const char **why)
+{
+        int old = modeidx;
+
+        display_down();
+        /* The mode found is set by leaving it. */
+        modeidx = h->h_modes[i].sm_src == 'F' ? -1 : (int)i;
+        if (modeidx < 0)
+                modespec = NULL;
+        if (display_up(why) == 0)
+                return 0;
+        display_down();
+        modeidx = old;
+        if (display_up(&(const char *){ "" }) != 0)
+                die("the display could not be taken again");
+        return -1;
+}
+
+static int
+real_buf_new(struct skl_host *h, unsigned int i, struct skl_sbuf *b)
+{
+        struct gfx_dma *dm;
+        int fd;
+
+        (void)h;
+        if ((dm = gfx_dma_alloc(s.gd, (size_t)s.d.sd_fbpages * PAGE,
+            SKL_PTE_ADDR | 0xfff, GFX_DMA_SG)) == NULL)
+                return -1;
+        if (skl_ggtt_slot(&s.d, i, dm->gdm_pages) != 0) {
+                (void)skl_ggtt_slot(&s.d, i, NULL);
+                gfx_dma_free(s.gd, dm);
+                errno = EIO;
+                return -1;
+        }
+        if ((fd = gfx_dma_export(s.gd, dm)) < 0) {
+                int e = errno;
+
+                (void)skl_ggtt_slot(&s.d, i, NULL);
+                gfx_dma_free(s.gd, dm);
+                errno = e;
+                return -1;
+        }
+        b->sb_fd = fd;
+        b->sb_va = dm->gdm_va;
+        b->sb_size = dm->gdm_size;
+        b->sb_priv = dm;
+        return 0;
+}
+
+static void
+real_buf_free(struct skl_host *h, unsigned int i, struct skl_sbuf *b)
+{
+        (void)h;
+        (void)skl_ggtt_slot(&s.d, i, NULL);
+        gfx_dma_free(s.gd, b->sb_priv);
+}
+
+static volatile uint32_t *
+real_cursor(struct skl_host *h)
+{
+        (void)h;
+        return (volatile uint32_t *)(s.ap + s.d.sd_cursor);
+}
+
+static void
+real_cursor_sync(struct skl_host *h)
+{
+        (void)h;
+        ap_sync();
+}
+
+/* The made-up GPU's: memory from /dev/shm, made-up device addresses. */
+
+static uint64_t *fake_store;
+static uint32_t fake_cur[SKL_CUR_SIZE * SKL_CUR_SIZE];
+static unsigned int fake_nbufs;
+
+struct fake_buf {
+        uint64_t        *pages;
+        void            *va;
+        size_t          size;
+};
+
+static void
+fake_pet(struct skl_host *h)
+{
+        (void)h;
+}
+
+static int
+fake_setmode(struct skl_host *h, unsigned int i, const char **why)
+{
+        (void)h;
+        (void)i;
+        *why = "the made-up GPU keeps the mode it has";
+        return -1;
+}
+
+static int
+fake_buf_new(struct skl_host *h, unsigned int i, struct skl_sbuf *b)
+{
+        struct fake_buf *fb_ = calloc(1, sizeof(*fb_));
+        char name[64];
+        int fd, e;
+
+        (void)h;
+        if (fb_ == NULL)
+                return -1;
+        fb_->size = (size_t)s.d.sd_fbpages * PAGE;
+        snprintf(name, sizeof(name), "/skld-fake-%d-%u", (int)getpid(),
+            fake_nbufs++);
+        if ((fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600)) < 0)
+                goto fail;
+        (void)shm_unlink(name);
+        if (ftruncate(fd, (off_t)fb_->size) != 0 ||
+            (fb_->va = mmap(NULL, fb_->size, PROT_READ | PROT_WRITE,
+            MAP_SHARED, fd, 0)) == MAP_FAILED ||
+            (fb_->pages = calloc(s.d.sd_fbpages, sizeof(uint64_t))) == NULL)
+                goto fail;
+        for (uint32_t k = 0; k < s.d.sd_fbpages; k++)
+                fb_->pages[k] = 0x4000000000ull + ((uint64_t)i << 30) +
+                    (uint64_t)k * PAGE;
+        if (skl_ggtt_slot(&s.d, i, fb_->pages) != 0) {
+                errno = EIO;
+                goto fail;
+        }
+        b->sb_fd = fd;
+        b->sb_va = fb_->va;
+        b->sb_size = fb_->size;
+        b->sb_priv = fb_;
+        return 0;
+fail:
+        e = errno;
+        if (fb_->va != NULL && fb_->va != MAP_FAILED)
+                (void)munmap(fb_->va, fb_->size);
+        if (fd >= 0)
+                close(fd);
+        free(fb_->pages);
+        free(fb_);
+        errno = e;
+        return -1;
+}
+
+static void
+fake_buf_free(struct skl_host *h, unsigned int i, struct skl_sbuf *b)
+{
+        struct fake_buf *fb_ = b->sb_priv;
+
+        (void)h;
+        (void)skl_ggtt_slot(&s.d, i, NULL);
+        (void)munmap(fb_->va, fb_->size);
+        free(fb_->pages);
+        free(fb_);
+}
+
+static volatile uint32_t *
+fake_cursor(struct skl_host *h)
+{
+        (void)h;
+        return fake_cur;
+}
+
+static void
+fake_cursor_sync(struct skl_host *h)
+{
+        (void)h;
+}
+
+/* The made-up GPU's display taken, as display_up takes the real one. */
+static void
+fake_up(void)
+{
+        struct skl_io io = { fake_rd, fake_wr, NULL };
+        const char *why = "";
+        size_t n;
+
+        if ((fk.ggtt = calloc(FAKE_GGTT_WORDS, sizeof(uint32_t))) == NULL)
+                die("no memory");
+        fake_reset();
+        memset(&fd, 0, sizeof(fd));
+        fake_edid_make();               /* the monitor on DDI B */
+        if (skl_disp_find(&s.d, &io, &why) != 0 ||
+            host_modes(&host, &why) != 0 ||
+            skl_disp_find(&s.d, &io, &why) != 0 ||
+            skl_disp_layout(&s.d, 256u << 20, 4ull << 30, &why) != 0) {
+                errno = 0;
+                die("the made-up GPU: %s", why);
+        }
+        n = skl_disp_npages(&s.d);
+        if ((fake_store = calloc(n, sizeof(uint64_t))) == NULL)
+                die("no memory");
+        for (size_t k = 0; k < n; k++)
+                fake_store[k] = 0x2000000000ull + (uint64_t)k * PAGE;
+        if (skl_ggtt_map(&s.d, fake_store, n) != 0 ||
+            skl_disp_take(&s.d) != 0) {
+                errno = 0;
+                die("the made-up GPU: the display cannot be taken");
+        }
+        skl_flip(&s.d, SKL_CONS_BUF);
+        (void)skl_flip_wait(&s.d, 200);
+}
+
+/* The listening socket at path, for the owner (and -g's group). */
+static int
+listen_on(const char *path)
+{
+        struct sockaddr_un sun = { .sun_family = AF_UNIX };
+        struct stat st;
+        mode_t mode = 0600;
+        gid_t gid = (gid_t)-1;
+        int ls;
+
+        if (strlen(path) >= sizeof(sun.sun_path)) {
+                errno = ENAMETOOLONG;
+                die("%s", path);
+        }
+        if (sockgroup != NULL) {
+                struct group *g = getgrnam(sockgroup);
+
+                if (g == NULL) {
+                        errno = 0;
+                        die("no group %s", sockgroup);
+                }
+                gid = g->gr_gid;
+                mode = 0660;
+        }
+        strcpy(sun.sun_path, path);
+        if (lstat(path, &st) == 0 && S_ISSOCK(st.st_mode))
+                (void)unlink(path);     /* a previous skld's */
+        if ((ls = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0)) < 0 ||
+            bind(ls, (struct sockaddr *)&sun, sizeof(sun)) != 0 ||
+            chmod(path, mode) != 0 ||
+            (gid != (gid_t)-1 && chown(path, (uid_t)-1, gid) != 0) ||
+            listen(ls, 4) != 0)
+                die("%s", path);
+        return ls;
+}
+
+static void
+serve(const char *path, int fake)
+{
+        struct sigaction sa;
+        const char *why = "";
+        int ls;
+
+        memset(&host, 0, sizeof(host));
+        host.h_d = &s.d;
+        if (fake) {
+                host.h_pet = fake_pet;
+                host.h_buf_new = fake_buf_new;
+                host.h_buf_free = fake_buf_free;
+                host.h_setmode = fake_setmode;
+                host.h_cursor = fake_cursor;
+                host.h_cursor_sync = fake_cursor_sync;
+                fake_up();
+        } else {
+                struct skl_io io = { mmio_rd, mmio_wr, s.mmio };
+
+                host.h_pet = real_pet;
+                host.h_buf_new = real_buf_new;
+                host.h_buf_free = real_buf_free;
+                host.h_setmode = real_setmode;
+                host.h_cursor = real_cursor;
+                host.h_cursor_sync = real_cursor_sync;
+                if (skl_disp_find(&s.d, &io, &why) != 0 ||
+                    host_modes(&host, &why) != 0) {
+                        errno = 0;
+                        die("%s: %s", path, why);
+                }
+                if (display_up(&why) != 0) {
+                        display_down();
+                        errno = 0;
+                        die("%s: %s", path, why);
+                }
+        }
+        ls = listen_on(sockpath);
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = on_signal;
+        sigemptyset(&sa.sa_mask);
+        (void)sigaction(SIGTERM, &sa, NULL);
+        (void)sigaction(SIGINT, &sa, NULL);
+        (void)signal(SIGPIPE, SIG_IGN);
+        printf("%s: serving %s, %s %ux%u\n", prog, sockpath, host.h_name,
+            s.d.sd_width, s.d.sd_height);
+        (void)skl_serve(&host, ls, &stopping);
+        close(ls);
+        (void)unlink(sockpath);
+        if (!fake)
+                display_down();
+        printf("%s: stopped\n", prog);
+}
+
 int
 main(int argc, char **argv)
 {
         static char found[64];
         const char *path;
         int c, dump = 0, raw = 0, scene = 0, test = 0, selftest = 0;
-        int edid = 0, list = 0;
+        int edid = 0, list = 0, service = 0, fake = 0;
 
-        while ((c = getopt(argc, argv, "delm:rstvT")) != -1) {
+        while ((c = getopt(argc, argv, "deFg:lm:p:rSstvT")) != -1) {
                 switch (c) {
+                case 'F':
+                        fake = 1;
+                        break;
+                case 'g':
+                        sockgroup = optarg;
+                        break;
+                case 'p':
+                        sockpath = optarg;
+                        break;
+                case 'S':
+                        service = 1;
+                        break;
                 case 'd':
                         dump = 1;
                         break;
@@ -2504,14 +2941,22 @@ main(int argc, char **argv)
                         usage();
                 }
         }
-        if (argc - optind > 1 || scene + test + selftest > 1 ||
+        if (argc - optind > 1 || scene + test + selftest + service > 1 ||
             (selftest && (dump || edid || list || modespec != NULL ||
             argc > optind)) ||
-            (modespec != NULL && !list && !scene && !test))
+            (modespec != NULL && !list && !scene && !test && !service) ||
+            (fake && (!service || dump || edid || list || modespec != NULL ||
+            argc > optind)) ||
+            ((sockgroup != NULL || sockpath != (const char *)DSP_SOCKET) &&
+            !service))
                 usage();
         setvbuf(stdout, NULL, _IOLBF, 0);
         if (selftest)
                 return self_test() == 0 ? 0 : 1;
+        if (fake) {
+                serve("the made-up GPU", 1);
+                return 0;
+        }
 
         if (optind < argc)
                 path = argv[optind];
@@ -2536,6 +2981,8 @@ main(int argc, char **argv)
                 printf("%s: test: %d failures\n", prog, failures);
         } else if (scene) {
                 show(path);
+        } else if (service) {
+                serve(path, 0);
         }
         /*
          * The display as the firmware left it: running still once the

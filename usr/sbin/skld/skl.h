@@ -13,7 +13,9 @@
  *     can be checked against a made-up register file;
  *   - the display it takes over (skl_disp.c);
  *   - a monitor's EDID (skl_edid.c), over GMBUS or a DisplayPort AUX
- *     channel, decoded.
+ *     channel, decoded;
+ *   - the display service (skl_serve.c), the display protocol served
+ *     over the display taken.
  */
 
 #ifndef _SKL_H_
@@ -21,6 +23,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <signal.h>
 #include <stdio.h>
 
 #include "../../lib/libgfx/gfx.h"
@@ -145,6 +148,7 @@ struct skl_disp {
         uint32_t        sd_cursor;
         uint32_t        sd_ring, sd_status;     /* the blitter's */
         uint64_t        *sd_old;        /* the range's entries, as found */
+        const uint64_t  *sd_pages;      /* skld's own pages, as mapped */
         int             sd_mapped;
         uint32_t        sd_ctl;         /* PLANE_CTL, as skld sets it */
         unsigned int    sd_front;       /* the buffer shown */
@@ -166,7 +170,14 @@ int skl_disp_find(struct skl_disp *, const struct skl_io *, const char **);
 size_t skl_disp_npages(const struct skl_disp *);
 int skl_disp_layout(struct skl_disp *, uint64_t, uint64_t, const char **);
 int skl_ggtt_map(struct skl_disp *, const uint64_t *, size_t);
+/*
+ * Buffer slot i's entries pointed at pages (sd_fbpages of them), or with
+ * NULL back at skld's own: 0, or -1 if they do not read back.
+ */
+int skl_ggtt_slot(struct skl_disp *, unsigned int, const uint64_t *);
 void skl_ggtt_unmap(struct skl_disp *);
+uint32_t skl_live(const struct skl_disp *);     /* the surface shown */
+uint32_t skl_frame(const struct skl_disp *);    /* the frame counter */
 void skl_disp_free(struct skl_disp *);
 int skl_disp_take(struct skl_disp *);
 int skl_frame_wait(const struct skl_disp *, unsigned int, unsigned int);
@@ -328,5 +339,54 @@ int skl_bcs_reset(struct skl_disp *, struct skl_bcs *, const char **);
 int skl_bcs_stop(struct skl_disp *, struct skl_bcs *);
 uint32_t skl_bcs_check(const struct skl_disp *, const struct skl_bcs *,
     uint32_t *, uint32_t *);
+
+/* --- The display service (skl_serve.c). --- */
+
+/* A client's buffer: the memory behind a buffer slot. */
+struct skl_sbuf {
+        uint32_t        sb_id;          /* 0: the slot is free */
+        int             sb_fd;          /* to send; -1 once sent */
+        volatile uint8_t *sb_va;        /* skld's mapping, cached */
+        size_t          sb_size;
+        void            *sb_priv;       /* the host's */
+};
+
+#define SKL_MAXMODES    (SKL_EDID_MODES + SKL_EDID_VICS + 1)
+
+/*
+ * What the service needs of the program, which has the display taken
+ * (the console's buffer shown, and lent) before skl_serve(): the real
+ * GPU's (skld.c), or the made-up one's, for the protocol's test.
+ */
+struct skl_host {
+        struct skl_disp *h_d;
+        struct skl_mode h_modes[SKL_MAXMODES];
+        unsigned int    h_nmodes;
+        int             h_cur, h_pref;  /* indices, or -1 */
+        char            h_name[32];
+        unsigned int    h_mmw, h_mmh;
+        void            (*h_pet)(struct skl_host *);
+        /* Memory for buffer slot i: mapped, exported, in the GTT. */
+        int             (*h_buf_new)(struct skl_host *, unsigned int,
+                            struct skl_sbuf *);
+        /* And freed, the slot's entries back on skld's own pages. */
+        void            (*h_buf_free)(struct skl_host *, unsigned int,
+                            struct skl_sbuf *);
+        /*
+         * Mode i set, the display taken again on the console's buffer
+         * (h_d's size changed): 0, or -1 with *why, the display as it
+         * was if it can be.
+         */
+        int             (*h_setmode)(struct skl_host *, unsigned int,
+                            const char **);
+        volatile uint32_t *(*h_cursor)(struct skl_host *);  /* its pixels */
+        void            (*h_cursor_sync)(struct skl_host *);
+};
+
+/*
+ * Serve display clients on the listening socket s (display.h) until
+ * *stop: 0, or -1 if the display could not be kept.
+ */
+int skl_serve(struct skl_host *, int, volatile const sig_atomic_t *);
 
 #endif /* _SKL_H_ */

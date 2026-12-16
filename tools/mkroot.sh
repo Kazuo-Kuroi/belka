@@ -443,6 +443,7 @@ if [ $test -eq 1 ]; then
         install_prog pcitest usr/tests/pcitest
         install_prog inputtest usr/tests/inputtest
         install_prog shmtest usr/tests/shmtest
+        install_prog disptest usr/tests/disptest
         install_prog uvnettest usr/tests/uvnettest
         install_prog dlpromisc usr/tests/dlpromisc
         install_prog detachtest usr/tests/detachtest

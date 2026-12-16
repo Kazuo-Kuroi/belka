@@ -8062,3 +8062,52 @@ one unlinked, passed over a socket, drawn into by the receiver, grown
 while mapped and mapped larger, shrinking refused while mapped; msync;
 shared anonymous memory across fork. utiltest checks /dev/shm is
 mounted.
+
+## skld serves the display protocol (2026-12-15)
+
+Stage 8 of the Skylake driver: `skld -S` makes the display a service a
+display server (Ukiyoe) drives, as DRM's mode setting and dumb buffers
+do on Linux. The choices, the user's:
+
+- **A generic protocol** (`usr/lib/libdisplay`): `display.h` defines
+  the messages and a client library; skld serves it first, and rv100d
+  or a QEMU driver could later, so Ukiyoe's Belka backend targets the
+  protocol, not skld. A local stream socket, `/var/run/display` by
+  default; a header (type, length, sequence, error) and a body; a
+  reply echoes its request's sequence; events have sequence 0; a
+  buffer's descriptor rides with its reply (SCM_RIGHTS).
+- **Scanout buffers, no copy.** A buffer is the GPU claim's own DMA
+  memory, exported (`PCIIOC_DMAEXPORT`) and passed to the client, which
+  maps it cached and draws into it. Each is its own allocation, put in
+  a buffer slot's GTT entries, so a client never holds skld's other
+  pages (the console's buffer, the cursor, the blitter's ring). The
+  display engine does not snoop the CPU's caches: a present names its
+  damage, and skld writes back those lines (CLFLUSH) before arming the
+  surface. A present is mailbox-like: it arms at once, and the client
+  is told (`DSP_EV_PRESENTED`) when the surface is live; one replaced
+  before then is never said to be shown.
+- **One master.** One client drives the display; another's first
+  request is answered EBUSY. When it goes, skld shows the console's
+  buffer (lent to the kernel console all along, which also shows it at
+  a panic) and frees its buffers.
+- **Started by a display manager**, not rc.d. There is none yet; skld
+  stays in the foreground, its socket the owner's (0600) or a group's
+  (`-g`, 0660).
+
+**Limits:** one output (the pipe the firmware set up), two buffers of
+the mode's size, XRGB8888, no scaling. A mode change tears the display
+down to the firmware's state and takes it again in the new mode, as
+`-s` and `-m` do, and needs the buffers freed first (EBUSY). Flips are
+found by polling the live surface (2 ms while one waits), as the
+display's interrupts are not used yet. A client that stops halfway
+through a request holds the service.
+
+**Testing:** `skld -S -F` serves the made-up GPU of `skld -T` (its
+registers, EDID and GTT in memory, buffers from /dev/shm), and
+`disptest` (test-boot) drives it through libdisplay: the output and
+modes, setting the current one and being refused others, buffers made
+and refused (wrong size, a third), presents and their events, the
+cursor, freeing the shown buffer, a second client refused, a new one
+taken once the first has gone, and the socket removed at exit. The
+real GPU's path (DMA buffers in the GTT, flips, mode changes) runs only
+on the NUC.

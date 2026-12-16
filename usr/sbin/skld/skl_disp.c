@@ -284,6 +284,7 @@ skl_ggtt_map(struct skl_disp *d, const uint64_t *pages, size_t npages)
                 return -1;
         }
         scratch = pages[npages - 1];
+        d->sd_pages = pages;
         for (uint32_t i = 0; i < d->sd_npte; i++)
                 d->sd_old[i] = pte_rd(d, first + i);
         d->sd_mapped = 1;
@@ -307,6 +308,39 @@ skl_ggtt_map(struct skl_disp *d, const uint64_t *pages, size_t npages)
         for (uint32_t i = 0; i < d->sd_npte && !bad; i++)
                 bad = (pte_rd(d, first + i) & SKL_PTE_PRESENT) == 0;
         return bad ? -1 : 0;
+}
+
+int
+skl_ggtt_slot(struct skl_disp *d, unsigned int i, const uint64_t *pages)
+{
+        uint32_t first = d->sd_buf[i] / PAGE;
+        int bad = 0;
+
+        if (i >= SKL_NBUF || !d->sd_mapped || d->sd_pages == NULL) {
+                errno = EINVAL;
+                return -1;
+        }
+        if (pages == NULL)
+                pages = d->sd_pages + (size_t)i * d->sd_fbpages;
+        for (uint32_t k = 0; k < d->sd_fbpages; k++)
+                pte_wr(d, first + k, (pages[k] & SKL_PTE_ADDR) |
+                    SKL_PTE_PRESENT);
+        for (uint32_t k = 0; k < d->sd_fbpages && !bad; k++)
+                bad = (pte_rd(d, first + k) & SKL_PTE_ADDR) !=
+                    (pages[k] & SKL_PTE_ADDR);
+        return bad ? -1 : 0;
+}
+
+uint32_t
+skl_live(const struct skl_disp *d)
+{
+        return SKL_SURF_ADDR(rd(d, SKL_PLANE_SURFLIVE(d->sd_pipe, 1)));
+}
+
+uint32_t
+skl_frame(const struct skl_disp *d)
+{
+        return rd(d, SKL_PIPE_FRMCNT(d->sd_pipe));
 }
 
 /* The entries found put back. */

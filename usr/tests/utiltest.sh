@@ -633,6 +633,10 @@ check "inputtest" "inputtest: 0 failures" /usr/tests/inputtest
 check "vfstab: /dev/shm" "swap /dev/shm tmpfs" awk '$2 == "/dev/shm" { print $1, $2, $3 }' /etc/mnttab
 check "shmtest" "shmtest: 0 failures" /usr/tests/shmtest
 
+# The display protocol (libdisplay) against skld's service on its
+# made-up GPU: outputs, modes, buffers, presents, the cursor, one client.
+check "disptest" "disptest: 0 failures" /usr/tests/disptest
+
 # A user-mode virtio-net driver (the function the boot leaves to user
 # drivers): it asks QEMU's gateway for its address by ARP.
 check "uvnettest" "uvnettest: 0 failures" /usr/tests/uvnettest

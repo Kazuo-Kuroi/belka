@@ -13,6 +13,16 @@
 .Op Fl m Ar mode
 .Op Ar /dev/pci/B:DD.F
 .Nm
+.Fl S
+.Op Fl m Ar mode
+.Op Fl p Ar socket
+.Op Fl g Ar group
+.Op Ar /dev/pci/B:DD.F
+.Nm
+.Fl S F
+.Op Fl p Ar socket
+.Op Fl g Ar group
+.Nm
 .Fl T
 .Sh DESCRIPTION
 .Nm
@@ -84,6 +94,49 @@ The mode found is set again on exit, before the claim ends.
 As
 .Fl d ,
 with every register read printed as its offset and value.
+.It Fl S
+Serve the display protocol
+.Pq Pa usr/lib/libdisplay/display.h
+to a display server, as a display manager starts it, until
+interrupted.
+.Nm
+takes over the pipe the firmware set up, in its mode or the one
+.Fl m
+names, shows a black buffer lent to the kernel console, and listens on
+.Pa /var/run/display ,
+or the
+.Ar socket
+.Fl p
+names, which only its owner may use, or with
+.Fl g
+its
+.Ar group
+too.
+One client at a time drives the display; another is refused
+.Er EBUSY .
+The client lists the output's modes (the one found, the EDID's
+detailed timings and CTA-861 codes) and sets one, the display taken
+again in it; asks for up to two buffers of the mode's size, which are
+GPU memory passed to it by descriptor and mapped; draws into one and
+presents it with its damage, which
+.Nm
+writes back from the CPU's caches before flipping to it at the next
+vertical blank, and is told when it is shown; and sets the cursor's
+image and position.
+When the client goes,
+.Nm
+shows the console's buffer again and frees its buffers.
+When interrupted, it puts the display back as
+.Fl s
+does.
+.It Fl F
+With
+.Fl S ,
+serve a made-up GPU instead, its registers a table in memory and its
+buffers in
+.Pa /dev/shm ,
+for testing the protocol where there is no Skylake GPU.
+It keeps its mode.
 .It Fl s
 Take over the pipe the firmware set up, in its mode, and show a test
 scene from

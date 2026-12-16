@@ -1502,17 +1502,39 @@ $(SYS_OBJ)/rv100d/%.o: usr/sbin/rv100d/%.c usr/sbin/rv100d/rv100.h \
 $(SYS_DIR)/rv100d: $(RV100D_OBJS) $(GFX_LIB) $(SYS_DEPS)
 	$(call SYS_LINK,$(RV100D_OBJS) $(GFX_LIB))
 
+# libdisplay (usr/lib/libdisplay): the display protocol, the drivers'
+# and their clients' (display.h); a static library.
+DSP_SRCS        := $(wildcard usr/lib/libdisplay/*.c)
+DSP_OBJS        := $(patsubst usr/lib/libdisplay/%.c,$(SYS_OBJ)/libdisplay/%.o,$(DSP_SRCS))
+DSP_LIB         := $(SYS_DIR)/libdisplay.a
+
+$(SYS_OBJ)/libdisplay/%.o: usr/lib/libdisplay/%.c \
+                usr/lib/libdisplay/display.h $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(DSP_LIB): $(DSP_OBJS)
+	rm -f $@
+	ar rcs $@ $^
+
+$(SYS_OBJ)/disptest.o: usr/tests/disptest.c usr/lib/libdisplay/display.h \
+                $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/disptest: $(SYS_OBJ)/disptest.o $(DSP_LIB) $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$< $(DSP_LIB))
+
 # skld (usr/sbin/skld): a Skylake display driver in user mode, on libgfx.
 SKLD_SRCS       := $(wildcard usr/sbin/skld/*.c)
 SKLD_OBJS       := $(patsubst usr/sbin/skld/%.c,$(SYS_OBJ)/skld/%.o,$(SKLD_SRCS))
 
 $(SYS_OBJ)/skld/%.o: usr/sbin/skld/%.c usr/sbin/skld/skl.h \
                 usr/sbin/skld/sklreg.h usr/lib/libgfx/gfx.h sys/sys/pciio.h \
+                usr/lib/libdisplay/display.h \
                 $(MLIBC)
 	@mkdir -p $(dir $@)
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
-$(SYS_DIR)/skld: $(SKLD_OBJS) $(GFX_LIB) $(SYS_DEPS)
-	$(call SYS_LINK,$(SKLD_OBJS) $(GFX_LIB))
+$(SYS_DIR)/skld: $(SKLD_OBJS) $(GFX_LIB) $(DSP_LIB) $(SYS_DEPS)
+	$(call SYS_LINK,$(SKLD_OBJS) $(GFX_LIB) $(DSP_LIB))
 
 $(SYS_OBJ)/fbtest.o: usr/tests/fbtest.c sys/sys/pciio.h $(MLIBC)
 	@mkdir -p $(dir $@)
