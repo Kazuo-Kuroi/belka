@@ -19,7 +19,9 @@
  * buffers, flipped each second for ten seconds, a cursor crossing the
  * screen, each present's event awaited and its latency said. With -m it
  * first sets the monitor's preferred mode, and at the end the one it
- * found. It says what it does as it goes, then the failures.
+ * found. It says what it does as it goes, then the failures. A SOCKET
+ * of "-" is the display a session was handed (DSP_FD, ukdm(8)), so
+ * that a ~/.session of "exec /usr/tests/disptest -" shows it working.
  */
 
 #define _DEFAULT_SOURCE
@@ -226,7 +228,7 @@ live(const char *path, int setpref)
         struct dsp_buf buf[2];
         struct dsp_size sz;
         struct dsp_state st;
-        struct dsp *d = dsp_open(path);
+        struct dsp *d = dsp_open(strcmp(path, "-") == 0 ? NULL : path);
         int n, cur = -1, pref = -1, made = 0, shown = 0;
         uint64_t worst = 0, sum = 0;
 
@@ -333,7 +335,7 @@ main(int argc, char **argv)
         int status = -1;
 
         setvbuf(stdout, NULL, _IOLBF, 0);
-        if (argc == 2 && argv[1][0] != '-')
+        if (argc == 2 && (argv[1][0] != '-' || strcmp(argv[1], "-") == 0))
                 return live(argv[1], 0);
         if (argc == 3 && strcmp(argv[1], "-m") == 0)
                 return live(argv[2], 1);
