@@ -8030,3 +8030,35 @@ messages' descriptors arriving apart, MSG_CTRUNC, read() closing them,
 MSG_CMSG_CLOEXEC, a child receiving one, a passed socket staying
 usable, and three cycles; the kernel's self-test then finds no open
 file left over.
+
+## Shared memory: /dev/shm, tmpfs shared mappings, msync (2026-12-15)
+
+A client draws its window into memory it shares with the display
+server: it makes a POSIX shared memory object (`shm_open`, then
+`shm_unlink` at once, so it has no name), sizes it, maps it, and passes
+the descriptor over the server's socket (SCM_RIGHTS), which maps it
+too. To make that work:
+
+- **/dev/shm.** mlibc's `shm_open` (musl's) opens files in `/dev/shm`.
+  devfs gains an empty `shm` directory, and vfstab mounts a tmpfs over
+  it at boot, opened to all (1777) by `mountall` as `/tmp` is.
+- **tmpfs maps shared and writable** (VFS_MAPWRITE). Its pages are its
+  storage (kept, never on the cache list), so a write fault maps the
+  page writable with nothing to write back. A mapped file may now grow,
+  as a client grows its buffer pool while it is mapped; shrinking one
+  still fails ETXTBSY, as a mapped page is held. (POSIX would let it
+  shrink and fault the pages past the end; that waits until a client
+  needs it.)
+- **msync** (262), which programs writing through shared mappings call
+  (the native ld's libelf now does, its output on /tmp): MS_SYNC writes
+  back each file a shared mapping in the range maps (VOP_PUTPAGE, the
+  whole file); MS_ASYNC leaves it to the flusher; MS_INVALIDATE has
+  nothing to do, as mappings and read() and write() share pages. An
+  unmapped range is ENOMEM.
+- `MAP_SHARED | MAP_ANON` memory was already shared across fork.
+
+**Tests.** shmtest (test-boot): an object shared by name with a child;
+one unlinked, passed over a socket, drawn into by the receiver, grown
+while mapped and mapped larger, shrinking refused while mapped; msync;
+shared anonymous memory across fork. utiltest checks /dev/shm is
+mounted.

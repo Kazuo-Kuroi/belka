@@ -198,6 +198,7 @@ static sy_call_t *const sysent[NSYSCALL] = {
         [SYS_getresgid] = sys_getresgid,
         [SYS_sendmsg] = sys_sendmsg,
         [SYS_recvmsg] = sys_recvmsg,
+        [SYS_msync] = sys_msync,
         [SYS_exit] = sys_exit,
         [SYS_fork] = sys_fork,
         [SYS_read] = sys_read,

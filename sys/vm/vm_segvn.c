@@ -466,3 +466,14 @@ segvn_fault(struct seg *seg, vaddr_t va, enum seg_rw rw)
                         return fc;
         }
 }
+
+/* The file a shared segment maps, for msync(); NULL if none. */
+struct vnode *
+segvn_shared_vnode(struct seg *seg)
+{
+        struct segvn_data *svd = seg->s_data;
+
+        if (seg->s_ops != &segvn_ops || svd->svd_type != MAP_SHARED)
+                return NULL;
+        return svd->svd_vp;
+}

@@ -15,6 +15,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <sys/cred.h>
 #include <sys/errno.h>
 #include <sys/file.h>
 #include <sys/mman.h>
@@ -176,6 +177,70 @@ sys_mmap(const uint64_t *args, uint64_t *rv)
 out:
         if (fp != NULL)
                 frele(fp);      /* the segment holds the vnode */
+        return error;
+}
+
+#define MSYNC_BATCH     16
+
+/*
+ * msync(addr, len, flags): the range must be mapped (ENOMEM). MS_SYNC
+ * writes back each file a shared mapping in it maps, whole (VOP_PUTPAGE,
+ * from which it returns written). MS_ASYNC leaves the writing to the
+ * flusher, and MS_INVALIDATE has nothing to do: mappings and read() and
+ * write() see the same pages.
+ */
+int
+sys_msync(const uint64_t *args, uint64_t *rv __unused)
+{
+        struct as *as = curproc->p_as;
+        vaddr_t addr = (vaddr_t)args[0], va, end;
+        size_t len = (size_t)args[1];
+        int flags = (int)args[2], error = 0;
+
+        if ((addr & PAGEOFFSET) != 0 ||
+            (flags & ~(MS_ASYNC | MS_SYNC | MS_INVALIDATE)) != 0 ||
+            (flags & (MS_ASYNC | MS_SYNC)) == (MS_ASYNC | MS_SYNC))
+                return EINVAL;
+        if (len > VM_USER_MAX)
+                return ENOMEM;
+        len = pround(len);
+        end = addr + len;
+        if (end < addr || end > VM_USER_MAX)
+                return ENOMEM;
+        for (va = addr; va < end && error == 0;) {
+                struct vnode *vps[MSYNC_BATCH];
+                unsigned int n = 0;
+
+                mraccess(&as->a_lock);
+                while (va < end && n < MSYNC_BATCH) {
+                        struct seg *seg = as_findseg(as, va);
+                        struct vnode *vp;
+                        unsigned int i;
+
+                        if (seg == NULL) {
+                                error = ENOMEM;
+                                break;
+                        }
+                        va = seg->s_base + seg->s_size;
+                        if ((flags & MS_SYNC) == 0 ||
+                            (vp = segvn_shared_vnode(seg)) == NULL)
+                                continue;
+                        for (i = 0; i < n && vps[i] != vp; i++)
+                                ;
+                        if (i == n) {
+                                VN_HOLD(vp);
+                                vps[n++] = vp;
+                        }
+                }
+                mrunlock(&as->a_lock);
+                for (unsigned int i = 0; i < n; i++) {
+                        int e = VOP_PUTPAGE(vps[i], 0, CRED());
+
+                        if (error == 0 && e != 0)
+                                error = EIO;
+                        VN_RELE(vps[i]);
+                }
+        }
         return error;
 }
 

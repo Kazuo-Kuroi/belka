@@ -212,8 +212,11 @@ tmpfs_setattr(struct vnode *vp, struct vattr *va, struct cred *cr __unused)
                         return EINVAL;
                 if (va->va_size < 0)
                         return EINVAL;
-                /* Mapped pages are held; they cannot be cut away. */
-                if (vp->v_nmap != 0)
+                /*
+                 * Mapped pages are held; they cannot be cut away. A
+                 * mapped file may grow (a client's shared buffer pool).
+                 */
+                if (vp->v_nmap != 0 && va->va_size < tn->tn_size)
                         return ETXTBSY;
         }
         mutex_lock(&tm->tm_lock);

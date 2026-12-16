@@ -628,6 +628,11 @@ status "truss -p" 0 sh -c '/bin/sleep 2 & p=$!; truss -o tr4 -p $p; grep -q "^ex
 check "pcitest" "pcitest: 0 failures" /usr/tests/pcitest
 check "inputtest" "inputtest: 0 failures" /usr/tests/inputtest
 
+# Shared memory: shm_open on /dev/shm (a tmpfs mounted at boot), a
+# buffer passed over a local socket, grown while mapped; MAP_ANON shared.
+check "vfstab: /dev/shm" "swap /dev/shm tmpfs" awk '$2 == "/dev/shm" { print $1, $2, $3 }' /etc/mnttab
+check "shmtest" "shmtest: 0 failures" /usr/tests/shmtest
+
 # A user-mode virtio-net driver (the function the boot leaves to user
 # drivers): it asks QEMU's gateway for its address by ARP.
 check "uvnettest" "uvnettest: 0 failures" /usr/tests/uvnettest

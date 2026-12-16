@@ -1463,6 +1463,12 @@ $(SYS_OBJ)/inputtest.o: usr/tests/inputtest.c sys/sys/input.h \
 $(SYS_DIR)/inputtest: $(SYS_OBJ)/inputtest.o $(SYS_DYNDEPS)
 	$(call SYS_DYNLINK,$<)
 
+$(SYS_OBJ)/shmtest.o: usr/tests/shmtest.c $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/shmtest: $(SYS_OBJ)/shmtest.o $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$<)
+
 # libgfx (usr/lib/libgfx): what user-mode graphics drivers share, a
 # static library linked into each.
 GFX_SRCS        := $(wildcard usr/lib/libgfx/*.c)

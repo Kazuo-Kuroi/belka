@@ -5,7 +5,8 @@
 # SPDX-License-Identifier: MIT
 #
 # The file systems /etc/vfstab marks to be mounted at boot (mount -a),
-# then /tmp open to all, as it must be (a tmpfs root starts as 0755).
+# then /tmp and /dev/shm (POSIX shared memory, shm_open) open to all,
+# as they must be (a tmpfs root starts as 0755).
 # Belka mounts them all at once, so this provides NetBSD's stages too.
 
 # PROVIDE: mountall mountcritlocal mountcritremote
@@ -21,7 +22,7 @@ mountall_start()
 {
         echo 'Mounting all file systems...'
         mount -a
-        chmod 1777 /tmp
+        chmod 1777 /tmp /dev/shm
 }
 
 mountall_stop()

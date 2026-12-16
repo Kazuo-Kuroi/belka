@@ -19,3 +19,4 @@
 /dev/vd0	-	/	ext2fs	1	no	-
 swap	-	/tmp	tmpfs	-	yes	-
 swap	-	/var/run	tmpfs	-	yes	-
+swap	-	/dev/shm	tmpfs	-	yes	-

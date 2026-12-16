@@ -49,5 +49,6 @@ struct segvn_data {
 
 int segvn_create(struct seg *, void *);
 int segvn_extend(struct seg *, size_t);
+struct vnode *segvn_shared_vnode(struct seg *);
 
 #endif /* _VM_SEG_VN_H_ */

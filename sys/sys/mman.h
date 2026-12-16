@@ -26,6 +26,10 @@
 #define MAP_FIXED       0x010
 #define MAP_ANON        0x100
 
+#define MS_ASYNC        0x1             /* msync() */
+#define MS_INVALIDATE   0x2
+#define MS_SYNC         0x4
+
 #define MAP_FAILED      ((void *)-1)
 
 #endif /* _SYS_MMAN_H_ */

@@ -182,7 +182,8 @@
 #define SYS_getresgid   259
 #define SYS_sendmsg     260
 #define SYS_recvmsg     261
+#define SYS_msync       262
 
-#define NSYSCALL        262     /* table size: UnixWare's 210, and Belka's */
+#define NSYSCALL        263     /* table size: UnixWare's 210, and Belka's */
 
 #endif /* _SYS_SYSCALL_H_ */

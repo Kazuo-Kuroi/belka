@@ -60,7 +60,7 @@
 
 enum { DV_ROOT, DV_PTS, DV_NULL, DV_ZERO, DV_TTY, DV_PTMX, DV_MNTTAB,
     DV_RANDOM, DV_URANDOM, DV_MSGBUF, DV_TRACE, DV_PCI, DV_UE0, DV_UE1,
-    DV_UE2, DV_UE3, DV_INPUT, DV_N };
+    DV_UE2, DV_UE3, DV_INPUT, DV_SHM, DV_N };
 
 /* /dev/pci's nodes: a PCI function each (dev/pci/pci_user.c). */
 #define DV_MAXPCI       256
@@ -115,6 +115,7 @@ static const struct {
         { "uether2", DV_UE2 },
         { "uether3", DV_UE3 },
         { "input", DV_INPUT },
+        { "shm", DV_SHM },              /* a tmpfs goes over it */
 };
 #define NNAMES  (sizeof(devfs_names) / sizeof(devfs_names[0]))
 
@@ -132,6 +133,7 @@ devfs_mount(struct vfs *vfsp, const void *data __unused,
                 [DV_PTS] = { VDIR, 0755, 0, &devfs_dirops },
                 [DV_PCI] = { VDIR, 0755, 0, &devfs_dirops },
                 [DV_INPUT] = { VDIR, 0755, 0, &devfs_dirops },
+                [DV_SHM] = { VDIR, 0755, 0, &devfs_dirops },
                 [DV_NULL] = { VCHR, 0666, makedev(DEV_MEM_MAJOR, 0),
                     &devfs_memops },
                 [DV_ZERO] = { VCHR, 0666, makedev(DEV_MEM_MAJOR, 1),
@@ -293,6 +295,13 @@ devfs_lookup(struct vnode *dvp, const char *nm, struct vnode **vpp,
                 }
                 return pty_lookup(n, vpp);
         }
+        if (dvp == &dv_vn[DV_SHM]) {
+                if (strcmp(nm, "..") != 0)
+                        return ENOENT;          /* empty, until mounted on */
+                *vpp = &dv_vn[DV_ROOT];
+                VN_HOLD(*vpp);
+                return 0;
+        }
         if (dvp == &dv_vn[DV_INPUT]) {
                 unsigned int n = 0;
 
@@ -430,6 +439,9 @@ devfs_readdir(struct vnode *vp, struct uio *uio, int *eofp,
                                 ino = devfs_names[k].node < 0 ? 1 :
                                     dv_attr[devfs_names[k].node].sa_ino;
                         }
+                } else if (vp == &dv_vn[DV_SHM]) {
+                        *eofp = 1;
+                        break;
                 } else if (vp == &dv_vn[DV_INPUT]) {
                         if (idx - 2 >= EVDEV_MAX ||
                             evdev_unit((unsigned int)(idx - 2)) == NULL) {

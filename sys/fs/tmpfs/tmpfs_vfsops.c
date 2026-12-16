@@ -128,6 +128,7 @@ tmpfs_mount(struct vfs *vfsp, const void *data, struct cred *cr __unused)
 
         vfsp->vfs_data = tm;
         vfsp->vfs_bsize = PAGESIZE;
+        vfsp->vfs_flag |= VFS_MAPWRITE;  /* its pages are its storage */
         return 0;
 }
 
