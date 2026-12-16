@@ -636,6 +636,7 @@ check "shmtest" "shmtest: 0 failures" /usr/tests/shmtest
 # The display protocol (libdisplay) against skld's service on its
 # made-up GPU: outputs, modes, buffers, presents, the cursor, one client.
 check "disptest" "disptest: 0 failures" /usr/tests/disptest
+status "disptest against a running service" 0 sh -c '/usr/sbin/skld -S -F -p /tmp/dl >/dev/null 2>&1 & p=$!; sleep 1; /usr/tests/disptest /tmp/dl > /tmp/dl.log 2>&1; r=$?; kill $p; wait $p; cat /tmp/dl.log; [ $r -eq 0 ] && grep -q "10 of 10 presents shown" /tmp/dl.log'
 
 # A user-mode virtio-net driver (the function the boot leaves to user
 # drivers): it asks QEMU's gateway for its address by ARP.

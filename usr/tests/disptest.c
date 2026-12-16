@@ -13,6 +13,13 @@
  * buffers, and checks that a second client is refused while one is
  * connected, and that another may connect once it has gone. It prints
  * only "disptest: N failures".
+ *
+ * disptest [-m] SOCKET drives a display service already running (skld
+ * -S on a real GPU) instead, and shows what it does: colour bars in two
+ * buffers, flipped each second for ten seconds, a cursor crossing the
+ * screen, each present's event awaited and its latency said. With -m it
+ * first sets the monitor's preferred mode, and at the end the one it
+ * found. It says what it does as it goes, then the failures.
  */
 
 #define _DEFAULT_SOURCE
@@ -175,8 +182,145 @@ test_client(struct dsp *d, const char *path)
         CHECK(dsp_destroy(d, &c) == -1 && errno == EINVAL);
 }
 
+/* Colour bars, and a frame with the buffer's number in its width. */
+static void
+draw_bars(struct dsp_buf *b, unsigned int which)
+{
+        static const uint32_t bar[8] = { 0xffffff, 0xffff00, 0x00ffff,
+            0x00ff00, 0xff00ff, 0xff0000, 0x0000ff, 0x000000 };
+        uint32_t stride = b->pitch / 4, border = 8 + 24 * which;
+
+        for (uint32_t y = 0; y < b->height; y++)
+                for (uint32_t x = 0; x < b->width; x++) {
+                        uint32_t c = bar[(which ? 7 - x * 8 / b->width :
+                            x * 8 / b->width) & 7];
+
+                        if (x < border || y < border ||
+                            x >= b->width - border || y >= b->height - border)
+                                c = 0x808080;
+                        b->pixels[y * stride + x] = c;
+                }
+}
+
+/* The arrow: white with a black edge, its hot spot its tip. */
+static void
+make_arrow(uint32_t *a)
+{
+        memset(a, 0, DSP_CURSOR_SIZE * DSP_CURSOR_SIZE * sizeof(*a));
+        for (int y = 0; y < 20; y++)
+                for (int x = 0; x <= y && x < 14; x++)
+                        a[y * DSP_CURSOR_SIZE + x] = x == 0 || x == y ||
+                            x == 13 || y == 19 ? 0xff000000u : 0xffffffffu;
+}
+
+/* A running service, shown working. */
+static int
+live(const char *path, int setpref)
+{
+        static struct dsp_mode modes[DSP_MAXOUTPUTS * DSP_MAXMODES];
+        static uint32_t arrow[DSP_CURSOR_SIZE * DSP_CURSOR_SIZE];
+        struct dsp_output outs[DSP_MAXOUTPUTS];
+        struct dsp_buf buf[2];
+        struct dsp_size sz;
+        struct dsp_state st;
+        struct dsp *d = dsp_open(path);
+        int n, cur = -1, pref = -1, made = 0, shown = 0;
+        uint64_t worst = 0, sum = 0;
+
+        if (d == NULL) {
+                fprintf(stderr, "disptest: %s: %s\n", path, strerror(errno));
+                return 1;
+        }
+        printf("disptest: connected to %s\n", dsp_driver(d));
+        n = dsp_outputs(d, outs, modes, DSP_MAXOUTPUTS);
+        CHECK(n >= 1);
+        if (n < 1)
+                goto out;
+        printf("disptest: output %s, %u x %u mm, %u modes:\n", outs[0].name,
+            outs[0].mmwidth, outs[0].mmheight, outs[0].nmodes);
+        for (uint32_t i = 0; i < outs[0].nmodes; i++) {
+                printf("  %2u %ux%u %u.%03u Hz %u kHz%s%s\n", i,
+                    modes[i].width, modes[i].height, modes[i].mhz / 1000,
+                    modes[i].mhz % 1000, modes[i].khz,
+                    (modes[i].flags & DSP_MODE_CURRENT) ? " current" : "",
+                    (modes[i].flags & DSP_MODE_PREFERRED) ? " preferred" :
+                    "");
+                if ((modes[i].flags & DSP_MODE_CURRENT) != 0)
+                        cur = (int)i;
+                if ((modes[i].flags & DSP_MODE_PREFERRED) != 0 && pref < 0)
+                        pref = (int)i;
+        }
+        CHECK(cur >= 0);
+        if (cur < 0)
+                goto out;
+        if (setpref && pref >= 0 && pref != cur) {
+                printf("disptest: setting mode %d\n", pref);
+                CHECK(dsp_setmode(d, 0, (uint32_t)pref, &sz) == 0);
+        } else {
+                CHECK(dsp_setmode(d, 0, (uint32_t)cur, &sz) == 0);
+        }
+        CHECK(dsp_state(d, &st) == 0);
+        printf("disptest: %ux%u, frame %u\n", st.width, st.height, st.frame);
+        sz.width = st.width;
+        sz.height = st.height;
+        for (made = 0; made < 2; made++)
+                if (dsp_create(d, sz.width, sz.height, &buf[made]) != 0) {
+                        fprintf(stderr, "disptest: buffer: %s\n",
+                            strerror(errno));
+                        failures++;
+                        goto free;
+                }
+        draw_bars(&buf[0], 0);
+        draw_bars(&buf[1], 1);
+        make_arrow(arrow);
+        CHECK(dsp_cursor_image(d, arrow, 0, 0) == 0);
+        for (unsigned int sec = 0; sec < 10; sec++) {
+                struct timespec t0, t1;
+                struct dsp_event ev;
+                struct dsp_buf *b = &buf[sec % 2];
+                uint64_t us;
+
+                clock_gettime(CLOCK_MONOTONIC, &t0);
+                CHECK(dsp_present(d, b, NULL, 0) == 0);
+                if (!event(d, &ev) || ev.presented.id != b->id) {
+                        CHECK(!"the present was said to be shown");
+                        continue;
+                }
+                clock_gettime(CLOCK_MONOTONIC, &t1);
+                us = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000 +
+                    (uint64_t)(t1.tv_nsec - t0.tv_nsec) / 1000;
+                shown++;
+                sum += us;
+                if (us > worst)
+                        worst = us;
+                /* The cursor across, for the rest of the second. */
+                for (unsigned int k = 0; k < 50; k++) {
+                        int x = (int)((sec * 50 + k) * (sz.width - 1) / 500);
+
+                        CHECK(dsp_cursor_move(d, x, (int)sz.height / 2, 1) ==
+                            0);
+                        pause_ms(20);
+                }
+        }
+        printf("disptest: %d of 10 presents shown, %llu us on average, "
+            "%llu at worst\n", shown, shown ? (unsigned long long)(sum /
+            (unsigned)shown) : 0ull, (unsigned long long)worst);
+        CHECK(dsp_cursor_move(d, 0, 0, 0) == 0);
+free:
+        while (made > 0)
+                CHECK(dsp_destroy(d, &buf[--made]) == 0);
+        if (setpref && pref >= 0 && pref != cur) {
+                printf("disptest: setting mode %d back\n", cur);
+                CHECK(dsp_setmode(d, 0, (uint32_t)cur, &sz) == 0);
+        }
+out:
+        dsp_close(d);
+        printf("disptest: %d failures\n", failures);
+        return failures != 0;
+}
+
 int
-main(void)
+main(int argc, char **argv)
 {
         char path[64];
         struct dsp *d = NULL;
@@ -185,6 +329,15 @@ main(void)
         pid_t pid;
         int status = -1;
 
+        setvbuf(stdout, NULL, _IOLBF, 0);
+        if (argc == 2 && argv[1][0] != '-')
+                return live(argv[1], 0);
+        if (argc == 3 && strcmp(argv[1], "-m") == 0)
+                return live(argv[2], 1);
+        if (argc != 1) {
+                fprintf(stderr, "usage: disptest [[-m] socket]\n");
+                return 2;
+        }
         snprintf(path, sizeof(path), "/tmp/disptest-%d", (int)getpid());
         if ((pid = fork()) == 0) {
                 int null = open("/dev/null", O_WRONLY);
