@@ -101,6 +101,8 @@ install_prog swap usr/sbin/swap
 install_prog uvnetd usr/sbin/uvnetd
 install_prog rv100d usr/sbin/rv100d
 install_prog skld usr/sbin/skld
+# skld -S's client until there is a display server: on every image.
+install_prog disptest usr/tests/disptest
 install_prog gpt sbin/gpt
 ln "$src/sbin/reboot" "$src/sbin/halt"
 ln "$src/sbin/reboot" "$src/sbin/poweroff"
@@ -443,7 +445,6 @@ if [ $test -eq 1 ]; then
         install_prog pcitest usr/tests/pcitest
         install_prog inputtest usr/tests/inputtest
         install_prog shmtest usr/tests/shmtest
-        install_prog disptest usr/tests/disptest
         install_prog uvnettest usr/tests/uvnettest
         install_prog dlpromisc usr/tests/dlpromisc
         install_prog detachtest usr/tests/detachtest

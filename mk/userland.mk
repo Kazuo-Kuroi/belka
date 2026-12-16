@@ -995,7 +995,7 @@ TERM_PROGS      := $(addprefix $(SYS_DIR)/,tic infocmp tput ed) \
 
 SYS_PROGS       := $(addprefix $(SYS_DIR)/,init login getty reboot uadmin dmesg gpt mount rcorder \
                    netcfg spfctl newfs_msdos fsck_msdos mksh tcsh accounts nologin syslogd swap \
-                   uvnetd rv100d skld)
+                   uvnetd rv100d skld disptest)
 
 sys-progs: $(SYS_PROGS) $(STAGE3_TOOLS)
 
