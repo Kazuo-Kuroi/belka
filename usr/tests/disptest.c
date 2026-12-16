@@ -290,8 +290,8 @@ live(const char *path, int setpref)
                         continue;
                 }
                 clock_gettime(CLOCK_MONOTONIC, &t1);
-                us = (uint64_t)(t1.tv_sec - t0.tv_sec) * 1000000 +
-                    (uint64_t)(t1.tv_nsec - t0.tv_nsec) / 1000;
+                us = (uint64_t)(((int64_t)t1.tv_sec - t0.tv_sec) * 1000000 +
+                    ((int64_t)t1.tv_nsec - t0.tv_nsec) / 1000);
                 shown++;
                 sum += us;
                 if (us > worst)
