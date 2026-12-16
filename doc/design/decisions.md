@@ -8119,3 +8119,54 @@ cursor, freeing the shown buffer, a second client refused, a new one
 taken once the first has gone, and the socket removed at exit. The
 real GPU's path (DMA buffers in the GTT, flips, mode changes) runs only
 on the NUC.
+
+## ukdm, Ukiyoe's display manager (2026-12-16)
+
+`ukdm` starts the display driver (`skld -S`), shows a graphical login
+on it, and starts the user's session. The choices, the user's:
+
+- **Its own greeter**, drawn through libdisplay and not depending on
+  Ukiyoe: a bevelled panel (host name, login, password, a message), the
+  console's misc-fixed 8x13 font (doubled on screens of 1400 lines or
+  more), the hardware cursor an arrow. Every `/dev/input/eventN` is
+  grabbed while it shows, so keys do not also type on the console; a
+  US keyboard's layout. It redraws the whole screen into the buffer not
+  shown and presents the panel's rectangle, only once the last present
+  is shown.
+- **The session inherits ukdm's connection.** Before the session
+  starts, the greeter's buffers are freed and the cursor hidden (a
+  final request reads the events before it), the input let go, and the
+  connection is put at descriptor 3, which `DSP_FD` names; libdisplay's
+  `dsp_open(NULL)` takes it (`dsp_open_fd`). skld's socket stays
+  root's (0600) and skld takes one client, so the session's display
+  server is the only one that can drive the display, and nothing else
+  connects while it runs. ukdm closes its own copy, so when the session
+  and its process group are gone skld sees the client go, shows the
+  console's buffer and frees the session's buffers; ukdm then connects
+  again.
+- **`~/.session`, else the configuration's `session`** (`sh -c`), run as
+  the user (initgroups, setgid, setuid, and a check that root cannot be
+  regained), in their home, in a session of its own, with HOME, USER,
+  LOGNAME, SHELL, PATH and DSP_FD only, its output in
+  `~/.session-errors`. When its first process ends, the process group
+  is sent SIGTERM, then SIGKILL. With neither, the greeter says there
+  is no session.
+- **Started by rc.d** (`ukdm=YES`, off by default), after LOGIN.
+
+Logins are checked against /etc/shadow as login(1) does (libcompat's
+crypt): expired accounts, and passwords that must be changed, are
+refused with a message, as the greeter cannot change a password. A
+login refused costs a second. If the driver ends, ukdm ends the session
+and starts it again, no sooner than five seconds after the last start.
+
+**Not yet:** utmpx/wtmpx records; other keyboard layouts; more than the
+driver's one output; a shutdown or reboot button.
+
+**Testing:** `dmtest` (test-boot) runs `ukdm -f -i FIFO` on skld's
+made-up GPU and types evdev records into the FIFO: a wrong password
+refused and logged, the right one starting a session (dmtest again, as
+the test user) that checks its uid, home, session, descriptors and
+DSP_FD, and draws and presents through the handed-over connection; a
+second connection refused meanwhile; the greeter back afterwards; and
+SIGTERM ending ukdm and skld. The real GPU and real keyboards and mice
+are the NUC's to try.

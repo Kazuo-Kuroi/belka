@@ -44,6 +44,12 @@
 
 #define DSP_VERSION     1
 #define DSP_SOCKET      "/var/run/display"
+/*
+ * A session's display server is handed the display manager's own
+ * connection, a descriptor this variable names (ukdm(8)); the driver
+ * takes one client at a time, and its socket is root's alone.
+ */
+#define DSP_FD_ENV      "DSP_FD"
 
 #define DSP_NAMELEN     32
 #define DSP_MAXMODES    64      /* an output's, at most */
@@ -191,8 +197,14 @@ struct dsp_buf {
         int             fd;
 };
 
-/* Connected to the driver at path (NULL: DSP_SOCKET), or NULL. */
+/*
+ * Connected to the driver at path, or NULL. A NULL path is the
+ * connection DSP_FD_ENV names if it is set (made close-on-exec), else
+ * DSP_SOCKET.
+ */
 struct dsp *dsp_open(const char *path);
+/* The driver on the connection fd, which dsp_close closes; or NULL. */
+struct dsp *dsp_open_fd(int fd);
 void dsp_close(struct dsp *);
 int dsp_fd(const struct dsp *);         /* to poll for events */
 const char *dsp_driver(const struct dsp *);

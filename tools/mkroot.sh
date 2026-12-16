@@ -101,6 +101,7 @@ install_prog swap usr/sbin/swap
 install_prog uvnetd usr/sbin/uvnetd
 install_prog rv100d usr/sbin/rv100d
 install_prog skld usr/sbin/skld
+install_prog ukdm usr/sbin/ukdm
 # skld -S's client until there is a display server: on every image.
 install_prog disptest usr/tests/disptest
 install_prog gpt sbin/gpt
@@ -343,6 +344,7 @@ cp usr/sbin/spfctl/spfctl.8 "$src/usr/share/man/man8/spfctl.8"
 cp usr/sbin/uvnetd/uvnetd.8 "$src/usr/share/man/man8/uvnetd.8"
 cp usr/sbin/rv100d/rv100d.8 "$src/usr/share/man/man8/rv100d.8"
 cp usr/sbin/skld/skld.8 "$src/usr/share/man/man8/skld.8"
+cp usr/sbin/ukdm/ukdm.8 "$src/usr/share/man/man8/ukdm.8"
 cp usr/sbin/uadmin/uadmin.8 "$src/usr/share/man/man8/uadmin.8"
 cp contrib/netbsd/sbin/ping/ping.8 "$src/usr/share/man/man8/ping.8"
 for page in usr.bin/logger/logger.1 usr.bin/cal/cal.1 usr.bin/nohup/nohup.1 \
@@ -416,7 +418,7 @@ cp -R contrib/compiler-runtime-licenses/. "$src/usr/share/licenses/compiler-runt
 
 for f in rc rc.conf ttys passwd shadow group shells profile vfstab \
     hosts resolv.conf services defaults/rc.conf dhcpcd.conf inetd.conf \
-    syslog.conf spf.conf; do
+    syslog.conf spf.conf ukdm.conf; do
         cp "etc/$f" "$src/etc/$f"
 done
 # /bin is /usr/bin, and /var/log the shared prefix's logs.
@@ -445,6 +447,7 @@ if [ $test -eq 1 ]; then
         install_prog pcitest usr/tests/pcitest
         install_prog inputtest usr/tests/inputtest
         install_prog shmtest usr/tests/shmtest
+        install_prog dmtest usr/tests/dmtest
         install_prog uvnettest usr/tests/uvnettest
         install_prog dlpromisc usr/tests/dlpromisc
         install_prog detachtest usr/tests/detachtest

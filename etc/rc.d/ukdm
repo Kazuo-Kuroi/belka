@@ -1,0 +1,24 @@
+#!/bin/sh
+#
+# Copyright (c) 2026 Setsuna Software L.C.
+# Created: 2026-12-16
+# SPDX-License-Identifier: MIT
+#
+# ukdm(8), Ukiyoe's display manager: it starts the display driver
+# (skld -S) and shows a graphical login on the display, from which a
+# user's session starts. Off unless ukdm=YES; the console's login on
+# the serial line and over the network are as before.
+
+# PROVIDE: ukdm
+# REQUIRE: LOGIN syslogd
+# KEYWORD: shutdown
+
+$_rc_subr_loaded . /etc/rc.subr
+
+name="ukdm"
+rcvar=$name
+command="/usr/sbin/ukdm"
+pidfile="/var/run/ukdm.pid"
+
+load_rc_config $name
+run_rc_command "$1"

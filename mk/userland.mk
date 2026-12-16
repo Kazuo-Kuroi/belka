@@ -995,7 +995,7 @@ TERM_PROGS      := $(addprefix $(SYS_DIR)/,tic infocmp tput ed) \
 
 SYS_PROGS       := $(addprefix $(SYS_DIR)/,init login getty reboot uadmin dmesg gpt mount rcorder \
                    netcfg spfctl newfs_msdos fsck_msdos mksh tcsh accounts nologin syslogd swap \
-                   uvnetd rv100d skld disptest)
+                   uvnetd rv100d skld disptest ukdm)
 
 sys-progs: $(SYS_PROGS) $(STAGE3_TOOLS)
 
@@ -1369,6 +1369,7 @@ ROOT_DEPS       := $(STAGE2_TOOLS) $(STAGE3_TOOLS) $(STAGE3_DOCS) \
                    usr/sbin/netcfg/netcfg.8 usr/sbin/spfctl/spfctl.8 \
                    usr/sbin/uvnetd/uvnetd.8 \
                    usr/sbin/rv100d/rv100d.8 usr/sbin/skld/skld.8 \
+                   usr/sbin/ukdm/ukdm.8 etc/ukdm.conf etc/rc.d/ukdm \
                    usr/sbin/uadmin/uadmin.8) \
                    contrib/ucspi-tcp/README.belka contrib/dropbear/README.belka \
                    contrib/dropbear/LICENSE $(wildcard contrib/dropbear/manpages/*) \
@@ -1523,6 +1524,13 @@ $(SYS_OBJ)/disptest.o: usr/tests/disptest.c usr/lib/libdisplay/display.h \
 $(SYS_DIR)/disptest: $(SYS_OBJ)/disptest.o $(DSP_LIB) $(SYS_DYNDEPS)
 	$(call SYS_DYNLINK,$< $(DSP_LIB))
 
+$(SYS_OBJ)/dmtest.o: usr/tests/dmtest.c usr/lib/libdisplay/display.h \
+                sys/sys/input.h sys/sys/input-event-codes.h $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/dmtest: $(SYS_OBJ)/dmtest.o $(DSP_LIB) $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$< $(DSP_LIB))
+
 # skld (usr/sbin/skld): a Skylake display driver in user mode, on libgfx.
 SKLD_SRCS       := $(wildcard usr/sbin/skld/*.c)
 SKLD_OBJS       := $(patsubst usr/sbin/skld/%.c,$(SYS_OBJ)/skld/%.o,$(SKLD_SRCS))
@@ -1535,6 +1543,19 @@ $(SYS_OBJ)/skld/%.o: usr/sbin/skld/%.c usr/sbin/skld/skl.h \
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
 $(SYS_DIR)/skld: $(SKLD_OBJS) $(GFX_LIB) $(DSP_LIB) $(SYS_DEPS)
 	$(call SYS_LINK,$(SKLD_OBJS) $(GFX_LIB) $(DSP_LIB))
+
+# ukdm (usr/sbin/ukdm): Ukiyoe's display manager, on libdisplay.
+UKDM_SRCS       := $(wildcard usr/sbin/ukdm/*.c)
+UKDM_OBJS       := $(patsubst usr/sbin/ukdm/%.c,$(SYS_OBJ)/ukdm/%.o,$(UKDM_SRCS))
+
+$(SYS_OBJ)/ukdm/%.o: usr/sbin/ukdm/%.c usr/sbin/ukdm/ukdm.h \
+                usr/lib/libdisplay/display.h sys/sys/input.h \
+                sys/sys/input-event-codes.h \
+                sys/external/misc-fixed/ascii8x13.h $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/ukdm: $(UKDM_OBJS) $(DSP_LIB) $(SYS_DEPS)
+	$(call SYS_LINK,$(UKDM_OBJS) $(DSP_LIB))
 
 $(SYS_OBJ)/fbtest.o: usr/tests/fbtest.c sys/sys/pciio.h $(MLIBC)
 	@mkdir -p $(dir $@)

@@ -17,6 +17,7 @@
 #include <sys/un.h>
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <stdlib.h>
 #include <string.h>
@@ -118,14 +119,65 @@ call(struct dsp *d, uint32_t type, const void *req, size_t reqlen,
         return 0;
 }
 
+/* d's connection greeted: 0, or -1 (d's descriptor left to the caller). */
+static int
+greet(struct dsp *d)
+{
+        struct dsp_hello hello = { DSP_VERSION, 0, { 0 } };
+
+        if (call(d, DSP_HELLO, &hello, sizeof(hello), &hello, sizeof(hello),
+            NULL, NULL) != 0)
+                return -1;
+        if (hello.version != DSP_VERSION) {
+                errno = EPROTONOSUPPORT;
+                return -1;
+        }
+        memcpy(d->d_driver, hello.driver, sizeof(hello.driver));
+        return 0;
+}
+
+struct dsp *
+dsp_open_fd(int fd)
+{
+        struct dsp *d;
+        int e;
+
+        if (fd < 0) {
+                errno = EBADF;
+                return NULL;
+        }
+        if ((d = calloc(1, sizeof(*d))) == NULL)
+                return NULL;
+        d->d_fd = fd;
+        if (greet(d) == 0)
+                return d;
+        e = errno;
+        close(fd);
+        free(d);
+        errno = e;
+        return NULL;
+}
+
 struct dsp *
 dsp_open(const char *path)
 {
         struct sockaddr_un sun = { .sun_family = AF_UNIX };
-        struct dsp_hello hello = { DSP_VERSION, 0, { 0 } };
         struct dsp *d;
+        const char *env;
         int e;
 
+        if (path == NULL && (env = getenv(DSP_FD_ENV)) != NULL &&
+            *env != '\0') {
+                char *end;
+                long fd = strtol(env, &end, 10);
+
+                if (*end != '\0' || fd < 0 || fd > 1 << 20) {
+                        errno = EBADF;
+                        return NULL;
+                }
+                (void)fcntl((int)fd, F_SETFD, FD_CLOEXEC);
+                return dsp_open_fd((int)fd);
+        }
         if (path == NULL)
                 path = DSP_SOCKET;
         if (strlen(path) >= sizeof(sun.sun_path)) {
@@ -139,15 +191,8 @@ dsp_open(const char *path)
                 goto fail;
         if (connect(d->d_fd, (struct sockaddr *)&sun, sizeof(sun)) != 0)
                 goto fail;
-        if (call(d, DSP_HELLO, &hello, sizeof(hello), &hello, sizeof(hello),
-            NULL, NULL) != 0)
-                goto fail;
-        if (hello.version != DSP_VERSION) {
-                errno = EPROTONOSUPPORT;
-                goto fail;
-        }
-        memcpy(d->d_driver, hello.driver, sizeof(hello.driver));
-        return d;
+        if (greet(d) == 0)
+                return d;
 fail:
         e = errno;
         if (d->d_fd >= 0)
