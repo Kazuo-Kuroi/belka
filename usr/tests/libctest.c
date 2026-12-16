@@ -2139,10 +2139,200 @@ test_socket_urgent(void)
         CHECK(sigprocmask(SIG_SETMASK, &old, NULL) == 0);
 }
 
+/* Send data with descriptors (SCM_RIGHTS); 0 or -1 as sendmsg. */
+static ssize_t
+send_fds(int s, const char *data, size_t len, const int *fds, int n)
+{
+        union {
+                struct cmsghdr  h;
+                char            b[CMSG_SPACE(8 * sizeof(int))];
+        } u;
+        struct iovec iov = { (void *)data, len };
+        struct msghdr m;
+
+        memset(&m, 0, sizeof(m));
+        memset(&u, 0, sizeof(u));
+        m.msg_iov = &iov;
+        m.msg_iovlen = 1;
+        m.msg_control = u.b;
+        m.msg_controllen = CMSG_SPACE((size_t)n * sizeof(int));
+        u.h.cmsg_len = CMSG_LEN((size_t)n * sizeof(int));
+        u.h.cmsg_level = SOL_SOCKET;
+        u.h.cmsg_type = SCM_RIGHTS;
+        memcpy(CMSG_DATA(&u.h), fds, (size_t)n * sizeof(int));
+        return sendmsg(s, &m, 0);
+}
+
+/*
+ * Receive up to len bytes and up to *n descriptors (room for max), with
+ * flags; *n is set to those received, *mflags to msg_flags.
+ */
+static ssize_t
+recv_fds(int s, char *data, size_t len, int *fds, int *n, int max,
+    int flags, int *mflags)
+{
+        union {
+                struct cmsghdr  h;
+                char            b[CMSG_SPACE(8 * sizeof(int))];
+        } u;
+        struct iovec iov = { data, len };
+        struct msghdr m;
+        struct cmsghdr *c;
+        ssize_t got;
+
+        memset(&m, 0, sizeof(m));
+        m.msg_iov = &iov;
+        m.msg_iovlen = 1;
+        m.msg_control = u.b;
+        m.msg_controllen = max > 0 ? CMSG_LEN((size_t)max * sizeof(int)) : 0;
+        *n = 0;
+        if ((got = recvmsg(s, &m, flags)) < 0)
+                return got;
+        *mflags = m.msg_flags;
+        for (c = CMSG_FIRSTHDR(&m); c != NULL; c = CMSG_NXTHDR(&m, c))
+                if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS) {
+                        int k = (int)((c->cmsg_len - CMSG_LEN(0)) /
+                            sizeof(int));
+
+                        memcpy(fds + *n, CMSG_DATA(c), (size_t)k * sizeof(int));
+                        *n += k;
+                }
+        return got;
+}
+
+/*
+ * Descriptors passed over a local stream socket: a pipe's ends arrive
+ * as new descriptors for the same pipe, with the byte they rode with; a
+ * read stops before the next byte that has some; too small a control
+ * buffer closes the rest (MSG_CTRUNC); read() closes them all;
+ * MSG_CMSG_CLOEXEC marks them; a child receives one from its parent;
+ * bad descriptors and data-less rights are refused; a socket passed
+ * stays usable, and cycles of sockets in flight are collected.
+ */
+static void
+test_rights(void)
+{
+        int sv[2], p[2], fds[8], n = 0, mf = 0, status = -1, bad = 99;
+        char buf[16];
+        pid_t pid;
+
+        CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        CHECK(pipe(p) == 0);
+        CHECK(send_fds(sv[0], "AB", 2, p, 2) == 2);
+        CHECK(write(sv[0], "CD", 2) == 2);
+        CHECK(recv_fds(sv[1], buf, sizeof(buf), fds, &n, 8, 0, &mf) == 4 &&
+            memcmp(buf, "ABCD", 4) == 0 && n == 2 && mf == 0 &&
+            fds[0] != p[0] && fds[1] != p[1]);
+        if (n == 2) {
+                CHECK(write(fds[1], "x", 1) == 1 && read(p[0], buf, 1) == 1 &&
+                    buf[0] == 'x');
+                CHECK(write(p[1], "y", 1) == 1 && read(fds[0], buf, 1) == 1 &&
+                    buf[0] == 'y');
+                CHECK(fcntl(fds[0], F_GETFD) == 0);
+                close(fds[0]);
+                close(fds[1]);
+        }
+
+        /* Two messages with descriptors are not read as one. */
+        CHECK(send_fds(sv[0], "12", 2, &p[0], 1) == 2);
+        CHECK(send_fds(sv[0], "34", 2, &p[1], 1) == 2);
+        CHECK(recv_fds(sv[1], buf, sizeof(buf), fds, &n, 8, 0, &mf) == 2 &&
+            memcmp(buf, "12", 2) == 0 && n == 1);
+        if (n == 1)
+                close(fds[0]);
+        CHECK(recv_fds(sv[1], buf, sizeof(buf), fds, &n, 8, MSG_CMSG_CLOEXEC,
+            &mf) == 2 && memcmp(buf, "34", 2) == 0 && n == 1);
+        if (n == 1) {
+                CHECK(fcntl(fds[0], F_GETFD) == FD_CLOEXEC);
+                close(fds[0]);
+        }
+
+        /* Room for one of two: the other is closed, MSG_CTRUNC. */
+        CHECK(send_fds(sv[0], "t", 1, p, 2) == 1);
+        CHECK(recv_fds(sv[1], buf, sizeof(buf), fds, &n, 1, 0, &mf) == 1 &&
+            n == 1 && (mf & MSG_CTRUNC) != 0);
+        if (n == 1)
+                close(fds[0]);
+        /* None asked for: all closed. read() too. */
+        CHECK(send_fds(sv[0], "u", 1, p, 2) == 1);
+        CHECK(recv_fds(sv[1], buf, sizeof(buf), fds, &n, 0, 0, &mf) == 1 &&
+            n == 0 && (mf & MSG_CTRUNC) != 0);
+        CHECK(send_fds(sv[0], "v", 1, p, 2) == 1);
+        CHECK(read(sv[1], buf, sizeof(buf)) == 1 && buf[0] == 'v');
+
+        /* Refused: a bad descriptor, rights with no data. */
+        fds[0] = 9999;
+        CHECK(send_fds(sv[0], "w", 1, fds, 1) == -1 && errno == EBADF);
+        CHECK(send_fds(sv[0], "", 0, p, 1) == -1 && errno == EINVAL);
+
+        /* From parent to child: the child writes "z" down the pipe. */
+        if ((pid = fork()) == 0) {
+                int got[8], k = 0, f = 0;
+                char c;
+
+                close(sv[0]);
+                bad = recv_fds(sv[1], &c, 1, got, &k, 8, 0, &f) == 1 &&
+                    k == 1 && write(got[0], "z", 1) == 1 ? 0 : 1;
+                _exit(bad);
+        }
+        CHECK(pid > 0 && send_fds(sv[0], "k", 1, &p[1], 1) == 1);
+        CHECK(pid > 0 && waitpid(pid, &status, 0) == pid &&
+            WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        CHECK(read(p[0], buf, 1) == 1 && buf[0] == 'z');
+
+        /*
+         * A socket passed and in use: its peer, closed here, is still
+         * reachable through the queue, then the child.
+         */
+        {
+                int q[2], got[8], k = 0, f = 0;
+
+                CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, q) == 0);
+                CHECK(send_fds(sv[0], "q", 1, &q[1], 1) == 1);
+                close(q[1]);
+                if ((pid = fork()) == 0) {
+                        char c;
+
+                        close(sv[0]);
+                        bad = recv_fds(sv[1], &c, 1, got, &k, 8, 0,
+                            &f) == 1 && k == 1 &&
+                            write(got[0], "live", 4) == 4 ? 0 : 1;
+                        _exit(bad);
+                }
+                CHECK(pid > 0 && waitpid(pid, &status, 0) == pid &&
+                    WIFEXITED(status) && WEXITSTATUS(status) == 0);
+                CHECK(read(q[0], buf, 4) == 4 && memcmp(buf, "live", 4) == 0);
+                close(q[0]);
+        }
+
+        /*
+         * Cycles: a socket's own end queued to it, and two pairs each
+         * holding the other's end. Closed, no one can reach them; the
+         * kernel's self-test counts the open files after.
+         */
+        {
+                int a[2], b[2];
+
+                CHECK(socketpair(AF_UNIX, SOCK_STREAM, 0, a) == 0 &&
+                    socketpair(AF_UNIX, SOCK_STREAM, 0, b) == 0);
+                CHECK(send_fds(a[0], "1", 1, &b[1], 1) == 1);
+                CHECK(send_fds(b[0], "2", 1, &a[1], 1) == 1);
+                close(a[0]);
+                close(a[1]);
+                close(b[0]);
+                close(b[1]);
+        }
+        CHECK(send_fds(sv[0], "s", 1, &sv[1], 1) == 1);
+        close(p[0]);
+        close(p[1]);
+        close(sv[0]);
+        close(sv[1]);
+}
+
 /*
  * sendmsg and recvmsg, gathered and scattered over several pieces, on
- * a connected pair: no ancillary data comes back, and sending some is
- * refused.
+ * a connected pair: no ancillary data comes back, and a control buffer
+ * that is not a cmsghdr is refused.
  */
 static void
 test_msg_calls(int a, int b)
@@ -2171,7 +2361,7 @@ test_msg_calls(int a, int b)
         m.msg_iovlen = 1;
         m.msg_control = ctl;
         m.msg_controllen = sizeof(ctl);
-        CHECK(sendmsg(a, &m, 0) == -1 && errno == EOPNOTSUPP);
+        CHECK(sendmsg(a, &m, 0) == -1 && errno == EINVAL);
 
         /* MSG_WAITALL waits for all four bytes, written in two parts;
          * with MSG_DONTWAIT it gives what is there. */
@@ -2359,6 +2549,7 @@ main(int argc, char **argv)
         test_socket_urgent();
         test_named_socket("");
         test_named_socket(dir);
+        test_rights();
         test_ppoll();
         test_rlimits();
         test_file_ops();

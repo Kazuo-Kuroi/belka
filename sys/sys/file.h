@@ -47,6 +47,7 @@ struct file {
         off_t           f_offset;
         struct vnode    *f_vnode;
         struct cred     *f_cred;
+        uint32_t        f_inflight;     /* queued in local sockets (sockfs.c) */
 };
 
 struct fdt {

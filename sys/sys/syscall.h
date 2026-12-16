@@ -180,7 +180,9 @@
 #define SYS_setresgid   257
 #define SYS_getresuid   258
 #define SYS_getresgid   259
+#define SYS_sendmsg     260
+#define SYS_recvmsg     261
 
-#define NSYSCALL        260     /* table size: UnixWare's 210, and Belka's */
+#define NSYSCALL        262     /* table size: UnixWare's 210, and Belka's */
 
 #endif /* _SYS_SYSCALL_H_ */

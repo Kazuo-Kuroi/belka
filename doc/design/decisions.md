@@ -7985,3 +7985,48 @@ axes, a consumer array, a keyboard with ErrorRollOver, a tablet) and
 checks the events their reports give. QEMU's usb-tablet (report
 protocol, absolute) is attached in both test boots; the self-test boot
 counts it, and inputtest reads its X extent with EVIOCGABS.
+
+## Passing descriptors: sendmsg, recvmsg and SCM_RIGHTS (2026-12-15)
+
+A display server and its clients share buffers by passing descriptors
+over a local socket. `sendmsg` (260) and `recvmsg` (261) are now
+system calls, with the `msghdr` and `cmsghdr` layouts mlibc's
+`<sys/socket.h>` already has (its Linux ABI, padding explicit), so that
+the CMSG macros programs use work as they are.
+
+**Semantics, on local stream sockets.** SCM_RIGHTS at SOL_SOCKET carries
+up to 253 descriptors a message; each is held (a reference to the open
+file, as System V's file passing on stream pipes held one) from the
+send until it is received or dropped. They ride with the first byte of
+the data sent with them (at least one byte; none is EINVAL) and arrive
+with the read that starts at that byte. A read stops before the next
+byte that has descriptors, so two messages' descriptors never arrive
+as one. Descriptors with no room in the control buffer, or no free
+slot in the receiver's table, are closed and MSG_CTRUNC set; read() or
+recv() at such a byte closes them all; MSG_CMSG_CLOEXEC marks those
+received. MSG_PEEK receives none. At most 1024 descriptors wait at one
+end (ETOOMANYREFS). The last close of an end drops what waits there.
+Descriptors are not passed on sockets over TPI (TCP, UDP), where
+`sendmsg` and `recvmsg` take one piece of data; for several, mlibc
+gathers or scatters them over sendto and recvfrom, as before. Pipes are
+POSIX pipes, not stream pipes, so I_SENDFD and I_RECVFD stay EINVAL.
+
+**Cycles.** A socket in flight in a queue that only it, or other
+sockets in flight, can reach is never received or closed: sending an
+end of a pair over itself, then closing both, does it. Any user could
+exhaust file structures so. `sock_gc()` runs when a descriptor of a
+socket in flight is closed, or queued sockets are dropped. It snapshots
+the sockets in flight, finds those whose every reference is a queue's
+(or a connected socket() file's, itself in the snapshot), marks live
+whatever a live end's queue holds, and drops the queues of the rest,
+breaking each cycle. Only a receive moves a reference out of a queue,
+and each bumps a count: a pass that sees it move drops nothing. A
+listener's pending connections are not followed (a listener sent over
+one of its own pending connections stays). See lock-order.md for
+`rights_lock` and `gc_lock`.
+
+**Tests.** libctest passes a pipe's ends and checks they work, two
+messages' descriptors arriving apart, MSG_CTRUNC, read() closing them,
+MSG_CMSG_CLOEXEC, a child receiving one, a passed socket staying
+usable, and three cycles; the kernel's self-test then finds no open
+file left over.

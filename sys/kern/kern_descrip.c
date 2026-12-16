@@ -24,6 +24,7 @@
 #include <sys/file.h>
 #include <sys/kmem.h>
 #include <sys/proc.h>
+#include <sys/socket.h>
 #include <sys/strsubr.h>
 #include <sys/sysent.h>
 #include <sys/synch.h>
@@ -68,6 +69,7 @@ falloc(struct vnode *vp, int flag)
         fp->f_flag = flag;
         mutex_init(&fp->f_offlock, "file");
         fp->f_offset = 0;
+        fp->f_inflight = 0;
         fp->f_vnode = vp;
         fp->f_cred = CRED();
         crhold(fp->f_cred);
@@ -100,9 +102,14 @@ frele(struct file *fp)
 static void
 fd_release(struct proc *p, struct file *fp, int flags)
 {
+        /* A socket passed and not yet received may now be unreachable. */
+        int inflight = fp->f_inflight != 0;
+
         if ((flags & FD_AIO) == 0)
                 reclock_release(fp->f_vnode, p);
         frele(fp);
+        if (inflight)
+                sock_gc();
 }
 
 /* The descriptors p may have: below RLIMIT_NOFILE. fd_lock is held. */
