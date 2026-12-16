@@ -115,6 +115,9 @@ test_client(struct dsp *d, const char *path)
                                 pref = (int)i;
                 CHECK(pref >= 0 && outs[0].nmodes > 1 && strlen(outs[0].name) >
                     strlen("DDI-B: ") && outs[0].mmwidth > 0);
+                /* Every mode offered within HDMI's clock on Skylake. */
+                for (uint32_t i = 0; i < outs[0].nmodes; i++)
+                        CHECK(modes[i].khz <= 300000);
                 /* A mode the made-up GPU cannot set: refused, kept. */
                 if (pref >= 0 && pref != cur)
                         CHECK(dsp_setmode(d, 0, (uint32_t)pref, &sz) == -1 &&

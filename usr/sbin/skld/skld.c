@@ -78,7 +78,7 @@
 static const char *prog = "skld";
 static int failures, verbose;
 static const char *modespec;    /* -m: "best", WxH or WxH@Hz */
-static int modeidx = -1;        /* -S: a mode of the list, chosen */
+static const struct skl_mode *modewant;  /* -S: the mode chosen, or NULL */
 static struct skl_edid edid_found;      /* choose_mode's, if have_edid */
 static int have_edid;
 static volatile sig_atomic_t stopping;
@@ -585,8 +585,10 @@ set_mode(const char **why)
         int i = choose_mode(&s.d, modespec != NULL ? modespec : "best", list,
             &n, why);
 
-        if (modeidx >= 0)
-                i = modeidx < (int)n ? modeidx : -1;
+        if (modewant != NULL) {
+                list[0] = *modewant;
+                i = 0;
+        }
         if (i < 0)
                 return -1;
         printf("%s: setting ", prog);
@@ -640,7 +642,7 @@ prepare_display(const char **why)
         uint64_t gmsize = ggms == 0 ? 0 : (uint64_t)1 << (29 + ggms);
 
         if (skl_disp_find(&s.d, &io, why) != 0 ||
-            ((modespec != NULL || modeidx >= 0) && set_mode(why) != 0) ||
+            ((modespec != NULL || modewant != NULL) && set_mode(why) != 0) ||
             skl_disp_layout(&s.d, aperture, gmsize, why) != 0) {
                 errno = 0;      /* not a system error */
                 return -1;
@@ -2253,6 +2255,16 @@ test_mode(void)
             skl_mode_pick(list, n, 800, 600, 0, 300000) == -1 &&
             skl_mode_pick(list, n, 0, 0, 0, 100000) == 3,
             "modes: 1280x720@60; no 800x600; best under 100 MHz");
+        {
+                struct skl_mode big;
+                const char *no = "";
+
+                ok = skl_vic_mode(97, &big) == 0 && big.sm_khz == 594000;
+                tcheck(ok && skl_out_fits(&d, &list[2], &no) &&
+                    !skl_out_fits(&d, &big, &no) && strstr(no, "clock") !=
+                    NULL, "modes: 1080p60 can be set, 2160p60's clock is "
+                    "beyond HDMI's");
+        }
 
         m = list[1];
         ok = skl_out_set(&d, &m, &why) == 0;
@@ -2509,31 +2521,43 @@ host_name(struct skl_host *h)
 }
 
 /*
- * The modes to offer, and the preferred and current ones: the list
- * -m chooses from, before any mode is set.
+ * The modes to offer: those of the list -m chooses from that the
+ * output can be set to (skl_out_fits), the mode found always among
+ * them. The current one is the mode found, or -m's; the preferred one
+ * is the monitor's if it can be set, else the one "best" picks.
  */
 static int
 host_modes(struct skl_host *h, const char **why)
 {
         int i = choose_mode(h->h_d, modespec != NULL ? modespec : "best",
             h->h_modes, &h->h_nmodes, why);
+        unsigned int n = 0;
+        const char *no;
 
-        h->h_pref = h->h_cur = -1;
+        if (modespec != NULL && i < 0)
+                return -1;
+        h->h_cur = -1;
         for (unsigned int k = 0; k < h->h_nmodes; k++) {
-                if (h->h_modes[k].sm_src == 'P' && h->h_pref < 0)
-                        h->h_pref = (int)k;
-                if (h->h_modes[k].sm_src == 'F' && h->h_cur < 0)
-                        h->h_cur = (int)k;
+                const struct skl_mode m = h->h_modes[k];
+
+                if (m.sm_src != 'F' && !skl_out_fits(h->h_d, &m, &no))
+                        continue;
+                if ((modespec != NULL ? (int)k == i : m.sm_src == 'F') &&
+                    h->h_cur < 0)
+                        h->h_cur = (int)n;
+                h->h_modes[n++] = m;
         }
-        if (modespec != NULL) {
-                if (i < 0)
-                        return -1;
-                h->h_cur = i;
-        }
+        h->h_nmodes = n;
+        h->h_pref = skl_mode_pick(h->h_modes, n, 0, 0, 0,
+            skl_out_maxkhz(h->h_d));
         if (h->h_pref < 0)
                 h->h_pref = h->h_cur;
         host_name(h);
-        return h->h_nmodes > 0 ? 0 : -1;
+        if (h->h_cur < 0) {
+                *why = "the mode found is not among the output's";
+                return -1;
+        }
+        return 0;
 }
 
 /* The real GPU's: */
@@ -2547,7 +2571,7 @@ real_pet(struct skl_host *h)
 
 /*
  * The display taken on the console's buffer, lent to the console: in
- * the mode modeidx chooses (-1: as found, or -m's). 0, or -1 with *why.
+ * the mode modewant names (NULL: as found, or -m's). 0, or -1 with *why.
  */
 static int
 display_up(const char **why)
@@ -2598,17 +2622,19 @@ display_down(void)
 static int
 real_setmode(struct skl_host *h, unsigned int i, const char **why)
 {
-        int old = modeidx;
+        const struct skl_mode *old = modewant;
+        const char *oldspec = modespec;
 
         display_down();
         /* The mode found is set by leaving it. */
-        modeidx = h->h_modes[i].sm_src == 'F' ? -1 : (int)i;
-        if (modeidx < 0)
+        modewant = h->h_modes[i].sm_src == 'F' ? NULL : &h->h_modes[i];
+        if (modewant == NULL)
                 modespec = NULL;
         if (display_up(why) == 0)
                 return 0;
         display_down();
-        modeidx = old;
+        modewant = old;
+        modespec = oldspec;
         if (display_up(&(const char *){ "" }) != 0)
                 die("the display could not be taken again");
         return -1;

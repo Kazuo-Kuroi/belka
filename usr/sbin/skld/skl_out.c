@@ -218,6 +218,27 @@ skl_out_maxkhz(const struct skl_disp *d)
         return cdkhz < SKL_HDMI_MAX_KHZ ? cdkhz : SKL_HDMI_MAX_KHZ;
 }
 
+/*
+ * Whether skl_out_set can set m on this output: its clock within the
+ * port's, and a linear plane that large. 1, or 0 with *why.
+ */
+int
+skl_out_fits(const struct skl_disp *d, const struct skl_mode *m,
+    const char **why)
+{
+        uint32_t pitch = (m->sm_hdisp * 4 + 63) / 64 * 64;
+
+        if (m->sm_khz > skl_out_maxkhz(d)) {
+                *why = "the mode's clock is beyond the port's";
+                return 0;
+        }
+        if (pitch / 64 > 0x3ff || m->sm_vdisp > 4096) {
+                *why = "the mode is too large for a linear plane";
+                return 0;
+        }
+        return 1;
+}
+
 /* Volume 12's disable sequence, from the planes to the DPLL. */
 static int
 out_off(struct skl_disp *d)
@@ -331,14 +352,8 @@ skl_out_set(struct skl_disp *d, const struct skl_mode *m, const char **why)
                 *why = "the output was not saved";
                 return -1;
         }
-        if (m->sm_khz > skl_out_maxkhz(d)) {
-                *why = "the mode's clock is beyond the port's";
+        if (!skl_out_fits(d, m, why))
                 return -1;
-        }
-        if (pitch / 64 > 0x3ff || m->sm_vdisp > 4096) {
-                *why = "the mode is too large for a linear plane";
-                return -1;
-        }
         if (skl_hdmi_dpll(m->sm_khz, &cfgcr1, &cfgcr2, why) != 0)
                 return -1;
         if (skl_pcode_latency(&d->sd_io, lat) != 0) {

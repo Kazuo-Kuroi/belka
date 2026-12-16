@@ -8094,6 +8094,14 @@ do on Linux. The choices, the user's:
   stays in the foreground, its socket the owner's (0600) or a group's
   (`-g`, 0660).
 
+**The modes offered** are those skld can set (`skl_out_fits`: the
+port's clock, at most 300 MHz on HDMI, and a linear plane that large),
+as a display server would otherwise pick a monitor's preferred mode
+it cannot have: the NUC's BenQ RD280U prefers 3840x2560 at 519 MHz.
+Its preferred flag then goes to the mode `-m best` picks. A mode is
+kept by value, not by its place in the list, when the display is
+taken again in it.
+
 **Limits:** one output (the pipe the firmware set up), two buffers of
 the mode's size, XRGB8888, no scaling. A mode change tears the display
 down to the firmware's state and takes it again in the new mode, as

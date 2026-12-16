@@ -114,8 +114,12 @@ its
 too.
 One client at a time drives the display; another is refused
 .Er EBUSY .
-The client lists the output's modes (the one found, the EDID's
-detailed timings and CTA-861 codes) and sets one, the display taken
+The client lists the output's modes (the one found, and those of the
+EDID's detailed timings and CTA-861 codes that the port's clock and a
+linear plane allow; the monitor's preferred mode, if not among them,
+gives way to the one
+.Fl m Cm best
+would pick) and sets one, the display taken
 again in it; asks for up to two buffers of the mode's size, which are
 GPU memory passed to it by descriptor and mapped; draws into one and
 presents it with its damage, which

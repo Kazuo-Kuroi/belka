@@ -230,6 +230,8 @@ int skl_out_save(struct skl_disp *, const char **);
 
 /* The highest pixel clock the saved output takes, in kHz. */
 unsigned int skl_out_maxkhz(const struct skl_disp *);
+int skl_out_fits(const struct skl_disp *, const struct skl_mode *,
+    const char **);
 
 /*
  * The output set to mode m, plane 1 and the cursor left off, and the
