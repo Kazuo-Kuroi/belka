@@ -10,7 +10,7 @@ multiprocessing, scheduling, virtual memory, and the VFS.
 | --- | --- |
 | [`sys/`](sys/) | Kernel, amd64 platform code, device drivers, filesystems, and IPv4 and IPv6 networking with the Stateful Packet Filter. |
 | [`usr/`](usr/) and [`etc/`](etc/) | System programs, libraries, tests, manual pages, and boot configuration. |
-| [`contrib/`](contrib/) | Third-party software, including mlibc, the illumos link-editor, Ksenon utilities, mksh, tcsh, and NetBSD utilities. |
+| [`contrib/`](contrib/) | Third-party software, including mlibc, the illumos link-editor, Ksenon utilities, mksh, tcsh, NetBSD utilities, and the Ukiyo-e desktop. |
 | [`mk/`](mk/) and [`tools/`](tools/) | Build rules, image builders, and host-side test tools. |
 
 ## Build and run
@@ -42,15 +42,26 @@ the main development and test platform.
 | Area | Devices and status |
 | --- | --- |
 | Platform | x86-64, Limine boot under UEFI, ACPI, and SMP. |
-| Console and input | Serial and boot framebuffer consoles. PS/2 and USB HID boot keyboards. |
+| Console and input | Serial and boot framebuffer consoles. PS/2 keyboards for the console. USB HID keyboards, mice, tablets, media keys, and pens and touch screens (first contact only) as `/dev/input` event devices. |
 | Storage | PCI virtio-blk, SATA AHCI, NVMe, and USB mass storage. |
 | USB | xHCI host controllers and USB hubs. |
 | Ethernet | PCI virtio-net, Intel `e1000g` (including QEMU's 82540EM and 82574L, and the NUC's I219-V), and Realtek RTL8139. |
-| Graphics | **Work in progress.** `rv100d` is a user-space reference driver for ATI Radeon RV100. |
+| Graphics | **Work in progress.** GPU drivers run as user processes over `libgfx`. `skld` drives Intel Skylake and Kaby Lake displays: HDMI and DVI modes, the hardware cursor, and the blitter. It serves applications through `libdisplay`. `rv100d` is a reference driver for the ATI Radeon RV100. |
 | Audio | **Work in progress.** Intel AC’97, Intel HDA, and USB Audio Class 1 drivers can discover supported hardware and play a diagnostic tone. |
 
 Belka currently has no general-purpose audio stack or application audio
 API. Use `make test-audio` to verify diagnostic playback in QEMU.
+
+## Desktop
+
+[Ukiyo-e](https://setsunasoftware.com/ukiyoe/) is Belka's desktop: a
+display server, a window manager, a desktop, and a toolkit, which draws
+through `skld`. `ukdm`, its display manager, shows a graphical login
+and starts each user's session with the display and the input devices.
+To start it at boot, set `ukdm=YES` in `/etc/rc.conf`; to try it once,
+run `ukdm -f` as root. Each user's `~/.session` chooses the session,
+and the default is `exec ukiyoe`. Only the US keyboard layout is
+supported for now.
 
 ## Filesystem support
 
