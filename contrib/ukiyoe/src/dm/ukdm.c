@@ -14,7 +14,9 @@
  * is handed to it as descriptor 3, named by DSP_FD (libdisplay's
  * dsp_open(NULL) takes it), with the greeter's buffers freed and the
  * input let go; so the session's display server is the driver's one
- * client, and no other process can take the display.
+ * client, and no other process can take the display. The input devices
+ * are the user's while the session runs, and root's again after it;
+ * the greeter revokes every other open of them before it reads a login.
  *
  * When the session's first process ends, the rest of its process group
  * is ended (SIGTERM, then SIGKILL), ukdm connects again, and the
@@ -105,6 +107,12 @@ static void on_signal(int sig)
 {
     (void)sig;
     stopping = 1;
+}
+
+/* Caught only so that a child's end cuts a wait short. */
+static void on_child(int sig)
+{
+    (void)sig;
 }
 
 static void usage(void)
@@ -410,17 +418,21 @@ static void end_group(pid_t pg)
 }
 
 /*
- * The session of u, the display connection handed to it: 0 when it
- * has ended, NO_SESSION if it had none to run.
+ * The session of u, the display connection handed to it, and the input
+ * devices, given to u while it runs (those that come too, looked for
+ * each second) and taken back after: 0 when it has ended, NO_SESSION if
+ * it had none to run.
  */
-static int session(const struct user *u, struct dsp *d)
+static int session(const struct user *u, struct dsp *d, struct input *in)
 {
     pid_t pid;
     int st = 0;
 
+    input_give(in, u->uid);
     if ((pid = fork()) < 0) {
         say(LOG_ERR, "a session: %s", strerror(errno));
         dsp_close(d);
+        input_take(in);
         return -1;
     }
     if (pid == 0)
@@ -428,8 +440,20 @@ static int session(const struct user *u, struct dsp *d)
     dsp_close(d);                   /* the session's now */
     say(LOG_INFO, "session for %s started", u->name);
     for (;;) {
-        pid_t w = waitpid(-1, &st, 0);
+        pid_t w = waitpid(-1, &st, WNOHANG);
 
+        if (w == 0) {
+            /* SIGCHLD (or a stopping signal) cuts the second short. */
+            struct timespec ts = { 1, 0 };
+
+            if (!stopping) {
+                (void)nanosleep(&ts, NULL);
+                input_give(in, u->uid);
+                continue;
+            }
+            w = -1;
+            errno = EINTR;
+        }
         if (w == pid)
             break;
         if (w == driver) {
@@ -449,6 +473,7 @@ static int session(const struct user *u, struct dsp *d)
             break;
     }
     end_group(pid);
+    input_take(in);
     say(LOG_INFO, "session for %s ended (%s %d)", u->name,
         WIFEXITED(st) ? "status" : "signal", WIFEXITED(st) ?
         WEXITSTATUS(st) : WTERMSIG(st));
@@ -608,8 +633,11 @@ int main(int argc, char **argv)
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGHUP, &sa, NULL);
+    sa.sa_handler = on_child;
+    sigaction(SIGCHLD, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
     input_init(&in, nonly > 0 ? only : NULL);
+    input_take(&in);                /* if a session's were left */
     say(LOG_INFO, "starting %s", conf.driver);
     while (!stopping) {
         struct user u;
@@ -625,7 +653,7 @@ int main(int argc, char **argv)
         if (r == 0)
             continue;
         input_release(&in);
-        if (session(&u, d) == NO_SESSION)
+        if (session(&u, d, &in) == NO_SESSION)
             note = "No session to start";
         memset(&u, 0, sizeof(u));
     }

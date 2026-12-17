@@ -215,13 +215,15 @@ times_logged(const char *s)
 /*
  * A second login, whose session is Ukiyo-e's server: it takes the
  * display it is handed, starts ukiyoe-hello, whose frames it presents,
- * reads the keyboard after ukdm (the FIFO, as $UKIYOE_EVDEV), and ends
- * with Ctrl+Alt+Backspace; then the greeter is back.
+ * reads the keyboard after ukdm (the FIFO, as $UKIYOE_EVDEV), which ukdm
+ * has given the user, and ends with Ctrl+Alt+Backspace; then the
+ * greeter is back and the keyboard root's again.
  */
 static void
 ukiyoe_session(void)
 {
         FILE *f;
+        struct stat sb;
 
         unlink(HELLO);
         if ((f = fopen(USESSION, "w")) != NULL) {
@@ -230,12 +232,14 @@ ukiyoe_session(void)
                     "touch %s'\n", KBD, HELLO);
                 fclose(f);
         }
-        CHECK(chmod(KBD, 0666) == 0);
         type("test\tbelka-test\n");
         CHECK(logged("login: test", 5000));
         for (int i = 0; i < 400 && access(HELLO, F_OK) != 0; i++)
                 pause_ms(50);
         CHECK(access(HELLO, F_OK) == 0);
+        /* The keyboard is the user's while the session runs. */
+        CHECK(stat(KBD, &sb) == 0 && sb.st_uid == 100 &&
+            (sb.st_mode & 0777) == 0600);
         key(KEY_LEFTCTRL, 1);
         key(KEY_LEFTALT, 1);
         key(KEY_BACKSPACE, 1);
@@ -243,6 +247,9 @@ ukiyoe_session(void)
             times_logged("session for test ended (status 0)") < 2; i++)
                 pause_ms(50);
         CHECK(times_logged("session for test ended (status 0)") == 2);
+        /* And root's again after it. */
+        CHECK(stat(KBD, &sb) == 0 && sb.st_uid == 0 &&
+            (sb.st_mode & 0777) == 0600);
         key(KEY_BACKSPACE, 0);
         key(KEY_LEFTALT, 0);
         key(KEY_LEFTCTRL, 0);

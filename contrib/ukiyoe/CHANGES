@@ -11,6 +11,8 @@ The display manager (ukdm)
     the user's ~/.session, or the configured session (`exec ukiyoe` by
     default), handing it the display as descriptor 3 (DSP_FD). Built
     with -DUKIYOE_UKDM when Belka's libdisplay is found; see ukdm(8).
+    The input devices are the user's while the session runs, and the
+    greeter revokes every other open of them before it reads a login.
 
 The display server (ukiyoe)
   * The Belka backend (--backend belka, the default where it is

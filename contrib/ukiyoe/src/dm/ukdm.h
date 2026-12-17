@@ -13,6 +13,8 @@
 #ifndef UKIYOE_UKDM_H
 #define UKIYOE_UKDM_H
 
+#include <sys/types.h>
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -53,6 +55,9 @@ struct input {
 void input_init(struct input *, const char *const *only);
 void input_scan(struct input *);        /* new devices opened, grabbed */
 void input_release(struct input *);     /* each let go and closed */
+/* Each device the user's (owner, 0600), as new ones come; root's again. */
+void input_give(const struct input *, uid_t);
+void input_take(const struct input *);
 /*
  * Device i's events read: the keys typed into keys (at most max; their
  * number returned), its motion and clicks added to dx, dy and click.

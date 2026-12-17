@@ -21,6 +21,8 @@ It grabs every keyboard and mouse in
 .Pa /dev/input
 while the login shows, so that their keys do not also type on the
 console; keys are a US keyboard's.
+Before it grabs a device it revokes every other open of it, so that no
+process left from a session can read the login or hold the device.
 Tab, Enter or a click moves between the fields, Escape or Control-U
 clears one, and Enter on the password logs in.
 .Pp
@@ -59,13 +61,18 @@ takes it.
 The session's display server is so the driver's one client: the
 driver's socket is root's alone, and the driver refuses a second
 client.
+The devices in
+.Pa /dev/input
+are the user's (their owner, mode 0600) while the session runs, so that
+its display server can open them; those that come during the session
+are given as they come.
 .Pp
 When the session's first process ends, the rest of its process group
 is sent
 .Dv SIGTERM ,
 then
 .Dv SIGKILL ,
-and the login shows again.
+the devices are root's again, and the login shows again.
 Should the driver end,
 .Nm
 ends the session and starts the driver again, no sooner than five

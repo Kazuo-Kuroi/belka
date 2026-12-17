@@ -8224,3 +8224,52 @@ ending the server cleanly, and its --dump the display's size and not
 blank. `dmtest` logs in a second time with a session that is ukiyoe,
 which runs ukiyoe-hello and ends with Ctrl+Alt+Backspace, the greeter
 coming back. The real GPU, keyboards and mice are the NUC's to try.
+
+## Input devices: an open's own queue, revoking, and the session's devices (2026-12-16)
+
+Ukiyo-e's server, run by ukdm as the user, could not open
+/dev/input/eventN, which devfs makes root's, mode 0600; the earlier
+tests ran it as root or gave it a FIFO open to all. Giving the session
+its devices needed the kernel's evdev changed first: its opens shared
+one queue, and a grab only kept a keyboard from the console, so a
+process left from a session with a device open would have taken a
+share of the next login's keys.
+
+- **Each open is a client** with a queue of its own. devfs makes each
+  open of /dev/input/eventN a private vnode (as ptmx's opens are)
+  holding the client, freed with the file's last reference; the node
+  itself is only looked up, opened and chowned.
+- **A grab is an open's.** Events go to the grabbing client alone; a
+  second grab is EBUSY, another open's EVIOCGRAB, 0 is EINVAL, and the
+  grabber's close ends it. A frame being sent is lost to the others
+  when a grab begins and skipped by them when it ends, so that no one
+  reads half a frame.
+- **EVIOCREVOKE, 0** ends the open it is made on: ENODEV for reads and
+  ioctls, POLLHUP (and POLLERR to an open for writing, as poll gives
+  it), its grab ended. **EVIOCREVOKEALL**, Belka's (0xb0), does that to
+  every other open of the device and is the superuser's alone. A
+  revoke is of the open, not the file system node, so revoke(2) was not
+  needed.
+- **ukdm** chowns each device to the user (mode 0600) as the session
+  starts, gives the ones that come later each second while it runs,
+  and makes them root's again when it ends, as Solaris's logindevperm
+  does for the console's devices. Before the greeter grabs a device it
+  revokes every other open: a process left from the session can then
+  neither read the login nor hold the grab. At its start ukdm makes the
+  devices root's, in case a session's were left by a crash.
+
+Device slots are never reused (units are only added), so a node keeps
+no owner from an earlier device.
+
+**Testing:** evdev's self-test reads two clients, the grab's frames
+and its ends, and revoking (EPERM without privilege, ENODEV, POLLERR |
+POLLHUP from evdev_poll); inputtest revokes through devfs on the
+QEMU keyboard, mouse and tablet, as root and as another user; dmtest
+checks the keyboard is the user's during the Ukiyo-e session and
+root's after it.
+
+**Open:** on the NUC the keyboard worked in a user's Ukiyo-e session
+while the mouse did not, which the old permissions do not explain;
+the NUC is to try again with this change. A process left from a
+session can still hold ukdm's display connection (descriptor 3) after
+the session's process group ends.
