@@ -54,6 +54,7 @@ struct sharegroup;
 struct kthread;
 struct trapframe;
 struct vnode;
+struct prochandle;
 
 #define PSCOMSIZ        16      /* command name, with its terminator */
 #define PSARGSZ         80      /* the arguments, for /proc */
@@ -209,6 +210,8 @@ struct proc {
         uint64_t        p_identity;     /* stable across PID reuse */
         uint64_t        p_grpidentity;  /* stable while the group lives */
         pid_t           p_sid;
+        /* Its process descriptors' shared state, or NULL (sys_pidfd.c). */
+        struct prochandle *p_handle;
 
         /* Signals, under p_siglock. */
         struct spinlock p_siglock;
@@ -311,6 +314,9 @@ void sig_userret(void);
 int sig_restart(int);
 int sig_child_exit(struct proc *, int, int);
 int sig_sleep_check(void);
+int kill_proc_locked(struct proc *, int, const siginfo_t *);
+void pidfd_exit(struct proc *);
+void pidfd_free(struct proc *);
 int sig_wait_mask(uint64_t);
 void sig_wait_mask_end(int);
 int lwp_timeout_ticks(uint64_t, long *);

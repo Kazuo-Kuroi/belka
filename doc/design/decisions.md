@@ -8375,3 +8375,53 @@ them.
 **The USB self-test.** Since uhid probes before ums (2026-12-16), QEMU's
 mouse is uhid's, as the tablet is: the device self-test now expects no
 ums device and two uhid ones.
+
+## Process descriptors (2026-12-17)
+
+`pidfd_open(pid, flags)`, `pidfd_send_signal(fd, sig, info, flags)` and
+`pidfd_getpid(fd)`, as Linux has them (calls 266-268): a descriptor that
+names one process for as long as it is open, readable once the process
+has exited, so poll and epoll can wait for a child's exit with
+everything else.
+
+**Linux's, not FreeBSD's.** `pidfd_open` takes a process that already
+exists, so a program that forks adds one call; FreeBSD's `pdfork`
+replaces `fork`, and closing its descriptor kills the child.
+
+**One handle a process.** Every descriptor for a process shares one
+`struct prochandle`, made by the first `pidfd_open`: its id, an exited
+mark, a poll head, and the process until it is freed (under
+`proctree_lock`). The process holds a reference until `proc_free`, each
+descriptor's vnode one until its last close. `proc_exit` marks it
+exited as the process becomes a zombie, and wakes its pollers;
+`proc_free` detaches it. A descriptor for a zombie is readable at once.
+
+**Semantics.** Close-on-exec always; `PIDFD_NONBLOCK` is the only flag.
+Any process but a system one (ESRCH). `pidfd_send_signal` is kill's
+path for one process (`kill_proc_locked`, now shared): its permission,
+and ESRCH for a zombie or a freed process, so a descriptor never
+signals another process that took the id. `info` must be NULL and
+`flags` 0. `pidfd_getpid` is ESRCH once the process is reaped; the
+descriptor stays readable.
+
+**Not taken.** `waitid(P_PIDFD)`: Belka's mlibc has no `waitid` (waitpid
+is `waitsys`), and System V's `P_SID` is Linux's `P_PIDFD` value. A
+child's id cannot be reused until its parent reaps it, so waiting by id
+is already safe for the parent.
+
+**mlibc.** Its pidfd wrappers belong to its whole Linux option, which
+Belka does not take; Belka's sysdeps have `<sys/pidfd.h>` and the three
+calls of their own. The ABI check compares `PIDFD_NONBLOCK`.
+
+**Users.** The Ukiyo-e server opens a descriptor for each program it
+starts and polls them with its other descriptors, so a desktop with
+programs running no longer wakes once a second to look for exits; a
+child without one (another system) is still looked for each second.
+ukdm keeps its one-second wait in a session: it hands newly plugged
+input devices to the session then too, and SIGCHLD already cuts it
+short.
+
+**Tests.** `pidfdtest` in the process self-test (errors and flags, a
+child's exit seen by poll and epoll, a zombie, signals, reaping, a
+parent's descriptor, many made and closed); uktest checks that a
+program the server starts is reaped and its status logged.

@@ -1041,3 +1041,6 @@ CONST(EPOLL_CTL_DEL)
 CONST(EPOLL_CTL_MOD)
 SIZE(struct epoll_event, struct epoll_event)
 OFF(struct epoll_event, data, struct epoll_event, data)
+
+/* Process descriptors. */
+CONST(PIDFD_NONBLOCK)

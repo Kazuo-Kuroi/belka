@@ -280,6 +280,7 @@ selftest_proc(void)
         char *ethertest[] = { "ethertest", NULL };
         char *ip6test[] = { "ip6test", NULL };
         char *epolltest[] = { "epolltest", NULL };
+        char *pidfdtest[] = { "pidfdtest", NULL };
         size_t used1, used2, zone0[NPROCZONES];
         int zones_ok = 1;
 
@@ -313,6 +314,7 @@ selftest_proc(void)
         CHECK(run("/p/bin/ttytest", ttytest, CLD_EXITED, 0));
         CHECK(run("/p/bin/ptytest", ptytest, CLD_EXITED, 0));
         CHECK(run("/p/bin/epolltest", epolltest, CLD_EXITED, 0));
+        CHECK(run("/p/bin/pidfdtest", pidfdtest, CLD_EXITED, 0));
         CHECK(run("/p/bin/strtest", strtest, CLD_EXITED, 0));
         CHECK(run("/p/bin/nettest", nettest, CLD_EXITED, 0));
         CHECK(run("/p/bin/iptest", iptest, CLD_EXITED, 0));

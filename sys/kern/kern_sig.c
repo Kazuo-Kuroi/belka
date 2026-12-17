@@ -997,21 +997,29 @@ pgsignal(pid_t pgid, int sig)
         (void)kill_group(0, pgid, sig, &si, kcred);
 }
 
+/*
+ * Send to one process t (NULL: none) with the caller's credentials, as
+ * kill does: ESRCH for a zombie or a system process. proctree_lock is
+ * held. kill(pid) and pidfd_send_signal (kern/sys_pidfd.c) use it.
+ */
+int
+kill_proc_locked(struct proc *t, int sig, const siginfo_t *si)
+{
+        if (t == NULL || t->p_stat == SZOMB || (t->p_flags & P_SYSTEM) != 0)
+                return ESRCH;
+        if (!sig_permitted(CRED(), curproc->p_sid, t, sig))
+                return EPERM;
+        return sig != 0 ? sigtoproc(t, sig, si) : 0;
+}
+
 /* Send to a single positive PID using the caller's credentials. */
 static int
 kill_pid(pid_t pid, int sig, const siginfo_t *si)
 {
-        struct proc *t;
-        int error = 0;
+        int error;
 
         mutex_lock(&proctree_lock);
-        t = proc_find_locked(pid);
-        if (t == NULL || t->p_stat == SZOMB || (t->p_flags & P_SYSTEM) != 0)
-                error = ESRCH;
-        else if (!sig_permitted(CRED(), curproc->p_sid, t, sig))
-                error = EPERM;
-        else if (sig != 0)
-                error = sigtoproc(t, sig, si);
+        error = kill_proc_locked(proc_find_locked(pid), sig, si);
         mutex_unlock(&proctree_lock);
         return error;
 }

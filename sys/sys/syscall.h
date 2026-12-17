@@ -186,7 +186,10 @@
 #define SYS_epoll_create 263    /* Linux's interface, Belka's numbers */
 #define SYS_epoll_ctl   264
 #define SYS_epoll_wait  265     /* with a signal mask: epoll_pwait */
+#define SYS_pidfd_open  266     /* Linux's interface, Belka's numbers */
+#define SYS_pidfd_send_signal 267
+#define SYS_pidfd_getpid 268
 
-#define NSYSCALL        266     /* table size: UnixWare's 210, and Belka's */
+#define NSYSCALL        269     /* table size: UnixWare's 210, and Belka's */
 
 #endif /* _SYS_SYSCALL_H_ */

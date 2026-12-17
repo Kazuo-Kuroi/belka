@@ -229,6 +229,7 @@ proc_unlink(struct proc *p)
 void
 proc_free(struct proc *p)
 {
+        pidfd_free(p);                  /* its descriptors: gone */
         if (p->p_fdt != NULL)
                 fd_close_all(p);
         crfree(p->p_cred);
@@ -534,6 +535,7 @@ proc_exit(int code, int data)
         p->p_wcode = code;
         p->p_wdata = data;
         p->p_stat = SZOMB;
+        pidfd_exit(p);                  /* its descriptors: readable */
         nowait = (p->p_flags & P_NOWAIT) != 0 ||
             sig_child_exit(p, code, data);
         /* Wake the parent either way: a wait may now find no children. */
