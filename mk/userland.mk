@@ -1324,7 +1324,8 @@ ROOT_DEPS       := $(STAGE2_TOOLS) $(STAGE3_TOOLS) $(STAGE3_DOCS) \
                    build/native-libc-sdk/*.stamp build/native-object-sdk/*.stamp \
                    build/native-gcc-source-sdk/*.stamp) $(SYS_PROGS) $(SYS_DIR)/ps $(DJB_PROGS) $(SYS_DIR)/dhcpcd \
                    $(SYS_DIR)/ping $(SYS_DIR)/traceroute $(SYS_DIR)/whois \
-                   $(SYS_DIR)/xdig $(addprefix $(SYS_DIR)/,$(SMALL_TOOLS) cron crontab truss par pstack) \
+                   $(SYS_DIR)/xdig $(addprefix $(SYS_DIR)/,$(SMALL_TOOLS) cron crontab truss par pstack zic ntpdate) \
+                   $(ZONEINFO).stamp \
                    $(UCSPI_PROGS) $(DB_PROGS) \
                    $(TERM_PROGS) $(XN_BINS) contrib/file/COPYING contrib/file/AUTHORS \
                    contrib/file/README.belka contrib/bc/LICENSE.md contrib/bc/NOTICE.md \
@@ -1438,6 +1439,20 @@ $(SYS_OBJ)/pstack.o: usr/bin/pstack/pstack.c sys/sys/core.h sys/sys/procfs.h \
 	@mkdir -p $(dir $@)
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
 $(SYS_DIR)/pstack: $(SYS_OBJ)/pstack.o $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$<)
+
+# zic (usr/sbin/zic), Belka's: the time zone compiler, as the build's.
+$(SYS_OBJ)/zic.o: usr/sbin/zic/zic.c $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/zic: $(SYS_OBJ)/zic.o $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$<)
+
+# ntpdate (usr/sbin/ntpdate), Belka's: the time of day from NTP servers.
+$(SYS_OBJ)/ntpdate.o: usr/sbin/ntpdate/ntpdate.c $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/ntpdate: $(SYS_OBJ)/ntpdate.o $(SYS_DYNDEPS)
 	$(call SYS_DYNLINK,$<)
 
 # par (usr/bin/par), Belka's, over /dev/trace; truss's table of names.

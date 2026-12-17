@@ -165,6 +165,17 @@ done
 cp "$sys/truss" "$src/usr/bin/truss"
 # pstack, which reads core files (usr/bin/pstack).
 cp "$sys/pstack" "$src/usr/bin/pstack"
+# Time zones: zic (usr/sbin/zic), the zones it compiled from
+# contrib/tzdata (hard links kept), and UTC as the local time until
+# /etc/localtime is made a link to another.
+cp "$sys/zic" "$src/usr/sbin/zic"
+# ntpdate, which sets the clock from NTP servers (usr/sbin/ntpdate).
+cp "$sys/ntpdate" "$src/usr/sbin/ntpdate"
+mkdir -p "$src/usr/share/zoneinfo" "$src/usr/share/licenses/tzdata"
+(cd build/zoneinfo && tar cf - .) | (cd "$src/usr/share/zoneinfo" && tar xf -)
+cp contrib/tzdata/LICENSE contrib/tzdata/README.belka \
+    "$src/usr/share/licenses/tzdata/"
+ln -s /usr/share/zoneinfo/UTC "$src/etc/localtime"
 # par, over /dev/trace (usr/bin/par).
 cp "$sys/par" "$src/usr/bin/par"
 # cron and crontab (ISC cron, NetBSD's): the spool in /var/cron, the

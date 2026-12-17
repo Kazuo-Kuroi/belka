@@ -1,0 +1,35 @@
+#!/bin/sh
+#
+# Copyright (c) 2026 Setsuna Software L.C.
+# Created: 2026-12-17
+# SPDX-License-Identifier: MIT
+#
+# The time of day from NTP servers, once at boot, by ntpdate(8): it
+# steps the clock (and the real-time clock with it) to the best answer
+# of ntpdate_hosts. Once the network is up and names resolve (dnscache),
+# before the daemons that keep time stamps start; with no hosts, or none
+# answering, the clock stays as the real-time clock set it.
+
+# PROVIDE: ntpdate
+# REQUIRE: NETWORKING dnscache
+# BEFORE: DAEMON
+
+$_rc_subr_loaded . /etc/rc.subr
+
+name="ntpdate"
+rcvar=$name
+command="/usr/sbin/ntpdate"
+start_cmd="ntpdate_start"
+stop_cmd=":"
+
+ntpdate_start()
+{
+        if [ -z "$ntpdate_hosts" ]; then
+                return 0
+        fi
+        echo "Setting date via ntp."
+        $command -s $ntpdate_flags $ntpdate_hosts
+}
+
+load_rc_config $name
+run_rc_command "$1"

@@ -459,22 +459,58 @@ $(ABICHECK)/ok: tools/abicheck/kernel.c tools/abicheck/libc.c \
 # $ORIGIN/../lib. They are linked with the link-editor itself rather
 # than through the compiler driver, so that both toolchains link the
 # same way.
+# Time zones: Belka's zic (usr/sbin/zic), built for the host, compiles
+# the tz database's sources (contrib/tzdata) into build/zoneinfo, the
+# root's /usr/share/zoneinfo. The process self-tests get a few zones,
+# their names flattened (America/New_York as America_New_York), in /p/tz.
+HOST_ZIC        := build/tools/zic
+TZDATA_SRCS     := $(addprefix contrib/tzdata/,africa antarctica asia \
+                   australasia europe northamerica southamerica etcetera \
+                   factory backward)
+TZDATA_TABS     := $(addprefix contrib/tzdata/,zone.tab zone1970.tab \
+                   zonenow.tab iso3166.tab version)
+ZONEINFO        := build/zoneinfo
+TZ_TEST_DIR     := build/tz-test
+TZ_TEST_ZONES   := America/New_York America/Sao_Paulo Europe/Dublin \
+                   Europe/London Australia/Lord_Howe Pacific/Apia \
+                   Asia/Kolkata Africa/Casablanca Antarctica/Troll \
+                   America/St_Johns Pacific/Chatham Etc/UTC
+
+$(HOST_ZIC): usr/sbin/zic/zic.c
+	@mkdir -p $(dir $@)
+	$(HOSTCC) -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra \
+	    -o $@ usr/sbin/zic/zic.c
+
+# zic replaces each file it writes, and cp each test zone.
+$(ZONEINFO).stamp: $(HOST_ZIC) $(TZDATA_SRCS) $(TZDATA_TABS)
+	$(HOST_ZIC) -d $(ZONEINFO) $(TZDATA_SRCS)
+	cp $(TZDATA_TABS) $(ZONEINFO)/
+	mkdir -p $(TZ_TEST_DIR)
+	for z in $(TZ_TEST_ZONES); do \
+	        cp $(ZONEINFO)/$$z $(TZ_TEST_DIR)/$$(echo $$z | tr / _) || exit 1; \
+	done
+	touch $@
+
+zoneinfo: $(ZONEINFO).stamp
+
 LIBC_DIR        := build/user-libc-$(TOOLCHAIN)$(LDSUFFIX)
 LIBC_DBGDIR     := $(LIBC_DIR)-debug
 LIBC_PROGS      := hello segv argtest utest sigtest lwptest libctest \
                    threadtest dyntest credtest ttytest ptytest sproctest \
                    strtest nettest iptest udptest tcptest fwdtest \
-                   ethertest ip6test maptest epolltest pidfdtest mqtest coretest
+                   ethertest ip6test maptest epolltest pidfdtest mqtest coretest \
+                   tztest ntptest
 LIBC_SPROGS     := libctest-static sproctest-static
 LIBC_PIEPROGS   := dyntest-pie
-# Commands the tests run, from usr/bin: coretest reads its core with
-# pstack.
-LIBC_TOOLS      := pstack
+# Commands the tests run, from usr/bin and usr/sbin: coretest reads its
+# core with pstack, ntptest sets the clock with ntpdate.
+LIBC_TOOLS      := pstack ntpdate
 LIBC_DBGBINS    := $(addprefix $(LIBC_DBGDIR)/,$(LIBC_PROGS))
 LIBC_DBINS      := $(addprefix $(LIBC_DIR)/,$(LIBC_PROGS) $(LIBC_PIEPROGS) \
                    $(LIBC_TOOLS))
 LIBC_SBINS      := $(addprefix $(LIBC_DIR)/,$(LIBC_SPROGS))
-LIBC_BINS       := $(LIBC_DBINS) $(LIBC_SBINS)
+# With the zones the tests read (/p/tz).
+LIBC_BINS       := $(LIBC_DBINS) $(LIBC_SBINS) $(ZONEINFO).stamp
 LIBC_CFLAGS     := -std=c99 -O2 -g -Wall -Wextra -Werror -nostdinc \
                    -isystem $(SYSROOT)/usr/include -isystem $(CC_INCLUDE) \
                    -fno-stack-protector
@@ -519,6 +555,9 @@ $(LIBC_DBGDIR)/dyntest: usr/tests/dyntest.c $(TEXTREL_OBJ)
 $(LIBC_DBGDIR)/ip6test: usr/tests/ip6test.c sys/netinet/ip6_var.h sys/sys/spf.h
 $(LIBC_DBGDIR)/fwdtest: usr/tests/fwdtest.c sys/sys/spf.h
 
+# tztest's expected lines.
+$(LIBC_DBGDIR)/tztest: usr/tests/tztest-expect.h
+
 $(LIBC_DBGBINS): $(LIBC_DBGDIR)/%: usr/tests/%.c $(LIBC_PROG_DEPS) \
                 $(TESTLIB)
 	@mkdir -p $(LIBC_DBGDIR)
@@ -531,6 +570,12 @@ $(LIBC_DBGBINS): $(LIBC_DBGDIR)/%: usr/tests/%.c $(LIBC_PROG_DEPS) \
 
 $(LIBC_DBGDIR)/pstack: usr/bin/pstack/pstack.c sys/sys/core.h \
                 sys/sys/procfs.h $(LIBC_PROG_DEPS)
+	@mkdir -p $(LIBC_DBGDIR)
+	$(LIBC_CC) $(LIBC_CFLAGS) -fno-pic -fno-pie -c -o $@.o $<
+	$(call LINK_DYNAMIC,$(DYN_INTERP),) $(LIBC_CRT0) $(PROGRAM_BEGIN) \
+	    $@.o $(SYSLIB)/libc.so $(LIBC_RTLIB) $(PROGRAM_END) $(LIBC_CRTN)
+
+$(LIBC_DBGDIR)/ntpdate: usr/sbin/ntpdate/ntpdate.c $(LIBC_PROG_DEPS)
 	@mkdir -p $(LIBC_DBGDIR)
 	$(LIBC_CC) $(LIBC_CFLAGS) -fno-pic -fno-pie -c -o $@.o $<
 	$(call LINK_DYNAMIC,$(DYN_INTERP),) $(LIBC_CRT0) $(PROGRAM_BEGIN) \
@@ -573,7 +618,7 @@ include mk/native-compiler.mk
 include mk/native-build.mk
 
 EXT2_DIRS       = $(LIBC_DIR) usr/lib64=$(LIBC_SODIR) \
-                  lib=$(TESTLIB_DIR)
+                  lib=$(TESTLIB_DIR) tz=$(TZ_TEST_DIR)
 
 # Every recipe that boots the kernel rebuilds the images first, since a
 # prerequisite would run only once for all the boots of one make run.

@@ -284,6 +284,8 @@ selftest_proc(void)
         char *pidfdtest[] = { "pidfdtest", NULL };
         char *mqtest[] = { "mqtest", NULL };
         char *coretest[] = { "coretest", NULL };
+        char *tztest[] = { "tztest", NULL };
+        char *ntptest[] = { "ntptest", NULL };
         struct tmpfs_args shm = { 64 };
         size_t used1, used2, zone0[NPROCZONES];
         int zones_ok = 1;
@@ -325,6 +327,8 @@ selftest_proc(void)
         CHECK(run("/p/bin/pidfdtest", pidfdtest, CLD_EXITED, 0));
         CHECK(run("/p/bin/mqtest", mqtest, CLD_EXITED, 0));
         CHECK(run("/p/bin/coretest", coretest, CLD_EXITED, 0));
+        CHECK(run("/p/bin/tztest", tztest, CLD_EXITED, 0));
+        CHECK(run("/p/bin/ntptest", ntptest, CLD_EXITED, 0));
         CHECK(run("/p/bin/strtest", strtest, CLD_EXITED, 0));
         CHECK(run("/p/bin/nettest", nettest, CLD_EXITED, 0));
         CHECK(run("/p/bin/iptest", iptest, CLD_EXITED, 0));

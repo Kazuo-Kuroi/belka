@@ -1,0 +1,14 @@
+The tz database's data, release 2026f, from IANA:
+
+    https://data.iana.org/time-zones/releases/tzdata2026f.tar.gz
+    sha256 01b4a91cec5167ed48c11e8ab78f2048cead78ce94b0cafcad0ae8c5a3044d3d
+
+Public domain (LICENSE). Kept here: the zone sources (africa through
+southamerica, etcetera, factory and backward), the zone tables
+(zone.tab, zone1970.tab, zonenow.tab, iso3166.tab), version, README and
+LICENSE. Not kept: the leap seconds, backzone, the awk scripts and the
+Makefile; nothing here is run.
+
+Belka's own zic (usr/sbin/zic, MIT) compiles the sources into
+/usr/share/zoneinfo at build time. To update, unpack a newer release
+and copy the same files over these.

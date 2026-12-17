@@ -8621,3 +8621,78 @@ while holding a reader. `tools/qemu-test.sh` gained `QEMU_MONITOR`
 ("text|command" lines), which waits for the kernel's request in the
 serial log and sends `device_del usbmouse` to QEMU's monitor with
 socat. The reader sees the hang-up, and the unit is gone.
+
+## Time zones, and setting the clock (2026-12-17)
+
+Local time was UTC or a POSIX `TZ` string only: there was no zone data,
+and mlibc's `localtime` knew no history. Belka now ships the IANA time
+zone database and its own compiler for it, mlibc reads the compiled
+files, and the clock can be set to the nanosecond, from NTP servers if
+wanted.
+
+- **The data.** `contrib/tzdata` is IANA's tzdata2026f, as released
+  (public domain): the zone sources, the `.tab` tables, `version`, and
+  `README.belka` with where it came from and its checksum. Only the main
+  form is compiled (not `backzone`), with `backward`'s links, as most
+  systems ship it. Leap seconds are not: the clock counts POSIX time.
+- **zic.** `usr/sbin/zic` is Belka's own compiler (MIT), written from
+  RFC 8536 and the documented zic input format, since IANA's tzcode is
+  not run in the build. It reads Rule, Zone and Link lines (Leap and
+  Expires are refused) and writes version 2+ TZif: a v1 block with no
+  transitions, the 64-bit data, and the POSIX TZ footer for the times
+  after the last transition. Links are hard links. It is built twice:
+  for the host, to compile `build/zoneinfo` (and the test zones, in
+  `build/tz-test`, which go into the test image as `/p/tz`), and for
+  Belka, as `/usr/sbin/zic`. Checked against the host's reference zic
+  over all 485 zones, 1800-2400 (and, from the vendored sources, with
+  `zdump -V`): no differences.
+- **The image.** `/usr/share/zoneinfo` holds the compiled zones and
+  tables; `/etc/localtime` is a link to `UTC`, to be pointed at the
+  zone wanted. The licence goes in `/usr/share/licenses/tzdata`.
+- **mlibc.** `tzset` reads `TZ`: unset is `/etc/localtime`, empty is UTC,
+  `:name` or a name is a file under `$TZDIR` or `/usr/share/zoneinfo`
+  (an absolute path as it is; names that climb out with `..` are
+  refused), and a POSIX string otherwise; anything that will not do is
+  UTC. Files are TZif v1 or v2+ (the 64-bit data and the footer). The
+  zone is cached by the `TZ` value, and `tzset` (not `localtime_r`)
+  looks again if the file changed (device, inode, size, mtime).
+  `tzname`, `timezone` and `daylight` follow tzcode: the latest
+  standard and DST types, then the footer's. `mktime` finds every
+  instant the wall time names under the zone's offsets nearby, takes
+  the one of the `tm_isdst` asked for, and for a time in a gap with
+  `tm_isdst` -1 uses the offset before it, as glibc does. A POSIX rule
+  whose DST runs all year (`EST5EDT4,0/0,J365/25`) is DST throughout,
+  as RFC 8536 says.
+- **Setting the clock.** The time of day was the boot time in whole
+  seconds plus the high-resolution clock, set by `stime` (UnixWare's
+  25) only. It is now `boottime_ns`, nanoseconds since 1970 at
+  `gethrtime()` 0 (good to 2262), and the new `clock_settime` (275,
+  `CLOCK_REALTIME` only, the superuser's) sets it to the nanosecond;
+  `stime` sets it to the second. Either also writes the real-time clock
+  (`md_rtc_set`, in UTC and the RTC's own BCD or binary, 12- or 24-hour
+  form, with updates held off), so the next boot starts from it. mlibc's
+  `clock_settime` and `settimeofday` use it.
+- **ntpdate.** `usr/sbin/ntpdate` is an SNTP client (RFC 4330/5905) of
+  Belka's own, for now, until a daemon that keeps time is wanted. It
+  asks each address of each server a few times, takes only a server's
+  synchronized answers that carry back the random cookie sent as the
+  request's transmit time, and steps the clock by the offset of the
+  answer with the least delay (`-q`: only shows it). Timestamps are
+  read in the NTP era nearest the local clock, so 2036 is crossed.
+  There is no slewing (`adjtime`), so `-B` is refused. `/etc/rc.d/ntpdate`
+  runs it once at boot, after the network and dnscache, for the servers
+  in `ntpdate_hosts` (none by default).
+
+**Tests.** `tztest` compares localtime, mktime and gmtime for 16 times
+in 18 `TZ` values (12 compiled zones, chosen for odd histories: Lord
+Howe's half-hour DST, Dublin's negative DST, Casablanca, Troll, Apia's
+skipped day) with what the host's glibc gives (`usr/tests/tztest-expect.h`,
+made by `tztest -p` on the host), and checks Belka's own handling: the
+fallbacks to UTC, `:` and absolute names, all-year DST, a `TZ` changed
+without `tzset`, a zone file replaced, `strftime`, and a year of New
+York's hours both ways. `ntptest` checks `clock_settime`'s errors and a
+step there and back, then runs ntpdate against an SNTP server of its
+own on 127.0.0.1: asking, stepping forward and back, a server in 2040,
+and refusing a kiss-o'-death, an unsynchronized server, a wrong cookie,
+silence and nobody. The RTC self-test sets the RTC a year ahead, reads
+it back, and puts it back.
