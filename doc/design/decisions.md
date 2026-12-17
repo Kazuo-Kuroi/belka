@@ -8425,3 +8425,20 @@ short.
 child's exit seen by poll and epoll, a zombie, signals, reaping, a
 parent's descriptor, many made and closed); uktest checks that a
 program the server starts is reaped and its status logged.
+
+## The XFS recovery self-test overran its payload (2026-12-17)
+
+`make TOOLCHAIN=clang test` timed out in the XFS buffer replay test: its
+loop over four faults never ended. The fourth fault's log record (a
+buffer item of two chunks and another of one) is 532 bytes, built in a
+512-byte `payload` on the stack. Clang inlines the image builder into
+the test, so the 20 bytes past it landed on the loop's counter; with
+GCC's frame they landed somewhere unused. Only the test was wrong, not
+recovery.
+
+Every builder's payload is now `RECOVERY_PAYLOAD` (1024) bytes, and
+`recovery_test_record_sized`, which every payload goes through, checks
+the length against it, so an overrun is reported instead of silently
+writing someone else's stack. The largest self-test frame is still the
+record writer's 4 KB, well within the 16 KB boot stack. With this the
+Clang self-test passes, and epolltest and pidfdtest run under Clang.

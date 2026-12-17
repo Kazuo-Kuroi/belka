@@ -609,6 +609,15 @@ recovery_test_be64(unsigned char *p, uint64_t value)
         recovery_test_be32(p + 4, (uint32_t)value);
 }
 
+/*
+ * The size of every buffer a record's payload is built in, by
+ * recovery_test_op and its callers, which do not check: the largest,
+ * a buffer item of two chunks and another of one, is 532 bytes, and
+ * overran 512 into the caller's frame. recovery_test_record_sized
+ * checks each payload's length against it.
+ */
+#define RECOVERY_PAYLOAD        1024
+
 static unsigned char *
 recovery_test_op(unsigned char *p, uint32_t tid, unsigned flags,
     const void *bytes, unsigned length)
@@ -635,6 +644,8 @@ recovery_test_record_sized(unsigned char *log, unsigned ss, unsigned ring, unsig
     uint64_t lsn, uint64_t tail, uint32_t previous, const unsigned char *data,
     size_t length, unsigned ops)
 {
+        /* The record's payload was built in a RECOVERY_PAYLOAD buffer. */
+        CHECK(length <= RECOVERY_PAYLOAD);
         unsigned char record[XFS_BLOCK_SIZE];
         unsigned slot = (uint32_t)lsn;
         unsigned headers = (size + 32767) / 32768;
@@ -676,7 +687,7 @@ recovery_test_image(unsigned ss, int full, int wrap)
         unsigned ring = RECOVERY_LOG_BLOCKS * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
         unsigned slot = ss == 512 ? ring - (wrap ? 3 : 5) : ring - 16;
         uint64_t lsn = (UINT64_C(1) << 32) | slot;
-        unsigned char payload[128] = { 0 }, *p = payload;
+        unsigned char payload[RECOVERY_PAYLOAD] = { 0 }, *p = payload;
 
         memset(sb, 0, sizeof(recovery_disk.volatile_data));
         memcpy(sb, "XFSB", 4);
@@ -741,7 +752,7 @@ test_xfs_log_walk(struct xfs_mount *xm)
         uint64_t last = (UINT64_C(2) << 32) | 1;
 
         for (unsigned fault = 0; fault < 5; fault++) {
-                unsigned char payload[128] = { 0 }, *p = payload;
+                unsigned char payload[RECOVERY_PAYLOAD] = { 0 }, *p = payload;
                 struct recovery_test_visits visits = { 0, fault == 4 ? ENOMEM : 0 };
                 struct xfs_recovery *r;
 
@@ -911,7 +922,7 @@ recovery_test_buffers_image(unsigned fault)
 {
         unsigned char *media = recovery_disk.volatile_data;
         unsigned char *log = media + RECOVERY_LOG_FIRST * XFS_BLOCK_SIZE;
-        unsigned char payload[512] = { 0 }, bytes[2 * XFS_BUF_CHUNK];
+        unsigned char payload[RECOVERY_PAYLOAD] = { 0 }, bytes[2 * XFS_BUF_CHUNK];
         unsigned char header[sizeof(recovery_test_checkpoint)];
         uint64_t tail = UINT64_C(1) << 32;
         const unsigned home = RECOVERY_HOME * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
@@ -1024,7 +1035,7 @@ recovery_test_inode_image(unsigned scenario)
         unsigned char *log = media + RECOVERY_LOG_FIRST * XFS_BLOCK_SIZE;
         const unsigned home = RECOVERY_HOME * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
         uint64_t tail = UINT64_C(1) << 32;
-        unsigned char payload[512] = { 0 }, *p = payload;
+        unsigned char payload[RECOVERY_PAYLOAD] = { 0 }, *p = payload;
         unsigned char checkpoint[sizeof(recovery_test_checkpoint)];
         unsigned char inode_format[56] = { 0 }, core[XFS_DINODE_CORE] = { 0 };
         unsigned char bytes[XFS_BUF_CHUNK] = { 0 }, fork[40] = { 0 };
@@ -1271,7 +1282,7 @@ recovery_test_intent_image(const char *records, unsigned start, int orphan_at_ho
         if (corrupt_agi)
                 agi[0] = 0;
         for (unsigned rec = 0; records[rec] != '\0'; rec++) {
-                unsigned char payload[512] = { 0 }, *p = payload;
+                unsigned char payload[RECOVERY_PAYLOAD] = { 0 }, *p = payload;
                 unsigned char header[sizeof(recovery_test_checkpoint)];
                 unsigned char bytes[XFS_BUF_CHUNK];
                 char kind = records[rec];
@@ -4931,7 +4942,7 @@ test_xfs_resplit_after_collapse(struct xfs_mount *xm)
         unsigned char *media = recovery_disk.volatile_data;
         unsigned char *log = media + RECOVERY_LOG_FIRST * XFS_BLOCK_SIZE;
         unsigned char *agf = media + XFS_LOG_BASIC;
-        unsigned char payload[512] = { 0 }, efi[48] = { 0 };
+        unsigned char payload[RECOVERY_PAYLOAD] = { 0 }, efi[48] = { 0 };
         unsigned char header[sizeof(recovery_test_checkpoint)];
         unsigned char *p = payload;
         const uint64_t tail = UINT64_C(1) << 32;
@@ -5110,7 +5121,7 @@ recovery_resize_leaves_image(int shrink, int no_space)
         unsigned leaves = shrink ? 3 : 2, per_leaf = shrink ? 255 : 510;
         const uint64_t tail = UINT64_C(1) << 32;
         const unsigned ring = 12 * (XFS_BLOCK_SIZE / XFS_LOG_BASIC);
-        unsigned char payload[512] = { 0 }, item[XFS_BUF_CHUNK];
+        unsigned char payload[RECOVERY_PAYLOAD] = { 0 }, item[XFS_BUF_CHUNK];
         unsigned char header[sizeof(recovery_test_checkpoint)];
         unsigned char *p = payload;
         unsigned start = 0;
@@ -5711,7 +5722,7 @@ recovery_deep_growth_image(int lazy, unsigned reserve, unsigned record_size,
         unsigned log_first = shape == RECOVERY_GROW_LEAF ? RECOVERY_LOG_FIRST : RECOVERY_PARENT_LOG;
         unsigned log_blocks = shape == RECOVERY_GROW_LEAF ? 12 : RECOVERY_PARENT_LOG_BLOCKS;
         unsigned char *log = media + log_first * XFS_BLOCK_SIZE;
-        unsigned char payload[512] = { 0 }, item[32] = { 0 };
+        unsigned char payload[RECOVERY_PAYLOAD] = { 0 }, item[32] = { 0 };
         unsigned char header[sizeof(recovery_test_checkpoint)], *p = payload;
         const uint64_t lsn = UINT64_C(1) << 32;
 
@@ -6557,7 +6568,7 @@ static void
 recovery_deep_retire_log(unsigned log_first, unsigned log_blocks, unsigned retired, unsigned freed)
 {
         unsigned char *log = recovery_disk.large + log_first * XFS_BLOCK_SIZE;
-        unsigned char payload[512] = { 0 }, item[XFS_BUF_CHUNK];
+        unsigned char payload[RECOVERY_PAYLOAD] = { 0 }, item[XFS_BUF_CHUNK];
         unsigned char header[sizeof(recovery_test_checkpoint)], *p = payload;
         const uint64_t lsn = UINT64_C(1) << 32;
 
