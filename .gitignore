@@ -41,6 +41,7 @@
 *.i*86
 *.x86_64
 *.hex
+!/contrib/ukiyoe/third_party/unifont/unifont_upper-18.0.02.hex
 
 # Debug files
 *.dSYM/
