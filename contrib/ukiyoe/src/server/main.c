@@ -44,6 +44,11 @@
 #include "uk_keymap.h"
 #include "uk_server.h"
 
+/* The build says whether the Belka backend is in; without, it is not. */
+#ifndef UKIYOE_HAVE_BELKA
+#define UKIYOE_HAVE_BELKA 0
+#endif
+
 static uk_server *g_server;
 
 static void on_signal(int sig)
@@ -322,7 +327,12 @@ int main(int argc, char **argv)
     } else if (!strcmp(backend, "kms")) {
         b = uk_backend_kms_create(&kb);
     } else if (!strcmp(backend, "belka")) {
+#if UKIYOE_HAVE_BELKA
         b = uk_backend_belka_create(&kb);
+#else
+        fprintf(stderr, "ukiyoe: built without the belka backend\n");
+        b = NULL;
+#endif
     } else {
         usage();
         return 2;
