@@ -239,6 +239,68 @@ again:
         return 0;
 }
 
+/*
+ * Open name, in the current directory, to write a core file into
+ * (kern/kern_core.c): made with mode if there is none; otherwise only a
+ * regular file of the caller's effective user with one link, which it
+ * may write. A symbolic link is never followed, so that no one can
+ * point a crashing process's core at another file. The file is opened
+ * FWRITE and emptied; the vnode is returned held, for vn_close().
+ */
+int
+vn_open_core(const char *name, mode_t mode, struct vnode **vpp)
+{
+        struct cred *cr = CRED();
+        char nm[MAXNAMELEN];
+        struct vnode *dvp, *vp;
+        struct vattr va;
+        int error;
+
+again:
+        if ((error = vn_parent(NULL, name, &dvp, nm, &vp, NO_FOLLOW)) != 0)
+                return error;
+        if (vp == NULL) {
+                memset(&va, 0, sizeof(va));
+                va.va_mask = AT_TYPE | AT_MODE;
+                va.va_type = VREG;
+                va.va_mode = mode & 0777;
+                if ((error = vn_newattr(dvp, &va, cr)) == 0)
+                        error = VOP_CREATE(dvp, nm, &va, EXCL, &vp, cr);
+                VN_RELE(dvp);
+                if (error == EEXIST)
+                        goto again;
+                if (error != 0)
+                        return error;
+        } else {
+                VN_RELE(dvp);
+                memset(&va, 0, sizeof(va));
+                va.va_mask = AT_ALL;
+                if ((error = VOP_GETATTR(vp, &va, cr)) == 0 &&
+                    (vp->v_type != VREG || va.va_nlink != 1 ||
+                    va.va_uid != cr->cr_uid))
+                        error = EACCES;
+                if (error == 0)
+                        error = VOP_ACCESS(vp, VWRITE, cr);
+                if (error != 0) {
+                        VN_RELE(vp);
+                        return error;
+                }
+        }
+        if ((error = VOP_OPEN(&vp, FWRITE, cr)) != 0) {
+                VN_RELE(vp);
+                return error;
+        }
+        memset(&va, 0, sizeof(va));
+        va.va_mask = AT_SIZE;
+        if ((error = VOP_SETATTR(vp, &va, cr)) != 0) {
+                (void)VOP_CLOSE(vp, FWRITE, cr);
+                VN_RELE(vp);
+                return error;
+        }
+        *vpp = vp;
+        return 0;
+}
+
 /* Close and release a vnode from vn_open(). */
 int
 vn_close(struct vnode *vp, int flags)

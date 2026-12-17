@@ -495,6 +495,52 @@ segvn_shared_key(struct seg *seg, vaddr_t va, const void **objp,
         return 1;
 }
 
+/*
+ * For a core file (kern/kern_core.c): whether to dump seg. *protp gets
+ * its protection (0 if it is not segvn's: device memory) and *anonp
+ * whether it maps no file, so that a page with no anon is zero and need
+ * not be read (segvn_core_page). Device memory and unreadable mappings
+ * are not dumped.
+ * A mapping of a file that is not writable now is left to the file:
+ * text and read-only data (and what relocation wrote before making it
+ * read-only, which a debugger reading the file does not see).
+ */
+int
+segvn_core_info(struct seg *seg, unsigned int *protp, int *anonp)
+{
+        struct segvn_data *svd = seg->s_data;
+
+        *protp = 0;
+        *anonp = 0;
+        if (seg->s_ops != &segvn_ops)
+                return 0;
+        /* Its protection is told whether or not it is dumped. */
+        *protp = svd->svd_prot;
+        *anonp = svd->svd_vp == NULL;
+        if ((svd->svd_prot & PROT_READ) == 0)
+                return 0;
+        if (svd->svd_vp != NULL && (svd->svd_prot & PROT_WRITE) == 0)
+                return 0;
+        return 1;
+}
+
+/* Whether an anonymous segment's page at va has ever been touched. */
+int
+segvn_core_page(struct seg *seg, vaddr_t va)
+{
+        struct segvn_data *svd = seg->s_data;
+        struct anon_map *amp = svd->svd_amp;
+        size_t idx = svd->svd_anon_index + btop(va - seg->s_base);
+        int touched;
+
+        if (amp == NULL)
+                return 1;
+        mutex_lock(&amp->am_lock);
+        touched = idx < amp->am_npages && amp->am_slot[idx] != NULL;
+        mutex_unlock(&amp->am_lock);
+        return touched;
+}
+
 /* The file a shared segment maps, for msync(); NULL if none. */
 struct vnode *
 segvn_shared_vnode(struct seg *seg)

@@ -8509,3 +8509,67 @@ calls, read- and write-only descriptors, unlink while open, poll and
 epoll, a hundred messages through a two-message queue to a child,
 notification and its lapsing, another user refused, and 1280 queues made
 and closed. The ABI check compares `struct mq_attr` and `SI_MESGQ`.
+
+## Core files, and pstack (2026-12-17)
+
+A process killed by a signal whose default action dumps core (System
+V's eleven: SIGQUIT, SIGILL, SIGTRAP, SIGABRT, SIGEMT, SIGFPE, SIGBUS,
+SIGSEGV, SIGSYS, SIGXCPU, SIGXFSZ) now writes `core` in its current
+directory, and its status says so (CLD_DUMPED, `WCOREDUMP`). Until now
+they ended CLD_KILLED with nothing left. `kern/kern_core.c`; the layout
+is in `<sys/core.h>`.
+
+- **When.** Not if RLIMIT_CORE is 0 (it defaults to unlimited, as on
+  System V), nor if the process runs set-id (its real, effective and
+  saved ids differ), nor if another LWP is already ending or forking the
+  process. A core that cannot be written leaves the status CLD_KILLED.
+- **Where, safely.** `vn_open_core` makes `core` mode 0600 with the
+  process's credentials, or takes an existing regular file of its
+  effective user with one link, which it empties. A symbolic link is
+  never followed, so nobody can plant `core` to have a crashing root
+  process write over another file. (`open` itself has no O_NOFOLLOW
+  yet; this is the kernel's own path.)
+- **Stillness.** The LWP taking the signal parks the others as forkall
+  does (`lwp_rendezvous`), so every LWP's registers and the address
+  space hold still while the core is written; the caller's live FPU
+  state and %fs base are saved first (`md_core_lwp`).
+- **The format: ELF, with Belka's notes** (the user's choice over
+  borrowing another system's): `ET_CORE`, a `PT_NOTE`, and a `PT_LOAD`
+  per mapping with its protection. Notes named `BELKA`: the process's
+  /proc `prpsinfo`, then per LWP (the one that took the signal first,
+  with `pr_cursig`) its /proc `prstatus` with its registers, and its
+  floating-point state (512 bytes, FXSAVE's layout). Since the layouts
+  are Belka's and not Linux's, no host debugger reads the registers;
+  any ELF tool reads the memory.
+- **What is dumped:** writable and anonymous mappings, a page at a
+  time, read through the process's own address space. Mappings of files
+  not writable now (text, read-only data) are left to the files, with
+  their protection still given; so is what relocation wrote before
+  making data read-only. Device memory and unreadable mappings are not
+  dumped. Pages of anonymous memory never touched are holes, so a large
+  untouched reservation costs nothing. RLIMIT_CORE leaves out whole
+  mappings past it, so the file is always well formed; if not even the
+  notes fit, there is no core.
+- **Not yet:** the auxiliary vector and the list of mapped files (a
+  debugger finding shared libraries needs them), a choice of name or
+  directory (`core.PID`, a central directory), and cores of system
+  processes.
+
+**pstack** (`usr/bin/pstack`): `pstack core [program]` prints the
+command, the signal, and per LWP the registers and the calls on the
+stack. It follows frame pointers while they make sense; where code was
+built without them (-O2 drops them on x86-64) it shows instead the words
+on the stack that point into code, marked `?`, skipping function starts
+(pointers, not return addresses). Addresses are named from a non-PIE
+program's symbols; a PIE's load address is not in the core yet. Only
+core files are read, not live processes.
+
+**Tests.** coretest (process self-test): a two-LWP child's SIGSEGV core
+read back: the ELF header and segments, the notes, the faulting %rip
+and %rsp, the FPU's MXCSR, markers in data, heap, stack and an anonymous
+mapping, an untouched page as zero and a hole, text left out, pstack's
+report (the signal, both LWPs, the faulting function and its caller);
+an existing core replaced; abort(); and no core for RLIMIT_CORE 0, a
+non-dumping signal, a set-id process, a symbolic link, a second link,
+another user's file, or a limit too small for the notes, while a small
+limit leaves mappings out. The self-test's `segv` now ends CLD_DUMPED.

@@ -126,7 +126,7 @@ const struct vfsops procfs_vfsops = {
  * Fill *ps for process pid. ENOENT if there is none (or it is being
  * made). The terminal is looked up after proctree_lock is dropped.
  */
-static int
+int
 pr_psinfo(pid_t pid, struct prpsinfo *ps)
 {
         struct vnode *tvp;

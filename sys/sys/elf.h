@@ -23,11 +23,13 @@
 #define EV_CURRENT      1
 #define ET_EXEC         2
 #define ET_DYN          3
+#define ET_CORE         4
 #define EM_X86_64       62
 
 #define PT_NULL         0
 #define PT_LOAD         1
 #define PT_INTERP       3
+#define PT_NOTE         4
 #define PT_PHDR         6
 
 #define PF_X            0x1
@@ -84,5 +86,12 @@ typedef struct {
         uint64_t        a_type;
         uint64_t        a_val;
 } Elf64_auxv_t;
+
+/* A note's header; its name and then its description follow, each padded to 4. */
+typedef struct {
+        uint32_t        n_namesz;       /* with its NUL */
+        uint32_t        n_descsz;
+        uint32_t        n_type;
+} Elf64_Nhdr;
 
 #endif /* _SYS_ELF_H_ */

@@ -163,6 +163,8 @@ for prog in logger cal nohup split fold kill sync rev yes nl join expand \
 done
 # truss, over /proc (usr/bin/truss).
 cp "$sys/truss" "$src/usr/bin/truss"
+# pstack, which reads core files (usr/bin/pstack).
+cp "$sys/pstack" "$src/usr/bin/pstack"
 # par, over /dev/trace (usr/bin/par).
 cp "$sys/par" "$src/usr/bin/par"
 # cron and crontab (ISC cron, NetBSD's): the spool in /var/cron, the

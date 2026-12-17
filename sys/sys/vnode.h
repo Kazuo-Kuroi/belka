@@ -274,6 +274,7 @@ int vn_close(struct vnode *, int);
 int vn_rdwr(enum uio_rw, struct vnode *, void *, size_t, off_t, int,
     size_t *);
 int vn_create(const char *, mode_t, int, struct vnode **);
+int vn_open_core(const char *, mode_t, struct vnode **);
 int vn_removeat(struct vnode *, const char *);
 int vn_linkat(struct vnode *, const char *, struct vnode *, const char *,
     int);

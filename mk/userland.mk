@@ -1324,7 +1324,7 @@ ROOT_DEPS       := $(STAGE2_TOOLS) $(STAGE3_TOOLS) $(STAGE3_DOCS) \
                    build/native-libc-sdk/*.stamp build/native-object-sdk/*.stamp \
                    build/native-gcc-source-sdk/*.stamp) $(SYS_PROGS) $(SYS_DIR)/ps $(DJB_PROGS) $(SYS_DIR)/dhcpcd \
                    $(SYS_DIR)/ping $(SYS_DIR)/traceroute $(SYS_DIR)/whois \
-                   $(SYS_DIR)/xdig $(addprefix $(SYS_DIR)/,$(SMALL_TOOLS) cron crontab truss par) \
+                   $(SYS_DIR)/xdig $(addprefix $(SYS_DIR)/,$(SMALL_TOOLS) cron crontab truss par pstack) \
                    $(UCSPI_PROGS) $(DB_PROGS) \
                    $(TERM_PROGS) $(XN_BINS) contrib/file/COPYING contrib/file/AUTHORS \
                    contrib/file/README.belka contrib/bc/LICENSE.md contrib/bc/NOTICE.md \
@@ -1430,6 +1430,14 @@ $(SYS_OBJ)/truss.o: usr/bin/truss/truss.c $(TRUSS_HDR) sys/sys/procfs.h $(MLIBC)
 	@mkdir -p $(dir $@)
 	$(LIBC_CC) $(OWN_CFLAGS) -I$(SYS_OBJ)/truss -c -o $@ $<
 $(SYS_DIR)/truss: $(SYS_OBJ)/truss.o $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$<)
+
+# pstack (usr/bin/pstack), Belka's: what a core file says.
+$(SYS_OBJ)/pstack.o: usr/bin/pstack/pstack.c sys/sys/core.h sys/sys/procfs.h \
+                $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/pstack: $(SYS_OBJ)/pstack.o $(SYS_DYNDEPS)
 	$(call SYS_DYNLINK,$<)
 
 # par (usr/bin/par), Belka's, over /dev/trace; truss's table of names.

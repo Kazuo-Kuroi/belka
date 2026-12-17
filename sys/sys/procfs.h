@@ -163,4 +163,9 @@ struct prpsinfo {
         uint64_t        pr_spare[8];
 };
 
+#ifdef _KERNEL
+/* A process's PIOCPSINFO (fs/procfs): ENOENT if there is none. */
+int pr_psinfo(int32_t, struct prpsinfo *);
+#endif
+
 #endif /* _SYS_PROCFS_H_ */

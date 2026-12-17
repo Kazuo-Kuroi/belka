@@ -23,9 +23,10 @@
  *   with the handler's mask and, unless SA_NODEFER, the signal held;
  * - default stop: the process stops until SIGCONT or SIGKILL;
  * - default ignore: discarded;
- * - default otherwise: the process exits as killed by the signal. There
- *   are no core files yet, so the status is CLD_KILLED, as UnixWare
- *   reports when no core was written.
+ * - default otherwise: the process exits as killed by the signal; for
+ *   the signals that dump core (COREDEFAULT) it first leaves a core file
+ *   (kern/kern_core.c), and its status is CLD_DUMPED if it did,
+ *   CLD_KILLED if it may not or could not.
  *
  * Kernel sleeps a signal may end (pause, sigsuspend, wait) use
  * sig_sleep_check(), which takes stops and discards in place, so a
@@ -35,6 +36,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <sys/core.h>
 #include <sys/cred.h>
 #include <sys/errno.h>
 #include <sys/kmem.h>
@@ -67,6 +69,10 @@
 #define STOPDEFAULT     (sigbit(SIGSTOP) | sigbit(SIGTSTP) | \
                          sigbit(SIGTTIN) | sigbit(SIGTTOU))
 #define NORESET         (sigbit(SIGILL) | sigbit(SIGTRAP) | sigbit(SIGPWR))
+#define COREDEFAULT     (sigbit(SIGQUIT) | sigbit(SIGILL) | sigbit(SIGTRAP) | \
+                         sigbit(SIGABRT) | sigbit(SIGEMT) | sigbit(SIGFPE) | \
+                         sigbit(SIGBUS) | sigbit(SIGSEGV) | sigbit(SIGSYS) | \
+                         sigbit(SIGXCPU) | sigbit(SIGXFSZ))
 
 #define H_DFL           ((uint64_t)0)
 #define H_IGN           ((uint64_t)1)
@@ -609,6 +615,8 @@ sig_userret(void)
                         spin_unlock(&p->p_siglock, s);
                         if (tr_active)
                                 tr_sigdeliver(sig, 0);
+                        if ((COREDEFAULT & bit) != 0 && core_dump(sig) == 0)
+                                proc_exit(CLD_DUMPED, sig);
                         proc_exit(CLD_KILLED, sig);
                 }
 

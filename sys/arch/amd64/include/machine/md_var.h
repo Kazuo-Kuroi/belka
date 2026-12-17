@@ -51,6 +51,7 @@ void md_lwp_sproc(struct lwp *, struct lwp *, uint64_t, uint64_t,
     uint64_t, size_t, uint64_t);
 void md_set_return(struct lwp *, uint64_t, uint64_t);
 void md_get_gregs(const struct lwp *, int64_t *);
+void md_core_lwp(struct lwp *, int64_t *, void *);
 int md_set_gregs(struct lwp *, const int64_t *);
 int md_set_private(struct lwp *, uint64_t);
 

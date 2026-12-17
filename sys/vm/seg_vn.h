@@ -55,5 +55,7 @@ int segvn_create(struct seg *, void *);
 int segvn_extend(struct seg *, size_t);
 struct vnode *segvn_shared_vnode(struct seg *);
 int segvn_shared_key(struct seg *, vaddr_t, const void **, uint64_t *);
+int segvn_core_info(struct seg *, unsigned int *, int *);
+int segvn_core_page(struct seg *, vaddr_t);
 
 #endif /* _VM_SEG_VN_H_ */

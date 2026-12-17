@@ -464,11 +464,15 @@ LIBC_DBGDIR     := $(LIBC_DIR)-debug
 LIBC_PROGS      := hello segv argtest utest sigtest lwptest libctest \
                    threadtest dyntest credtest ttytest ptytest sproctest \
                    strtest nettest iptest udptest tcptest fwdtest \
-                   ethertest ip6test maptest epolltest pidfdtest mqtest
+                   ethertest ip6test maptest epolltest pidfdtest mqtest coretest
 LIBC_SPROGS     := libctest-static sproctest-static
 LIBC_PIEPROGS   := dyntest-pie
+# Commands the tests run, from usr/bin: coretest reads its core with
+# pstack.
+LIBC_TOOLS      := pstack
 LIBC_DBGBINS    := $(addprefix $(LIBC_DBGDIR)/,$(LIBC_PROGS))
-LIBC_DBINS      := $(addprefix $(LIBC_DIR)/,$(LIBC_PROGS) $(LIBC_PIEPROGS))
+LIBC_DBINS      := $(addprefix $(LIBC_DIR)/,$(LIBC_PROGS) $(LIBC_PIEPROGS) \
+                   $(LIBC_TOOLS))
 LIBC_SBINS      := $(addprefix $(LIBC_DIR)/,$(LIBC_SPROGS))
 LIBC_BINS       := $(LIBC_DBINS) $(LIBC_SBINS)
 LIBC_CFLAGS     := -std=c99 -O2 -g -Wall -Wextra -Werror -nostdinc \
@@ -524,6 +528,13 @@ $(LIBC_DBGBINS): $(LIBC_DBGDIR)/%: usr/tests/%.c $(LIBC_PROG_DEPS) \
 	    '$$ORIGIN/../lib')) $(LIBC_CRT0) $(PROGRAM_BEGIN) $@.o \
 	    $(if $(filter dyntest,$*),$(TEXTREL_OBJ) $(TESTLIB)) $(SYSLIB)/libc.so \
 	    $(LIBC_RTLIB) $(PROGRAM_END) $(LIBC_CRTN)
+
+$(LIBC_DBGDIR)/pstack: usr/bin/pstack/pstack.c sys/sys/core.h \
+                sys/sys/procfs.h $(LIBC_PROG_DEPS)
+	@mkdir -p $(LIBC_DBGDIR)
+	$(LIBC_CC) $(LIBC_CFLAGS) -fno-pic -fno-pie -c -o $@.o $<
+	$(call LINK_DYNAMIC,$(DYN_INTERP),) $(LIBC_CRT0) $(PROGRAM_BEGIN) \
+	    $@.o $(SYSLIB)/libc.so $(LIBC_RTLIB) $(PROGRAM_END) $(LIBC_CRTN)
 
 $(LIBC_DBGDIR)/%-pie: usr/tests/%.c $(LIBC_PROG_DEPS) $(TESTLIB) $(PIE_BEGIN) \
                 $(PIE_END)

@@ -273,6 +273,26 @@ md_sendsig(struct lwp *l, int sig, const siginfo_t *info, uint64_t handler,
         return 0;
 }
 
+/*
+ * A core file's view of an LWP of the dumping process: its registers as
+ * gregs, and the first 512 bytes of its floating-point state (FXSAVE's
+ * layout: x87 and SSE). The other LWPs are parked, their state saved;
+ * the caller's own is live, and is saved first.
+ */
+void
+md_core_lwp(struct lwp *l, int64_t *g, void *fx)
+{
+        if (l == curlwp) {
+                int s = splhi();
+
+                fpu_save(l->l_fpu);
+                l->l_fsbase = rdmsr(MSR_FSBASE);
+                splx(s);
+        }
+        fill_gregs(l, (greg_t *)g);
+        memcpy(fx, l->l_fpu, 512);
+}
+
 /* /proc's PIOCGREG: a stopped LWP's registers, as gregs. */
 void
 md_get_gregs(const struct lwp *l, int64_t *g)
