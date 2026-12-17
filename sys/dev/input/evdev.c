@@ -9,18 +9,28 @@
  * pointing device's events, queued for the processes that read its
  * /dev/input/eventN.
  *
- * A device's queue is a ring of EVDEV_QLEN records. A driver's events
- * go in as it sends them, stamped with the time of the frame's first,
- * but a reader sees only whole frames: ev_ready counts the records up
- * to the last EV_SYN/SYN_REPORT, ev_count those after it as well. When
+ * Each open of a device is a client (struct evdev_client) with a queue
+ * of its own, a ring of EVDEV_QLEN records, so that two readers both
+ * see every event. A driver's events go into each client's queue as it
+ * sends them, stamped with the time of the frame's first, but a reader
+ * sees only whole frames: ec_ready counts the records up to the last
+ * EV_SYN/SYN_REPORT, ec_count those after it as well. When
  * the ring is full the queue is emptied, the frame being sent is let
  * go to its end, and the next read starts with EV_SYN/SYN_DROPPED: the
  * reader has lost events and asks for the keys' state (EVIOCGKEY). The
- * keys' and LEDs' state is kept apart from the queue, so it is right
+ * keys' and LEDs' state is kept apart from the queues, so it is right
  * whatever was lost.
  *
- * Drivers send from their interrupt paths, so the queue is under a spin
- * lock, and records are copied out of it before uiomove.
+ * A grab sends the events to the grabbing client alone. A frame being
+ * sent when one begins is lost to the others; one being sent when it
+ * ends is skipped by them, so that nobody reads half a frame. A revoked
+ * client gets nothing more and answers ENODEV; EVIOCREVOKEALL revokes
+ * every client of a device but the caller's, for the superuser.
+ *
+ * Drivers send from their interrupt paths, so the clients and their
+ * queues are under the device's spin lock, and records are copied out
+ * before uiomove. All of a device's clients wait on its sv and
+ * pollhead, which outlive them.
  */
 
 #include <stddef.h>
@@ -28,6 +38,7 @@
 
 #include <sys/errno.h>
 #include <sys/evdev.h>
+#include <sys/kmem.h>
 #include <sys/systm.h>
 #include <sys/time.h>
 #include <sys/uio.h>
@@ -143,34 +154,34 @@ evdev_unit(unsigned int n)
         return ev;
 }
 
-/* One record into the ring, or the queue lost if it is full. Locked. */
+/* One record into a client's ring, or its queue lost if it is full. */
 static void
-enqueue(struct evdev *ev, unsigned int type, unsigned int code,
-    int32_t value)
+enqueue(struct evdev *ev, struct evdev_client *c, unsigned int type,
+    unsigned int code, int32_t value)
 {
         struct input_event *e;
 
-        if (ev->ev_skip)
+        if (c->ec_skip)
                 return;
-        if (ev->ev_count == EVDEV_QLEN) {
-                ev->ev_head = ev->ev_count = ev->ev_ready = 0;
-                ev->ev_dropped = 1;
-                ev->ev_skip = type != EV_SYN;
+        if (c->ec_count == EVDEV_QLEN) {
+                c->ec_head = c->ec_count = c->ec_ready = 0;
+                c->ec_dropped = 1;
+                c->ec_skip = type != EV_SYN;
                 return;
         }
-        if (ev->ev_count == ev->ev_ready) {
-                struct timespec ts;
-
-                gethrestime(&ts);
-                ev->ev_ftime.tv_sec = ts.tv_sec;
-                ev->ev_ftime.tv_usec = ts.tv_nsec / 1000;
-        }
-        e = &ev->ev_q[(ev->ev_head + ev->ev_count) % EVDEV_QLEN];
+        e = &c->ec_q[(c->ec_head + c->ec_count) % EVDEV_QLEN];
         e->time = ev->ev_ftime;
         e->type = (uint16_t)type;
         e->code = (uint16_t)code;
         e->value = value;
-        ev->ev_count++;
+        c->ec_count++;
+}
+
+/* Whether c is sent the device's events. Locked. */
+static int
+delivers(const struct evdev *ev, const struct evdev_client *c)
+{
+        return !c->ec_revoked && (ev->ev_grab == NULL || ev->ev_grab == c);
 }
 
 void
@@ -203,9 +214,25 @@ evdev_push(struct evdev *ev, unsigned int type, unsigned int code,
         } else if (type == EV_ABS) {
                 ev->ev_abs[code].value = value;
         }
-        if (ev->ev_opens > 0)
-                enqueue(ev, type, code, value);
+        if (!ev->ev_inframe) {
+                struct timespec ts;
+
+                gethrestime(&ts);
+                ev->ev_ftime.tv_sec = ts.tv_sec;
+                ev->ev_ftime.tv_usec = ts.tv_nsec / 1000;
+                ev->ev_inframe = 1;
+        }
+        for (struct evdev_client *c = ev->ev_clients; c != NULL;
+            c = c->ec_next)
+                if (delivers(ev, c))
+                        enqueue(ev, c, type, code, value);
         spin_unlock(&ev->ev_lock, s);
+}
+
+static int
+readable(const struct evdev_client *c)
+{
+        return c->ec_ready > 0 || c->ec_dropped || c->ec_revoked;
 }
 
 void
@@ -213,17 +240,22 @@ evdev_sync(struct evdev *ev)
 {
         int s = spin_lock(&ev->ev_lock), wake = 0;
 
-        if (ev->ev_opens > 0) {
-                if (ev->ev_skip)
-                        ev->ev_skip = 0;        /* the lost frame's end */
-                else if (ev->ev_count > ev->ev_ready) {
-                        enqueue(ev, EV_SYN, SYN_REPORT, 0);
-                        ev->ev_ready = ev->ev_count;
+        for (struct evdev_client *c = ev->ev_clients; c != NULL;
+            c = c->ec_next) {
+                if (!delivers(ev, c))
+                        continue;
+                if (c->ec_skip)
+                        c->ec_skip = 0;         /* the lost frame's end */
+                else if (c->ec_count > c->ec_ready) {
+                        enqueue(ev, c, EV_SYN, SYN_REPORT, 0);
+                        c->ec_ready = c->ec_count;
                 }
-                wake = ev->ev_ready > 0 || ev->ev_dropped;
-                if (wake)
-                        sv_broadcast(&ev->ev_sv);
+                if (readable(c))
+                        wake = 1;
         }
+        ev->ev_inframe = 0;
+        if (wake)
+                sv_broadcast(&ev->ev_sv);
         spin_unlock(&ev->ev_lock, s);
         if (wake)
                 pollwakeup(&ev->ev_ph);
@@ -232,45 +264,78 @@ evdev_sync(struct evdev *ev)
 int
 evdev_grabbed(struct evdev *ev)
 {
-        int s = spin_lock(&ev->ev_lock), g = ev->ev_grab;
+        int s = spin_lock(&ev->ev_lock), g = ev->ev_grab != NULL;
 
         spin_unlock(&ev->ev_lock, s);
         return g;
 }
 
-int
-evdev_open(struct evdev *ev)
+/*
+ * The grab ends (c's, which is ev_grab): a frame being sent is skipped
+ * by the others, who did not see its start. Locked.
+ */
+static void
+ungrab(struct evdev *ev)
 {
-        int s = spin_lock(&ev->ev_lock);
+        struct evdev_client *g = ev->ev_grab;
 
-        if (ev->ev_opens++ == 0) {
-                ev->ev_head = ev->ev_count = ev->ev_ready = 0;
-                ev->ev_dropped = ev->ev_skip = 0;
-        }
+        ev->ev_grab = NULL;
+        if (!ev->ev_inframe)
+                return;
+        for (struct evdev_client *c = ev->ev_clients; c != NULL;
+            c = c->ec_next)
+                if (c != g)
+                        c->ec_skip = 1;
+}
+
+/* c is revoked: nothing more for it, and its grab ends. Locked. */
+static void
+revoke(struct evdev *ev, struct evdev_client *c)
+{
+        c->ec_revoked = 1;
+        c->ec_head = c->ec_count = c->ec_ready = 0;
+        c->ec_dropped = c->ec_skip = 0;
+        if (ev->ev_grab == c)
+                ungrab(ev);
+}
+
+struct evdev_client *
+evdev_attach(struct evdev *ev)
+{
+        struct evdev_client *c = kmem_zalloc(sizeof(*c), KM_SLEEP);
+        int s;
+
+        c->ec_ev = ev;
+        s = spin_lock(&ev->ev_lock);
+        c->ec_skip = ev->ev_inframe;    /* not half a frame */
+        c->ec_next = ev->ev_clients;
+        ev->ev_clients = c;
         spin_unlock(&ev->ev_lock, s);
-        return 0;
+        return c;
 }
 
 void
-evdev_close(struct evdev *ev)
+evdev_detach(struct evdev_client *c)
 {
+        struct evdev *ev = c->ec_ev;
+        struct evdev_client **pp;
         int s = spin_lock(&ev->ev_lock);
 
-        if (ev->ev_opens > 0 && --ev->ev_opens == 0)
-                ev->ev_grab = 0;
-        sv_broadcast(&ev->ev_sv);
+        if (ev->ev_grab == c)
+                ungrab(ev);
+        for (pp = &ev->ev_clients; *pp != NULL; pp = &(*pp)->ec_next)
+                if (*pp == c) {
+                        *pp = c->ec_next;
+                        break;
+                }
         spin_unlock(&ev->ev_lock, s);
-}
-
-static int
-readable(const struct evdev *ev)
-{
-        return ev->ev_ready > 0 || ev->ev_dropped;
+        kmem_free(c, sizeof(*c));
 }
 
 int
-evdev_read(struct evdev *ev, struct uio *uio, int ioflag)
+evdev_read(struct evdev_client *c, struct uio *uio, int ioflag)
 {
+        struct evdev *ev = c->ec_ev;
         struct input_event buf[READ_BATCH];
         size_t moved = 0;
         int error = 0, s;
@@ -285,7 +350,7 @@ evdev_read(struct evdev *ev, struct uio *uio, int ioflag)
                 if (want > READ_BATCH)
                         want = READ_BATCH;
                 s = spin_lock(&ev->ev_lock);
-                while (!readable(ev) && moved == 0) {
+                while (!readable(c) && moved == 0) {
                         if ((ioflag & IO_NONBLOCK) != 0) {
                                 spin_unlock(&ev->ev_lock, s);
                                 return EAGAIN;
@@ -294,19 +359,23 @@ evdev_read(struct evdev *ev, struct uio *uio, int ioflag)
                                 return EINTR;
                         s = spin_lock(&ev->ev_lock);
                 }
-                if (ev->ev_dropped) {
+                if (c->ec_revoked) {
+                        spin_unlock(&ev->ev_lock, s);
+                        return moved == 0 ? ENODEV : 0;
+                }
+                if (c->ec_dropped) {
                         buf[n].time = ev->ev_ftime;
                         buf[n].type = EV_SYN;
                         buf[n].code = SYN_DROPPED;
                         buf[n].value = 0;
                         n++;
-                        ev->ev_dropped = 0;
+                        c->ec_dropped = 0;
                 }
-                while (n < want && ev->ev_ready > 0) {
-                        buf[n++] = ev->ev_q[ev->ev_head];
-                        ev->ev_head = (ev->ev_head + 1) % EVDEV_QLEN;
-                        ev->ev_ready--;
-                        ev->ev_count--;
+                while (n < want && c->ec_ready > 0) {
+                        buf[n++] = c->ec_q[c->ec_head];
+                        c->ec_head = (c->ec_head + 1) % EVDEV_QLEN;
+                        c->ec_ready--;
+                        c->ec_count--;
                 }
                 spin_unlock(&ev->ev_lock, s);
                 if (n == 0)
@@ -320,12 +389,16 @@ evdev_read(struct evdev *ev, struct uio *uio, int ioflag)
 }
 
 int
-evdev_poll(struct evdev *ev, short events, short *reventsp,
+evdev_poll(struct evdev_client *c, short events, short *reventsp,
     struct pollhead **phpp)
 {
+        struct evdev *ev = c->ec_ev;
         int s = spin_lock(&ev->ev_lock);
 
-        *reventsp = readable(ev) ? events & (POLLIN | POLLRDNORM) : 0;
+        if (c->ec_revoked)
+                *reventsp = POLLERR | POLLHUP;
+        else
+                *reventsp = readable(c) ? events & (POLLIN | POLLRDNORM) : 0;
         spin_unlock(&ev->ev_lock, s);
         *phpp = &ev->ev_ph;
         return 0;
@@ -342,15 +415,70 @@ give(uint64_t arg, unsigned long cmd, const void *p, size_t len)
         return copyout(p, (void *)(uintptr_t)arg, len);
 }
 
-int
-evdev_ioctl(struct evdev *ev, unsigned long cmd, uint64_t arg)
+/* The grab and revoke ioctls, which change the clients. */
+static int
+clients_ioctl(struct evdev_client *c, unsigned long cmd, uint64_t arg,
+    int privileged)
 {
+        struct evdev *ev = c->ec_ev;
+        int error = 0, s, wake = 0;
+
+        if (cmd == EVIOCREVOKEALL && !privileged)
+                return EPERM;
+        if (cmd == EVIOCREVOKE && arg != 0)
+                return EINVAL;
+        s = spin_lock(&ev->ev_lock);
+        if (cmd == EVIOCGRAB && arg != 0) {
+                if (ev->ev_grab != NULL) {
+                        error = EBUSY;
+                } else {
+                        /* A frame being sent is lost to the others. */
+                        ev->ev_grab = c;
+                        for (struct evdev_client *o = ev->ev_clients;
+                            o != NULL; o = o->ec_next)
+                                if (o != c)
+                                        o->ec_count = o->ec_ready;
+                }
+        } else if (cmd == EVIOCGRAB) {
+                if (ev->ev_grab != c)
+                        error = EINVAL;
+                else
+                        ungrab(ev);
+        } else if (cmd == EVIOCREVOKE) {
+                revoke(ev, c);
+                wake = 1;
+        } else {
+                for (struct evdev_client *o = ev->ev_clients; o != NULL;
+                    o = o->ec_next)
+                        if (o != c && !o->ec_revoked) {
+                                revoke(ev, o);
+                                wake = 1;
+                        }
+        }
+        if (wake)
+                sv_broadcast(&ev->ev_sv);
+        spin_unlock(&ev->ev_lock, s);
+        if (wake)
+                pollwakeup(&ev->ev_ph);
+        return error;
+}
+
+int
+evdev_ioctl(struct evdev_client *c, unsigned long cmd, uint64_t arg,
+    int privileged)
+{
+        struct evdev *ev = c->ec_ev;
         uint8_t state[EVDEV_BITS(KEY_MAX)];
         unsigned int nr = EVIOC_NR(cmd);
         int s, v;
 
         if ((cmd & 0xff00) != ('E' << 8))
                 return ENOTTY;
+        s = spin_lock(&ev->ev_lock);
+        v = c->ec_revoked;
+        spin_unlock(&ev->ev_lock, s);
+        if (v)
+                return ENODEV;
         if (cmd == EVIOCGVERSION) {
                 v = EV_VERSION;
                 return copyout(&v, (void *)(uintptr_t)arg, sizeof(v));
@@ -358,16 +486,8 @@ evdev_ioctl(struct evdev *ev, unsigned long cmd, uint64_t arg)
         if (cmd == EVIOCGID)
                 return copyout(&ev->ev_id, (void *)(uintptr_t)arg,
                     sizeof(ev->ev_id));
-        if (cmd == EVIOCGRAB) {
-                s = spin_lock(&ev->ev_lock);
-                if (arg != 0 && ev->ev_grab) {
-                        spin_unlock(&ev->ev_lock, s);
-                        return EBUSY;
-                }
-                ev->ev_grab = arg != 0;
-                spin_unlock(&ev->ev_lock, s);
-                return 0;
-        }
+        if (cmd == EVIOCGRAB || cmd == EVIOCREVOKE || cmd == EVIOCREVOKEALL)
+                return clients_ioctl(c, cmd, arg, privileged);
         if ((cmd & EVIOC_OUT) == 0)
                 return ENOTTY;
         switch (nr) {
@@ -423,16 +543,17 @@ evdev_ioctl(struct evdev *ev, unsigned long cmd, uint64_t arg)
 }
 
 size_t
-evdev_take(struct evdev *ev, struct input_event *out, size_t n)
+evdev_take(struct evdev_client *c, struct input_event *out, size_t n)
 {
+        struct evdev *ev = c->ec_ev;
         size_t got = 0;
         int s = spin_lock(&ev->ev_lock);
 
-        while (got < n && ev->ev_ready > 0) {
-                out[got++] = ev->ev_q[ev->ev_head];
-                ev->ev_head = (ev->ev_head + 1) % EVDEV_QLEN;
-                ev->ev_ready--;
-                ev->ev_count--;
+        while (got < n && c->ec_ready > 0) {
+                out[got++] = c->ec_q[c->ec_head];
+                c->ec_head = (c->ec_head + 1) % EVDEV_QLEN;
+                c->ec_ready--;
+                c->ec_count--;
         }
         spin_unlock(&ev->ev_lock, s);
         return got;
@@ -441,10 +562,11 @@ evdev_take(struct evdev *ev, struct input_event *out, size_t n)
 /* --- The self-test: a device of its own, read through a made-up uio. --- */
 
 static size_t
-st_read(struct evdev *ev, struct input_event *out, size_t n)
+st_read(struct evdev_client *c, struct input_event *out, size_t n, int *err)
 {
         struct iovec iov = { out, n * sizeof(*out) };
         struct uio uio;
+        int e;
 
         memset(&uio, 0, sizeof(uio));
         uio.uio_iov = &iov;
@@ -453,7 +575,10 @@ st_read(struct evdev *ev, struct input_event *out, size_t n)
         uio.uio_segflg = UIO_SYSSPACE;
         uio.uio_rw = UIO_READ;
         uio.uio_limit = UIO_NOLIMIT;
-        if (evdev_read(ev, &uio, IO_NONBLOCK) != 0)
+        e = evdev_read(c, &uio, IO_NONBLOCK);
+        if (err != NULL)
+                *err = e;
+        if (e != 0)
                 return 0;
         return n - (size_t)uio.uio_resid / sizeof(*out);
 }
@@ -463,7 +588,10 @@ evdev_selftest(void)
 {
         static struct evdev ev;
         static struct input_event out[EVDEV_QLEN + 8];
-        int bad = 0;
+        struct evdev_client *c, *c2;
+        struct pollhead *ph;
+        short rev;
+        int bad = 0, err;
         size_t n;
 
 #define EVT(c, msg) do {                                                \
@@ -479,17 +607,17 @@ evdev_selftest(void)
         /* Nobody reading: nothing queued, but the keys' state kept. */
         evdev_push(&ev, EV_KEY, KEY_A, 1);
         evdev_sync(&ev);
-        EVT(ev.ev_count == 0 && bit_isset(ev.ev_keydown, KEY_A),
+        EVT(ev.ev_clients == NULL && bit_isset(ev.ev_keydown, KEY_A),
             "state kept, nothing queued while closed");
 
-        (void)evdev_open(&ev);
-        EVT(st_read(&ev, out, 4) == 0, "an empty queue reads nothing");
+        c = evdev_attach(&ev);
+        EVT(st_read(c, out, 4, NULL) == 0, "an empty queue reads nothing");
         evdev_push(&ev, EV_REL, REL_X, -3);
         evdev_push(&ev, EV_REL, REL_Y, 9);      /* not supported: dropped */
-        EVT(st_read(&ev, out, 4) == 0, "half a frame is not readable");
+        EVT(st_read(c, out, 4, NULL) == 0, "half a frame is not readable");
         evdev_push(&ev, EV_KEY, KEY_A, 0);
         evdev_sync(&ev);
-        n = st_read(&ev, out, 8);
+        n = st_read(c, out, 8, NULL);
         EVT(n == 3 && out[0].type == EV_REL && out[0].code == REL_X &&
             out[0].value == -3 && out[1].type == EV_KEY &&
             out[1].value == 0 && out[2].type == EV_SYN &&
@@ -504,8 +632,8 @@ evdev_selftest(void)
         evdev_sync(&ev);
         evdev_push(&ev, EV_REL, REL_X, 2);
         evdev_sync(&ev);
-        n = st_read(&ev, out, 1);
-        n += st_read(&ev, out + 1, 3);
+        n = st_read(c, out, 1, NULL);
+        n += st_read(c, out + 1, 3, NULL);
         EVT(n == 4 && out[0].value == 1 && out[2].value == 2,
             "two frames, read in pieces");
 
@@ -516,18 +644,68 @@ evdev_selftest(void)
         }
         evdev_push(&ev, EV_REL, REL_X, 7777);
         evdev_sync(&ev);
-        n = st_read(&ev, out, EVDEV_QLEN + 8);
+        n = st_read(c, out, EVDEV_QLEN + 8, NULL);
         EVT(n >= 3 && out[0].type == EV_SYN && out[0].code == SYN_DROPPED &&
             out[n - 2].value == 7777 && out[n - 1].code == SYN_REPORT,
             "an overrun reads SYN_DROPPED, then the frames after it");
 
-        /* Grab, once; released by the last close. */
-        EVT(evdev_ioctl(&ev, EVIOCGRAB, 1) == 0 && evdev_grabbed(&ev),
+        /* Two opens: each reads every frame. */
+        c2 = evdev_attach(&ev);
+        evdev_push(&ev, EV_REL, REL_X, 5);
+        evdev_sync(&ev);
+        EVT(st_read(c, out, 8, NULL) == 2 && out[0].value == 5 &&
+            st_read(c2, out, 8, NULL) == 2 && out[0].value == 5,
+            "two opens each read the frame");
+
+        /* A grab: the frame to the grabber alone; once, and its own. */
+        EVT(evdev_ioctl(c, EVIOCGRAB, 1, 0) == 0 && evdev_grabbed(&ev),
             "grabbed");
-        EVT(evdev_ioctl(&ev, EVIOCGRAB, 1) == EBUSY, "grabbed twice");
-        evdev_close(&ev);
-        EVT(!evdev_grabbed(&ev) && ev.ev_opens == 0,
-            "the last close lets the grab go");
+        EVT(evdev_ioctl(c2, EVIOCGRAB, 1, 0) == EBUSY &&
+            evdev_ioctl(c, EVIOCGRAB, 1, 0) == EBUSY, "grabbed twice");
+        EVT(evdev_ioctl(c2, EVIOCGRAB, 0, 0) == EINVAL,
+            "another open cannot let the grab go");
+        evdev_push(&ev, EV_REL, REL_X, 6);
+        evdev_sync(&ev);
+        EVT(st_read(c, out, 8, NULL) == 2 && out[0].value == 6 &&
+            st_read(c2, out, 8, NULL) == 0,
+            "a grabbed frame goes to the grabber alone");
+
+        /* The grab ending mid-frame: the other skips that frame. */
+        evdev_push(&ev, EV_REL, REL_X, 7);
+        EVT(evdev_ioctl(c, EVIOCGRAB, 0, 0) == 0 && !evdev_grabbed(&ev),
+            "the grab let go");
+        evdev_push(&ev, EV_KEY, KEY_A, 1);
+        evdev_sync(&ev);
+        EVT(st_read(c, out, 8, NULL) == 3 && st_read(c2, out, 8, NULL) == 0,
+            "half a frame is not read after a grab");
+
+        /* Revoking: the superuser's, and every open but the caller's. */
+        EVT(evdev_ioctl(c2, EVIOCREVOKEALL, 0, 0) == EPERM,
+            "EVIOCREVOKEALL is the superuser's");
+        EVT(evdev_ioctl(c, EVIOCGRAB, 1, 0) == 0, "grabbed again");
+        EVT(evdev_ioctl(c2, EVIOCREVOKEALL, 0, 1) == 0 &&
+            !evdev_grabbed(&ev), "a revoked open's grab ends");
+        evdev_push(&ev, EV_REL, REL_X, 8);
+        evdev_sync(&ev);
+        n = st_read(c, out, 8, &err);
+        (void)evdev_poll(c, POLLIN, &rev, &ph);
+        EVT(n == 0 && err == ENODEV && rev == (POLLERR | POLLHUP) &&
+            evdev_ioctl(c, EVIOCGRAB, 1, 0) == ENODEV,
+            "a revoked open: ENODEV, POLLERR | POLLHUP");
+        EVT(st_read(c2, out, 8, NULL) == 2 && out[0].value == 8,
+            "the revoker still reads");
+        EVT(evdev_ioctl(c2, EVIOCREVOKE, 0, 0) == 0 &&
+            st_read(c2, out, 8, &err) == 0 && err == ENODEV,
+            "EVIOCREVOKE ends its own open");
+
+        /* The grabber's close lets the grab go. */
+        evdev_detach(c);
+        evdev_detach(c2);
+        c = evdev_attach(&ev);
+        EVT(evdev_ioctl(c, EVIOCGRAB, 1, 0) == 0, "grabbed by a new open");
+        evdev_detach(c);
+        EVT(!evdev_grabbed(&ev) && ev.ev_clients == NULL,
+            "the grabber's close lets the grab go");
 #undef EVT
         return bad;
 }

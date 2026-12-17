@@ -14,14 +14,23 @@
  * plus 8) and a libinput-style reader need no table of their own.
  *
  * A read returns whole records, as many as fit, waiting for one unless
- * O_NONBLOCK (EAGAIN). poll says POLLIN while there is one. If the
- * device's queue fills before it is read, the oldest frames are lost
+ * O_NONBLOCK (EAGAIN). poll says POLLIN while there is one. If an
+ * open's queue fills before it is read, the oldest frames are lost
  * and the reader is told by an EV_SYN/SYN_DROPPED record, after which
- * it should ask for the state again (EVIOCGKEY). The opens of one
- * device share its queue.
+ * it should ask for the state again (EVIOCGKEY). Each open has a queue
+ * of its own, and each gets every event, unless one has grabbed it.
  *
- * A keyboard also types on the console, until an open grabs it
- * (EVIOCGRAB, 1); the grab ends with EVIOCGRAB, 0, or the last close.
+ * An open grabs a device with EVIOCGRAB, 1: its events then go to that
+ * open alone, and a keyboard no longer types on the console. The grab
+ * ends with EVIOCGRAB, 0 (EINVAL from another open), or that open's
+ * close; a second grab is EBUSY.
+ *
+ * EVIOCREVOKE, 0 ends the open it is made on: its reads, ioctls and
+ * polls fail with ENODEV (poll: POLLHUP, and POLLERR to an open for
+ * writing) from then on, and its grab ends. EVIOCREVOKEALL, Belka's,
+ * does that to every other open of the device, and only the superuser
+ * may make it: a display manager makes it before it reads a login, so
+ * that no process left from a session can read or hold the device.
  *
  * The ioctls are evdev's, numbered as the BSDs number them (the length
  * a variable-length one moves is in bits 28:16).
@@ -86,5 +95,7 @@ struct input_absinfo {
 #define EVIOCGABS(abs)          EVIOC(EVIOC_OUT, 0x40 + (abs), \
                                     sizeof(struct input_absinfo))
 #define EVIOCGRAB               EVIOC(EVIOC_VOID, 0x90, 0)
+#define EVIOCREVOKE             EVIOC(EVIOC_VOID, 0x91, 0)
+#define EVIOCREVOKEALL          EVIOC(EVIOC_VOID, 0xb0, 0)      /* Belka's */
 
 #endif /* _SYS_INPUT_H_ */

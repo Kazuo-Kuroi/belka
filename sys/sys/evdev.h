@@ -10,7 +10,9 @@
  * saying which events it may send, and is /dev/input/eventN from then
  * on. It sends a frame of events (evdev_push), then ends it
  * (evdev_sync); evdev_push and evdev_sync may be called from interrupt
- * context. See <sys/input.h> for what a reader sees.
+ * context. Each open is a client with a queue of its own; a grab sends
+ * the events to the grabbing client only. See <sys/input.h> for what a
+ * reader sees.
  */
 
 #ifndef _SYS_EVDEV_H_
@@ -25,10 +27,28 @@
 #include <sys/synch.h>
 
 #define EVDEV_MAX       32              /* devices, /dev/input/event0-31 */
-#define EVDEV_QLEN      512             /* events queued for the readers */
+#define EVDEV_QLEN      512             /* events queued for each open */
 #define EVDEV_NAMELEN   64
 
 #define EVDEV_BITS(n)   (((n) + 8) / 8)
+
+struct evdev;
+
+/*
+ * An open of a device (a client): its own queue of the device's events,
+ * on the device's list. Its fields are under the device's ev_lock.
+ */
+struct evdev_client {
+        struct evdev    *ec_ev;
+        struct evdev_client *ec_next;
+        struct input_event ec_q[EVDEV_QLEN];
+        unsigned int    ec_head;        /* the oldest */
+        unsigned int    ec_ready;       /* in whole frames, for reading */
+        unsigned int    ec_count;       /* and the frame being sent */
+        int             ec_dropped;     /* a SYN_DROPPED to read first */
+        int             ec_skip;        /* the rest of a lost frame */
+        int             ec_revoked;     /* ENODEV from now on */
+};
 
 struct evdev {
         char            ev_name[EVDEV_NAMELEN];
@@ -46,17 +66,12 @@ struct evdev {
         uint8_t         ev_keydown[EVDEV_BITS(KEY_MAX)];
         uint8_t         ev_ledon[EVDEV_BITS(LED_MAX)];
         struct input_absinfo ev_abs[ABS_MAX + 1];       /* values too */
-        struct input_event ev_q[EVDEV_QLEN];
-        unsigned int    ev_head;        /* the oldest */
-        unsigned int    ev_ready;       /* in whole frames, for readers */
-        unsigned int    ev_count;       /* and the frame being sent */
+        struct evdev_client *ev_clients; /* the opens */
+        struct evdev_client *ev_grab;   /* the one that has it, or NULL */
         struct timeval  ev_ftime;       /* the frame's time */
-        int             ev_dropped;     /* a SYN_DROPPED to read first */
-        int             ev_skip;        /* the rest of a lost frame */
-        unsigned int    ev_opens;
-        int             ev_grab;        /* grabbed: not for the console */
-        struct sv       ev_sv;          /* readers */
-        struct pollhead ev_ph;
+        int             ev_inframe;     /* a frame is being sent */
+        struct sv       ev_sv;          /* the clients' readers */
+        struct pollhead ev_ph;          /* and pollers */
 };
 
 /* name, as EVIOCGNAME gives it; the bus and ids, as EVIOCGID. */
@@ -73,17 +88,21 @@ void evdev_sync(struct evdev *);
 /* Whether a reader has grabbed it (a keyboard then leaves the console). */
 int evdev_grabbed(struct evdev *);
 
-/* devfs's /dev/input (fs/devfs). */
+/*
+ * devfs's /dev/input (fs/devfs): each open of a device is a client of
+ * its own (evdev_attach, which may sleep), ended by evdev_detach. An
+ * ioctl's privileged is whether the superuser makes it (EVIOCREVOKEALL).
+ */
 struct uio;
 struct evdev *evdev_unit(unsigned int);
-int evdev_open(struct evdev *);
-void evdev_close(struct evdev *);
-int evdev_read(struct evdev *, struct uio *, int);
-int evdev_ioctl(struct evdev *, unsigned long, uint64_t);
-int evdev_poll(struct evdev *, short, short *, struct pollhead **);
+struct evdev_client *evdev_attach(struct evdev *);
+void evdev_detach(struct evdev_client *);
+int evdev_read(struct evdev_client *, struct uio *, int);
+int evdev_ioctl(struct evdev_client *, unsigned long, uint64_t, int);
+int evdev_poll(struct evdev_client *, short, short *, struct pollhead **);
 
-/* Up to n whole-frame records taken from the queue (self-tests). */
-size_t evdev_take(struct evdev *, struct input_event *, size_t);
+/* Up to n whole-frame records taken from a client's queue (self-tests). */
+size_t evdev_take(struct evdev_client *, struct input_event *, size_t);
 int evdev_selftest(void);
 
 #endif /* _SYS_EVDEV_H_ */

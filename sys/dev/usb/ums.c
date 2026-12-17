@@ -140,6 +140,7 @@ int
 ums_selftest(void)
 {
         static struct ums m;
+        struct evdev_client *c;
         struct input_event e[8];
         int bad = 0;
 
@@ -151,11 +152,11 @@ ums_selftest(void)
         } while (0)
         memset(&m, 0, sizeof(m));
         ums_setup(&m, "selftest mouse", 0, 0);
-        (void)evdev_open(&m.m_ev);
+        c = evdev_attach(&m.m_ev);
 
         /* Left down, moved right 5 and up 3: BTN_LEFT 1, REL_X, REL_Y. */
         UMT(ums_report(&m, (const uint8_t[]){ 0x01, 5, 0xfd }, 3) == 0 &&
-            evdev_take(&m.m_ev, e, 8) == 4 && e[0].type == EV_KEY &&
+            evdev_take(c, e, 8) == 4 && e[0].type == EV_KEY &&
             e[0].code == BTN_LEFT && e[0].value == 1 &&
             e[1].code == REL_X && e[1].value == 5 &&
             e[2].code == REL_Y && e[2].value == -3 &&
@@ -163,22 +164,22 @@ ums_selftest(void)
             "left down, moved (5, -3)");
         /* Left still down, nothing moved: no frame at all. */
         UMT(ums_report(&m, (const uint8_t[]){ 0x01, 0, 0 }, 3) == 0 &&
-            evdev_take(&m.m_ev, e, 8) == 0, "no change, no frame");
+            evdev_take(c, e, 8) == 0, "no change, no frame");
         /* Left up, right and middle down, the wheel down one. */
         UMT(ums_report(&m, (const uint8_t[]){ 0x06, 0, 0, 0xff }, 4) == 0 &&
-            evdev_take(&m.m_ev, e, 8) == 5 && e[0].code == BTN_LEFT &&
+            evdev_take(c, e, 8) == 5 && e[0].code == BTN_LEFT &&
             e[0].value == 0 && e[1].code == BTN_RIGHT && e[1].value == 1 &&
             e[2].code == BTN_MIDDLE && e[2].value == 1 &&
             e[3].type == EV_REL && e[3].code == REL_WHEEL &&
             e[3].value == -1, "buttons changed, the wheel turned");
         /* The side and extra buttons; a short report refused. */
         UMT(ums_report(&m, (const uint8_t[]){ 0x18, 0, 0 }, 3) == 0 &&
-            evdev_take(&m.m_ev, e, 8) == 5 && e[0].code == BTN_RIGHT &&
+            evdev_take(c, e, 8) == 5 && e[0].code == BTN_RIGHT &&
             e[2].code == BTN_SIDE && e[3].code == BTN_EXTRA,
             "side and extra buttons");
         UMT(ums_report(&m, (const uint8_t[]){ 0x00, 1 }, 2) == -1,
             "a 2-byte report refused");
 #undef UMT
-        evdev_close(&m.m_ev);
+        evdev_detach(c);
         return bad;
 }

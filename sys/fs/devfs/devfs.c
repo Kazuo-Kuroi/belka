@@ -870,7 +870,24 @@ static const struct vnodeops devfs_pciops = {
         pcin_map
 };
 
-/* --- input: input event devices (dev/input/evdev.c). --- */
+/*
+ * --- input: input event devices (dev/input/evdev.c). ---
+ *
+ * An open of /dev/input/eventN makes the file a private vnode of its
+ * own, with a client of the device (a queue, a grab of its own, revoked
+ * alone); its attributes are the node's when it was opened. The node
+ * itself is only looked up, opened and given its owner and mode.
+ */
+
+struct inclient {
+        struct vnode    ic_vn;
+        struct specattr ic_attr;
+        struct evdev_client *ic_client;
+};
+
+#define VTOIC(vp)       ((struct inclient *)(void *)(vp))
+
+static const struct vnodeops devfs_inclops;
 
 static struct evdev *
 in_of(struct vnode *vp)
@@ -882,65 +899,98 @@ static int
 inn_open(struct vnode **vpp, int flags __unused, struct cred *cr __unused)
 {
         struct evdev *ev = in_of(*vpp);
+        struct specattr *na = (*vpp)->v_data;
+        struct inclient *ic;
 
-        return ev == NULL ? ENXIO : evdev_open(ev);
-}
-
-static int
-inn_close(struct vnode *vp, int flags __unused, struct cred *cr __unused)
-{
-        struct evdev *ev = in_of(vp);
-
-        if (ev != NULL)
-                evdev_close(ev);
+        if (ev == NULL)
+                return ENXIO;
+        ic = kmem_zalloc(sizeof(*ic), KM_SLEEP);
+        specattr_init(&ic->ic_attr, na->sa_mode, na->sa_uid, na->sa_gid,
+            na->sa_rdev);
+        ic->ic_attr.sa_ino = na->sa_ino;
+        vn_init(&ic->ic_vn, devfs_vfs, VCHR, &devfs_inclops, &ic->ic_attr);
+        ic->ic_client = evdev_attach(ev);
+        VN_HOLD(&ic->ic_vn);
+        VN_RELE(*vpp);
+        *vpp = &ic->ic_vn;
         return 0;
 }
 
 static int
-inn_read(struct vnode *vp, struct uio *uio, int ioflag,
+inn_rw(struct vnode *vp __unused, struct uio *uio __unused,
+    int ioflag __unused, struct cred *cr __unused)
+{
+        return ENXIO;                   /* only an open reads */
+}
+
+static const struct vnodeops devfs_inops = {
+        inn_open, devfs_close, inn_rw, inn_rw, spec_getattr,
+        spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
+        spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
+        spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
+        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL, NULL
+};
+
+static int
+incl_open(struct vnode **vpp __unused, int flags __unused,
     struct cred *cr __unused)
 {
-        struct evdev *ev = in_of(vp);
-
-        return ev == NULL ? ENXIO : evdev_read(ev, uio, ioflag);
+        return 0;
 }
 
 static int
-inn_write(struct vnode *vp __unused, struct uio *uio __unused,
+incl_close(struct vnode *vp __unused, int flags __unused,
+    struct cred *cr __unused)
+{
+        return 0;
+}
+
+static int
+incl_read(struct vnode *vp, struct uio *uio, int ioflag,
+    struct cred *cr __unused)
+{
+        return evdev_read(VTOIC(vp)->ic_client, uio, ioflag);
+}
+
+static int
+incl_write(struct vnode *vp __unused, struct uio *uio __unused,
     int ioflag __unused, struct cred *cr __unused)
 {
         return EINVAL;
 }
 
 static int
-inn_ioctl(struct vnode *vp, unsigned long cmd, uint64_t arg,
-    int flags __unused, struct cred *cr __unused)
+incl_ioctl(struct vnode *vp, unsigned long cmd, uint64_t arg,
+    int flags __unused, struct cred *cr)
 {
-        struct evdev *ev = in_of(vp);
-
-        return ev == NULL ? ENXIO : evdev_ioctl(ev, cmd, arg);
+        return evdev_ioctl(VTOIC(vp)->ic_client, cmd, arg, CRED_ISROOT(cr));
 }
 
 static int
-inn_poll(struct vnode *vp, short events, short *reventsp,
+incl_poll(struct vnode *vp, short events, short *reventsp,
     struct pollhead **phpp, struct cred *cr __unused)
 {
-        struct evdev *ev = in_of(vp);
-
-        if (ev == NULL) {
-                *reventsp = POLLHUP;
-                *phpp = NULL;
-                return 0;
-        }
-        return evdev_poll(ev, events, reventsp, phpp);
+        return evdev_poll(VTOIC(vp)->ic_client, events, reventsp, phpp);
 }
 
-static const struct vnodeops devfs_inops = {
-        inn_open, inn_close, inn_read, inn_write, spec_getattr,
+/* The file's last reference: the client goes, and the vnode. */
+static int
+incl_inactive(struct vnode *vp, struct cred *cr __unused)
+{
+        struct inclient *ic = VTOIC(vp);
+
+        evdev_detach(ic->ic_client);
+        vn_destroy(&ic->ic_vn);
+        kmem_free(ic, sizeof(*ic));
+        return VN_INACTIVE_NOCACHE;
+}
+
+static const struct vnodeops devfs_inclops = {
+        incl_open, incl_close, incl_read, incl_write, spec_getattr,
         spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
-        spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
-        spec_putpage, spec_reclaim, spec_getpage, inn_poll, inn_ioctl,
+        spec_symlink, spec_readlink, spec_fsync, incl_inactive,
+        spec_putpage, spec_reclaim, spec_getpage, incl_poll, incl_ioctl,
         NULL
 };
 

@@ -549,17 +549,23 @@ static const uint8_t st_tablet[] = {
         0xc0, 0xc0,
 };
 
+/* The self-test's clients, one for each of its device's applications. */
+static struct evdev_client *st_client[UHID_MAXAPPS];
+
 static int
 st_take(struct uhid *h, unsigned int dev, struct input_event *e, size_t n)
 {
-        return (int)evdev_take(h->h_ev[dev], e, n);
+        (void)h;
+        return (int)evdev_take(st_client[dev], e, n);
 }
 
 static void
 st_free(struct uhid *h)
 {
         for (unsigned int i = 0; i < h->h_napps; i++) {
-                evdev_close(h->h_ev[i]);
+                if (st_client[i] != NULL)
+                        evdev_detach(st_client[i]);
+                st_client[i] = NULL;
                 kmem_free(h->h_ev[i], sizeof(struct evdev));
         }
         if (h->h_pool != NULL)
@@ -579,7 +585,7 @@ st_dev(const uint8_t *desc, size_t len)
                 return NULL;
         }
         for (unsigned int i = 0; i < h->h_napps; i++)
-                (void)evdev_open(h->h_ev[i]);
+                st_client[i] = evdev_attach(h->h_ev[i]);
         return h;
 }
 

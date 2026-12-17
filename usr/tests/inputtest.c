@@ -10,8 +10,9 @@
  * /dev/input/eventN, which this finds, asks what it is (EVIOCGVERSION,
  * EVIOCGID, EVIOCGNAME, EVIOCGBIT, EVIOCGPROP, EVIOCGKEY, EVIOCGABS),
  * and reads without blocking (nothing is typed or moved, so EAGAIN,
- * and poll says nothing to read), and grabs (once at a time). It
- * prints only "inputtest: N failures".
+ * and poll says nothing to read), grabs (once at a time), and revokes
+ * (EVIOCREVOKEALL, the superuser's only, and EVIOCREVOKE). It prints
+ * only "inputtest: N failures".
  */
 
 #include <dirent.h>
@@ -21,6 +22,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "../../sys/sys/input.h"
@@ -36,6 +38,8 @@ check(int ok, const char *what, const char *dev)
                 failures++;
         }
 }
+
+static void revoking(const char *, int);
 
 static int
 bit(const unsigned char *b, unsigned int n)
@@ -129,8 +133,63 @@ device(const char *path)
         check(ioctl(fd, EVIOCGRAB, 1) == 0, "grabbed again", path);
         errno = 0;
         check(ioctl(fd, 0x5401, &v) < 0, "another ioctl refused", path);
+        revoking(path, fd);
         close(fd);
         return kind;
+}
+
+/*
+ * Revoking, fd being an open that has the device grabbed: another
+ * user's EVIOCREVOKEALL is EPERM; the superuser's, through another open,
+ * ends fd (ENODEV; POLLHUP, as it is open only to read) and its grab;
+ * EVIOCREVOKE ends the open it is made on.
+ */
+static void
+revoking(const char *path, int fd)
+{
+        struct input_event ev[4];
+        struct pollfd p;
+        pid_t pid;
+        int fd2, st = -1;
+
+        if ((fd2 = open(path, O_RDONLY | O_NONBLOCK)) < 0) {
+                check(0, "a second open, to revoke", path);
+                return;
+        }
+        if ((pid = fork()) == 0) {
+                if (setuid(100) != 0)
+                        _exit(2);
+                _exit(ioctl(fd2, EVIOCREVOKEALL, 0) < 0 && errno == EPERM ?
+                    0 : 1);
+        }
+        errno = 0;
+        check(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) &&
+            WEXITSTATUS(st) == 0, "EVIOCREVOKEALL, not root: EPERM", path);
+        check(ioctl(fd2, EVIOCREVOKEALL, 0) == 0, "EVIOCREVOKEALL", path);
+        errno = 0;
+        check(read(fd, ev, sizeof(ev)) < 0 && errno == ENODEV,
+            "a revoked open reads ENODEV", path);
+        p.fd = fd;
+        p.events = POLLIN;
+        p.revents = 0;
+        check(poll(&p, 1, 0) == 1 && p.revents == POLLHUP,
+            "a revoked open polls POLLHUP", path);
+        errno = 0;
+        check(ioctl(fd, EVIOCGRAB, 1) < 0 && errno == ENODEV,
+            "a revoked open's ioctls: ENODEV", path);
+        check(ioctl(fd2, EVIOCGRAB, 1) == 0 && ioctl(fd2, EVIOCGRAB, 0) == 0,
+            "the revoked open's grab ended", path);
+        errno = 0;
+        check(read(fd2, ev, sizeof(ev)) < 0 && errno == EAGAIN,
+            "the revoker still reads", path);
+        errno = 0;
+        check(ioctl(fd2, EVIOCREVOKE, 1) < 0 && errno == EINVAL,
+            "EVIOCREVOKE, 1: EINVAL", path);
+        errno = 0;
+        check(ioctl(fd2, EVIOCREVOKE, 0) == 0 &&
+            read(fd2, ev, sizeof(ev)) < 0 && errno == ENODEV,
+            "EVIOCREVOKE ends its own open", path);
+        close(fd2);
 }
 
 int

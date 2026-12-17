@@ -499,11 +499,12 @@ ukbd_selftest(void)
         {
                 struct input_event e[8];
                 size_t n;
+                struct evdev_client *c;
 
                 k.k_ev = ukbd_evdev("selftest keyboard", 0, 0);
-                (void)evdev_open(k.k_ev);
+                c = evdev_attach(k.k_ev);
                 UKT("A", { 0x02, 0, 0x04 });
-                n = evdev_take(k.k_ev, e, 8);
+                n = evdev_take(c, e, 8);
                 if (n != 3 || e[0].code != KEY_LEFTSHIFT || e[0].value != 1 ||
                     e[1].code != KEY_A || e[1].value != 1 ||
                     e[2].type != EV_SYN) {
@@ -511,28 +512,28 @@ ukbd_selftest(void)
                         bad++;
                 }
                 UKT("B", { 0x02, 0, 0x05 });
-                n = evdev_take(k.k_ev, e, 8);
+                n = evdev_take(c, e, 8);
                 if (n != 3 || e[0].code != KEY_A || e[0].value != 0 ||
                     e[1].code != KEY_B || e[1].value != 1) {
                         printf("selftest: ukbd: a up, b down (%zu)\n", n);
                         bad++;
                 }
                 UKT("", { 0 });
-                n = evdev_take(k.k_ev, e, 8);
+                n = evdev_take(c, e, 8);
                 if (n != 3 || e[0].code != KEY_LEFTSHIFT || e[0].value != 0 ||
                     e[1].code != KEY_B || e[1].value != 0) {
                         printf("selftest: ukbd: all up (%zu)\n", n);
                         bad++;
                 }
-                (void)evdev_ioctl(k.k_ev, EVIOCGRAB, 1);
+                (void)evdev_ioctl(c, EVIOCGRAB, 1, 0);
                 UKT("", { 0, 0, 0x06 }, { 0 });
-                n = evdev_take(k.k_ev, e, 8);
+                n = evdev_take(c, e, 8);
                 if (n != 4 || e[0].code != KEY_C || e[0].value != 1 ||
                     e[2].code != KEY_C || e[2].value != 0) {
                         printf("selftest: ukbd: grabbed (%zu)\n", n);
                         bad++;
                 }
-                evdev_close(k.k_ev);
+                evdev_detach(c);
                 UKT("d", { 0, 0, 0x07 }, { 0 });
                 kmem_free(k.k_ev, sizeof(*k.k_ev));
                 k.k_ev = NULL;
