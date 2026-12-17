@@ -8170,3 +8170,57 @@ DSP_FD, and draws and presents through the handed-over connection; a
 second connection refused meanwhile; the greeter back afterwards; and
 SIGTERM ending ukdm and skld. The real GPU and real keyboards and mice
 are the NUC's to try.
+
+## Ukiyo-e on Belka (2026-12-16)
+
+Ukiyo-e 0.1.0, Setsuna Software's display server, desktop and toolkit,
+is in contrib/ukiyoe, with the changes Belka needs, all meant for
+Ukiyo-e itself (contrib/ukiyoe/README.belka lists them). ukdm moved
+there from usr/sbin/ukdm: it is Ukiyo-e's display manager now, built
+from the same sources Ukiyo-e ships.
+
+- **Built by Belka's make files** (mk/ukiyoe.mk), not CMake, which
+  would be the build's only use of it: the build-host tools (ukfontc,
+  ukunigen) with the host compiler, the fonts compiled into
+  build/ukiyoe-fonts, chestrc and filetypes compiled in with od and
+  awk, the libraries as archives, and the programs (ukiyoe,
+  ukiyoe-hello, -demo, -files, -open, ukdm) static. The C++ binding,
+  the gallery and Ukiyo-e's own tests are left out until Belka has a
+  libstdc++.
+- **The Belka backend** drives skld's display service through
+  libdisplay: ukdm's connection ($DSP_FD) or the driver's socket; the
+  preferred mode, else the current one when the driver refuses it (the
+  made-up GPU keeps its mode); two buffers, the changed rows copied and
+  named as the present's damage so the driver writes back only those
+  cache lines; one present in flight, the next only after
+  DSP_EV_PRESENTED; the hardware cursor. If the driver goes, the server
+  quits, which ends the session.
+- **Input is evdev**, every /dev/input/eventN, grabbed and scanned
+  again every two seconds, read when the server's loop asks (every 8
+  ms): Belka has no epoll or kqueue, and the server polls one
+  descriptor. Key repeat is the backend's own. Keys go through a
+  built-in US layout, as ukdm's do; there is no xkbcommon here.
+- **The socket's folder.** Belka has no XDG_RUNTIME_DIR, so the server
+  listens in /tmp/ukiyoe-UID. The server makes it 0700; server and
+  clients refuse it unless it is a folder (not a link), the user's own
+  and closed to group and others, so another user cannot make it first
+  and take connections.
+- **__belka__ is defined** for Ukiyo-e's sources: host GCC defines
+  __linux__ too, Clang's ELF target does not, and Ukiyo-e asks for
+  _GNU_SOURCE (mlibc follows glibc) and SO_PEERCRED by them.
+- **The images** have Ukiyo-e's programs in /usr/bin, its fonts (with
+  their OFL licences), chestrc and filetypes in /usr/share/ukiyoe, and
+  its guides in /usr/share/doc/ukiyoe. The fonts are about 23M; the
+  128M root image holds them.
+
+**Not yet:** layouts other than US; Ukiyo-e's own tests on Belka;
+Ctrl+Alt+Fn, as Belka has no VTs to switch.
+
+**Testing:** `uktest` (test-boot) runs ukiyoe --backend belka on skld's
+made-up GPU, with a FIFO as its keyboard ($UKIYOE_EVDEV): the private
+socket folder, ukiyoe-hello's 30 frames paced by the driver's
+presents, a second server refused the display, Ctrl+Alt+Backspace
+ending the server cleanly, and its --dump the display's size and not
+blank. `dmtest` logs in a second time with a session that is ukiyoe,
+which runs ukiyoe-hello and ends with Ctrl+Alt+Backspace, the greeter
+coming back. The real GPU, keyboards and mice are the NUC's to try.

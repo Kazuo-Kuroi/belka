@@ -16,7 +16,11 @@
  *     (DSP_FD: descriptor 3, no other open), and draws and presents a
  *     buffer on it;
  *   - while it runs, another connection to the driver is refused;
- *   - when it ends, the login shows again, and refuses an unknown user;
+ *   - when it ends, the login shows again;
+ *   - a second login's session is Ukiyo-e's server, which takes the
+ *     display, runs ukiyoe-hello's frames, reads the keyboard after ukdm
+ *     and ends with Ctrl+Alt+Backspace, the login back after it, which
+ *     refuses an unknown user;
  *   - SIGTERM ends ukdm, and the driver, whose socket goes.
  *
  * It prints only "dmtest: N failures".
@@ -46,6 +50,7 @@
 #define RESULT          "/tmp/dmt.result"
 #define GO              "/tmp/dmt.go"
 #define USESSION        "/usr/people/test/.session"
+#define HELLO           "/tmp/dmt.hello"
 
 static int failures;
 
@@ -189,6 +194,61 @@ logged(const char *s, unsigned int ms)
         return 0;
 }
 
+/* How many times s is in the log. */
+static int
+times_logged(const char *s)
+{
+        char buf[16384];
+        int fd = open(LOG, O_RDONLY), n = 0;
+        ssize_t len = fd >= 0 ? read(fd, buf, sizeof(buf) - 1) : -1;
+
+        if (fd >= 0)
+                close(fd);
+        if (len <= 0)
+                return 0;
+        buf[len] = '\0';
+        for (const char *p = buf; (p = strstr(p, s)) != NULL; p++)
+                n++;
+        return n;
+}
+
+/*
+ * A second login, whose session is Ukiyo-e's server: it takes the
+ * display it is handed, starts ukiyoe-hello, whose frames it presents,
+ * reads the keyboard after ukdm (the FIFO, as $UKIYOE_EVDEV), and ends
+ * with Ctrl+Alt+Backspace; then the greeter is back.
+ */
+static void
+ukiyoe_session(void)
+{
+        FILE *f;
+
+        unlink(HELLO);
+        if ((f = fopen(USESSION, "w")) != NULL) {
+                fprintf(f, "#!/bin/sh\nUKIYOE_EVDEV=%s exec /usr/bin/ukiyoe "
+                    "--exec 'ukiyoe-hello --animate --frames 20 && "
+                    "touch %s'\n", KBD, HELLO);
+                fclose(f);
+        }
+        CHECK(chmod(KBD, 0666) == 0);
+        type("test\tbelka-test\n");
+        CHECK(logged("login: test", 5000));
+        for (int i = 0; i < 400 && access(HELLO, F_OK) != 0; i++)
+                pause_ms(50);
+        CHECK(access(HELLO, F_OK) == 0);
+        key(KEY_LEFTCTRL, 1);
+        key(KEY_LEFTALT, 1);
+        key(KEY_BACKSPACE, 1);
+        for (int i = 0; i < 200 &&
+            times_logged("session for test ended (status 0)") < 2; i++)
+                pause_ms(50);
+        CHECK(times_logged("session for test ended (status 0)") == 2);
+        key(KEY_BACKSPACE, 0);
+        key(KEY_LEFTALT, 0);
+        key(KEY_LEFTCTRL, 0);
+        unlink(HELLO);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -266,6 +326,7 @@ main(int argc, char **argv)
                 if ((fd = open(GO, O_WRONLY | O_CREAT, 0644)) >= 0)
                         close(fd);
                 CHECK(logged("session for test ended (status 0)", 10000));
+                ukiyoe_session();
                 type("nosuch\tx\n");
                 CHECK(logged("login failed: nosuch (Login incorrect)",
                     10000));

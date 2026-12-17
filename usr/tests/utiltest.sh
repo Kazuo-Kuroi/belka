@@ -640,6 +640,11 @@ check "disptest" "disptest: 0 failures" /usr/tests/disptest
 # ukdm, the display manager, on skld's made-up GPU: a login refused, one
 # taken and its session handed the display, the greeter back after it.
 check "dmtest" "dmtest: 0 failures" /usr/tests/dmtest
+
+# Ukiyo-e's server through its Belka backend on the made-up GPU: its
+# socket in a private folder, a client's frames paced by the driver's
+# presents, the display refused to a second server, Ctrl+Alt+Backspace.
+check "uktest" "uktest: 0 failures" /usr/tests/uktest
 status "disptest against a running service" 0 sh -c '/usr/sbin/skld -S -F -p /tmp/dl >/dev/null 2>&1 & p=$!; sleep 1; /usr/tests/disptest /tmp/dl > /tmp/dl.log 2>&1; r=$?; kill $p; wait $p; cat /tmp/dl.log; [ $r -eq 0 ] && grep -q "10 of 10 presents shown" /tmp/dl.log'
 
 # A user-mode virtio-net driver (the function the boot leaves to user

@@ -102,6 +102,24 @@ install_prog uvnetd usr/sbin/uvnetd
 install_prog rv100d usr/sbin/rv100d
 install_prog skld usr/sbin/skld
 install_prog ukdm usr/sbin/ukdm
+# Ukiyo-e (contrib/ukiyoe): the server and desktop, its C programs, the
+# fonts compiled for it (build/ukiyoe-fonts), with their licences, and
+# its default chestrc and filetypes.
+for name in ukiyoe ukiyoe-hello ukiyoe-demo ukiyoe-files ukiyoe-open; do
+        install_prog $name usr/bin/$name
+done
+mkdir -p "$src/usr/share/ukiyoe/fonts" "$src/usr/share/doc/ukiyoe"
+cp build/ukiyoe-fonts/*.ukf "$src/usr/share/ukiyoe/fonts/"
+cp contrib/ukiyoe/third_party/unifont/OFL-1.1.txt "$src/usr/share/ukiyoe/fonts/"
+cp contrib/ukiyoe/third_party/noto/OFL.txt \
+    "$src/usr/share/ukiyoe/fonts/NotoSans-OFL.txt"
+cp contrib/ukiyoe/third_party/noto-cjk/LICENSE \
+    "$src/usr/share/ukiyoe/fonts/NotoSansCJK-OFL.txt"
+cp contrib/ukiyoe/data/chestrc contrib/ukiyoe/data/filetypes \
+    "$src/usr/share/ukiyoe/"
+cp contrib/ukiyoe/README.md contrib/ukiyoe/CHANGES contrib/ukiyoe/LICENSE \
+    contrib/ukiyoe/docs/DESKTOP.md contrib/ukiyoe/docs/WIDGETS.md \
+    contrib/ukiyoe/README.belka "$src/usr/share/doc/ukiyoe/"
 # skld -S's client until there is a display server: on every image.
 install_prog disptest usr/tests/disptest
 install_prog gpt sbin/gpt
@@ -344,7 +362,7 @@ cp usr/sbin/spfctl/spfctl.8 "$src/usr/share/man/man8/spfctl.8"
 cp usr/sbin/uvnetd/uvnetd.8 "$src/usr/share/man/man8/uvnetd.8"
 cp usr/sbin/rv100d/rv100d.8 "$src/usr/share/man/man8/rv100d.8"
 cp usr/sbin/skld/skld.8 "$src/usr/share/man/man8/skld.8"
-cp usr/sbin/ukdm/ukdm.8 "$src/usr/share/man/man8/ukdm.8"
+cp contrib/ukiyoe/docs/ukdm.8 "$src/usr/share/man/man8/ukdm.8"
 cp usr/sbin/uadmin/uadmin.8 "$src/usr/share/man/man8/uadmin.8"
 cp contrib/netbsd/sbin/ping/ping.8 "$src/usr/share/man/man8/ping.8"
 for page in usr.bin/logger/logger.1 usr.bin/cal/cal.1 usr.bin/nohup/nohup.1 \
@@ -418,9 +436,10 @@ cp -R contrib/compiler-runtime-licenses/. "$src/usr/share/licenses/compiler-runt
 
 for f in rc rc.conf ttys passwd shadow group shells profile vfstab \
     hosts resolv.conf services defaults/rc.conf dhcpcd.conf inetd.conf \
-    syslog.conf spf.conf ukdm.conf; do
+    syslog.conf spf.conf; do
         cp "etc/$f" "$src/etc/$f"
 done
+cp contrib/ukiyoe/data/ukdm.conf "$src/etc/ukdm.conf"
 # /bin is /usr/bin, and /var/log the shared prefix's logs.
 ln -s usr/bin "$src/bin"
 ln -s opt/log "$src/var/log"
@@ -448,6 +467,7 @@ if [ $test -eq 1 ]; then
         install_prog inputtest usr/tests/inputtest
         install_prog shmtest usr/tests/shmtest
         install_prog dmtest usr/tests/dmtest
+        install_prog uktest usr/tests/uktest
         install_prog uvnettest usr/tests/uvnettest
         install_prog dlpromisc usr/tests/dlpromisc
         install_prog detachtest usr/tests/detachtest
@@ -500,7 +520,8 @@ EOF
             >> "$src/etc/rc.conf"
 fi
 
-image_size=128M
+# Ukiyo-e's fonts alone are some 23M.
+image_size=256M
 image_inodes=4096
 if [ -f build/native-compiler-sdk/assembler.stamp ]; then
         cp -R build/native-compiler-sdk/usr/. "$src/usr/"
