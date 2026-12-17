@@ -1,0 +1,448 @@
+cmake_minimum_required(VERSION 3.16)
+project(ukiyoe VERSION 0.1.0 LANGUAGES C CXX)
+
+option(UKIYOE_BUILD_TESTS "Build tests" ON)
+option(UKIYOE_SANITIZE "Build with AddressSanitizer and UBSan" OFF)
+option(UKIYOE_WERROR "Treat warnings as errors" OFF)
+set(UKIYOE_SDL "AUTO" CACHE STRING "Build the SDL2 nested backend: AUTO, ON or OFF")
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+set(CMAKE_CXX_STANDARD 11)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_C_VISIBILITY_PRESET hidden)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+endif()
+
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+  add_compile_options(-Wall -Wextra -Wpedantic -Wshadow -Wstrict-overflow=2)
+  if(UKIYOE_WERROR)
+    add_compile_options(-Werror)
+  endif()
+  if(UKIYOE_SANITIZE)
+    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer
+                        -fno-sanitize-recover=all)
+    add_link_options(-fsanitize=address,undefined)
+  endif()
+endif()
+
+# Shared by client and server.
+include(GNUInstallDirs)
+
+# IPC transport. Unix domain sockets everywhere by default; a STREAMS
+# implementation of src/common/uk_transport.h can be selected where it
+# makes sense once written.
+set(UKIYOE_TRANSPORT "unix" CACHE STRING "IPC transport: unix or streams")
+set_property(CACHE UKIYOE_TRANSPORT PROPERTY STRINGS unix streams)
+if(NOT UKIYOE_TRANSPORT STREQUAL "unix")
+  message(FATAL_ERROR "UKIYOE_TRANSPORT=${UKIYOE_TRANSPORT} is not implemented yet")
+endif()
+
+set(UKIYOE_UNIFONT_VERSION 18.0.02)
+set(UKIYOE_UNICODE_VERSION 18.0.0)
+set(UNIFONT_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/unifont)
+set(UNICODE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/unicode)
+
+# ---- Build-time tools --------------------------------------------------------
+# These run on the build machine. (Cross-compiling will need them built for
+# the host; not handled yet.)
+
+add_executable(ukunigen tools/ukunigen.c)
+add_executable(ukfontc tools/ukfontc.c)
+
+set(UNIDATA_C ${CMAKE_CURRENT_BINARY_DIR}/generated/uk_unidata.c)
+add_custom_command(
+  OUTPUT ${UNIDATA_C}
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/generated
+  COMMAND ukunigen ${UNICODE_DIR}/UnicodeData.txt ${UKIYOE_UNICODE_VERSION} ${UNIDATA_C}
+  DEPENDS ukunigen ${UNICODE_DIR}/UnicodeData.txt
+  COMMENT "Generating Unicode tables (UCD ${UKIYOE_UNICODE_VERSION})"
+  VERBATIM)
+
+set(UKIYOE_FONT_DIR ${CMAKE_CURRENT_BINARY_DIR}/fonts)
+set(UNIFONT_UKF ${UKIYOE_FONT_DIR}/unifont.ukf)
+add_custom_command(
+  OUTPUT ${UNIFONT_UKF}
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${UKIYOE_FONT_DIR}
+  COMMAND ukfontc -o ${UNIFONT_UKF}
+          -c ${UNIFONT_DIR}/unifont-combining-${UKIYOE_UNIFONT_VERSION}.txt
+          ${UNIFONT_DIR}/unifont-${UKIYOE_UNIFONT_VERSION}.bdf
+  DEPENDS ukfontc
+          ${UNIFONT_DIR}/unifont-${UKIYOE_UNIFONT_VERSION}.bdf
+          ${UNIFONT_DIR}/unifont-combining-${UKIYOE_UNIFONT_VERSION}.txt
+  COMMENT "Compiling GNU Unifont ${UKIYOE_UNIFONT_VERSION}"
+  VERBATIM)
+
+# Unifont's upper planes (historic scripts, symbols, CJK extensions...):
+# the last fallback. GNU ships them as .hex only.
+set(UNIFONT_UPPER_UKF ${UKIYOE_FONT_DIR}/unifont-upper.ukf)
+add_custom_command(
+  OUTPUT ${UNIFONT_UPPER_UKF}
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${UKIYOE_FONT_DIR}
+  COMMAND ukfontc -o ${UNIFONT_UPPER_UKF}
+          -c ${UNIFONT_DIR}/unifont-combining-${UKIYOE_UNIFONT_VERSION}.txt
+          ${UNIFONT_DIR}/unifont_upper-${UKIYOE_UNIFONT_VERSION}.hex
+  DEPENDS ukfontc
+          ${UNIFONT_DIR}/unifont_upper-${UKIYOE_UNIFONT_VERSION}.hex
+          ${UNIFONT_DIR}/unifont-combining-${UKIYOE_UNIFONT_VERSION}.txt
+  COMMENT "Compiling GNU Unifont ${UKIYOE_UNIFONT_VERSION}, upper planes"
+  VERBATIM)
+
+# The UI face: Noto Sans strikes prerendered by tools/ukttfc and kept in
+# fonts/ (BDF plus kerning), so building needs no FreeType. One strike per
+# size and style; UKIYOE_UI_PX is the default size the server announces.
+set(UKIYOE_UI_SIZES 11 13 16 20)
+set(UKIYOE_UI_PX 13)
+set(NOTO_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/noto)
+set(STRIKE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/fonts)
+set(UI_FONTS)
+foreach(px ${UKIYOE_UI_SIZES})
+  foreach(style regular bold)
+    set(name notosans-${style}-${px})
+    set(ukf ${UKIYOE_FONT_DIR}/${name}.ukf)
+    add_custom_command(
+      OUTPUT ${ukf}
+      COMMAND ${CMAKE_COMMAND} -E make_directory ${UKIYOE_FONT_DIR}
+      COMMAND ukfontc -o ${ukf} -k ${STRIKE_DIR}/${name}.kern
+              ${STRIKE_DIR}/${name}.bdf
+      DEPENDS ukfontc ${STRIKE_DIR}/${name}.bdf ${STRIKE_DIR}/${name}.kern
+      COMMENT "Compiling Noto Sans ${style} ${px} px"
+      VERBATIM)
+    list(APPEND UI_FONTS ${ukf})
+  endforeach()
+endforeach()
+# The CJK face: Noto Sans CJK JP strikes at the same sizes, kept as one
+# archive of BDF plus kerning (fonts/notosanscjk-strikes.tar.xz, about
+# 6 MB; the BDF alone would be 54 MB), unpacked into the build tree.
+set(CJK_ARCHIVE ${STRIKE_DIR}/notosanscjk-strikes.tar.xz)
+set(CJK_SRC_DIR ${CMAKE_CURRENT_BINARY_DIR}/cjk-strikes)
+set(CJK_SOURCES)
+foreach(px ${UKIYOE_UI_SIZES})
+  foreach(style regular bold)
+    list(APPEND CJK_SOURCES ${CJK_SRC_DIR}/notosanscjk-${style}-${px}.bdf
+                            ${CJK_SRC_DIR}/notosanscjk-${style}-${px}.kern)
+  endforeach()
+endforeach()
+add_custom_command(
+  OUTPUT ${CJK_SOURCES}
+  COMMAND ${CMAKE_COMMAND} -E make_directory ${CJK_SRC_DIR}
+  COMMAND ${CMAKE_COMMAND} -E chdir ${CJK_SRC_DIR}
+          ${CMAKE_COMMAND} -E tar xf ${CJK_ARCHIVE}
+  COMMAND ${CMAKE_COMMAND} -E touch ${CJK_SOURCES}
+  DEPENDS ${CJK_ARCHIVE}
+  COMMENT "Unpacking the Noto Sans CJK strikes"
+  VERBATIM)
+foreach(px ${UKIYOE_UI_SIZES})
+  foreach(style regular bold)
+    set(name notosanscjk-${style}-${px})
+    set(ukf ${UKIYOE_FONT_DIR}/${name}.ukf)
+    add_custom_command(
+      OUTPUT ${ukf}
+      COMMAND ${CMAKE_COMMAND} -E make_directory ${UKIYOE_FONT_DIR}
+      COMMAND ukfontc -o ${ukf} -k ${CJK_SRC_DIR}/${name}.kern
+              ${CJK_SRC_DIR}/${name}.bdf
+      DEPENDS ukfontc ${CJK_SRC_DIR}/${name}.bdf ${CJK_SRC_DIR}/${name}.kern
+      COMMENT "Compiling Noto Sans CJK ${style} ${px} px"
+      VERBATIM)
+    list(APPEND UI_FONTS ${ukf})
+  endforeach()
+endforeach()
+
+set(UI_UKF ${UKIYOE_FONT_DIR}/notosans-regular-${UKIYOE_UI_PX}.ukf)
+set(UI_BOLD_UKF ${UKIYOE_FONT_DIR}/notosans-bold-${UKIYOE_UI_PX}.ukf)
+add_custom_target(ukiyoe_fonts ALL DEPENDS ${UNIFONT_UKF} ${UNIFONT_UPPER_UKF}
+                  ${UI_FONTS})
+
+# Regenerating the strikes from the outline fonts needs FreeType, and only
+# then: `cmake --build build --target ukiyoe_regenerate_strikes`.
+find_package(Freetype QUIET)
+if(FREETYPE_FOUND)
+  add_executable(ukttfc tools/ukttfc.c)
+  target_link_libraries(ukttfc PRIVATE Freetype::Freetype)
+  set(regen)
+  foreach(px ${UKIYOE_UI_SIZES})
+    foreach(style regular bold)
+      if(style STREQUAL "regular")
+        set(ttf ${NOTO_DIR}/NotoSans-Regular.ttf)
+      else()
+        set(ttf ${NOTO_DIR}/NotoSans-Bold.ttf)
+      endif()
+      set(name notosans-${style}-${px})
+      list(APPEND regen COMMAND ukttfc -s ${px}
+           -o ${STRIKE_DIR}/${name}.bdf -k ${STRIKE_DIR}/${name}.kern ${ttf})
+    endforeach()
+  endforeach()
+  add_custom_target(ukiyoe_regenerate_strikes ${regen} DEPENDS ukttfc
+    COMMENT "Prerendering Noto Sans into fonts/" VERBATIM)
+
+  # The CJK strikes: download the pinned outline fonts (about 33 MB, not
+  # kept in the repository), prerender every size and weight with Noto
+  # Sans's line metrics at that size, and pack them reproducibly.
+  set(cjk_otf ${CMAKE_CURRENT_BINARY_DIR}/noto-cjk)
+  set(cjk_stage ${CMAKE_CURRENT_BINARY_DIR}/cjk-regen)
+  set(regen COMMAND ${CMAKE_COMMAND} -DDEST=${cjk_otf}
+                    -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/fetch_noto_cjk.cmake
+            COMMAND ${CMAKE_COMMAND} -E rm -rf ${cjk_stage}
+            COMMAND ${CMAKE_COMMAND} -E make_directory ${cjk_stage})
+  set(members)
+  foreach(px ${UKIYOE_UI_SIZES})
+    # Ascent and descent of the Noto Sans strike at this size.
+    file(STRINGS ${STRIKE_DIR}/notosans-regular-${px}.bdf asc
+         REGEX "^FONT_ASCENT " LIMIT_COUNT 1)
+    file(STRINGS ${STRIKE_DIR}/notosans-regular-${px}.bdf desc
+         REGEX "^FONT_DESCENT " LIMIT_COUNT 1)
+    string(REGEX REPLACE "^FONT_ASCENT " "" asc "${asc}")
+    string(REGEX REPLACE "^FONT_DESCENT " "" desc "${desc}")
+    foreach(style regular bold)
+      if(style STREQUAL "regular")
+        set(otf ${cjk_otf}/NotoSansCJKjp-Regular.otf)
+      else()
+        set(otf ${cjk_otf}/NotoSansCJKjp-Bold.otf)
+      endif()
+      set(name notosanscjk-${style}-${px})
+      list(APPEND regen COMMAND ukttfc -s ${px} -a ${asc} -d ${desc}
+           -o ${cjk_stage}/${name}.bdf -k ${cjk_stage}/${name}.kern ${otf})
+      list(APPEND members ${name}.bdf ${name}.kern)
+    endforeach()
+  endforeach()
+  list(APPEND regen COMMAND ${CMAKE_COMMAND} -E chdir ${cjk_stage}
+       ${CMAKE_COMMAND} -E tar cJf ${CJK_ARCHIVE}
+       "--mtime=1970-01-01 00:00:00 UTC" ${members})
+  add_custom_target(ukiyoe_regenerate_cjk_strikes ${regen} DEPENDS ukttfc
+    COMMENT "Prerendering Noto Sans CJK into fonts/notosanscjk-strikes.tar.xz"
+    VERBATIM)
+endif()
+
+# ---- Libraries ---------------------------------------------------------------
+
+# Shared by client and server: UTF-8, fonts, text layout, Unicode tables,
+# message framing and the transport.
+add_library(ukiyoe_common STATIC
+  src/common/uk_utf8.c
+  src/common/uk_font.c
+  src/common/uk_text.c
+  src/common/uk_conn.c
+  src/common/uk_spawn.c
+  src/common/uk_transport_${UKIYOE_TRANSPORT}.c
+  ${UNIDATA_C})
+target_include_directories(ukiyoe_common PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/common)
+
+# libukiyoe: the client library applications link.
+add_library(ukiyoe
+  src/client/lk_builder.c
+  src/client/lk_display.c)
+target_include_directories(ukiyoe PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+target_link_libraries(ukiyoe PRIVATE ukiyoe_common)
+set_target_properties(ukiyoe PROPERTIES
+  VERSION ${PROJECT_VERSION} SOVERSION 0)
+
+# libukiyoe-widgets: the widget library (lkw_), on libukiyoe's public API.
+add_library(ukiyoe_widgets
+  src/widgets/lkw_widget.c
+  src/widgets/lkw_app.c
+  src/widgets/lkw_layout.c
+  src/widgets/lkw_basic.c
+  src/widgets/lkw_text.c
+  src/widgets/lkw_scroll.c
+  src/widgets/lkw_views.c
+  src/widgets/lkw_utf8.c
+  src/widgets/lkw_editor.c
+  src/widgets/lkw_dialog.c)
+set_target_properties(ukiyoe_widgets PROPERTIES OUTPUT_NAME ukiyoe-widgets
+  VERSION ${PROJECT_VERSION} SOVERSION 0)
+target_link_libraries(ukiyoe_widgets PUBLIC ukiyoe)
+install(TARGETS ukiyoe_widgets LIBRARY DESTINATION lib ARCHIVE DESTINATION lib)
+
+# The default chestrc, built into the server (and installed as a copy).
+add_custom_command(
+  OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/chestrc_default.c
+  COMMAND ${CMAKE_COMMAND} -DIN=${CMAKE_CURRENT_SOURCE_DIR}/data/chestrc
+          -DOUT=${CMAKE_CURRENT_BINARY_DIR}/chestrc_default.c
+          -DNAME=uk_chest_default_text
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/embed.cmake
+  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/data/chestrc
+          ${CMAKE_CURRENT_SOURCE_DIR}/tools/embed.cmake
+  VERBATIM)
+
+# Server core: everything but main(). Linked into the server executable
+# and the tests.
+add_library(ukiyoe_server_core STATIC
+  src/server/uk_dl_validate.c
+  src/server/uk_raster.c
+  src/server/uk_textdraw.c
+  src/server/uk_decor.c
+  src/server/uk_shell.c
+  src/server/uk_menu.c
+  src/server/uk_tooltip.c
+  src/server/uk_im_passthrough.c
+  src/server/uk_dialog.c
+  src/server/uk_cursor.c
+  src/server/uk_server.c
+  src/server/uk_chestrc.c
+  ${CMAKE_CURRENT_BINARY_DIR}/chestrc_default.c
+  src/server/uk_backend_headless.c)
+target_include_directories(ukiyoe_server_core PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/server)
+target_link_libraries(ukiyoe_server_core PUBLIC ukiyoe_common)
+
+# The desktop's shared parts: file types and icons, for ukiyoe-open and
+# the file manager. Not installed.
+add_custom_command(
+  OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/filetypes_default.c
+  COMMAND ${CMAKE_COMMAND} -DIN=${CMAKE_CURRENT_SOURCE_DIR}/data/filetypes
+          -DOUT=${CMAKE_CURRENT_BINARY_DIR}/filetypes_default.c
+          -DNAME=ukd_filetypes_default_text
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/tools/embed.cmake
+  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/data/filetypes
+          ${CMAKE_CURRENT_SOURCE_DIR}/tools/embed.cmake
+  VERBATIM)
+add_library(ukiyoe_desktop STATIC
+  src/desktop/ukd_fileops.c
+  src/desktop/ukd_filetypes.c
+  src/desktop/ukd_icons.c
+  ${CMAKE_CURRENT_BINARY_DIR}/filetypes_default.c)
+target_include_directories(ukiyoe_desktop PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/desktop)
+target_link_libraries(ukiyoe_desktop PUBLIC ukiyoe_common)
+
+# Nested backend through SDL2 (development only).
+set(UKIYOE_HAVE_SDL 0)
+if(NOT UKIYOE_SDL STREQUAL "OFF")
+  find_package(SDL2 CONFIG QUIET)
+  if(SDL2_FOUND)
+    set(UKIYOE_HAVE_SDL 1)
+  elseif(UKIYOE_SDL STREQUAL "ON")
+    message(FATAL_ERROR "UKIYOE_SDL=ON but SDL2 was not found")
+  endif()
+endif()
+if(UKIYOE_HAVE_SDL)
+  target_sources(ukiyoe_server_core PRIVATE src/server/uk_backend_sdl.c)
+  if(TARGET SDL2::SDL2)
+    target_link_libraries(ukiyoe_server_core PUBLIC SDL2::SDL2)
+  else()
+    target_link_libraries(ukiyoe_server_core PUBLIC SDL2::SDL2-static)
+  endif()
+  message(STATUS "Ukiyo-e: SDL2 nested backend enabled (${SDL2_VERSION})")
+else()
+  target_sources(ukiyoe_server_core PRIVATE src/server/uk_backend_sdl_none.c)
+  message(STATUS "Ukiyo-e: SDL2 nested backend disabled (UKIYOE_SDL=${UKIYOE_SDL})")
+endif()
+
+# Keyboard layouts (xkbcommon) and the evdev key table, for backends that
+# read raw keys (KMS). Linux only for now.
+set(UKIYOE_HAVE_XKB 0)
+find_package(PkgConfig QUIET)
+if(PKG_CONFIG_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  pkg_check_modules(XKBCOMMON QUIET IMPORTED_TARGET xkbcommon)
+  if(XKBCOMMON_FOUND)
+    set(UKIYOE_HAVE_XKB 1)
+    target_sources(ukiyoe_server_core PRIVATE
+      src/server/uk_hid.c
+      src/server/uk_keymap.c)
+    target_link_libraries(ukiyoe_server_core PUBLIC PkgConfig::XKBCOMMON)
+    message(STATUS "Ukiyo-e: xkbcommon keymaps enabled (${XKBCOMMON_VERSION})")
+  endif()
+endif()
+
+# Linux console backend: KMS/DRM, libinput, libudev, xkbcommon; logind
+# through libsystemd when present (else devices are opened directly).
+set(UKIYOE_KMS "AUTO" CACHE STRING "Build the KMS backend: AUTO, ON or OFF")
+set(UKIYOE_HAVE_KMS 0)
+if(NOT UKIYOE_KMS STREQUAL "OFF" AND UKIYOE_HAVE_XKB)
+  pkg_check_modules(KMSDEPS QUIET IMPORTED_TARGET libdrm libinput>=1.19 libudev)
+  if(KMSDEPS_FOUND)
+    set(UKIYOE_HAVE_KMS 1)
+    target_sources(ukiyoe_server_core PRIVATE
+      src/server/uk_backend_kms.c
+      src/server/uk_session.c)
+    target_link_libraries(ukiyoe_server_core PUBLIC PkgConfig::KMSDEPS)
+    pkg_check_modules(SYSTEMD QUIET IMPORTED_TARGET libsystemd)
+    if(SYSTEMD_FOUND)
+      target_link_libraries(ukiyoe_server_core PUBLIC PkgConfig::SYSTEMD)
+      set_source_files_properties(src/server/uk_session.c PROPERTIES
+        COMPILE_DEFINITIONS UKIYOE_HAVE_LOGIND=1)
+    endif()
+    message(STATUS "Ukiyo-e: KMS backend enabled (logind: ${SYSTEMD_FOUND})")
+  endif()
+endif()
+if(NOT UKIYOE_HAVE_KMS)
+  if(UKIYOE_KMS STREQUAL "ON")
+    message(FATAL_ERROR "UKIYOE_KMS=ON but libdrm, libinput (1.19 or later), libudev or xkbcommon were not found")
+  endif()
+  target_sources(ukiyoe_server_core PRIVATE src/server/uk_backend_kms_none.c)
+endif()
+
+# The server.
+add_executable(ukiyoe_server src/server/main.c)
+string(REPLACE ";" "," UI_SIZES_C "${UKIYOE_UI_SIZES}")
+set_target_properties(ukiyoe_server PROPERTIES OUTPUT_NAME ukiyoe)
+target_link_libraries(ukiyoe_server PRIVATE ukiyoe_server_core)
+target_compile_definitions(ukiyoe_server PRIVATE
+  UKIYOE_INSTALLED_FONT_DIR="${CMAKE_INSTALL_FULL_DATADIR}/ukiyoe/fonts"
+  UKIYOE_BUILD_FONT_DIR="${UKIYOE_FONT_DIR}"
+  UKIYOE_INSTALLED_CHESTRC="${CMAKE_INSTALL_FULL_DATADIR}/ukiyoe/chestrc"
+  UKIYOE_UI_PX=${UKIYOE_UI_PX}
+  UKIYOE_UI_SIZES=${UI_SIZES_C}
+  UKIYOE_HAVE_SDL=${UKIYOE_HAVE_SDL}
+  UKIYOE_HAVE_KMS=${UKIYOE_HAVE_KMS})
+add_dependencies(ukiyoe_server ukiyoe_fonts)
+
+# Example client.
+add_executable(ukiyoe_hello examples/hello.c)
+set_target_properties(ukiyoe_hello PROPERTIES OUTPUT_NAME ukiyoe-hello)
+target_link_libraries(ukiyoe_hello PRIVATE ukiyoe)
+add_executable(ukiyoe_demo examples/demo.c)
+set_target_properties(ukiyoe_demo PROPERTIES OUTPUT_NAME ukiyoe-demo)
+target_link_libraries(ukiyoe_demo PRIVATE ukiyoe_widgets)
+add_executable(ukiyoe_gallery examples/gallery.cpp)
+set_target_properties(ukiyoe_gallery PROPERTIES OUTPUT_NAME ukiyoe-gallery)
+target_link_libraries(ukiyoe_gallery PRIVATE ukiyoe_widgets)
+
+add_executable(ukiyoe_open src/desktop/ukiyoe_open.c)
+set_target_properties(ukiyoe_open PROPERTIES OUTPUT_NAME ukiyoe-open)
+target_link_libraries(ukiyoe_open PRIVATE ukiyoe_desktop)
+target_compile_definitions(ukiyoe_open PRIVATE
+  UKIYOE_INSTALLED_FILETYPES="${CMAKE_INSTALL_FULL_DATADIR}/ukiyoe/filetypes")
+
+add_executable(ukiyoe_files src/desktop/ukiyoe_files.c)
+set_target_properties(ukiyoe_files PROPERTIES OUTPUT_NAME ukiyoe-files)
+target_link_libraries(ukiyoe_files PRIVATE ukiyoe_desktop ukiyoe_widgets)
+target_compile_definitions(ukiyoe_files PRIVATE
+  UKIYOE_INSTALLED_FILETYPES="${CMAKE_INSTALL_FULL_DATADIR}/ukiyoe/filetypes")
+
+install(TARGETS ukiyoe_server ukiyoe_hello ukiyoe_demo ukiyoe_gallery
+                ukiyoe_open ukiyoe_files
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(TARGETS ukiyoe LIBRARY DESTINATION lib ARCHIVE DESTINATION lib)
+install(DIRECTORY include/ukiyoe DESTINATION include)
+install(FILES data/chestrc data/filetypes
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/ukiyoe)
+install(FILES README.md CHANGES LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR})
+# A release tarball carries the HTML documentation, built by
+# tools/release.sh; a git checkout does not.
+if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/docs/html/index.html)
+  install(DIRECTORY docs/html/ DESTINATION ${CMAKE_INSTALL_DOCDIR}/html)
+endif()
+# The compiled fonts are modified versions of Unifont, Noto Sans and Noto
+# Sans CJK under the OFL; ship the licences.
+install(FILES ${UNIFONT_UKF} ${UNIFONT_UPPER_UKF} ${UI_FONTS}
+              ${UNIFONT_DIR}/OFL-1.1.txt
+        DESTINATION share/ukiyoe/fonts)
+install(FILES ${NOTO_DIR}/OFL.txt DESTINATION share/ukiyoe/fonts
+        RENAME NotoSans-OFL.txt)
+install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/third_party/noto-cjk/LICENSE
+        DESTINATION share/ukiyoe/fonts RENAME NotoSansCJK-OFL.txt)
+
+if(UKIYOE_BUILD_TESTS)
+  enable_testing()
+  add_subdirectory(tests)
+endif()

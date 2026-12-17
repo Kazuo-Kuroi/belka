@@ -1,0 +1,40 @@
+# The default toolchest of Ukiyo-e.
+#
+# Copy it to ~/.config/ukiyoe/chestrc ($XDG_CONFIG_HOME/ukiyoe/chestrc) to
+# make your own; "Reload Toolchest" reads it again. Each title of the
+# ToolChest menu opens a menu. Items:
+#
+#     "&Label"   f.exec "command"       run it with /bin/sh -c
+#     "&Label"   f.checkexec "command"  the same, disabled if not installed
+#     "&Label"   f.menu Name            a submenu
+#     no-label   f.separator
+#     "Heading"  f.title
+#     "Log Out"  f.quit                 end the session (asks first)
+#     "Reload"   f.restart              read this file again
+#
+# A '&' marks the letter that chooses the item from the keyboard.
+# See docs/DESKTOP.md for the whole format.
+
+Menu ToolChest
+{
+    "&Desktop"          f.menu Desktop
+    "&Applications"     f.menu Applications
+}
+
+Menu Desktop
+{
+    "&Home Folder"      f.checkexec "ukiyoe-files"
+    "&Trash"            f.checkexec "ukiyoe-files --trash"
+    "&Root Folder"      f.checkexec "ukiyoe-files /"
+    no-label            f.separator
+    "Re&load Toolchest" f.restart
+    "&Log Out..."       f.quit
+}
+
+Menu Applications
+{
+    "&Files"            f.checkexec "ukiyoe-files"
+    "&Notes and Sketch" f.checkexec "ukiyoe-demo"
+    "&Widget Gallery"   f.checkexec "ukiyoe-gallery"
+    "H&ello"            f.checkexec "ukiyoe-hello"
+}

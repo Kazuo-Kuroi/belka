@@ -1,0 +1,185 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * ukunigen - generate Ukiyo-e's Unicode tables from UnicodeData.txt.
+ *
+ *   ukunigen UnicodeData.txt VERSION out.c
+ *
+ * Emits the tables declared in src/common/uk_unidata.h:
+ *   - combining marks (Mn, Mc, Me) as merged ranges;
+ *   - format characters (Cf) as merged ranges;
+ *   - canonical two-code-point decompositions whose second code point is
+ *     a mark, i.e. the pairs Ukiyo-e can compose (n + U+0303 -> U+00F1).
+ */
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define MAXCP 0x110000u
+
+static unsigned char cat[MAXCP]; /* 1 = mark, 2 = format */
+
+typedef struct {
+    uint32_t base, mark, composed;
+} comp;
+
+static comp  *comps;
+static size_t ncomps, capcomps;
+
+static void die(const char *msg, long line)
+{
+    fprintf(stderr, "ukunigen: line %ld: %s\n", line, msg);
+    exit(1);
+}
+
+/* Split a line on ';' into at most n fields. */
+static int split(char *s, char **f, int n)
+{
+    int k = 0;
+    f[k++] = s;
+    for (; *s && k < n; s++)
+        if (*s == ';') {
+            *s = '\0';
+            f[k++] = s + 1;
+        }
+    return k;
+}
+
+static int cmp_comp(const void *a, const void *b)
+{
+    const comp *x = a, *y = b;
+    if (x->base != y->base)
+        return (x->base > y->base) - (x->base < y->base);
+    return (x->mark > y->mark) - (x->mark < y->mark);
+}
+
+static void emit_ranges(FILE *o, const char *name, unsigned char want)
+{
+    uint32_t n = 0;
+    fprintf(o, "const uk_uni_range %s[] = {\n", name);
+    for (uint32_t cp = 0; cp < MAXCP; cp++) {
+        if (cat[cp] != want)
+            continue;
+        uint32_t lo = cp;
+        while (cp + 1 < MAXCP && cat[cp + 1] == want)
+            cp++;
+        fprintf(o, "    { 0x%05X, 0x%05X },\n", (unsigned)lo, (unsigned)cp);
+        n++;
+    }
+    fprintf(o, "};\nconst uint32_t %s_count = %u;\n\n", name, (unsigned)n);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc != 4) {
+        fprintf(stderr, "usage: ukunigen UnicodeData.txt VERSION out.c\n");
+        return 2;
+    }
+    FILE *in = fopen(argv[1], "r");
+    if (!in) {
+        fprintf(stderr, "ukunigen: %s: %s\n", argv[1], strerror(errno));
+        return 1;
+    }
+
+    char line[1024];
+    long ln = 0;
+    unsigned long range_first = 0;
+    int in_range = 0;
+
+    while (fgets(line, sizeof line, in)) {
+        char *f[15];
+        ln++;
+        line[strcspn(line, "\r\n")] = '\0';
+        if (!line[0])
+            continue;
+        if (split(line, f, 15) != 15)
+            die("expected 15 fields", ln);
+
+        unsigned long cp = strtoul(f[0], NULL, 16);
+        if (cp >= MAXCP)
+            die("code point out of range", ln);
+
+        unsigned char c = 0;
+        if (!strcmp(f[2], "Mn") || !strcmp(f[2], "Mc") || !strcmp(f[2], "Me"))
+            c = 1;
+        else if (!strcmp(f[2], "Cf"))
+            c = 2;
+
+        size_t nl = strlen(f[1]);
+        if (nl > 8 && !strcmp(f[1] + nl - 8, ", First>")) {
+            range_first = cp;
+            in_range = 1;
+            continue;
+        }
+        if (nl > 7 && !strcmp(f[1] + nl - 7, ", Last>")) {
+            if (!in_range)
+                die("range Last without First", ln);
+            for (unsigned long k = range_first; k <= cp; k++)
+                cat[k] = c;
+            in_range = 0;
+            continue;
+        }
+        cat[cp] = c;
+
+        /* Canonical decomposition: no <tag>, exactly two code points. */
+        const char *d = f[5];
+        if (d[0] && d[0] != '<') {
+            unsigned long a, b;
+            char extra;
+            if (sscanf(d, "%lx %lx %c", &a, &b, &extra) == 2) {
+                if (a >= MAXCP || b >= MAXCP)
+                    die("bad decomposition", ln);
+                if (ncomps == capcomps) {
+                    capcomps = capcomps ? capcomps * 2 : 1024;
+                    comps = realloc(comps, capcomps * sizeof *comps);
+                    if (!comps)
+                        die("out of memory", ln);
+                }
+                comps[ncomps].base = (uint32_t)a;
+                comps[ncomps].mark = (uint32_t)b;
+                comps[ncomps].composed = (uint32_t)cp;
+                ncomps++;
+            }
+        }
+    }
+    fclose(in);
+
+    /* Keep pairs whose second element is a mark (the file is fully read
+     * now, so categories are known). */
+    size_t k = 0;
+    for (size_t i = 0; i < ncomps; i++)
+        if (cat[comps[i].mark] == 1)
+            comps[k++] = comps[i];
+    ncomps = k;
+    qsort(comps, ncomps, sizeof *comps, cmp_comp);
+    for (size_t i = 1; i < ncomps; i++)
+        if (!cmp_comp(&comps[i], &comps[i - 1]))
+            die("duplicate composition pair", 0);
+
+    FILE *o = fopen(argv[3], "w");
+    if (!o) {
+        fprintf(stderr, "ukunigen: %s: %s\n", argv[3], strerror(errno));
+        return 1;
+    }
+    fprintf(o, "/* Generated by tools/ukunigen from UnicodeData.txt %s.\n"
+               " * Do not edit. Unicode data: Unicode License v3,\n"
+               " * see third_party/unicode/LICENSE.txt. */\n"
+               "#include \"uk_unidata.h\"\n\n"
+               "const char uk_uni_version[] = \"%s\";\n\n",
+            argv[2], argv[2]);
+    emit_ranges(o, "uk_uni_marks", 1);
+    emit_ranges(o, "uk_uni_format", 2);
+    fprintf(o, "const uk_uni_compose uk_uni_compositions[] = {\n");
+    for (size_t i = 0; i < ncomps; i++)
+        fprintf(o, "    { 0x%05X, 0x%05X, 0x%05X },\n",
+                (unsigned)comps[i].base, (unsigned)comps[i].mark,
+                (unsigned)comps[i].composed);
+    fprintf(o, "};\nconst uint32_t uk_uni_compositions_count = %u;\n",
+            (unsigned)ncomps);
+    if (fclose(o) != 0) {
+        fprintf(stderr, "ukunigen: write failed\n");
+        return 1;
+    }
+    return 0;
+}

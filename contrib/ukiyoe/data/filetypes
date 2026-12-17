@@ -1,0 +1,76 @@
+# The default file types of Ukiyo-e.
+#
+# A file's type is the first Type below whose Kind and Name match it; it
+# gives the label the file manager shows, the icon and the command that
+# opens the file. Your own ~/.config/ukiyoe/filetypes
+# ($XDG_CONFIG_HOME/ukiyoe/filetypes) is read first, so its types win;
+# these catch the rest. In a Type:
+#
+#     Label  "Text"            what the file manager calls it
+#     Icon   text              folder, document, text, image, program,
+#                              archive, trash-empty or trash-full
+#     Kind   file              file (the default), program (executable),
+#                              folder, special or any
+#     Name   "*.txt" "*.md"    name patterns, any case: * ? [a-z] [!a]
+#     Open   "command %f"      run with /bin/sh -c; %f is the file, quoted
+#
+# Check a file with: ukiyoe-open --check FILE
+
+Type Folder
+{
+    Kind    folder
+    Label   "Folder"
+    Icon    folder
+    Open    "ukiyoe-files %f"
+}
+
+Type Program
+{
+    Kind    program
+    Label   "Program"
+    Icon    program
+    Open    "%f"
+}
+
+Type Text
+{
+    Label   "Text"
+    Icon    text
+    Name    "*.txt" "*.text" "*.md" "*.markdown" "*.rst" "*.log"
+    Name    "*.c" "*.h" "*.cc" "*.cpp" "*.hpp" "*.py" "*.sh" "*.pl"
+    Name    "*.json" "*.xml" "*.yml" "*.yaml" "*.toml" "*.ini" "*.conf"
+    Name    "*.csv" "*.tsv" "*.diff" "*.patch" "*.cmake" "*rc" "filetypes"
+    Name    "README*" "LICENSE*" "COPYING*" "Makefile*" "CMakeLists.txt"
+    Name    "*.html" "*.htm" "*.css" "*.js"
+    Open    "ukiyoe-demo %f"
+}
+
+Type Image
+{
+    Label   "Image"
+    Icon    image
+    Name    "*.png" "*.jpg" "*.jpeg" "*.gif" "*.bmp" "*.ppm" "*.pgm"
+    Name    "*.pbm" "*.tif" "*.tiff" "*.webp" "*.svg" "*.ico" "*.xpm"
+}
+
+Type Archive
+{
+    Label   "Archive"
+    Icon    archive
+    Name    "*.tar" "*.tar.*" "*.tgz" "*.tbz2" "*.txz" "*.gz" "*.bz2"
+    Name    "*.xz" "*.zst" "*.lz" "*.Z" "*.zip" "*.7z" "*.rar" "*.cpio"
+    Name    "*.deb" "*.rpm" "*.jar" "*.iso"
+}
+
+Type Special
+{
+    Kind    special
+    Label   "Special file"
+    Icon    document
+}
+
+Type Document
+{
+    Label   "Document"
+    Icon    document
+}

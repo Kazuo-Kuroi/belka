@@ -1,0 +1,53 @@
+Ukiyo-e changes
+===============
+
+0.1.0 (Dec 12 2026)
+-------------------
+
+The first release: a display server, window manager, desktop shell and
+toolkit in the spirit of IRIX 4Dwm and Motif, in C11 with a C++11
+binding, under the MIT licence. Linux is the tested platform; the code
+assumes nothing newer than POSIX.1-2001 besides the backends.
+
+The display server (ukiyoe)
+  * Clients send retained display lists over Unix sockets; the server
+    validates them and draws every window in software, with no GPU.
+  * Backends: Linux KMS/DRM with libinput, logind sessions and VT
+    switching; nested in X11 or Wayland through SDL2; headless.
+  * Stacking window manager: shaded title bars and frames, stippled
+    shadows, move, resize, maximize, minimize, the window menu
+    (Alt+Space) and keyboard Move and Size, child and modal windows.
+  * Server-drawn menu bars, pop-up and option menus, with mnemonics,
+    accelerators and F10; tooltips; the clipboard; an input method
+    interface; shared-memory images.
+  * The taskbar with its window list and clock.
+
+The desktop
+  * The toolchest at the top-left, read from an IRIX-compatible chestrc,
+    with Alt+F1, f.checkexec items and Log Out.
+  * ukiyoe-files, the file manager: icon and list views, Back and Up,
+    file types and icons, Cut, Copy and Paste with name clashes and
+    progress, Rename, New Folder, Duplicate, and the freedesktop Trash.
+  * ukiyoe-open opens files by type; types come from a filetypes file.
+
+The toolkit (libukiyoe-widgets)
+  * A retained widget tree with box and grid layout: buttons, check and
+    radio buttons, labels, images, text fields, a multi-line editor,
+    lists, tables, icon views, sliders, scrollbars, progress bars, option
+    menus, group boxes, scrolled areas, separators, message boxes and a
+    file selection box.
+  * Every widget is usable from the keyboard alone.
+
+Fonts
+  * Noto Sans and Noto Sans CJK at 11, 13, 16 and 20 px, regular and
+    bold, with GNU Unifont for the rest of Unicode, all compiled to
+    bitmap strikes, so FreeType is not needed to build.
+
+Programs
+  * ukiyoe-demo (Notes and Sketch), ukiyoe-gallery (every widget, in
+    C++) and ukiyoe-hello (a client without the toolkit).
+
+Documentation
+  * docs/DESKTOP.md (using the desktop; the chestrc and filetypes
+    references), docs/WIDGETS.md (the toolkit), and the same as HTML in
+    docs/html in the release tarball.
