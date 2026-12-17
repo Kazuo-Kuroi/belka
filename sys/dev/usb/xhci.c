@@ -1207,11 +1207,17 @@ xhci_new_device(struct xhci_softc *sc, struct usb_dev *hub, unsigned int port,
                     uaudio_probe(ud, cfg + off, (size_t)got - off,
                     sc->xh_boot_audio) == 0)
                         continue;
+                /*
+                 * Keyboards to the console's driver; mice, and the rest, by
+                 * their report descriptors (some mice do not leave the
+                 * report protocol when asked); a boot mouse whose
+                 * descriptor is no use, in the boot protocol.
+                 */
                 if (ukbd_probe(ud, cfg + off, (size_t)got - off) == 0)
                         continue;
-                if (ums_probe(ud, cfg + off, (size_t)got - off) == 0)
+                if (uhid_probe(ud, cfg + off, (size_t)got - off) == 0)
                         continue;
-                (void)uhid_probe(ud, cfg + off, (size_t)got - off);
+                (void)ums_probe(ud, cfg + off, (size_t)got - off);
         }
         kmem_free(cfg, XHCI_MAXCONFIG);
         return;

@@ -6,7 +6,10 @@
 
 /*
  * USB mice, in the HID boot protocol (HID 1.11, appendix B), as input
- * event devices (<sys/evdev.h>): /dev/input/eventN.
+ * event devices (<sys/evdev.h>): /dev/input/eventN. Only those whose
+ * report descriptor uhid.c cannot use come here: a mouse may stay in the
+ * report protocol when asked for the boot one, and its reports then are
+ * not as this reads them.
  *
  * A boot mouse's report is a byte of buttons (bit 0 the left, 1 the
  * right, 2 the middle), then the motion in X and in Y since the last,

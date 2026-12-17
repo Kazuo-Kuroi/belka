@@ -6,11 +6,14 @@
 
 /*
  * USB HID devices in the report protocol (HID 1.11), as input event
- * devices: the interfaces of the HID class that the boot drivers
- * (ukbd.c, ums.c) do not take. Their report descriptor (dev/hid/hid.c)
- * says what each report holds; each application collection this knows
- * becomes a /dev/input/eventN of its own, as a display server tells a
- * mouse from a keyboard by what it sends:
+ * devices: the interfaces of the HID class but boot keyboards (ukbd.c),
+ * boot mice among them, which are asked for the report protocol: some
+ * mice do not leave it when asked for the boot protocol, and send their
+ * reports as their descriptors say whatever ums.c assumes. Their report
+ * descriptor (dev/hid/hid.c) says what each report holds; each
+ * application collection this knows becomes a /dev/input/eventN of its
+ * own, as a display server tells a mouse from a keyboard by what it
+ * sends:
  *
  *   Generic Desktop Mouse, Pointer    buttons, relative X, Y, the wheel
  *                                     (and absolute X and Y: a tablet)
@@ -454,6 +457,10 @@ uhid_probe(struct usb_dev *ud, const uint8_t *id, size_t len)
         if (dlen == 0 || dlen > UHID_MAXDESC || ep == 0)
                 return -1;
         desc = kmem_alloc(dlen, KM_SLEEP);
+        /* A boot interface in the report protocol, whatever left it. */
+        if (id[UID_SUBCLASS] == UISUBCLASS_BOOT)
+                (void)usb_control(ud, UT_WRITE | UT_CLASS | UT_INTERFACE,
+                    UR_HID_SET_PROTOCOL, 1, iface, NULL, 0);
         (void)usb_control(ud, UT_WRITE | UT_CLASS | UT_INTERFACE,
             UR_HID_SET_IDLE, 0, iface, NULL, 0);
         got = usb_control(ud, UT_READ | UT_INTERFACE, UR_GET_DESCRIPTOR,
@@ -482,7 +489,7 @@ uhid_probe(struct usb_dev *ud, const uint8_t *id, size_t len)
             (uint16_t)(id[ep + UED_MAXPACKET] |
             (id[ep + UED_MAXPACKET + 1] & 0x07) << 8),
             id[ep + UED_INTERVAL], uhid_input, h) != 0)
-                return -1;              /* registered: kept, silent */
+                return 0;               /* registered: kept, silent */
         for (unsigned int i = 0; i < h->h_napps; i++)
                 printf("uhid%u: %s, %s, /dev/input/event%d\n", uhid_nunits,
                     usb_name(ud), app_name(h->h_app[i]),

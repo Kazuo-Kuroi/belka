@@ -8273,3 +8273,19 @@ while the mouse did not, which the old permissions do not explain;
 the NUC is to try again with this change. A process left from a
 session can still hold ukdm's display connection (descriptor 3) after
 the session's process group ends.
+
+## USB mice by their report descriptors (2026-12-16)
+
+On the NUC a mouse with two HID interfaces had its boot interface taken
+by ums, which asks for the boot protocol and then reads reports as a
+byte of buttons and signed bytes of X and Y. The pointer did not move
+with the mouse and drifted when a button was pressed: the mouse stayed
+in the report protocol, whose reports (a report ID, more buttons,
+wider axes) ums misread as the boot layout.
+
+Mice now go to uhid first, as other systems decode mice in the report
+protocol: a boot interface is asked for the report protocol
+(SET_PROTOCOL, 1) and read as its descriptor says. ums takes a boot
+mouse only when uhid cannot use its descriptor. Keyboards still go to
+ukbd, which feeds the console. QEMU's boot mouse is now uhid's; uhid's
+self-test already decodes a mouse with a report ID and 12-bit axes.
