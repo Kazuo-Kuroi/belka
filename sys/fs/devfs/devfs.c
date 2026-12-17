@@ -443,11 +443,12 @@ devfs_readdir(struct vnode *vp, struct uio *uio, int *eofp,
                         *eofp = 1;
                         break;
                 } else if (vp == &dv_vn[DV_INPUT]) {
-                        if (idx - 2 >= EVDEV_MAX ||
-                            evdev_unit((unsigned int)(idx - 2)) == NULL) {
+                        if (idx - 2 >= EVDEV_MAX) {
                                 *eofp = 1;
                                 break;
                         }
+                        if (evdev_unit((unsigned int)(idx - 2)) == NULL)
+                                continue;       /* a free unit */
                         snprintf(name, sizeof(name), "event%u",
                             (unsigned int)(idx - 2));
                         ino = dv_inattr[idx - 2].sa_ino;
@@ -889,16 +890,11 @@ struct inclient {
 
 static const struct vnodeops devfs_inclops;
 
-static struct evdev *
-in_of(struct vnode *vp)
-{
-        return evdev_unit((unsigned int)(vp - dv_invn));
-}
-
 static int
 inn_open(struct vnode **vpp, int flags __unused, struct cred *cr __unused)
 {
-        struct evdev *ev = in_of(*vpp);
+        /* Held while the client is made, so an unplug cannot free it. */
+        struct evdev *ev = evdev_hold((unsigned int)(*vpp - dv_invn));
         struct specattr *na = (*vpp)->v_data;
         struct inclient *ic;
 
@@ -910,6 +906,7 @@ inn_open(struct vnode **vpp, int flags __unused, struct cred *cr __unused)
         ic->ic_attr.sa_ino = na->sa_ino;
         vn_init(&ic->ic_vn, devfs_vfs, VCHR, &devfs_inclops, &ic->ic_attr);
         ic->ic_client = evdev_attach(ev);
+        evdev_rele(ev);
         VN_HOLD(&ic->ic_vn);
         VN_RELE(*vpp);
         *vpp = &ic->ic_vn;

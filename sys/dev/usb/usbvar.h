@@ -185,6 +185,15 @@ int usb_fullspeed(const struct usb_dev *);
 /* Whether the device has been unplugged. */
 int usb_gone(const struct usb_dev *);
 
+/*
+ * fn(arg) when the device is unplugged: once, from the controller's
+ * explore thread (which also runs the probes), after its interrupt pipes'
+ * callbacks have stopped for good. Up to USB_MAXDETACH a device: its
+ * interfaces' drivers. 0, or -1 if they are taken.
+ */
+#define USB_MAXDETACH           8
+int usb_on_detach(struct usb_dev *, void (*fn)(void *), void *arg);
+
 /* Its device descriptor's idVendor and idProduct. */
 uint16_t usb_vendor(const struct usb_dev *);
 uint16_t usb_product(const struct usb_dev *);

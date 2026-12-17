@@ -306,12 +306,20 @@ out:
  * input event device too, saying what it sends: the tablet an absolute
  * X. The mouse and the tablet are both uhid's (the report protocol):
  * ums takes only a boot mouse whose report descriptor uhid refuses.
+ *
+ * Then the mouse is unplugged, with a reader open: make test's
+ * tools/qemu-test.sh sees the line asking and sends QEMU's monitor
+ * device_del. The reader learns at once (a hang-up), and the mouse's
+ * unit is free; its evdev is freed when the reader closes.
  */
 static void
 test_usb(void)
 {
-        struct evdev *ev;
-        unsigned int mice = 0, kbds = 0;
+        struct evdev *ev, *mouse = NULL;
+        struct evdev_client *c;
+        struct pollhead *ph;
+        unsigned int mice = 0, kbds = 0, mu = 0;
+        short rev = 0;
 
         for (int i = 0; i < 50 && (ukbd_count() < 3 || uhid_count() < 2);
             i++)
@@ -319,21 +327,43 @@ test_usb(void)
         CHECK(ukbd_count() == 3);
         CHECK(ums_count() == 0);
         CHECK(uhid_count() == 2);       /* the mouse and the tablet */
-        for (unsigned int i = 0; (ev = evdev_unit(i)) != NULL; i++) {
+        for (unsigned int i = 0; i < EVDEV_MAX; i++) {
+                if ((ev = evdev_unit(i)) == NULL)
+                        continue;       /* units are reused: gaps */
                 if ((ev->ev_keys[BTN_LEFT / 8] >> (BTN_LEFT % 8) & 1) != 0 &&
                     (ev->ev_rels[REL_X / 8] >> (REL_X % 8) & 1) != 0 &&
-                    ev->ev_id.bustype == BUS_USB)
+                    ev->ev_id.bustype == BUS_USB) {
                         mice++;
-                else if ((ev->ev_keys[KEY_A / 8] >> (KEY_A % 8) & 1) != 0)
+                        mouse = ev;
+                        mu = i;
+                } else if ((ev->ev_keys[KEY_A / 8] >> (KEY_A % 8) & 1) != 0)
                         kbds++;
         }
         CHECK(mice == 1);
         CHECK(kbds == 3);
-        for (unsigned int i = 0; (ev = evdev_unit(i)) != NULL; i++)
-                if ((ev->ev_abss[ABS_X / 8] >> (ABS_X % 8) & 1) != 0 &&
+        for (unsigned int i = 0; i < EVDEV_MAX; i++)
+                if ((ev = evdev_unit(i)) != NULL &&
+                    (ev->ev_abss[ABS_X / 8] >> (ABS_X % 8) & 1) != 0 &&
                     ev->ev_abs[ABS_X].maximum > 0)
                         mice++;
         CHECK(mice == 2);               /* and the tablet, absolute */
+
+        if (mouse == NULL)
+                return;
+        if ((ev = evdev_hold(mu)) != mouse) {
+                if (ev != NULL)
+                        evdev_rele(ev);
+                return;
+        }
+        c = evdev_attach(mouse);
+        evdev_rele(mouse);
+        printf("selftest: usb: unplug the mouse (device_del usbmouse)\n");
+        for (int i = 0; i < 100 && evdev_unit(mu) == mouse; i++)
+                delay(HZ / 10);
+        CHECK(evdev_unit(mu) != mouse);
+        (void)evdev_poll(c, POLLIN, &rev, &ph);
+        CHECK(rev == (POLLERR | POLLHUP));
+        evdev_detach(c);                /* the mouse freed */
 }
 
 /* CRC-32 (libkern/crc32.c): the check value, and in two pieces. */

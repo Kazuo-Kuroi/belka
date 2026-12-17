@@ -60,6 +60,8 @@ struct evdev {
         uint8_t         ev_abss[EVDEV_BITS(ABS_MAX)];
         uint8_t         ev_props[EVDEV_BITS(INPUT_PROP_MAX)];
         int             ev_unit;        /* -1 until registered */
+        volatile uint32_t ev_refs;      /* registered, and each client */
+        void            (*ev_release)(struct evdev *);  /* after unregister */
 
         /* Under ev_lock: */
         struct spinlock ev_lock;
@@ -72,6 +74,7 @@ struct evdev {
         int             ev_inframe;     /* a frame is being sent */
         struct sv       ev_sv;          /* the clients' readers */
         struct pollhead ev_ph;          /* and pollers */
+        int             ev_gone;        /* unregistered */
 };
 
 /* name, as EVIOCGNAME gives it; the bus and ids, as EVIOCGID. */
@@ -83,6 +86,16 @@ void evdev_prop(struct evdev *, unsigned int);
 void evdev_abs(struct evdev *, unsigned int, int32_t, int32_t, int32_t);
 /* /dev/input/eventN from now on: N, or -1 if there are EVDEV_MAX. */
 int evdev_register(struct evdev *);
+/*
+ * The device has gone (unplugged): /dev/input/eventN no more, and its
+ * unit free for the next. Its readers are revoked (ENODEV, POLLHUP) and
+ * events sent from now on are dropped; release(ev) is called when the
+ * last of them has closed, at once if there are none, so the caller
+ * must touch ev no more after this. Thread context.
+ */
+void evdev_unregister(struct evdev *, void (*)(struct evdev *));
+/* A release for an evdev of its own kmem allocation. */
+void evdev_kmem_release(struct evdev *);
 void evdev_push(struct evdev *, unsigned int, unsigned int, int32_t);
 void evdev_sync(struct evdev *);
 /* Whether a reader has grabbed it (a keyboard then leaves the console). */
@@ -94,7 +107,9 @@ int evdev_grabbed(struct evdev *);
  * ioctl's privileged is whether the superuser makes it (EVIOCREVOKEALL).
  */
 struct uio;
-struct evdev *evdev_unit(unsigned int);
+struct evdev *evdev_unit(unsigned int);         /* whether there is one */
+struct evdev *evdev_hold(unsigned int);         /* held, for an open */
+void evdev_rele(struct evdev *);
 struct evdev_client *evdev_attach(struct evdev *);
 void evdev_detach(struct evdev_client *);
 int evdev_read(struct evdev_client *, struct uio *, int);

@@ -30,6 +30,7 @@ struct ukbd {
         int             k_num;
         int             k_leds;         /* to be sent */
         struct evdev    *k_ev;          /* its /dev/input/eventN, or NULL */
+        int             k_gone;         /* unplugged: the thread ends */
 };
 
 /*

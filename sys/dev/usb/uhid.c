@@ -430,6 +430,23 @@ uhid_input(void *arg, const uint8_t *data, size_t len)
 
 static unsigned int uhid_nunits;
 
+/* Unplugged: its event devices go (each freed by its last reader). */
+static void
+uhid_detach(void *arg)
+{
+        struct uhid *h = arg;
+
+        for (unsigned int i = 0; i < h->h_napps; i++) {
+                printf("uhid: %s: /dev/input/event%d gone\n",
+                    usb_name(h->h_dev), h->h_ev[i]->ev_unit);
+                evdev_unregister(h->h_ev[i], evdev_kmem_release);
+        }
+        if (h->h_pool != NULL)
+                kmem_free(h->h_pool, h->h_poolsize * sizeof(uint32_t));
+        kmem_free(h->h_d, sizeof(*h->h_d));
+        kmem_free(h, sizeof(*h));
+}
+
 int
 uhid_probe(struct usb_dev *ud, const uint8_t *id, size_t len)
 {
@@ -485,6 +502,7 @@ uhid_probe(struct usb_dev *ud, const uint8_t *id, size_t len)
         kmem_free(desc, dlen);
         for (unsigned int i = 0; i < h->h_napps; i++)
                 (void)evdev_register(h->h_ev[i]);
+        (void)usb_on_detach(ud, uhid_detach, h);
         if (usb_intr_open(ud, id[ep + UED_ADDRESS],
             (uint16_t)(id[ep + UED_MAXPACKET] |
             (id[ep + UED_MAXPACKET + 1] & 0x07) << 8),

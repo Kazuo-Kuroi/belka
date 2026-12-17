@@ -86,6 +86,23 @@ ums_setup(struct ums *m, const char *name, uint16_t vendor, uint16_t product)
 
 static unsigned int ums_nunits;
 
+/* The last reader of an unplugged mouse has gone: the mouse goes. */
+static void
+ums_release(struct evdev *ev)
+{
+        kmem_free((struct ums *)(void *)ev, sizeof(struct ums));
+}
+
+static void
+ums_detach(void *arg)
+{
+        struct ums *m = arg;
+
+        printf("ums: %s: /dev/input/event%d gone\n", usb_name(m->m_dev),
+            m->m_ev.ev_unit);
+        evdev_unregister(&m->m_ev, ums_release);
+}
+
 int
 ums_probe(struct usb_dev *ud, const uint8_t *id, size_t len)
 {
@@ -121,6 +138,7 @@ ums_probe(struct usb_dev *ud, const uint8_t *id, size_t len)
                 kmem_free(m, sizeof(*m));
                 return -1;
         }
+        (void)usb_on_detach(ud, ums_detach, m);
         if (usb_intr_open(ud, id[off + UED_ADDRESS],
             (uint16_t)(id[off + UED_MAXPACKET] |
             (id[off + UED_MAXPACKET + 1] & 0x07) << 8),

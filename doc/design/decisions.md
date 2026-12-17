@@ -8573,3 +8573,51 @@ an existing core replaced; abort(); and no core for RLIMIT_CORE 0, a
 non-dumping signal, a set-id process, a symbolic link, a second link,
 another user's file, or a limit too small for the notes, while a small
 limit leaves mappings out. The self-test's `segv` now ends CLD_DUMPED.
+
+## Unplugged input devices (2026-12-17)
+
+An unplugged USB keyboard, mouse or HID device used to stay registered:
+its `/dev/input/eventN` remained, readers blocked forever, and the unit
+was never reused. Now the device goes.
+
+- **The USB side.** xHCI keeps a device's memory after a disconnect, as
+  before, but now also tells the class drivers. A driver registers a
+  callback with `usb_on_detach` (up to `USB_MAXDETACH` per device, one
+  per interface's driver). `xhci_detach` runs the callbacks on the
+  controller's explore thread, after the device is marked gone and once
+  no interrupt-pipe callback is still running: each one in progress is
+  counted (`ud_calls`), and none starts once the device is gone. A
+  driver's report callback and its detach therefore never overlap, and
+  the detach may free what the callback used. A hub's children are
+  detached first, as before.
+- **The input side.** `evdev_unregister(ev, release)` removes the
+  device from the table, so its node leaves `/dev/input` and the lowest
+  free unit goes to the next device registered. It revokes every client
+  (as EVIOCREVOKE does: `read` gives ENODEV, `poll` POLLERR | POLLHUP,
+  and a grab ends) and drops events pushed after it. A reference count
+  covers the registration and each client. `release(ev)` runs when the
+  last one goes: at once if nobody has the device open, otherwise at
+  the last close. An open takes its reference under the table lock
+  (`evdev_hold`), so a device being unplugged during an open is either
+  never seen or seen already revoked.
+- **The drivers.** uhid frees its parser state at detach and each event
+  device at its release. ums's event device is embedded in its softc,
+  which goes at the release. ukbd stops a held key's repeat, gives up
+  its event device, and wakes its thread, which frees the keyboard and
+  exits; the console simply stops getting its keys.
+- **Readers.** `/dev/input` readdir skips free units instead of ending
+  at the first one. Ukiyo-e's Belka backend already drops a device
+  whose read fails and finds new ones every two seconds, so it handles
+  an unplug and a replug with no change. Hot-plug notice (an event for
+  a new device) is still not provided.
+
+**Tests.** evdev's self-test unregisters a device while a client holds
+it mid-frame with a grab. It checks that the unit is free and cannot be
+opened, that the grab ends, that later events are dropped, that the
+reader gets ENODEV and POLLERR | POLLHUP, that the next device takes
+the unit, and that the release comes at the last close (or at once with
+no reader). The device self-test then unplugs QEMU's USB mouse for real
+while holding a reader. `tools/qemu-test.sh` gained `QEMU_MONITOR`
+("text|command" lines), which waits for the kernel's request in the
+serial log and sends `device_del usbmouse` to QEMU's monitor with
+socat. The reader sees the hang-up, and the unit is gone.

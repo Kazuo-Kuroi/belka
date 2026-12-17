@@ -20,7 +20,10 @@
  * descriptors read, its first configuration set, and each interface
  * offered to the class drivers. The thread runs again whenever a port
  * changes (a port status change event), and takes a device away when
- * it is disconnected.
+ * it is disconnected: once no interrupt pipe's callback is running (a
+ * device's count of them, ud_calls), the class drivers that asked
+ * (usb_on_detach) are told, from that thread, so that they can let go
+ * of what they made for it (its /dev/input nodes).
  *
  * Rings are one page of 256 TRBs, the last a link back to the first.
  * One command is out at a time (xh_cmdlock); its completion event wakes
@@ -167,6 +170,12 @@ struct usb_dev {
         int             ud_usb3hub;
         unsigned int    ud_ttt;         /* its TT think time */
         struct usb_dev  *ud_child[XHCI_HUBPORTS + 1];
+        unsigned int    ud_calls;       /* pipe callbacks running, xh_lock */
+        struct {
+                void    (*fn)(void *);
+                void    *arg;
+        } ud_ondetach[USB_MAXDETACH];   /* the explore thread's */
+        unsigned int    ud_nondetach;
 };
 
 struct xhci_softc {
@@ -461,6 +470,7 @@ xhci_transfer_event(struct xhci_softc *sc, volatile struct xhci_trb *ev)
                 struct xhci_pipe *p = &ud->ud_pipe[i];
                 uint8_t data[XHCI_PIPECOPY];
                 size_t idx, buf, len;
+                int gone;
 
                 if (p->p_dci != dci)
                         continue;
@@ -478,10 +488,18 @@ xhci_transfer_event(struct xhci_softc *sc, volatile struct xhci_trb *ev)
                 memcpy(data, p->p_buf + buf * p->p_mps, len);
                 /* Copied out, the buffer can be queued again at once. */
                 xhci_pipe_queue(p, (unsigned int)buf);
+                gone = ud->ud_gone;
+                if (!gone)
+                        ud->ud_calls++; /* xhci_detach waits for it */
                 spin_unlock(&sc->xh_lock, s);
                 xhci_doorbell(sc, slot, dci);
+                if (gone)
+                        return;
                 if (code == XHCI_CC_SUCCESS || code == XHCI_CC_SHORT_PACKET)
                         p->p_fn(p->p_arg, data, len);
+                s = spin_lock(&sc->xh_lock);
+                ud->ud_calls--;
+                spin_unlock(&sc->xh_lock, s);
                 return;
         }
         spin_unlock(&sc->xh_lock, s);
@@ -1229,13 +1247,26 @@ gone:
         spin_unlock(&sc->xh_lock, s);
 }
 
+int
+usb_on_detach(struct usb_dev *ud, void (*fn)(void *), void *arg)
+{
+        if (ud->ud_nondetach >= USB_MAXDETACH)
+                return -1;
+        ud->ud_ondetach[ud->ud_nondetach].fn = fn;
+        ud->ud_ondetach[ud->ud_nondetach].arg = arg;
+        ud->ud_nondetach++;
+        return 0;
+}
+
 /*
  * ud gone, and what was behind it if it is a hub: slots disabled, events
- * ignored. The memory is kept: a class driver may still hold a device.
+ * ignored, and, once no pipe callback runs, its class drivers told. The
+ * memory is kept: a class driver may still hold a device.
  */
 static void
 xhci_detach(struct xhci_softc *sc, struct usb_dev *ud)
 {
+        unsigned int calls;
         int s;
 
         for (unsigned int p = 1; p <= ud->ud_nports && p <= XHCI_HUBPORTS; p++)
@@ -1268,6 +1299,18 @@ xhci_detach(struct xhci_softc *sc, struct usb_dev *ud)
         sc->xh_dev[ud->ud_slot] = NULL;
         spin_unlock(&sc->xh_lock, s);
         sc->xh_dcbaa[ud->ud_slot] = 0;
+        /* No callback starts once ud_gone is set; let those running end. */
+        for (;;) {
+                s = spin_lock(&sc->xh_lock);
+                calls = ud->ud_calls;
+                spin_unlock(&sc->xh_lock, s);
+                if (calls == 0)
+                        break;
+                delay(1);
+        }
+        for (unsigned int i = 0; i < ud->ud_nondetach; i++)
+                ud->ud_ondetach[i].fn(ud->ud_ondetach[i].arg);
+        ud->ud_nondetach = 0;
 }
 
 /* --- Hubs (USB 2.0 chapter 11; USB 3 hubs, as far as they differ). --- */

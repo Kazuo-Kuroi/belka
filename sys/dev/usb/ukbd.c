@@ -314,6 +314,12 @@ ukbd_thread(void *arg)
 
                 psema(&k->k_wake);
                 mutex_lock(&k->k_lock);
+                if (k->k_gone) {
+                        /* No input comes any more (ukbd_detach). */
+                        mutex_unlock(&k->k_lock);
+                        kmem_free(k, sizeof(*k));
+                        kthread_exit();
+                }
                 leds = k->k_leds;
                 k->k_leds = 0;
                 out = (uint8_t)((k->k_num ? 1 : 0) | (k->k_caps ? 2 : 0));
@@ -343,6 +349,30 @@ ukbd_thread(void *arg)
 }
 
 static unsigned int ukbd_nunits;
+
+/*
+ * Unplugged: a held key stops repeating, its event device goes, and the
+ * thread ends, freeing the keyboard.
+ */
+static void
+ukbd_detach(void *arg)
+{
+        struct ukbd *k = arg;
+        struct evdev *ev = k->k_ev;
+
+        if (ev != NULL)
+                printf("ukbd: %s: /dev/input/event%d gone\n",
+                    usb_name(k->k_dev), ev->ev_unit);
+        mutex_lock(&k->k_lock);
+        k->k_gone = 1;
+        k->k_repeat = 0;
+        k->k_gen++;
+        k->k_ev = NULL;
+        mutex_unlock(&k->k_lock);
+        vsema(&k->k_wake);              /* k is the thread's from here */
+        if (ev != NULL)
+                evdev_unregister(ev, evdev_kmem_release);
+}
 
 /* An event device for keyboard k, saying every key it can send. */
 static struct evdev *
@@ -407,6 +437,7 @@ ukbd_probe(struct usb_dev *ud, const uint8_t *id, size_t len)
                 k->k_ev = NULL;
         }
         (void)kthread_create(ukbd_thread, k, PRI_KERNEL, "ukbd");
+        (void)usb_on_detach(ud, ukbd_detach, k);
         if (k->k_ev != NULL)
                 printf("ukbd%u: %s, boot keyboard, for the console and "
                     "/dev/input/event%d\n", ukbd_nunits++, usb_name(ud),

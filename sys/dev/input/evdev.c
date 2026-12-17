@@ -31,6 +31,13 @@
  * queues are under the device's spin lock, and records are copied out
  * before uiomove. All of a device's clients wait on its sv and
  * pollhead, which outlive them.
+ *
+ * Unplugged (evdev_unregister), a device leaves the table, so its node
+ * goes from /dev/input and its unit is the next device's; every client
+ * is revoked, as EVIOCREVOKE does, so readers learn at once (ENODEV, a
+ * hang-up). The device itself lives on while a client holds it:
+ * ev_refs counts the registration and each client, and the last lets
+ * the driver's release free it.
  */
 
 #include <stddef.h>
@@ -43,11 +50,12 @@
 #include <sys/time.h>
 #include <sys/uio.h>
 
+#include <machine/atomic.h>
+
 #define READ_BATCH      64              /* records copied out at a time */
 
 static struct mutex evdev_tablock;      /* registering */
-static struct evdev *evdev_tab[EVDEV_MAX];
-static unsigned int evdev_n;
+static struct evdev *evdev_tab[EVDEV_MAX];      /* NULL: a free unit */
 static int evdev_ready;
 
 static void
@@ -126,17 +134,23 @@ evdev_prop(struct evdev *ev, unsigned int prop)
                 bit_set(ev->ev_props, prop);
 }
 
+/* The lowest free unit. */
 int
 evdev_register(struct evdev *ev)
 {
+        unsigned int n;
+
         evdev_setup();
         mutex_lock(&evdev_tablock);
-        if (evdev_n >= EVDEV_MAX) {
+        for (n = 0; n < EVDEV_MAX && evdev_tab[n] != NULL; n++)
+                continue;
+        if (n == EVDEV_MAX) {
                 mutex_unlock(&evdev_tablock);
                 return -1;
         }
-        ev->ev_unit = (int)evdev_n;
-        evdev_tab[evdev_n++] = ev;
+        ev->ev_unit = (int)n;
+        ev->ev_refs = 1;                /* the registration's */
+        evdev_tab[n] = ev;
         mutex_unlock(&evdev_tablock);
         return ev->ev_unit;
 }
@@ -148,10 +162,36 @@ evdev_unit(unsigned int n)
 
         evdev_setup();
         mutex_lock(&evdev_tablock);
-        if (n < evdev_n)
+        if (n < EVDEV_MAX)
                 ev = evdev_tab[n];
         mutex_unlock(&evdev_tablock);
         return ev;
+}
+
+struct evdev *
+evdev_hold(unsigned int n)
+{
+        struct evdev *ev = NULL;
+
+        evdev_setup();
+        mutex_lock(&evdev_tablock);
+        if (n < EVDEV_MAX && (ev = evdev_tab[n]) != NULL)
+                (void)atomic_inc_32_nv(&ev->ev_refs);
+        mutex_unlock(&evdev_tablock);
+        return ev;
+}
+
+void
+evdev_rele(struct evdev *ev)
+{
+        if (atomic_dec_32_nv(&ev->ev_refs) == 0 && ev->ev_release != NULL)
+                ev->ev_release(ev);
+}
+
+void
+evdev_kmem_release(struct evdev *ev)
+{
+        kmem_free(ev, sizeof(*ev));
 }
 
 /* One record into a client's ring, or its queue lost if it is full. */
@@ -201,6 +241,10 @@ evdev_push(struct evdev *ev, unsigned int type, unsigned int code,
             !bit_isset(ev->ev_abss, code))))
                 return;                 /* not one it said it sends */
         s = spin_lock(&ev->ev_lock);
+        if (ev->ev_gone) {
+                spin_unlock(&ev->ev_lock, s);
+                return;
+        }
         if (type == EV_KEY && code <= KEY_MAX) {
                 if (value != 0)
                         bit_set(ev->ev_keydown, code);
@@ -299,6 +343,28 @@ revoke(struct evdev *ev, struct evdev_client *c)
                 ungrab(ev);
 }
 
+void
+evdev_unregister(struct evdev *ev, void (*release)(struct evdev *))
+{
+        int s;
+
+        mutex_lock(&evdev_tablock);
+        if (ev->ev_unit >= 0 && evdev_tab[ev->ev_unit] == ev)
+                evdev_tab[ev->ev_unit] = NULL;
+        mutex_unlock(&evdev_tablock);
+        ev->ev_release = release;
+        s = spin_lock(&ev->ev_lock);
+        ev->ev_gone = 1;
+        ev->ev_inframe = 0;
+        for (struct evdev_client *c = ev->ev_clients; c != NULL;
+            c = c->ec_next)
+                revoke(ev, c);
+        sv_broadcast(&ev->ev_sv);
+        spin_unlock(&ev->ev_lock, s);
+        pollwakeup(&ev->ev_ph);
+        evdev_rele(ev);                 /* the registration's */
+}
+
 struct evdev_client *
 evdev_attach(struct evdev *ev)
 {
@@ -306,8 +372,10 @@ evdev_attach(struct evdev *ev)
         int s;
 
         c->ec_ev = ev;
+        (void)atomic_inc_32_nv(&ev->ev_refs);
         s = spin_lock(&ev->ev_lock);
         c->ec_skip = ev->ev_inframe;    /* not half a frame */
+        c->ec_revoked = ev->ev_gone;    /* opened as it went */
         c->ec_next = ev->ev_clients;
         ev->ev_clients = c;
         spin_unlock(&ev->ev_lock, s);
@@ -330,6 +398,7 @@ evdev_detach(struct evdev_client *c)
                 }
         spin_unlock(&ev->ev_lock, s);
         kmem_free(c, sizeof(*c));
+        evdev_rele(ev);
 }
 
 int
@@ -583,10 +652,19 @@ st_read(struct evdev_client *c, struct input_event *out, size_t n, int *err)
         return n - (size_t)uio.uio_resid / sizeof(*out);
 }
 
+static unsigned int st_released;
+
+static void
+st_release(struct evdev *ev __unused)
+{
+        st_released++;
+}
+
 int
 evdev_selftest(void)
 {
-        static struct evdev ev;
+        static struct evdev ev, gone, next;
+        int unit;
         static struct input_event out[EVDEV_QLEN + 8];
         struct evdev_client *c, *c2;
         struct pollhead *ph;
@@ -706,6 +784,46 @@ evdev_selftest(void)
         evdev_detach(c);
         EVT(!evdev_grabbed(&ev) && ev.ev_clients == NULL,
             "the grabber's close lets the grab go");
+
+        /*
+         * Unplugged with a reader, one in the middle of a frame and
+         * grabbing: the reader is revoked, the node and its unit go,
+         * events after are dropped, and the release waits for the close.
+         */
+        evdev_init(&gone, "selftest unplugged", BUS_USB, 1, 3);
+        evdev_support(&gone, EV_REL, REL_X);
+        unit = evdev_register(&gone);
+        EVT(unit >= 0 && evdev_unit((unsigned int)unit) == &gone,
+            "registered");
+        c = evdev_attach(&gone);
+        EVT(evdev_ioctl(c, EVIOCGRAB, 1, 0) == 0, "the unplugged grabbed");
+        evdev_push(&gone, EV_REL, REL_X, 1);
+        st_released = 0;
+        evdev_unregister(&gone, st_release);
+        EVT(unit < 0 || evdev_unit((unsigned int)unit) == NULL,
+            "an unplugged device's unit is free");
+        EVT(unit < 0 || evdev_hold((unsigned int)unit) == NULL,
+            "an unplugged device cannot be opened");
+        EVT(!evdev_grabbed(&gone) && st_released == 0,
+            "the grab ends; not released while open");
+        evdev_push(&gone, EV_REL, REL_X, 2);
+        evdev_sync(&gone);
+        n = st_read(c, out, 8, &err);
+        (void)evdev_poll(c, POLLIN, &rev, &ph);
+        EVT(n == 0 && err == ENODEV && rev == (POLLERR | POLLHUP) &&
+            evdev_ioctl(c, EVIOCGRAB, 1, 0) == ENODEV,
+            "an unplugged device's reader: ENODEV, POLLERR | POLLHUP");
+        /* The next device has its unit while the old is still open. */
+        evdev_init(&next, "selftest next", BUS_USB, 1, 4);
+        EVT(evdev_register(&next) == unit && evdev_unit((unsigned int)
+            unit) == &next, "the next device takes the unit");
+        evdev_detach(c);
+        EVT(st_released == 1, "released at the last close");
+        /* With no reader, the release is at once. */
+        evdev_unregister(&next, st_release);
+        EVT(st_released == 2 && (unit < 0 ||
+            evdev_unit((unsigned int)unit) == NULL),
+            "released at once with no reader");
 #undef EVT
         return bad;
 }

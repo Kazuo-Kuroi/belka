@@ -301,7 +301,7 @@ QEMU_FLAGS      := $(QEMU_BASE) \
                    -device usb-kbd,bus=xhci.0,port=2.1 \
                    -device usb-hub,bus=xhci.0,port=2.2 \
                    -device usb-kbd,bus=xhci.0,port=2.2.3 \
-                   -device usb-mouse,bus=xhci.0,port=4 \
+                   -device usb-mouse,bus=xhci.0,port=4,id=usbmouse \
                    -device usb-tablet,bus=xhci.0,port=2.3 \
                    -drive file=$(DISK_USB),if=none,id=ud0,format=raw \
                    -device usb-storage,bus=xhci.0,port=3,drive=ud0 \
@@ -615,6 +615,7 @@ run-selftest: $(TEST_ISO) $(DISK) $(LIBC_BINS)
 test: $(TEST_ISO) $(LIBC_BINS)
 	$(MKEXT2)
 	QEMU_TIMEOUT="$(if $(QEMU_TIMEOUT),$(QEMU_TIMEOUT),180)" \
+	    QEMU_MONITOR='selftest: usb: unplug the mouse|device_del usbmouse' \
 	    sh tools/qemu-test.sh pass $(BUILD)/test-serial.log \
 	    $(QEMU) $(QEMU_FLAGS) -cdrom $(TEST_ISO)
 	@# The kernel unmounted both file systems; they must be clean and

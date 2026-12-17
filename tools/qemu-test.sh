@@ -14,6 +14,11 @@
 # With "reset", the kernel is expected to reset the machine, which QEMU
 # run with -no-reboot turns into exit status 0.
 #
+# If QEMU_MONITOR is set, each of its lines is "text|command": once the
+# log has the text, the command goes to QEMU's monitor (with socat), in
+# the order given. The kernel's self-test asks for a USB device to be
+# unplugged this way.
+#
 # usage: qemu-test.sh pass|panic|reset logfile qemu-command...
 #
 
@@ -37,8 +42,40 @@ log=$2
 shift 2
 timeout_secs=${QEMU_TIMEOUT:-60}
 
+mon=
+watcher=
+if [ -n "${QEMU_MONITOR:-}" ]; then
+        if ! command -v socat >/dev/null 2>&1; then
+                echo "$0: QEMU_MONITOR needs socat" >&2
+                exit 1
+        fi
+        mon=$(mktemp -u "${TMPDIR:-/tmp}/qemu-test-mon.XXXXXX")
+        : >"$log"
+        (
+                nl='
+'
+                IFS=$nl
+                for action in $QEMU_MONITOR; do
+                        text=${action%%|*}
+                        cmd=${action#*|}
+                        until grep -qF -- "$text" "$log" 2>/dev/null; do
+                                sleep 0.2
+                        done
+                        printf '%s\n' "$cmd" |
+                            socat -t 2 - "UNIX-CONNECT:$mon" >/dev/null 2>&1
+                done
+        ) &
+        watcher=$!
+        set -- "$@" -monitor "unix:$mon,server=on,wait=off"
+fi
+
 timeout "$timeout_secs" "$@" -serial "file:$log" </dev/null
 status=$?
+if [ -n "$watcher" ]; then
+        kill "$watcher" 2>/dev/null
+        wait "$watcher" 2>/dev/null
+        rm -f "$mon"
+fi
 cat "$log"
 
 case $status in
