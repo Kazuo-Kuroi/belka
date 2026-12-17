@@ -20,6 +20,10 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#if defined(__belka__)
+#include <sys/pidfd.h>
+#define UK_HAVE_PIDFD 1
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -151,6 +155,9 @@ struct uk_server {
      * their command for the log. */
     pid_t            children[UK_CHILDREN_MAX];
     char             child_cmd[UK_CHILDREN_MAX][64];
+    /* Each one's process descriptor, readable once it exits, or -1 if
+     * there is none: then it is looked for at least once a second. */
+    int              child_fd[UK_CHILDREN_MAX];
     uint32_t         nchildren;
     uk_chest        *chest;          /* the toolchest's menus */
 
@@ -2018,7 +2025,21 @@ int uk_server_spawn(uk_server *s, const char *command)
     uint32_t i = s->nchildren++;
     s->children[i] = pid;
     snprintf(s->child_cmd[i], sizeof s->child_cmd[i], "%s", command);
+#ifdef UK_HAVE_PIDFD
+    s->child_fd[i] = pidfd_open(pid, 0); /* close-on-exec */
+#else
+    s->child_fd[i] = -1;
+#endif
     return 0;
+}
+
+/* Whether a child has no process descriptor, so is looked for. */
+static bool children_looked_for(const uk_server *s)
+{
+    for (uint32_t i = 0; i < s->nchildren; i++)
+        if (s->child_fd[i] < 0)
+            return true;
+    return false;
 }
 
 /* Collect children that ended, without waiting. Only the server's own:
@@ -2042,7 +2063,10 @@ static void reap_children(uk_server *s)
                 logf_(s, "'%s' was killed by signal %d", c, WTERMSIG(st));
         }
         /* Reaped, or gone some other way (ECHILD: SIGCHLD ignored). */
-        s->children[i] = s->children[--s->nchildren];
+        if (s->child_fd[i] >= 0)
+            close(s->child_fd[i]);
+        s->child_fd[i] = s->child_fd[--s->nchildren];
+        s->children[i] = s->children[s->nchildren];
         memcpy(s->child_cmd[i], s->child_cmd[s->nchildren],
                sizeof s->child_cmd[i]);
     }
@@ -3630,7 +3654,7 @@ static int update_clock(uk_server *s)
 int uk_server_dispatch(uk_server *s, int timeout_ms)
 {
     enum { FIXED = 3 };
-    struct pollfd pfd[FIXED + 256];
+    struct pollfd pfd[FIXED + 256 + UK_CHILDREN_MAX];
     uk_client *who[256];
     nfds_t n = 0;
     uint64_t now = now_ms();
@@ -3663,9 +3687,10 @@ int uk_server_dispatch(uk_server *s, int timeout_ms)
     int bpoll = s->backend->poll_ms(s->backend);
     if (bpoll >= 0 && (timeout_ms < 0 || bpoll < timeout_ms))
         timeout_ms = bpoll;
-    /* Children are reaped by looking: at least once a second while any
-     * run (no SIGCHLD handler, so nothing of the server's is async). */
-    if (s->nchildren && (timeout_ms < 0 || timeout_ms > 1000))
+    /* Children are reaped when their process descriptors say they have
+     * exited; one without is looked for at least once a second (no
+     * SIGCHLD handler, so nothing of the server's is async). */
+    if (children_looked_for(s) && (timeout_ms < 0 || timeout_ms > 1000))
         timeout_ms = 1000;
 
     pfd[n++] = (struct pollfd){ s->wake[0], POLLIN, 0 };
@@ -3680,6 +3705,10 @@ int uk_server_dispatch(uk_server *s, int timeout_ms)
         who[nc++] = c;
         pfd[n++] = (struct pollfd){ c->conn.fd, ev, 0 };
     }
+    /* After the clients: only to wake; reap_children() looks. */
+    for (uint32_t i = 0; i < s->nchildren; i++)
+        if (s->child_fd[i] >= 0)
+            pfd[n++] = (struct pollfd){ s->child_fd[i], POLLIN, 0 };
 
     int r = poll(pfd, n, timeout_ms);
     if (r < 0 && errno != EINTR) {
@@ -4000,6 +4029,9 @@ void uk_server_destroy(uk_server *s)
         s->clients = c->next;
         client_free(s, c);
     }
+    for (uint32_t i = 0; i < s->nchildren; i++)
+        if (s->child_fd[i] >= 0)
+            close(s->child_fd[i]);
     if (s->listen_fd >= 0) {
         close(s->listen_fd);
         unlink(s->socket_path);

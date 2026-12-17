@@ -13,6 +13,8 @@
  *     a folder of root's own, mode 0700;
  *   - ukiyoe-hello connects there, draws and presents 30 frames, each
  *     paced by the server, which the driver's presents pace, and ends;
+ *   - a program the server starts (--exec) is reaped when it exits, its
+ *     process descriptor saying so, and its status logged;
  *   - a second server cannot have the display (the driver's one client);
  *   - Ctrl+Alt+Backspace on the keyboard ends the server, cleanly, and
  *     its last desktop (--dump) is the display's size and not blank.
@@ -121,6 +123,28 @@ appears(const char *path, unsigned int ms)
         return 0;
 }
 
+/* Whether the log has a line with what in it, waiting up to ms. */
+static int
+logged(const char *what, unsigned int ms)
+{
+        char line[256];
+
+        for (unsigned int t = 0; t <= ms; t += 50) {
+                FILE *f = fopen(LOG, "r");
+                int found = 0;
+
+                while (f != NULL && !found &&
+                    fgets(line, sizeof(line), f) != NULL)
+                        found = strstr(line, what) != NULL;
+                if (f != NULL)
+                        fclose(f);
+                if (found)
+                        return 1;
+                pause_ms(50);
+        }
+        return 0;
+}
+
 static void
 key(int fd, unsigned int code, int value)
 {
@@ -166,7 +190,7 @@ main(void)
 {
         char *skld[] = { "/usr/sbin/skld", "-S", "-F", "-p", DSP, NULL };
         char *server[] = { "/usr/bin/ukiyoe", "--backend", "belka",
-            "--dump", DUMP, NULL };
+            "--dump", DUMP, "--exec", "exit 3", NULL };
         char *second[] = { "/usr/bin/ukiyoe", "--backend", "belka",
             "--display", "/tmp/ukt2.sock", NULL };
         char *hello[] = { "/usr/bin/ukiyoe-hello", "--animate", "--frames",
@@ -195,6 +219,8 @@ main(void)
         CHECK(srv > 0 && appears(SOCK, 10000));
         CHECK(lstat(DIR, &sb) == 0 && S_ISDIR(sb.st_mode) &&
             sb.st_uid == 0 && (sb.st_mode & 0777) == 0700);
+
+        CHECK(logged("'exit 3' exited with status 3", 5000));
 
         cli = start(hello, LOG);
         CHECK(cli > 0 && (r = reap(cli, 30000)) == 0);
