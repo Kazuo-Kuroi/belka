@@ -13,6 +13,7 @@
 #include <stdio.h>
 
 #include <sys/elf.h>
+#include <sys/epoll.h>
 #include <sys/errno.h>
 #include <sys/fcntl.h>
 #include <sys/flock.h>

@@ -18,6 +18,7 @@
 #include <stdint.h>
 
 #include <sys/cred.h>
+#include <sys/epoll.h>
 #include <sys/errno.h>
 #include <sys/flock.h>
 #include <sys/fcntl.h>
@@ -70,6 +71,7 @@ falloc(struct vnode *vp, int flag)
         mutex_init(&fp->f_offlock, "file");
         fp->f_offset = 0;
         fp->f_inflight = 0;
+        fp->f_epitems = NULL;
         fp->f_vnode = vp;
         fp->f_cred = CRED();
         crhold(fp->f_cred);
@@ -88,6 +90,9 @@ frele(struct file *fp)
 {
         if (atomic_dec_32_nv(&fp->f_count) != 0)
                 return;
+        /* No reference is left to add one with, so this look is safe. */
+        if (fp->f_epitems != NULL)
+                epoll_file_close(fp);
         reclock_release(fp->f_vnode, fp);      /* its flock lock */
         (void)VOP_CLOSE(fp->f_vnode, fp->f_flag, fp->f_cred);
         VN_RELE(fp->f_vnode);

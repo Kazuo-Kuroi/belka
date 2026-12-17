@@ -47,12 +47,6 @@ struct pollstate {
         int             ps_fired;       /* a head woke it, ps_lock */
 };
 
-struct polldat {
-        struct polldat  *pd_next;       /* on pd_head, its ph_lock */
-        struct pollhead *pd_head;       /* NULL when not registered */
-        struct pollstate *pd_ps;
-};
-
 void
 pollhead_init(struct pollhead *ph)
 {
@@ -66,18 +60,24 @@ pollwakeup(struct pollhead *ph)
 {
         int s = spin_lock(&ph->ph_lock);
 
-        for (struct polldat *pd = ph->ph_list; pd != NULL; pd = pd->pd_next) {
-                struct pollstate *ps = pd->pd_ps;
-
-                (void)spin_lock(&ps->ps_lock);
-                ps->ps_fired = 1;
-                spin_unlock(&ps->ps_lock, 0);
-                sv_broadcast(&ps->ps_sv);
-        }
+        for (struct polldat *pd = ph->ph_list; pd != NULL; pd = pd->pd_next)
+                pd->pd_wake(pd);
         spin_unlock(&ph->ph_lock, s);
 }
 
+/* A poll() caller's registration: mark it fired and wake it. */
 static void
+poll_wake(struct polldat *pd)
+{
+        struct pollstate *ps = pd->pd_arg;
+
+        (void)spin_lock(&ps->ps_lock);
+        ps->ps_fired = 1;
+        spin_unlock(&ps->ps_lock, 0);
+        sv_broadcast(&ps->ps_sv);
+}
+
+void
 poll_register(struct polldat *pd, struct pollhead *ph)
 {
         int s = spin_lock(&ph->ph_lock);
@@ -88,7 +88,7 @@ poll_register(struct polldat *pd, struct pollhead *ph)
         spin_unlock(&ph->ph_lock, s);
 }
 
-static void
+void
 poll_unregister(struct polldat *pd)
 {
         struct pollhead *ph = pd->pd_head;
@@ -119,6 +119,26 @@ fs_poll(struct vnode *vp __unused, short events, short *reventsp,
 }
 
 /*
+ * fp's events now, of those asked for and POLLERR and POLLHUP, as poll
+ * reports them: an end open only one way sees only that way. Its poll
+ * head goes to *php (NULL if it has none: it never waits).
+ */
+short
+poll_file(struct file *fp, short events, struct pollhead **php)
+{
+        short rev = 0;
+
+        *php = NULL;
+        if (VOP_POLL(fp->f_vnode, events, &rev, php, fp->f_cred) != 0)
+                rev = POLLERR;
+        if ((fp->f_flag & FREAD) == 0)
+                rev &= ~(POLL_READ | POLLHUP);
+        if ((fp->f_flag & FWRITE) == 0)
+                rev &= ~(POLL_WRITE | POLLERR);
+        return rev & (events | POLLERR | POLLHUP | POLLNVAL);
+}
+
+/*
  * One look at every descriptor: fill in revents and return how many
  * have any. With reg, register on each head not registered yet.
  */
@@ -138,15 +158,7 @@ poll_scan(struct pollfd *fds, struct file **fps, struct polldat *pds,
                 if (fps[i] == NULL) {
                         rev = POLLNVAL;
                 } else {
-                        if (VOP_POLL(fps[i]->f_vnode, fds[i].events, &rev,
-                            &ph, fps[i]->f_cred) != 0)
-                                rev = POLLERR;
-                        /* An end open only one way sees only that way. */
-                        if ((fps[i]->f_flag & FREAD) == 0)
-                                rev &= ~(POLL_READ | POLLHUP);
-                        if ((fps[i]->f_flag & FWRITE) == 0)
-                                rev &= ~(POLL_WRITE | POLLERR);
-                        rev &= fds[i].events | POLLERR | POLLHUP | POLLNVAL;
+                        rev = poll_file(fps[i], fds[i].events, &ph);
                 }
                 if (rev != 0) {
                         fds[i].revents = rev;
@@ -187,7 +199,8 @@ do_poll(uint64_t uaddr, size_t nfds, long ticks, uint64_t *rv)
         spinlock_init(&ps.ps_lock, "pollstate");
         sv_init(&ps.ps_sv, "poll");
         for (size_t i = 0; i < nfds; i++) {
-                pds[i].pd_ps = &ps;
+                pds[i].pd_wake = poll_wake;
+                pds[i].pd_arg = &ps;
                 if (fds[i].fd >= 0)
                         fps[i] = fd_get(p, fds[i].fd);
         }

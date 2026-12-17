@@ -8296,3 +8296,82 @@ The release is 0.3 (BELKA_RELEASE), still CURRENT: since 0.2 Belka has
 a display driver in user mode (skld) with libgfx and libdisplay, input
 event devices for USB HID keyboards and mice, ukdm, and Ukiyo-e's
 desktop. utiltest now checks uname -r and -v.
+
+## epoll (2026-12-17)
+
+An epoll-like call set with Linux's names, numbers and `struct
+epoll_event` layout, so mlibc's linux-epoll option and existing code
+work unchanged. Syscalls 263-265: `epoll_create(flags)`, `epoll_ctl`,
+`epoll_wait(epfd, events, max, ms, sigmask)` (the mask held for the wait,
+as `pollsys`).
+
+**On poll's machinery.** A `struct polldat` gains a wake function and
+argument (poll's own sets a pollstate fired; epoll's queues an item), and
+moves to `<sys/poll.h>` with register and unregister. Poll's per-file
+filtering (open for reading or writing; asked-for events plus POLLERR
+and POLLHUP) becomes `poll_file()`, shared by both.
+
+**Objects.** An instance is a vnode (VNON, spec attributes, mode 0600)
+holding its items, a ready list (spin lock `ep_slock`, waiters on
+`ep_sv`) and its own poll head, so poll() and select() work on it. An
+item is keyed by (file, descriptor), holds no reference to the file, and
+stays registered on the file's poll head from ADD to its removal; a
+wait that finds the head changed registers again.
+
+**Lifetime.** A file lists its items (`f_epitems`); its last `frele`
+removes them before `VOP_CLOSE`. A global `epoll_lock` (mutex) is taken
+by ctl, by that removal and by an instance's teardown, before the
+instance's `ep_mtx`; waits take only `ep_mtx`, held across their
+`VOP_POLL` calls, so no file goes away under one. As on Linux, closing
+one of several descriptors for a file leaves its registration.
+
+**Semantics.** Level-triggered by default, EPOLLET and EPOLLONESHOT (a
+disarmed item stays until MOD or DEL). A wakeup marks an item ready; a
+wake during a scan marks it to be looked at again, so none is lost.
+Wakeups carry no event mask, so an edge-triggered item may be reported
+again after a wakeup for another reason. EPOLLWRNORM and EPOLLWRBAND
+(0x100, 0x200) translate to POLLOUT and Belka's POLLWRBAND (0x100).
+EPOLLRDHUP is never reported; EPOLLEXCLUSIVE and EPOLLWAKEUP are
+accepted and ignored. Adding an epoll instance is EINVAL (no nesting,
+so the poll-head order below has no cycle); a file with no poll head
+(regular files, directories) is EPERM, as on Linux. At most 65536 items
+an instance (ENOSPC); a wait returns at most 256 events.
+
+**Lock order.** A watched object's poll head lock, then `ep_slock`, then
+the instance's own poll head lock (innermost of poll heads: an instance
+is never watched). `epoll_lock`, then `ep_mtx`, then whatever the
+watched objects' `VOP_POLL` takes.
+
+**Not asked, not lost.** A wait that takes fewer events than there are
+ready items puts the ones it did not ask back at the front of the list
+and the level-triggered ones it reported at the end, so the next wait
+takes the others: no item is starved by a small `maxevents`.
+
+**mlibc.** `abis/belka/epoll.h` is Linux's but for EPOLL_CLOEXEC
+(Belka's O_CLOEXEC, 0x800000); the linux-epoll option alone of the Linux
+options is on, with the three sysdeps. The ABI check compares the
+constants and the event's size and layout.
+
+**Tests.** `epolltest` in the process self-test: create and its flags,
+ctl's errors, level, edge and one-shot items, pipes and sockets, a
+hang-up, the last close removing a registration while a duplicate keeps
+it, an instance closed with items, waits woken by another process,
+timeouts, signals and the wait's mask, a small `maxevents`, and `poll`
+of an instance.
+
+**Ukiyo-e.** The Belka backend's `fd()` is an epoll set of the driver's
+descriptor and the input devices', and `dispatch()` reads the devices it
+reports, so an idle desktop no longer wakes every 8 ms: only for the
+two-second look for new devices and a held key's repeat. A device epoll
+refuses (a regular file), or a test's FIFO once its writer has gone (a
+hang-up that never ends, which would keep a level-triggered set ready),
+is read by looking every 8 ms as before.
+
+**Not yet.** Process descriptors (a child's exit as an event, for ukdm
+and the Ukiyo-e server, which look once a second), timer descriptors,
+and hot-plug notice for `/dev/input` are left until something needs
+them.
+
+**The USB self-test.** Since uhid probes before ums (2026-12-16), QEMU's
+mouse is uhid's, as the tablet is: the device self-test now expects no
+ums device and two uhid ones.

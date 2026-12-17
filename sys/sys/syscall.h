@@ -183,7 +183,10 @@
 #define SYS_sendmsg     260
 #define SYS_recvmsg     261
 #define SYS_msync       262
+#define SYS_epoll_create 263    /* Linux's interface, Belka's numbers */
+#define SYS_epoll_ctl   264
+#define SYS_epoll_wait  265     /* with a signal mask: epoll_pwait */
 
-#define NSYSCALL        263     /* table size: UnixWare's 210, and Belka's */
+#define NSYSCALL        266     /* table size: UnixWare's 210, and Belka's */
 
 #endif /* _SYS_SYSCALL_H_ */

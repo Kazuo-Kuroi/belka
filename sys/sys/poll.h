@@ -46,15 +46,31 @@ struct pollfd {
 
 #include <sys/spinlock.h>
 
-struct polldat;
+struct file;
 
 struct pollhead {
         struct spinlock ph_lock;
         struct polldat  *ph_list;       /* pollers registered, ph_lock */
 };
 
+/*
+ * One registration on a head: pollwakeup() calls pd_wake(pd) for each,
+ * with the head's lock held, so a wake function takes only spin locks
+ * and never sleeps. poll() marks its caller fired; an epoll instance
+ * queues the item (kern/sys_epoll.c).
+ */
+struct polldat {
+        struct polldat  *pd_next;       /* on pd_head, its ph_lock */
+        struct pollhead *pd_head;       /* NULL when not registered */
+        void            (*pd_wake)(struct polldat *);
+        void            *pd_arg;
+};
+
 void pollhead_init(struct pollhead *);
 void pollwakeup(struct pollhead *);
+void poll_register(struct polldat *, struct pollhead *);
+void poll_unregister(struct polldat *);
+short poll_file(struct file *, short, struct pollhead **);
 
 #endif /* _KERNEL */
 

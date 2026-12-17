@@ -22,6 +22,7 @@
 
 #include <sys/cons.h>
 #include <sys/cred.h>
+#include <sys/epoll.h>
 #include <sys/errno.h>
 #include <sys/file.h>
 #include <sys/kmem.h>
@@ -83,6 +84,7 @@ proc_init(void)
         lwp_sysinit();
         mutex_init(&proctree_lock, "proctree");
         sock_init();
+        epoll_init();
         mutex_init(&proc0.p_lock, "proc");
         fd_init_table(&proc0);
         sv_init(&proc0.p_waitsv, "wait");

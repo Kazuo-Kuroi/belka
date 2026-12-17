@@ -51,6 +51,7 @@ MI_SRCS         := sys/kern/init_main.c \
                    sys/kern/subr_gpt.c \
                    sys/kern/sys_generic.c \
                    sys/kern/sys_poll.c \
+                   sys/kern/sys_epoll.c \
                    sys/kern/tty.c \
                    sys/kern/tty_pty.c \
                    sys/kern/strhead.c \

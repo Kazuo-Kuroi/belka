@@ -25,6 +25,7 @@
 #include <sys/uadmin.h>
 #include <sys/tihdr.h>
 #include <sys/auxv.h>
+#include <sys/epoll.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/mount.h>

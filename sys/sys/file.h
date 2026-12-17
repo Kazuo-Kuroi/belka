@@ -39,6 +39,7 @@
 struct cred;
 #define FD_AIO          0x02    /* libc's private close-on-exec AIO reference */
 struct vnode;
+struct epitem;
 
 struct file {
         volatile uint32_t f_count;
@@ -48,6 +49,7 @@ struct file {
         struct vnode    *f_vnode;
         struct cred     *f_cred;
         uint32_t        f_inflight;     /* queued in local sockets (sockfs.c) */
+        struct epitem   *f_epitems;     /* epoll registrations, epoll_lock */
 };
 
 struct fdt {
