@@ -8696,3 +8696,107 @@ own on 127.0.0.1: asking, stepping forward and back, a server in 2040,
 and refusing a kiss-o'-death, an unsynchronized server, a wrong cookie,
 silence and nobody. The RTC self-test sets the RTC a year ahead, reads
 it back, and puts it back.
+
+## The audio interface: devices, audiod and ports (decided 2026-12-17)
+
+**Direction**, filling in [the 2026-11-29 decision](#audio-dmedias-ports-and-sndios-server-decided-2026-11-29)
+(the boot-tone drivers' notes left the public interface open):
+
+- **The kernel's devices,** `/dev/audio/N` (`<sys/audioio.h>`), one
+  per playback device (HDA, AC'97, USB Audio 1). One open at a time
+  (EBUSY otherwise), the superuser's or the device node owner's. Its
+  ioctls give the device's native formats, rates and channels; set one
+  of them with the ring's size and period; start and stop; give the
+  position (a 64-bit frame count and the `gethrtime` it was reached);
+  and get and set the hardware's output level and mute. The ring is
+  mapped with `mmap` through a devmap, taken back at close or unplug.
+  `poll` gives POLLOUT once per period (the drivers' interrupts: HDA's
+  stream completion over MSI, AC'97's buffer done, USB's isochronous
+  completions refilling packets from the ring) and POLLHUP when the
+  device goes. The kernel does no mixing or conversion.
+- **The server, audiod,** a system daemon started from rc.d: it opens
+  the devices as root and runs as its own user, `_audio`, in one `poll`
+  loop. It mixes in 32 bits to a device's native format at 48 kHz, takes
+  clients' s16, s32 and f32, mono or stereo, at 44.1 kHz (a fixed-ratio
+  polyphase filter) or 48 kHz, applies each stream's volume and sets the
+  device's own. It writes a few milliseconds ahead of the device's
+  position. A client behind is given silence and a dropout record; the
+  others go on.
+- **Ports,** Belka's own protocol and library (names of our own, not
+  IRIX's): a client connects to `/var/run/audiod.sock` (any local user
+  may play) and opens a port, a ring in `/dev/shm` passed over the
+  socket (`SCM_RIGHTS`). The ring's header holds the client's write
+  index, the server's read index, (frame, time) pairs and the dropouts.
+  The server sends a message when the fill point is crossed, so a client
+  polls its socket. The server checks every index and copies out before
+  mixing, so a client can spoil only its own stream.
+- **Tools:** `audioplay` (WAV) and `audioctl` (devices, default device,
+  volumes).
+
+**First milestone:** playback and volume control, in phases: the kernel
+interface on the three drivers (the boot tone rebuilt on it); audiod;
+ports and the library; tools and tests (`make test-audio` capturing
+two clients mixed, a 44.1 kHz client, a halved volume, and a stalled
+client's dropout while the other plays on). **Later:** recording (to
+be limited to an `audio` group), and HDMI audio, which needs skld to
+pass the monitor's ELD to the HDA driver.
+
+## Audio devices: /dev/audio, and the drivers on interrupts (2026-12-17)
+
+The first phase of [the audio interface](#the-audio-interface-devices-audiod-and-ports-decided-2026-12-17):
+the kernel's side. The boot-tone drivers of 2026-12-02 polled one
+fixed buffer; each now plays a ring for an owner, on interrupts.
+
+- **The core** (`dev/audio/audio.c`) keeps the units (up to 8; the
+  lowest free unit goes to the next device, as `/dev/input`'s do) and
+  each device's ring: 128 KB, contiguous and below 4 GB, allocated at
+  attach and kept while the device is registered. It is cleared at each
+  open and each `AUDIO_SETPARAMS`, so nothing of an owner's is left to
+  the next. The position is the bytes the device has taken, kept from
+  the driver's ring offset: each reading adds the distance from the
+  last, which a period's interrupt bounds. Drivers give a delay (frames
+  taken, not yet heard): HDA's FIFO size, USB's queued packets.
+- **The device file.** devfs's `/dev/audio/N` (major 24), root's, mode
+  0600. As with `/dev/input`, an open makes a private vnode holding the
+  device's one open; its last reference closes the device: stopped, the
+  devmap revoked (a touch of the old mapping is then a fault) and
+  released. `read` and `write` are EINVAL: the ring is mapped.
+- **HDA:** the first output stream with a descriptor per period, each
+  raising an interrupt (MSI, else INTx). The position is LPIB. The
+  output level is the out amplifier nearest the converter on the route
+  that has steps (its step size and 0 dB offset from its capabilities).
+- **AC'97:** the 32 descriptors cycle whatever the ring's period count.
+  When one has played, its interrupt points it at the period it plays
+  32 descriptors on, and the last valid index stays one behind the
+  current. The position is the current index's period plus what the
+  current buffer has played (PICB). The output level is the codec's
+  master volume, in 1.5 dB steps; five or six bits, found by writing.
+- **USB Audio 1:** xHCI's one-shot isochronous batch became a stream
+  (`usb_iso_start`): it keeps 8 packets of 1 ms queued and asks the
+  class driver to fill each again as it completes. uaudio copies the
+  ring into the packets, so its periods are whole packets (48 frames).
+  It registers an audio device when the interface is found (no longer
+  only on a test boot) and unregisters it at unplug: the unit is freed,
+  an open is stopped and given POLLHUP, and the softc goes at the last
+  close. A stream's close and the controller's detach wait for a fill
+  in progress (`i_calls`). uaudio's start and stop hold the device
+  (`usb_enter`, counted with the pipe callbacks), and the detach frees
+  the stream only once no hold or callback remains, so an unplug during
+  a close cannot free it under the close.
+  No output level yet: that needs the control interface's feature unit.
+
+**Tests.** The boot tone (`make test-audio`) now plays through the
+owner's calls on each device: a quarter-second tone through an 80 ms
+ring, written ahead of the position as periods end. It checks that the
+position never goes back, that the interrupts kept pace with it, that
+the rate is about real time, that a stop stops it, the errors (a second
+open, one period, starting unset or twice), and the output level's
+limits. The WAV captures are checked as before. `pcmtest`
+(test-boot, on a QEMU HDA playing to nothing) does the same from user
+mode: the node and its permission, EBUSY, the format and ring checks,
+the ring mapped and played with poll waking about once a period, the
+stop, the output level, and a child's mapping faulting once its open
+ends. The device self-test (`make test`) plays QEMU's usb-audio, on a
+hub, and has QEMU unplug it (`QEMU_MONITOR`, after the mouse): the open
+sees POLLHUP and ENODEV, the unit is free, and the close frees the
+rest.

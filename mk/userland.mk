@@ -1487,6 +1487,12 @@ $(SYS_OBJ)/inputtest.o: usr/tests/inputtest.c sys/sys/input.h \
 $(SYS_DIR)/inputtest: $(SYS_OBJ)/inputtest.o $(SYS_DYNDEPS)
 	$(call SYS_DYNLINK,$<)
 
+$(SYS_OBJ)/pcmtest.o: usr/tests/pcmtest.c sys/sys/audioio.h $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/pcmtest: $(SYS_OBJ)/pcmtest.o $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$<)
+
 $(SYS_OBJ)/shmtest.o: usr/tests/shmtest.c $(MLIBC)
 	@mkdir -p $(dir $@)
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<

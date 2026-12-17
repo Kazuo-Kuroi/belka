@@ -43,5 +43,6 @@
 #define DEV_TCP6_MAJOR          22      /* IPv6 TCP (/dev/tcp6) clone */
 #define DEV_IP6_MAJOR           20      /* IPv6 (/dev/ip6) clone */
 #define DEV_INPUT_MAJOR         23      /* /dev/input/eventN; minor: N */
+#define DEV_AUDIO_MAJOR         24      /* /dev/audio/N; minor: N */
 
 #endif /* _SYS_MKDEV_H_ */

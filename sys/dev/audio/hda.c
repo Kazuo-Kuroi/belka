@@ -4,7 +4,12 @@
  * SPDX-License-Identifier: MIT
  */
 
-/* Intel High Definition Audio with an analog PCM output path. */
+/*
+ * Intel High Definition Audio with an analog PCM output path: the
+ * first output stream plays the audio device's ring (audio.h), one
+ * buffer descriptor a period, each with an interrupt at its end. The
+ * position is the stream's link position in buffer (LPIB).
+ */
 
 #include <sys/errno.h>
 #include <sys/kmem.h>
@@ -16,6 +21,7 @@
 #include <machine/param.h>
 
 #include <vm/kva.h>
+#include <vm/page.h>
 
 #include "dev/audio/audio.h"
 
@@ -23,6 +29,8 @@
 #define HDA_GCTL        0x08
 #define HDA_STATESTS    0x0e
 #define HDA_INTCTL      0x20
+#define HDA_INTSTS      0x24
+#define HDA_INT_GIE     (1u << 31)
 #define HDA_CORBCTL     0x4c
 #define HDA_RIRBCTL     0x5c
 #define HDA_ICOI        0x60
@@ -35,12 +43,16 @@
 #define HDA_IC_VALID    0x02
 #define HDA_CTL_RESET   0x01
 #define HDA_CTL_RUN     0x02
+#define HDA_CTL_IOCE    0x04
+#define HDA_CTL_DEIE    0x10
 
 #define HDA_SD_CTL      0x00
 #define HDA_SD_TAG      0x02
 #define HDA_SD_STS      0x03
+#define HDA_SD_LPIB     0x04
 #define HDA_SD_CBL      0x08
 #define HDA_SD_LVI      0x0c
+#define HDA_SD_FIFOS    0x10
 #define HDA_SD_FMT      0x12
 #define HDA_SD_BDPL     0x18
 #define HDA_SD_BDPU     0x1c
@@ -107,10 +119,15 @@ struct hda {
         struct audio_device h_audio;
         struct pci_dev *h_pci;
         volatile uint8_t *h_regs;
-        unsigned int h_sd;
+        unsigned int h_sd;              /* the output stream's registers */
+        unsigned int h_sdidx;           /* and its index, for interrupts */
         unsigned int h_codec;
         unsigned int h_fg;
         struct hda_route h_route;
+        unsigned int h_volnode;         /* the amplifier, or 0 */
+        struct page *h_bdl;             /* the buffer descriptor list */
+        uint32_t *h_bdlva;
+        paddr_t h_bdlpa;
 };
 
 struct hda_widgets {
@@ -395,62 +412,142 @@ hda_sd_reset(struct hda *sc)
 }
 
 static int
-hda_tone(struct audio_device *dev)
+hda_setvol(struct audio_device *dev)
+{
+        struct hda *sc = (struct hda *)dev;
+        unsigned int step;
+
+        if (sc->h_volnode == 0)
+                return ENOTSUP;
+        step = (unsigned int)((dev->au_vol.av_level - dev->au_volmin) /
+            dev->au_volstep);
+        return hda_verb(sc, sc->h_codec, sc->h_volnode, HDA_SET_AMP | 0xb000 |
+            (dev->au_vol.av_mute ? 0x80u : 0) | step, NULL) != 0 ? EIO : 0;
+}
+
+/*
+ * The output level: the out amplifier nearest the converter on the
+ * route that has steps, in hundredths of a dB about its 0 dB step.
+ */
+static void
+hda_find_volume(struct hda *sc)
+{
+        struct audio_device *dev = &sc->h_audio;
+        const struct hda_route *r = &sc->h_route;
+
+        for (unsigned int i = r->hr_len; i-- > 0;) {
+                unsigned int node = r->hr_nodes[i];
+                uint32_t cap = hda_param(sc, sc->h_codec, node, HDA_PAR_WIDGET);
+                uint32_t amp;
+                int32_t steps, offset, size;
+
+                if (cap == UINT32_MAX || (cap & HDA_W_OUTAMP) == 0)
+                        continue;
+                amp = hda_param(sc, sc->h_codec,
+                    (cap & HDA_W_AMPOV) != 0 ? node : sc->h_fg, HDA_PAR_OUTAMP);
+                if (amp == UINT32_MAX)
+                        continue;
+                offset = (int32_t)(amp & 0x7f);
+                steps = (int32_t)((amp >> 8) & 0x7f);
+                size = (int32_t)(((amp >> 16) & 0x7f) + 1) * 25;
+                if (steps == 0 || offset > steps)
+                        continue;
+                sc->h_volnode = node;
+                dev->au_flags = AUDIO_HASVOL |
+                    ((amp & (1u << 31)) != 0 ? AUDIO_HASMUTE : 0);
+                dev->au_volmin = -offset * size;
+                dev->au_volmax = (steps - offset) * size;
+                dev->au_volstep = size;
+                return;
+        }
+}
+
+static int
+hda_start(struct audio_device *dev)
 {
         struct hda *sc = (struct hda *)dev;
         unsigned int sd = sc->h_sd;
-        unsigned int dac = sc->h_route.hr_nodes[sc->h_route.hr_len - 1];
-        struct audio_dma dma;
-        uint32_t *bd;
+        uint32_t *bd = (uint32_t *)(void *)sc->h_bdlva;
         int error = hda_sd_reset(sc);
 
-        if (error == 0)
-                error = audio_dma_alloc(sc->h_pci, &dma);
         if (error != 0)
                 return error;
-        bd = (uint32_t *)dma.ad_va;
-        for (unsigned int i = 0; i < AUDIO_PERIODS; i++) {
-                bd[4 * i] = (uint32_t)(dma.ad_pa + (i + 1) * PAGESIZE);
-                bd[4 * i + 2] = PAGESIZE;
+        memset(bd, 0, PAGESIZE);
+        for (unsigned int i = 0; i < dev->au_params.ap_periods; i++) {
+                bd[4 * i] = (uint32_t)(dev->au_ringpa +
+                    (paddr_t)i * dev->au_periodbytes);
+                bd[4 * i + 2] = dev->au_periodbytes;
+                bd[4 * i + 3] = 1;      /* an interrupt at its end */
         }
-        /* Stop during the silence at the end of the cyclic list. */
-        bd[4 * (AUDIO_TONE_PERIODS + 1) + 3] = 1;
         membar_producer();
-        HDA_REG32(sc, sd + HDA_SD_BDPL) = (uint32_t)dma.ad_pa;
+        HDA_REG32(sc, sd + HDA_SD_BDPL) = (uint32_t)sc->h_bdlpa;
         HDA_REG32(sc, sd + HDA_SD_BDPU) = 0;
-        HDA_REG32(sc, sd + HDA_SD_CBL) = AUDIO_PERIODS * PAGESIZE;
-        HDA_REG16(sc, sd + HDA_SD_LVI) = AUDIO_PERIODS - 1;
+        HDA_REG32(sc, sd + HDA_SD_CBL) = dev->au_ringbytes;
+        HDA_REG16(sc, sd + HDA_SD_LVI) =
+            (uint16_t)(dev->au_params.ap_periods - 1);
         HDA_REG16(sc, sd + HDA_SD_FMT) = HDA_FMT_S16LE;
         HDA_REG8(sc, sd + HDA_SD_TAG) = HDA_STREAM_TAG << 4;
         HDA_REG8(sc, sd + HDA_SD_STS) = HDA_STS_BCIS | HDA_STS_ERROR;
-        error = hda_route_enable(sc);
-        if (error != 0)
-                goto out;
-        audio_busmaster(sc->h_pci, 1);
-        HDA_REG8(sc, sd + HDA_SD_CTL) = HDA_CTL_RUN;
-        error = ETIMEDOUT;
-        for (int i = 0; i < 2 * HZ; i++) {
-                uint8_t status = HDA_REG8(sc, sd + HDA_SD_STS);
-
-                if ((status & HDA_STS_ERROR) != 0) {
-                        error = EIO;
-                        break;
-                }
-                if ((status & HDA_STS_BCIS) != 0) {
-                        error = 0;
-                        break;
-                }
-                delay(1);
-        }
-out:
-        if (hda_sd_reset(sc) != 0) {
-                /* Keep its DMA memory pinned until the failed test halts. */
-                audio_busmaster(sc->h_pci, 0);
+        if ((error = hda_route_enable(sc)) != 0)
+                return error;
+        if (sc->h_volnode != 0 && hda_setvol(dev) != 0)
                 return EIO;
-        }
-        audio_dma_free(sc->h_pci, &dma);
+        audio_busmaster(sc->h_pci, 1);
+        HDA_REG32(sc, HDA_INTCTL) = HDA_INT_GIE | (1u << sc->h_sdidx);
+        HDA_REG8(sc, sd + HDA_SD_CTL) = HDA_CTL_RUN | HDA_CTL_IOCE |
+            HDA_CTL_DEIE;
+        return 0;
+}
+
+static int
+hda_stop(struct audio_device *dev)
+{
+        struct hda *sc = (struct hda *)dev;
+        unsigned int dac = sc->h_route.hr_nodes[sc->h_route.hr_len - 1];
+        int error = hda_sd_reset(sc);
+
+        HDA_REG32(sc, HDA_INTCTL) = 0;
+        audio_busmaster(sc->h_pci, 0);
         (void)hda_set(sc, dac, HDA_SET_STREAM, 0);
         return error;
+}
+
+static uint32_t
+hda_pos(struct audio_device *dev, uint32_t *delay)
+{
+        struct hda *sc = (struct hda *)dev;
+        uint32_t fifo = HDA_REG16(sc, sc->h_sd + HDA_SD_FIFOS);
+
+        *delay = (fifo + 1) / dev->au_framebytes;
+        return HDA_REG32(sc, sc->h_sd + HDA_SD_LPIB);
+}
+
+static void
+hda_release(struct audio_device *dev __unused)
+{
+        /* Never: the controller is never taken away. */
+}
+
+static const struct audio_ops hda_ops = {
+        hda_start, hda_stop, hda_pos, hda_setvol, hda_release
+};
+
+/* The output stream's buffer completions (and errors). */
+static int
+hda_intr(void *arg)
+{
+        struct hda *sc = arg;
+        uint8_t status;
+
+        if ((HDA_REG32(sc, HDA_INTSTS) & (1u << sc->h_sdidx)) == 0)
+                return 0;
+        status = HDA_REG8(sc, sc->h_sd + HDA_SD_STS);
+        HDA_REG8(sc, sc->h_sd + HDA_SD_STS) = status;
+        if ((status & HDA_STS_ERROR) != 0)
+                printf("hda: stream error %#x\n", status);
+        if ((status & HDA_STS_BCIS) != 0)
+                audio_period(&sc->h_audio);
+        return 1;
 }
 
 static int
@@ -458,6 +555,49 @@ hda_match(const struct pci_dev *pd)
 {
         return pd->pd_vendor == 0x8086 && pd->pd_class == 0x04 &&
             pd->pd_subclass == 0x03;
+}
+
+/* The ring and descriptor list, the interrupt, and the audio device. */
+static int
+hda_audio_init(struct hda *sc)
+{
+        struct audio_device *dev = &sc->h_audio;
+        struct pci_dev *pd = sc->h_pci;
+        int error;
+
+        dev->au_name = "hda";
+        dev->au_ops = &hda_ops;
+        dev->au_formats[0].af_encoding = AUDIO_S16LE;
+        dev->au_formats[0].af_rate = 48000;
+        dev->au_formats[0].af_channels = 2;
+        dev->au_nformats = 1;
+        dev->au_align = 128 / 4;        /* a descriptor's bytes: 128s */
+        dev->au_minperiods = 2;
+        dev->au_maxperiods = 32;
+        hda_find_volume(sc);
+        if ((error = audio_ring_alloc(dev)) != 0)
+                return error;
+        sc->h_bdl = page_alloc(0, PA_ZERO | PA_DMA32);
+        if (sc->h_bdl == NULL) {
+                page_free(dev->au_ring, AUDIO_RING_ORDER);
+                return ENOMEM;
+        }
+        sc->h_bdlva = page_to_kva(sc->h_bdl);
+        sc->h_bdlpa = page_to_pa(sc->h_bdl);
+        if ((error = pci_dma_load(pd, sc->h_bdlpa, PAGESIZE)) == 0 &&
+            (error = pci_dma_load(pd, dev->au_ringpa, AUDIO_RING_BYTES)) != 0)
+                pci_dma_unload(pd, sc->h_bdlpa, PAGESIZE);
+        if (error != 0) {
+                page_free(sc->h_bdl, 0);
+                page_free(dev->au_ring, AUDIO_RING_ORDER);
+                return error;
+        }
+        if (pci_msi_establish(pd, 0, hda_intr, sc, "hda") == NULL &&
+            pci_intx_establish(pd, 0, hda_intr, sc, "hda") == NULL) {
+                printf("hda: no interrupt\n");
+                return ENXIO;           /* the DMA memory stays loaded */
+        }
+        return 0;
 }
 
 static int
@@ -497,7 +637,8 @@ hda_attach(struct pci_dev *pd)
         HDA_REG32(sc, HDA_DPLBASE) = 0;
         HDA_REG32(sc, HDA_DPUBASE) = 0;
         cap = HDA_REG16(sc, HDA_GCAP);
-        sc->h_sd = HDA_SD_BASE + ((cap >> 8) & 0xf) * HDA_SD_SIZE;
+        sc->h_sdidx = (cap >> 8) & 0xf;  /* the input streams come first */
+        sc->h_sd = HDA_SD_BASE + sc->h_sdidx * HDA_SD_SIZE;
         error = ENXIO;
         if (codecs == 0 || (cap >> 12) == 0)
                 goto fail;
@@ -517,13 +658,15 @@ hda_attach(struct pci_dev *pd)
         }
         if (sc->h_route.hr_len == 0)
                 goto fail;
-        sc->h_audio.au_name = "hda";
-        sc->h_audio.au_tone = hda_tone;
-        audio_register(&sc->h_audio);
+        error = hda_audio_init(sc);
+        if (error != 0)
+                goto fail;
         pd->pd_softc = sc;
         printf("hda: codec %u pin %u to converter %u, PCM out\n",
             sc->h_codec, sc->h_route.hr_nodes[0],
             sc->h_route.hr_nodes[sc->h_route.hr_len - 1]);
+        if (audio_register(&sc->h_audio) != 0)
+                printf("hda: not registered\n");
         return 0;
 
 fail:

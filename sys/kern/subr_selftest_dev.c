@@ -41,6 +41,7 @@
 #include <vm/page.h>
 #include <vm/pvn.h>
 
+#include "dev/audio/audio.h"
 #include "dev/ic/pckbdvar.h"
 #include "dev/usb/ukbdvar.h"
 #include "dev/usb/usbvar.h"
@@ -364,6 +365,44 @@ test_usb(void)
         (void)evdev_poll(c, POLLIN, &rev, &ph);
         CHECK(rev == (POLLERR | POLLHUP));
         evdev_detach(c);                /* the mouse freed */
+}
+
+/*
+ * The USB audio device unplugged while it plays: QEMU's usb-audio, its
+ * unit opened and started here, then taken away (QEMU_MONITOR). The
+ * open sees it go; the stream was the controller's to free; the close
+ * frees the rest.
+ */
+static void
+test_usb_audio(void)
+{
+        struct audio_device *dev = NULL;
+        struct audio_params ap = { { AUDIO_S16LE, 48000, 2 }, 480, 4 };
+        struct audio_pos pos;
+        struct pollhead *ph;
+        unsigned int unit = AUDIO_MAX;
+        short rev;
+
+        for (unsigned int i = 0; i < AUDIO_MAX; i++)
+                if ((dev = audio_unit(i)) != NULL &&
+                    strcmp(dev->au_name, "uaudio") == 0)
+                        unit = i;
+        CHECK(unit < AUDIO_MAX);
+        if (unit == AUDIO_MAX || audio_open(unit, &dev) != 0)
+                return;
+        CHECK(audio_setparams(dev, &ap) == 0 && audio_start(dev) == 0);
+        delay(HZ / 10);
+        CHECK(audio_getpos(dev, &pos) == 0 && pos.ap_frames > 0);
+        printf("selftest: usb: unplug the audio device "
+            "(device_del usbaudio)\n");
+        for (int i = 0; i < 100 && audio_unit(unit) == dev; i++)
+                delay(HZ / 10);
+        CHECK(audio_unit(unit) == NULL);
+        (void)audio_poll(dev, POLLOUT, &rev, &ph);
+        CHECK(rev == POLLHUP);
+        CHECK(audio_getpos(dev, &pos) == ENODEV &&
+            audio_start(dev) == ENODEV);
+        audio_close(dev);               /* the device freed */
 }
 
 /* CRC-32 (libkern/crc32.c): the check value, and in two pieces. */
@@ -11344,6 +11383,7 @@ selftest_dev(void)
         failures += ums_selftest();
         failures += uhid_selftest();
         test_usb();
+        test_usb_audio();
         /* The same disk image on each kind of disk (Makefile, QEMU_FLAGS). */
         for (size_t i = 0; i < sizeof(disks) / sizeof(disks[0]); i++) {
                 test_block_io(disks[i]);

@@ -4,13 +4,20 @@
  * SPDX-License-Identifier: MIT
  */
 
-/* USB Audio Class 1 stereo PCM playback. */
+/*
+ * USB Audio Class 1 stereo PCM playback: an audio device (audio.h)
+ * whose ring the driver copies into isochronous packets, one a 1 ms
+ * frame, keeping UAC_DEPTH of them queued. No output level yet: that
+ * is the control interface's feature unit.
+ */
 
 #include <sys/errno.h>
 #include <sys/kmem.h>
 #include <sys/kthread.h>
 #include <sys/param.h>
 #include <sys/systm.h>
+
+#include <vm/page.h>
 
 #include "dev/audio/audio.h"
 #include "dev/usb/usbvar.h"
@@ -27,9 +34,8 @@
 #define UAC_EP_FREQ_CONTROL    1
 
 #define UAC_PACKET_FRAMES      (AUDIO_RATE / 1000)
-#define UAC_PACKET_BYTES       (UAC_PACKET_FRAMES * AUDIO_FRAME_BYTES)
-#define UAC_TONE_PACKETS       224
-#define UAC_TOTAL_PACKETS      250
+#define UAC_PACKET_BYTES       (UAC_PACKET_FRAMES * 4)  /* 16-bit stereo */
+#define UAC_DEPTH              8       /* packets queued: 8 ms */
 
 struct uaudio_stream {
         uint8_t         as_alt;
@@ -37,6 +43,18 @@ struct uaudio_stream {
         uint16_t        as_maxpacket;
         int             as_set_rate;
 };
+
+struct uaudio {
+        struct audio_device ua_audio;
+        struct usb_dev  *ua_dev;
+        unsigned int    ua_interface;
+        struct uaudio_stream ua_stream;
+        struct usb_iso  *ua_iso;        /* while started */
+        uint32_t        ua_rdoff;       /* the next packet's; au_spin */
+        uint32_t        ua_left;        /* bytes to the period's end */
+};
+
+static int uaudio_stop(struct audio_device *);
 
 static uint32_t
 uaudio_freq(const uint8_t *s)
@@ -116,23 +134,44 @@ uaudio_stream(const uint8_t *d, size_t len, struct uaudio_stream *stream)
             stream->as_maxpacket <= 1023;
 }
 
-static int
-uaudio_tone(struct usb_dev *ud, unsigned int interface,
-    const struct uaudio_stream *stream)
+/* The next packet from the ring; a period's end, as it passes. */
+static void
+uaudio_fill(void *arg, uint8_t *buf, size_t len)
 {
-        const size_t bytes = UAC_TOTAL_PACKETS * UAC_PACKET_BYTES;
-        struct usb_iso *iso;
-        int16_t *pcm;
-        int error = EIO;
+        struct uaudio *sc = arg;
+        struct audio_device *dev = &sc->ua_audio;
+        int s, ended = 0;
 
-        iso = usb_iso_open(ud, stream->as_ep, stream->as_maxpacket);
-        if (iso == NULL)
-                return EIO;
-        if (usb_control(ud, UT_WRITE | UT_INTERFACE, UR_SET_INTERFACE,
-            stream->as_alt, interface, NULL, 0) != 0) {
-                (void)usb_iso_close(iso);
+        /* Periods are whole packets, so a packet never wraps the ring. */
+        s = spin_lock(&dev->au_spin);
+        memcpy(buf, dev->au_ringva + sc->ua_rdoff, len);
+        sc->ua_rdoff = (uint32_t)((sc->ua_rdoff + len) % dev->au_ringbytes);
+        if ((sc->ua_left -= (uint32_t)len) == 0) {
+                sc->ua_left = dev->au_periodbytes;
+                ended = 1;
+        }
+        spin_unlock(&dev->au_spin, s);
+        if (ended)
+                audio_period(dev);
+}
+
+static int
+uaudio_start(struct audio_device *dev)
+{
+        struct uaudio *sc = (struct uaudio *)dev;
+        const struct uaudio_stream *stream = &sc->ua_stream;
+        struct usb_dev *ud = sc->ua_dev;
+
+        if (usb_enter(ud) != 0)
+                return ENODEV;
+        sc->ua_iso = usb_iso_open(ud, stream->as_ep, stream->as_maxpacket);
+        if (sc->ua_iso == NULL) {
+                usb_leave(ud);
                 return EIO;
         }
+        if (usb_control(ud, UT_WRITE | UT_INTERFACE, UR_SET_INTERFACE,
+            stream->as_alt, sc->ua_interface, NULL, 0) != 0)
+                goto fail;
         if (stream->as_set_rate) {
                 uint8_t rate[3] = { AUDIO_RATE & 0xff,
                     (AUDIO_RATE >> 8) & 0xff, AUDIO_RATE >> 16 };
@@ -140,27 +179,123 @@ uaudio_tone(struct usb_dev *ud, unsigned int interface,
                 if (usb_control(ud, UT_WRITE | UT_CLASS | UT_ENDPOINT,
                     UAC_SET_CUR, UAC_SAMPLE_FREQ, stream->as_ep, rate,
                     sizeof(rate)) != sizeof(rate))
-                        goto stop;
+                        goto fail;
         }
+        sc->ua_rdoff = 0;
+        sc->ua_left = dev->au_periodbytes;
+        if (usb_iso_start(sc->ua_iso, UAC_PACKET_BYTES, UAC_DEPTH,
+            uaudio_fill, sc) == 0) {
+                usb_leave(ud);
+                return 0;
+        }
+fail:
+        (void)uaudio_stop(dev);
+        usb_leave(ud);
+        return EIO;
+}
 
-        pcm = kmem_zalloc(bytes, KM_SLEEP);
-        audio_fill_tone(pcm, UAC_TONE_PACKETS * UAC_PACKET_FRAMES);
-        if (usb_iso_send(iso, pcm, UAC_PACKET_BYTES, UAC_TOTAL_PACKETS) == 0) {
-                error = 0;
-                delay(HZ / 20);         /* the device's playback FIFO drains */
+static int
+uaudio_stop(struct audio_device *dev)
+{
+        struct uaudio *sc = (struct uaudio *)dev;
+        struct usb_iso *iso = sc->ua_iso;
+        uint32_t code;
+        unsigned int errors;
+        int error;
+
+        if (iso == NULL)
+                return 0;
+        /* Unplugged, the controller frees the stream; held, it waits. */
+        if (usb_enter(sc->ua_dev) != 0) {
+                sc->ua_iso = NULL;
+                return 0;
         }
-        kmem_free(pcm, bytes);
-stop:
-        if (usb_iso_close(iso) != 0)
-                return EIO;
-        if (usb_control(ud, UT_WRITE | UT_INTERFACE, UR_SET_INTERFACE, 0,
-            interface, NULL, 0) != 0)
-                return EIO;
+        errors = usb_iso_errors(iso, &code);
+        if (errors != 0)
+                printf("%s: %u packets failed, the last %u\n",
+                    usb_name(sc->ua_dev), errors, code);
+        error = usb_iso_close(iso);
+        if (error == 0 || error == USB_ERR_GONE || usb_gone(sc->ua_dev))
+                sc->ua_iso = NULL;
+        if (error == 0)
+                error = usb_control(sc->ua_dev, UT_WRITE | UT_INTERFACE,
+                    UR_SET_INTERFACE, 0, sc->ua_interface, NULL, 0) != 0 ?
+                    EIO : 0;
+        else
+                error = sc->ua_iso == NULL ? 0 : EIO;
+        if (error != 0 && usb_gone(sc->ua_dev))
+                error = 0;
+        usb_leave(sc->ua_dev);
         return error;
 }
 
+/* The packets queued are taken but not yet heard. */
+static uint32_t
+uaudio_pos(struct audio_device *dev, uint32_t *delay)
+{
+        struct uaudio *sc = (struct uaudio *)dev;
+
+        *delay = UAC_DEPTH * UAC_PACKET_FRAMES;
+        return sc->ua_rdoff;
+}
+
+static int
+uaudio_setvol(struct audio_device *dev __unused)
+{
+        return ENOTSUP;
+}
+
+static void
+uaudio_release(struct audio_device *dev)
+{
+        kmem_free(dev, sizeof(struct uaudio));
+}
+
+static const struct audio_ops uaudio_ops = {
+        uaudio_start, uaudio_stop, uaudio_pos, uaudio_setvol, uaudio_release
+};
+
+static void
+uaudio_detach(void *arg)
+{
+        audio_unregister(&((struct uaudio *)arg)->ua_audio);
+}
+
+/* An audio device for the stream, until the device is unplugged. */
+static void
+uaudio_attach(struct usb_dev *ud, unsigned int interface,
+    const struct uaudio_stream *stream)
+{
+        struct uaudio *sc = kmem_zalloc(sizeof(*sc), KM_SLEEP);
+        struct audio_device *dev = &sc->ua_audio;
+
+        sc->ua_dev = ud;
+        sc->ua_interface = interface;
+        sc->ua_stream = *stream;
+        dev->au_name = "uaudio";
+        dev->au_ops = &uaudio_ops;
+        dev->au_formats[0].af_encoding = AUDIO_S16LE;
+        dev->au_formats[0].af_rate = AUDIO_RATE;
+        dev->au_formats[0].af_channels = 2;
+        dev->au_nformats = 1;
+        dev->au_align = UAC_PACKET_FRAMES;      /* whole packets */
+        dev->au_minperiods = 2;
+        dev->au_maxperiods = 32;
+        if (audio_ring_alloc(dev) != 0) {
+                kmem_free(sc, sizeof(*sc));
+                return;
+        }
+        if (audio_register(dev) != 0) {
+                page_free(dev->au_ring, AUDIO_RING_ORDER);
+                kmem_free(sc, sizeof(*sc));
+                return;
+        }
+        if (usb_on_detach(ud, uaudio_detach, sc) != 0)
+                printf("%s: no detach callback\n", usb_name(ud));
+}
+
 int
-uaudio_probe(struct usb_dev *ud, const uint8_t *d, size_t len, int test)
+uaudio_probe(struct usb_dev *ud, const uint8_t *d, size_t len)
 {
         unsigned int interface;
 
@@ -189,9 +324,7 @@ uaudio_probe(struct usb_dev *ud, const uint8_t *d, size_t len, int test)
                                 printf("%s: USB Audio 1, interface %u alt %u, "
                                     "48 kHz stereo PCM out\n", usb_name(ud),
                                     interface, stream.as_alt);
-                                if (test)
-                                        audio_test_result("uaudio",
-                                            uaudio_tone(ud, interface, &stream));
+                                uaudio_attach(ud, interface, &stream);
                                 return 0;
                         }
                 }

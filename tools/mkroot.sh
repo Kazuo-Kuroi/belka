@@ -479,6 +479,7 @@ if [ $test -eq 1 ]; then
         install_prog pcitest usr/tests/pcitest
         install_prog inputtest usr/tests/inputtest
         install_prog shmtest usr/tests/shmtest
+        install_prog pcmtest usr/tests/pcmtest
         install_prog dmtest usr/tests/dmtest
         install_prog uktest usr/tests/uktest
         install_prog uvnettest usr/tests/uvnettest

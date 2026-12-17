@@ -303,6 +303,8 @@ QEMU_FLAGS      := $(QEMU_BASE) \
                    -device usb-kbd,bus=xhci.0,port=2.2.3 \
                    -device usb-mouse,bus=xhci.0,port=4,id=usbmouse \
                    -device usb-tablet,bus=xhci.0,port=2.3 \
+                   -audiodev none,id=usbaudio0 \
+                   -device usb-audio,bus=xhci.0,port=2.4,id=usbaudio,audiodev=usbaudio0 \
                    -drive file=$(DISK_USB),if=none,id=ud0,format=raw \
                    -device usb-storage,bus=xhci.0,port=3,drive=ud0 \
                    -nic none -netdev user,id=n0 \
@@ -660,7 +662,9 @@ run-selftest: $(TEST_ISO) $(DISK) $(LIBC_BINS)
 test: $(TEST_ISO) $(LIBC_BINS)
 	$(MKEXT2)
 	QEMU_TIMEOUT="$(if $(QEMU_TIMEOUT),$(QEMU_TIMEOUT),180)" \
-	    QEMU_MONITOR='selftest: usb: unplug the mouse|device_del usbmouse' \
+	    QEMU_MONITOR="$$(printf '%s\n%s' \
+	    'selftest: usb: unplug the mouse|device_del usbmouse' \
+	    'selftest: usb: unplug the audio device|device_del usbaudio')" \
 	    sh tools/qemu-test.sh pass $(BUILD)/test-serial.log \
 	    $(QEMU) $(QEMU_FLAGS) -cdrom $(TEST_ISO)
 	@# The kernel unmounted both file systems; they must be clean and
@@ -711,7 +715,8 @@ test-reboot: $(REBOOT_ISO) $(LIBC_BINS)
 	    $(QEMU) $(QEMU_FLAGS) -cdrom $(REBOOT_ISO)
 
 # The system as booted: init, /etc/rc, getty, login and the shell, with
-# A USB keyboard, mouse and tablet, for usr/tests/inputtest.c's /dev/input.
+# A USB keyboard, mouse and tablet, for usr/tests/inputtest.c's /dev/input;
+# an HDA controller and codec playing to nothing, for usr/tests/pcmtest.c.
 # usr/tests/boottest run from /etc/rc.local on the test root image. It
 # halts through uadmin, which must leave the image clean; the console
 # must have shown init's getty.
@@ -727,6 +732,7 @@ test-reboot: $(REBOOT_ISO) $(LIBC_BINS)
 test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
                 $(SYS_DIR)/swaptest $(SYS_DIR)/waittest $(SYS_DIR)/proctest \
                 $(SYS_DIR)/pcitest $(SYS_DIR)/inputtest $(SYS_DIR)/shmtest \
+                $(SYS_DIR)/pcmtest \
                 $(SYS_DIR)/disptest $(SYS_DIR)/dmtest $(SYS_DIR)/uktest \
                 $(SYS_DIR)/uvnettest $(SYS_DIR)/dlpromisc \
                 $(SYS_DIR)/detachtest $(SYS_DIR)/fbtest $(SYS_DIR)/gfxtest \
@@ -762,7 +768,9 @@ test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
 	    -device ati-vga,model=rv100,bus=rp4 \
 	    -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0,port=1 \
 	    -device usb-mouse,bus=xhci.0,port=2 \
-	    -device usb-tablet,bus=xhci.0,port=3
+	    -device usb-tablet,bus=xhci.0,port=3 \
+	    -audiodev none,id=pcmaudio -device ich9-intel-hda,id=hda \
+	    -device hda-output,bus=hda.0,audiodev=pcmaudio
 	$(FSCK_FAT) -n $(FAT_TEST_IMG)
 	$(E2FSCK) -fn $(ROOT_TEST_IMG)
 	$(E2FSCK) -fn $(DATA_TEST_IMG)

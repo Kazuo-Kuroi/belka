@@ -171,15 +171,31 @@ int usb_bulk_xfer(struct usb_bulk *, void *buf, size_t len, size_t *done,
 int usb_bulk_clear(struct usb_bulk *);
 
 /*
- * A full-speed OUT endpoint with one transaction per 1 ms frame.
- * Only the controller's serialized class probe can open, send and
- * close it. It sends at most one batch of equal-sized packets.
- * The host owns its DMA memory through endpoint removal.
+ * A full-speed OUT endpoint with one transaction per 1 ms frame, one
+ * per device. usb_iso_start keeps depth packets of len bytes queued:
+ * fill(arg, buf, len) gives each one's data, first at the start and
+ * then each time one completes (from the controller's interrupt
+ * thread, never two at once), until usb_iso_close, which waits for a
+ * fill running to end. The host owns its DMA memory through endpoint
+ * removal; after an unplug, close is USB_ERR_GONE and the controller
+ * frees it. usb_iso_errors gives how many packets failed, and the last
+ * completion code.
  */
 struct usb_iso;
 struct usb_iso *usb_iso_open(struct usb_dev *, uint8_t, uint16_t);
-int usb_iso_send(struct usb_iso *, const void *, size_t, unsigned int);
+int usb_iso_start(struct usb_iso *, size_t, unsigned int,
+    void (*)(void *, uint8_t *, size_t), void *);
+unsigned int usb_iso_errors(struct usb_iso *, uint32_t *);
 int usb_iso_close(struct usb_iso *);
+
+/*
+ * The device held against its unplug's freeing what the class driver
+ * uses (an isochronous stream), from a thread of the driver's own:
+ * USB_ERR_GONE if it has been unplugged already. The detach waits for
+ * usb_leave, so the driver must not wait for its own detach meanwhile.
+ */
+int usb_enter(struct usb_dev *);
+void usb_leave(struct usb_dev *);
 int usb_fullspeed(const struct usb_dev *);
 
 /* Whether the device has been unplugged. */
@@ -214,6 +230,6 @@ int ums_selftest(void);
 int uhid_probe(struct usb_dev *, const uint8_t *, size_t);
 int uhid_count(void);
 int uhid_selftest(void);
-int uaudio_probe(struct usb_dev *, const uint8_t *, size_t, int);
+int uaudio_probe(struct usb_dev *, const uint8_t *, size_t);
 
 #endif /* _DEV_USB_USBVAR_H_ */

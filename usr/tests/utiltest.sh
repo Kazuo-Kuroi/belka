@@ -630,6 +630,10 @@ status "truss -p" 0 sh -c '/bin/sleep 2 & p=$!; truss -o tr4 -p $p; grep -q "^ex
 check "pcitest" "pcitest: 0 failures" /usr/tests/pcitest
 check "inputtest" "inputtest: 0 failures" /usr/tests/inputtest
 
+# An audio device's ring from user mode: QEMU's HDA, opened, mapped,
+# played with poll waking each period, stopped, and taken back.
+check "pcmtest" "pcmtest: 0 failures" /usr/tests/pcmtest
+
 # Shared memory: shm_open on /dev/shm (a tmpfs mounted at boot), a
 # buffer passed over a local socket, grown while mapped; MAP_ANON shared.
 check "vfstab: /dev/shm" "swap /dev/shm tmpfs" awk '$2 == "/dev/shm" { print $1, $2, $3 }' /etc/mnttab

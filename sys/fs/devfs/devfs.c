@@ -16,6 +16,7 @@
  *   pts/       pts/N: each pseudo-terminal slave whose master is open
  *   input/     input/eventN: each keyboard and pointing device, as an
  *              input event device (dev/input/evdev.c)
+ *      audio/N an audio device's ring, for its one owner (dev/audio)
  *   mnttab     the mount table, as text (vfs_mnttab); /etc/mnttab links
  *              here, as Solaris makes the table the kernel's
  *   vd0, ...   each disk (blkdev), a block device that mount(2) is given;
@@ -35,6 +36,7 @@
 #include <sys/dnlc.h>
 #include <sys/errno.h>
 #include <sys/evdev.h>
+#include <dev/audio/audio.h>
 #include <sys/file.h>
 #include <sys/kmem.h>
 #include <sys/mkdev.h>
@@ -60,7 +62,7 @@
 
 enum { DV_ROOT, DV_PTS, DV_NULL, DV_ZERO, DV_TTY, DV_PTMX, DV_MNTTAB,
     DV_RANDOM, DV_URANDOM, DV_MSGBUF, DV_TRACE, DV_PCI, DV_UE0, DV_UE1,
-    DV_UE2, DV_UE3, DV_INPUT, DV_SHM, DV_N };
+    DV_UE2, DV_UE3, DV_INPUT, DV_SHM, DV_AUDIO, DV_N };
 
 /* /dev/pci's nodes: a PCI function each (dev/pci/pci_user.c). */
 #define DV_MAXPCI       256
@@ -72,6 +74,10 @@ static void pci_node_name(unsigned int, char *, size_t);
 /* /dev/input's nodes: an input event device each (dev/input/evdev.c). */
 static struct specattr dv_inattr[EVDEV_MAX];
 static struct vnode dv_invn[EVDEV_MAX];
+
+/* /dev/audio's nodes: an audio device each (dev/audio/audio.c). */
+static struct specattr dv_auattr[AUDIO_MAX];
+static struct vnode dv_auvn[AUDIO_MAX];
 
 static struct specattr dv_attr[DV_N];
 static struct vnode dv_vn[DV_N];
@@ -91,7 +97,7 @@ static unsigned int dv_traceopens;      /* /dev/trace's opens */
 
 static const struct vnodeops devfs_dirops, devfs_memops, devfs_cloneops,
     devfs_mntops, devfs_blkops, devfs_msgops, devfs_traceops, devfs_pciops,
-    devfs_ueops, devfs_inops;
+    devfs_ueops, devfs_inops, devfs_auops;
 
 /* The root's names, in order; NULL: the console's own vnode. */
 static const struct {
@@ -116,6 +122,7 @@ static const struct {
         { "uether3", DV_UE3 },
         { "input", DV_INPUT },
         { "shm", DV_SHM },              /* a tmpfs goes over it */
+        { "audio", DV_AUDIO },
 };
 #define NNAMES  (sizeof(devfs_names) / sizeof(devfs_names[0]))
 
@@ -134,6 +141,7 @@ devfs_mount(struct vfs *vfsp, const void *data __unused,
                 [DV_PCI] = { VDIR, 0755, 0, &devfs_dirops },
                 [DV_INPUT] = { VDIR, 0755, 0, &devfs_dirops },
                 [DV_SHM] = { VDIR, 0755, 0, &devfs_dirops },
+                [DV_AUDIO] = { VDIR, 0755, 0, &devfs_dirops },
                 [DV_NULL] = { VCHR, 0666, makedev(DEV_MEM_MAJOR, 0),
                     &devfs_memops },
                 [DV_ZERO] = { VCHR, 0666, makedev(DEV_MEM_MAJOR, 1),
@@ -205,6 +213,13 @@ devfs_mount(struct vfs *vfsp, const void *data __unused,
                 vn_init(&dv_invn[i], vfsp, VCHR, &devfs_inops,
                     &dv_inattr[i]);
                 VN_HOLD(&dv_invn[i]);           /* never released */
+        }
+        for (unsigned int i = 0; i < AUDIO_MAX; i++) {
+                specattr_init(&dv_auattr[i], 0600, 0, 0,
+                    makedev(DEV_AUDIO_MAJOR, i));
+                vn_init(&dv_auvn[i], vfsp, VCHR, &devfs_auops,
+                    &dv_auattr[i]);
+                VN_HOLD(&dv_auvn[i]);           /* never released */
         }
         dv_vn[DV_ROOT].v_flag |= VROOT;
         pty_setvfs(vfsp);
@@ -321,6 +336,19 @@ devfs_lookup(struct vnode *dvp, const char *nm, struct vnode **vpp,
                 if (n >= EVDEV_MAX || evdev_unit(n) == NULL)
                         return ENOENT;
                 *vpp = &dv_invn[n];
+                VN_HOLD(*vpp);
+                return 0;
+        }
+        if (dvp == &dv_vn[DV_AUDIO]) {
+                if (strcmp(nm, "..") == 0) {
+                        *vpp = &dv_vn[DV_ROOT];
+                        VN_HOLD(*vpp);
+                        return 0;
+                }
+                if (nm[0] < '0' || nm[0] >= '0' + AUDIO_MAX || nm[1] != '\0' ||
+                    audio_unit((unsigned int)(nm[0] - '0')) == NULL)
+                        return ENOENT;
+                *vpp = &dv_auvn[nm[0] - '0'];
                 VN_HOLD(*vpp);
                 return 0;
         }
@@ -452,6 +480,16 @@ devfs_readdir(struct vnode *vp, struct uio *uio, int *eofp,
                         snprintf(name, sizeof(name), "event%u",
                             (unsigned int)(idx - 2));
                         ino = dv_inattr[idx - 2].sa_ino;
+                } else if (vp == &dv_vn[DV_AUDIO]) {
+                        if (idx - 2 >= AUDIO_MAX) {
+                                *eofp = 1;
+                                break;
+                        }
+                        if (audio_unit((unsigned int)(idx - 2)) == NULL)
+                                continue;       /* a free unit */
+                        snprintf(name, sizeof(name), "%u",
+                            (unsigned int)(idx - 2));
+                        ino = dv_auattr[idx - 2].sa_ino;
                 } else if (vp == &dv_vn[DV_PCI]) {
                         if ((size_t)(idx - 2) >= dv_npci) {
                                 *eofp = 1;
@@ -989,6 +1027,124 @@ static const struct vnodeops devfs_inclops = {
         spec_symlink, spec_readlink, spec_fsync, incl_inactive,
         spec_putpage, spec_reclaim, spec_getpage, incl_poll, incl_ioctl,
         NULL
+};
+
+/*
+ * --- audio: audio devices (dev/audio/audio.c). ---
+ *
+ * As /dev/input's: an open of /dev/audio/N makes the file a private
+ * vnode holding the device's one open (EBUSY to another), which ends
+ * with the file's last reference.
+ */
+
+struct auopen {
+        struct vnode    ao_vn;
+        struct specattr ao_attr;
+        struct audio_device *ao_dev;
+};
+
+#define VTOAO(vp)       ((struct auopen *)(void *)(vp))
+
+static const struct vnodeops devfs_auopops;
+
+static int
+aun_open(struct vnode **vpp, int flags __unused, struct cred *cr __unused)
+{
+        struct specattr *na = (*vpp)->v_data;
+        struct audio_device *dev;
+        struct auopen *ao;
+        int error;
+
+        if ((error = audio_open((unsigned int)(*vpp - dv_auvn), &dev)) != 0)
+                return error;
+        ao = kmem_zalloc(sizeof(*ao), KM_SLEEP);
+        specattr_init(&ao->ao_attr, na->sa_mode, na->sa_uid, na->sa_gid,
+            na->sa_rdev);
+        ao->ao_attr.sa_ino = na->sa_ino;
+        vn_init(&ao->ao_vn, devfs_vfs, VCHR, &devfs_auopops, &ao->ao_attr);
+        ao->ao_dev = dev;
+        VN_HOLD(&ao->ao_vn);
+        VN_RELE(*vpp);
+        *vpp = &ao->ao_vn;
+        return 0;
+}
+
+static int
+aun_rw(struct vnode *vp __unused, struct uio *uio __unused,
+    int ioflag __unused, struct cred *cr __unused)
+{
+        return ENXIO;                   /* only an open has the device */
+}
+
+static const struct vnodeops devfs_auops = {
+        aun_open, devfs_close, aun_rw, aun_rw, spec_getattr,
+        spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
+        spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
+        spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
+        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL, NULL
+};
+
+static int
+auop_open(struct vnode **vpp __unused, int flags __unused,
+    struct cred *cr __unused)
+{
+        return 0;
+}
+
+static int
+auop_close(struct vnode *vp __unused, int flags __unused,
+    struct cred *cr __unused)
+{
+        return 0;
+}
+
+static int
+auop_rw(struct vnode *vp __unused, struct uio *uio __unused,
+    int ioflag __unused, struct cred *cr __unused)
+{
+        return EINVAL;                  /* the ring is mapped */
+}
+
+static int
+auop_ioctl(struct vnode *vp, unsigned long cmd, uint64_t arg,
+    int flags __unused, struct cred *cr __unused)
+{
+        return audio_ioctl(VTOAO(vp)->ao_dev, cmd, arg);
+}
+
+static int
+auop_poll(struct vnode *vp, short events, short *reventsp,
+    struct pollhead **phpp, struct cred *cr __unused)
+{
+        return audio_poll(VTOAO(vp)->ao_dev, events, reventsp, phpp);
+}
+
+static int
+auop_map(struct vnode *vp, off_t off, size_t len, unsigned int prot,
+    int flags __unused, struct segdev_crargs *a)
+{
+        return audio_map(VTOAO(vp)->ao_dev, off, len, prot, a);
+}
+
+/* The file's last reference: the open ends, and the vnode goes. */
+static int
+auop_inactive(struct vnode *vp, struct cred *cr __unused)
+{
+        struct auopen *ao = VTOAO(vp);
+
+        audio_close(ao->ao_dev);
+        vn_destroy(&ao->ao_vn);
+        kmem_free(ao, sizeof(*ao));
+        return VN_INACTIVE_NOCACHE;
+}
+
+static const struct vnodeops devfs_auopops = {
+        auop_open, auop_close, auop_rw, auop_rw, spec_getattr,
+        spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
+        spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
+        spec_symlink, spec_readlink, spec_fsync, auop_inactive,
+        spec_putpage, spec_reclaim, spec_getpage, auop_poll, auop_ioctl,
+        auop_map
 };
 
 /* --- the disks. --- */
