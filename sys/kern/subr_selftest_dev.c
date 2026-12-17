@@ -303,8 +303,9 @@ out:
  * port, one on a hub on another, and one on a hub on that hub, and a
  * mouse on a root port and a tablet on the first hub. All are found as
  * the controller attaches; the wait is in case they are not. Each is an
- * input event device too, saying what it sends: the tablet (uhid.c)
- * an absolute X.
+ * input event device too, saying what it sends: the tablet an absolute
+ * X. The mouse and the tablet are both uhid's (the report protocol):
+ * ums takes only a boot mouse whose report descriptor uhid refuses.
  */
 static void
 test_usb(void)
@@ -312,12 +313,12 @@ test_usb(void)
         struct evdev *ev;
         unsigned int mice = 0, kbds = 0;
 
-        for (int i = 0; i < 50 && (ukbd_count() < 3 || ums_count() < 1 ||
-            uhid_count() < 1); i++)
+        for (int i = 0; i < 50 && (ukbd_count() < 3 || uhid_count() < 2);
+            i++)
                 delay(HZ / 10);
         CHECK(ukbd_count() == 3);
-        CHECK(ums_count() == 1);
-        CHECK(uhid_count() == 1);       /* the tablet */
+        CHECK(ums_count() == 0);
+        CHECK(uhid_count() == 2);       /* the mouse and the tablet */
         for (unsigned int i = 0; (ev = evdev_unit(i)) != NULL; i++) {
                 if ((ev->ev_keys[BTN_LEFT / 8] >> (BTN_LEFT % 8) & 1) != 0 &&
                     (ev->ev_rels[REL_X / 8] >> (REL_X % 8) & 1) != 0 &&
