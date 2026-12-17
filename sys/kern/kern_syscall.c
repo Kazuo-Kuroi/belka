@@ -288,6 +288,7 @@ static sy_call_t *const sysent[NSYSCALL] = {
         [SYS_lwp_addr_wait] = sys_lwp_addr_wait,
         [SYS_lwp_addr_wake] = sys_lwp_addr_wake,
         [SYS_clock_gettime] = sys_clock_gettime,
+        [SYS_clock_settime] = sys_clock_settime,
         [SYS_clock_getres] = sys_clock_getres,
         [SYS_times] = sys_times,
         [SYS_pipe] = sys_pipe,

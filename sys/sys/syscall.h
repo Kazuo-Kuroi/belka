@@ -195,7 +195,8 @@
 #define SYS_mq_timedreceive 272
 #define SYS_mq_notify   273
 #define SYS_mq_getsetattr 274
+#define SYS_clock_settime 275   /* to the nanosecond, CLOCK_REALTIME */
 
-#define NSYSCALL        275     /* table size: UnixWare's 210, and Belka's */
+#define NSYSCALL        276     /* table size: UnixWare's 210, and Belka's */
 
 #endif /* _SYS_SYSCALL_H_ */

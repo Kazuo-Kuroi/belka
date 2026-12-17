@@ -64,8 +64,12 @@ uint64_t gethrtime(void);
  */
 void gethrestime(struct timespec *);
 
-/* Seconds since 1970 at boot; set by machine-dependent start-up. */
-extern int64_t boottime_sec;
+/*
+ * The time of day at gethrtime() 0, in nanoseconds since 1970: set from
+ * the real-time clock at start-up, and by stime and clock_settime. The
+ * time of day is it plus gethrtime() (gethrestime), so it reaches 2262.
+ */
+extern int64_t boottime_ns;
 #endif /* _KERNEL */
 
 #endif /* _SYS_TIME_H_ */

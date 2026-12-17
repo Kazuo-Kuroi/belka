@@ -616,6 +616,31 @@ md_rtc_run(int fast)
         return failures;
 }
 
+/*
+ * The time of day kept by the RTC: set a year and a day on, read back,
+ * then set back to now (the time the read gave, plus the seconds since).
+ */
+static int
+md_selftest_rtc_set(void)
+{
+        int64_t was = rtc_time_of_day(), then = was + 400 * 86400 + 3723;
+        int64_t got;
+        uint64_t t0 = gethrtime();
+        int failures = 0;
+
+        if (was == 0)
+                return 0;               /* nothing to go by */
+        md_rtc_set(then);
+        got = rtc_time_of_day();
+        if (got < then || got > then + 2) {
+                printf("selftest: RTC set to %jd, read back %jd\n",
+                    (intmax_t)then, (intmax_t)got);
+                failures++;
+        }
+        md_rtc_set(was + (int64_t)((gethrtime() - t0) / NANOSEC));
+        return failures;
+}
+
 static int
 md_selftest_rtc(void)
 {
@@ -624,6 +649,7 @@ md_selftest_rtc(void)
         mutex_init(&rtc_test_mutex, "rtc_test");
         failures = md_rtc_run(0);
         failures += md_rtc_run(1);
+        failures += md_selftest_rtc_set();
         return failures;
 }
 
@@ -770,6 +796,62 @@ rtc_time_of_day(void)
         return days * 86400 + v[2] * 3600 + v[1] * 60 + v[0];
 }
 
+/*
+ * The time of day into the RTC in its own form (BCD or binary, 12 or 24
+ * hours, as register B says), with its updates held off (register B's
+ * SET bit) while it is written.
+ */
+void
+md_rtc_set(int64_t secs)
+{
+        static const uint8_t regs[7] = { 0x00, 0x02, 0x04, 0x06, 0x07, 0x08,
+            0x09 };
+        int64_t days, rem, z, era, doe, yoe, y, doy, mp, d, m;
+        int v[7], pm = 0, s;
+        uint8_t b;
+
+        if (secs < 0)
+                return;
+        days = secs / 86400;
+        rem = secs % 86400;
+        /* The civil date from the days (proleptic Gregorian). */
+        z = days + 719468;
+        era = z / 146097;
+        doe = z - era * 146097;
+        yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        mp = (5 * doy + 2) / 153;
+        d = doy - (153 * mp + 2) / 5 + 1;
+        m = mp < 10 ? mp + 3 : mp - 9;
+        y = yoe + era * 400 + (m <= 2);
+        if (y < 2000 || y > 2099)
+                return;
+        v[0] = (int)(rem % 60);
+        v[1] = (int)(rem / 60 % 60);
+        v[2] = (int)(rem / 3600);
+        v[3] = (int)((days + 4) % 7) + 1;       /* 1: Sunday */
+        v[4] = (int)d;
+        v[5] = (int)m;
+        v[6] = (int)(y - 2000);
+
+        s = spin_lock(&rtc_lock);
+        b = rtc_read(RTC_REG_B);
+        if ((b & 0x02) == 0) {                  /* 12 hours: 12 AM is 12 */
+                pm = v[2] >= 12;
+                v[2] = v[2] % 12 == 0 ? 12 : v[2] % 12;
+        }
+        if ((b & 0x04) == 0)                    /* BCD */
+                for (int i = 0; i < 7; i++)
+                        v[i] = (v[i] / 10) << 4 | v[i] % 10;
+        if (pm)
+                v[2] |= 0x80;
+        rtc_write(RTC_REG_B, (uint8_t)(b | 0x80));
+        for (int i = 0; i < 7; i++)
+                rtc_write(regs[i], (uint8_t)v[i]);
+        rtc_write(RTC_REG_B, (uint8_t)(b & ~0x80));
+        spin_unlock(&rtc_lock, s);
+}
+
 void
 configure(void)
 {
@@ -777,7 +859,8 @@ configure(void)
                 "PNP0303", "PNP030B", NULL
         };
 
-        boottime_sec = rtc_time_of_day();
+        boottime_ns = rtc_time_of_day() * (int64_t)NANOSEC -
+            (int64_t)gethrtime();
         /* The namespace first: the PCI drivers need its interrupt routes. */
         acpi_namespace_init();
         pci_init();

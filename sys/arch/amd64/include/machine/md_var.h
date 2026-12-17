@@ -52,6 +52,12 @@ void md_lwp_sproc(struct lwp *, struct lwp *, uint64_t, uint64_t,
 void md_set_return(struct lwp *, uint64_t, uint64_t);
 void md_get_gregs(const struct lwp *, int64_t *);
 void md_core_lwp(struct lwp *, int64_t *, void *);
+
+/*
+ * The real-time clock set to the time of day, seconds since 1970 in UT,
+ * to the second; outside 2000-2099, which it holds, it is left alone.
+ */
+void md_rtc_set(int64_t);
 int md_set_gregs(struct lwp *, const int64_t *);
 int md_set_private(struct lwp *, uint64_t);
 

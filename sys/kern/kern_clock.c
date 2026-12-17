@@ -31,7 +31,7 @@
 #include <machine/md_var.h>
 
 volatile uint64_t lbolt;
-int64_t boottime_sec;
+int64_t boottime_ns;
 static volatile uint64_t hrtime_last;
 
 uint64_t
@@ -52,10 +52,14 @@ gethrtime(void)
 void
 gethrestime(struct timespec *ts)
 {
-        uint64_t t = gethrtime();
+        int64_t ns = __atomic_load_n(&boottime_ns, __ATOMIC_RELAXED) +
+            (int64_t)gethrtime();
+        int64_t sec = ns / (int64_t)NANOSEC;
 
-        ts->tv_sec = boottime_sec + (int64_t)(t / NANOSEC);
-        ts->tv_nsec = (long)(t % NANOSEC);
+        if (ns % (int64_t)NANOSEC < 0)
+                sec--;
+        ts->tv_sec = sec;
+        ts->tv_nsec = (long)(ns - sec * (int64_t)NANOSEC);
 }
 
 void

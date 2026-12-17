@@ -152,21 +152,42 @@ sys_yield(const uint64_t *args __unused, uint64_t *rv __unused)
 }
 
 /*
- * stime(time_t), UnixWare's 25: the superuser sets the time of day, in
- * seconds; the clock goes on from there (gethrestime). Since the
- * high-resolution clock carries the fraction of a second, the time set
- * is exact only to within one.
+ * The time of day set to sec and nsec since 1970 (the superuser's): the
+ * clock goes on from there (gethrestime), and the real-time clock is set
+ * to it, for the next boot. Up to 2262, as boottime_ns holds it.
  */
+static int
+settime(int64_t sec, long nsec)
+{
+        if (!CRED_ISROOT(CRED()))
+                return EPERM;
+        if (sec < 0 || nsec < 0 || nsec >= (long)NANOSEC ||
+            sec >= INT64_MAX / (int64_t)NANOSEC - 1)
+                return EINVAL;
+        __atomic_store_n(&boottime_ns, sec * (int64_t)NANOSEC + nsec -
+            (int64_t)gethrtime(), __ATOMIC_RELAXED);
+        md_rtc_set(sec);
+        return 0;
+}
+
+/* stime(time_t), UnixWare's 25: the time of day, in whole seconds. */
 int
 sys_stime(const uint64_t *args, uint64_t *rv __unused)
 {
-        int64_t t = (int64_t)args[0];
+        return settime((int64_t)args[0], 0);
+}
 
-        if (!CRED_ISROOT(CRED()))
-                return EPERM;
-        if (t < 0)
+/* clock_settime(clockid, const struct timespec *): CLOCK_REALTIME's. */
+int
+sys_clock_settime(const uint64_t *args, uint64_t *rv __unused)
+{
+        struct timespec ts;
+        int error;
+
+        if ((int)args[0] != CLOCK_REALTIME)
                 return EINVAL;
-        __atomic_store_n(&boottime_sec, t - (int64_t)(gethrtime() / NANOSEC),
-            __ATOMIC_RELAXED);
-        return 0;
+        if ((error = copyin((const void *)(uintptr_t)args[1], &ts,
+            sizeof(ts))) != 0)
+                return error;
+        return settime(ts.tv_sec, ts.tv_nsec);
 }

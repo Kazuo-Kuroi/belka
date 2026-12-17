@@ -64,6 +64,7 @@ sy_call_t sys_uadmin;
 sy_call_t sys_alarm, sys_setitimer, sys_getitimer;
 /* kern_time.c */
 sy_call_t sys_clock_gettime, sys_clock_getres, sys_times, sys_yield;
+sy_call_t sys_clock_settime;
 sy_call_t sys_stime;
 /* kern_cred.c */
 sy_call_t sys_setuid, sys_seteuid, sys_setgid, sys_setegid, sys_getuid;
