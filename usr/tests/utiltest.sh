@@ -210,6 +210,8 @@ status "nice -n -5, root" 0 nice -n -5 true
 check "nice runs it" "ran" nice -n 19 sh -c 'echo ran'
 check "id -u" "0" id -u
 check "uname -s" "Belka" uname -s
+check "uname -r" "0.3" uname -r
+check "uname -v" "CURRENT" uname -v
 # terminfo: the database /etc/rc compiled, and its programs.
 status "terminfo.cdb" 0 test -s /usr/share/misc/terminfo.cdb
 check "tput clear" " 033 [ H 033 [ 2 J" sh -c 'tput -T xterm clear | od -An -c | tr -s " "'

@@ -8289,3 +8289,10 @@ protocol: a boot interface is asked for the report protocol
 mouse only when uhid cannot use its descriptor. Keyboards still go to
 ukbd, which feeds the console. QEMU's boot mouse is now uhid's; uhid's
 self-test already decodes a mouse with a report ID and 12-bit axes.
+
+## Belka 0.3-CURRENT (2026-12-16)
+
+The release is 0.3 (BELKA_RELEASE), still CURRENT: since 0.2 Belka has
+a display driver in user mode (skld) with libgfx and libdisplay, input
+event devices for USB HID keyboards and mice, ukdm, and Ukiyo-e's
+desktop. utiltest now checks uname -r and -v.

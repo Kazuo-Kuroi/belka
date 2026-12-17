@@ -2,7 +2,7 @@
 
 ![Belka logo, with nested black, white, and yellow triangles on a blue background](doc/images/belka-logo.jpg)
 
-Belka **0.2-CURRENT** is an MIT-licensed System V-style operating system
+Belka **0.3-CURRENT** is an MIT-licensed System V-style operating system
 for x86-64. UnixWare guides its interfaces and ABI, while IRIX guides
 multiprocessing, scheduling, virtual memory, and the VFS.
 

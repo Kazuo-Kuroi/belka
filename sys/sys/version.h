@@ -7,7 +7,7 @@
 #ifndef _SYS_VERSION_H_
 #define _SYS_VERSION_H_
 
-#define BELKA_RELEASE   "0.2"
+#define BELKA_RELEASE   "0.3"
 #define BELKA_VERSION   "CURRENT"
 
 #endif /* _SYS_VERSION_H_ */
