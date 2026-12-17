@@ -10,10 +10,11 @@
  * (whose user "test" has the password "belka-test"):
  *
  *   - a wrong password is refused, and logged;
- *   - the right one starts the session (this program again, as
- *     "dmtest session"), which checks that it runs as the user, in
- *     their home, with the display handed to it (DSP_FD: descriptor 3,
- *     no other open), and draws and presents a buffer on it;
+ *   - the right one starts the session, ~/.session, a script that runs
+ *     this program again (as "dmtest session"), which checks that it
+ *     runs as the user, in their home, with the display handed to it
+ *     (DSP_FD: descriptor 3, no other open), and draws and presents a
+ *     buffer on it;
  *   - while it runs, another connection to the driver is refused;
  *   - when it ends, the login shows again, and refuses an unknown user;
  *   - SIGTERM ends ukdm, and the driver, whose socket goes.
@@ -44,6 +45,7 @@
 #define LOG             "/tmp/dmt.log"
 #define RESULT          "/tmp/dmt.result"
 #define GO              "/tmp/dmt.go"
+#define USESSION        "/usr/people/test/.session"
 
 static int failures;
 
@@ -203,13 +205,19 @@ main(int argc, char **argv)
         unlink(RESULT);
         unlink(GO);
         unlink(LOG);
-        unlink("/usr/people/test/.session");
+        unlink(USESSION);
         if ((f = fopen(CONF, "w")) != NULL) {
                 fprintf(f, "# dmtest's\ndriver = /usr/sbin/skld -S -F\n"
-                    "socket = %s\nsession = /usr/tests/dmtest session\n",
+                    "socket = %s\nsession = exit 3\n",
                     SOCK);
                 fclose(f);
         }
+        /* A script, as users write it; it comes before the configuration's. */
+        if ((f = fopen(USESSION, "w")) != NULL) {
+                fprintf(f, "#!/bin/sh\nexec /usr/tests/dmtest session\n");
+                fclose(f);
+        }
+        CHECK(chown(USESSION, 100, 100) == 0 && chmod(USESSION, 0755) == 0);
         CHECK(mkfifo(KBD, 0600) == 0);
         if ((pid = fork()) == 0) {
                 if ((fd = open(LOG, O_WRONLY | O_CREAT | O_TRUNC, 0600)) >=
@@ -284,6 +292,7 @@ main(int argc, char **argv)
         unlink(KBD);
         unlink(GO);
         unlink(CONF);
+        unlink(USESSION);
         printf("dmtest: %d failures\n", failures);
         return failures != 0;
 }

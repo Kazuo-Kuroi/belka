@@ -34,7 +34,9 @@ an account whose password has expired, or must be changed, is refused
 with a message to change it on a terminal.
 The user's session is then their
 .Pa ~/.session ,
-if it is executable, or the configuration's
+if it is executable (a program, or a script that
+.Pa /bin/sh
+runs), or the configuration's
 .Cm session
 command, run by
 .Pa /bin/sh ;

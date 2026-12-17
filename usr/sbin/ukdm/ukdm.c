@@ -387,6 +387,9 @@ run_session(const struct user *u, int dfd)
         snprintf(file, sizeof(file), "%s/.session", u->home);
         if (access(file, X_OK) == 0) {
                 execle(file, ".session", (char *)NULL, env);
+                /* The kernel runs ELF only: a script goes to the shell. */
+                if (errno == ENOEXEC)
+                        execle("/bin/sh", "sh", file, (char *)NULL, env);
                 fprintf(stderr, "%s: %s: %s\n", prog, file, strerror(errno));
         } else if (conf.session[0] != '\0') {
                 execle("/bin/sh", "sh", "-c", conf.session, (char *)NULL,
