@@ -34,6 +34,7 @@
 #include <sys/wait.h>
 
 #include "fs/ext2fs/ext2fs.h"
+#include "fs/tmpfs/tmpfs.h"
 
 #include <sys/mman.h>
 
@@ -281,6 +282,8 @@ selftest_proc(void)
         char *ip6test[] = { "ip6test", NULL };
         char *epolltest[] = { "epolltest", NULL };
         char *pidfdtest[] = { "pidfdtest", NULL };
+        char *mqtest[] = { "mqtest", NULL };
+        struct tmpfs_args shm = { 64 };
         size_t used1, used2, zone0[NPROCZONES];
         int zones_ok = 1;
 
@@ -296,6 +299,8 @@ selftest_proc(void)
         /* The device names. */
         CHECK(vn_mkdir("/dev", 0755) == 0);
         CHECK(vfs_mount("devfs", "/dev", NULL) == 0);
+        /* POSIX shared memory and named semaphores, as vfstab has it. */
+        CHECK(vfs_mount("tmpfs", "/dev/shm", &shm) == 0);
 
         test_shared_fds();
 
@@ -315,6 +320,7 @@ selftest_proc(void)
         CHECK(run("/p/bin/ptytest", ptytest, CLD_EXITED, 0));
         CHECK(run("/p/bin/epolltest", epolltest, CLD_EXITED, 0));
         CHECK(run("/p/bin/pidfdtest", pidfdtest, CLD_EXITED, 0));
+        CHECK(run("/p/bin/mqtest", mqtest, CLD_EXITED, 0));
         CHECK(run("/p/bin/strtest", strtest, CLD_EXITED, 0));
         CHECK(run("/p/bin/nettest", nettest, CLD_EXITED, 0));
         CHECK(run("/p/bin/iptest", iptest, CLD_EXITED, 0));
@@ -348,6 +354,7 @@ selftest_proc(void)
         }
         CHECK(zones_ok);
 
+        CHECK(vfs_unmount("/dev/shm") == 0);
         CHECK(vn_remove("/usr/lib64") == 0);
         CHECK(vn_rmdir("/usr") == 0);
         CHECK(vfs_unmount("/p") == 0);

@@ -467,6 +467,34 @@ segvn_fault(struct seg *seg, vaddr_t va, enum seg_rw rw)
         }
 }
 
+/*
+ * What a word at va in a shared segment is, whichever process maps it:
+ * the file's vnode and the offset in it, or the shared anon map and the
+ * offset in that. 0 for a private segment (or not segvn's): the word is
+ * the address space's own. For address waits (kern_lwp.c), which key a
+ * shared word by this so that processes sharing it meet.
+ */
+int
+segvn_shared_key(struct seg *seg, vaddr_t va, const void **objp,
+    uint64_t *offp)
+{
+        struct segvn_data *svd = seg->s_data;
+
+        if (seg->s_ops != &segvn_ops || svd->svd_type != MAP_SHARED)
+                return 0;
+        if (svd->svd_vp != NULL) {
+                *objp = svd->svd_vp;
+                *offp = (uint64_t)svd->svd_offset + (va - seg->s_base);
+        } else if (svd->svd_amp != NULL) {
+                *objp = svd->svd_amp;
+                *offp = (uint64_t)ptob(svd->svd_anon_index) +
+                    (va - seg->s_base);
+        } else {
+                return 0;
+        }
+        return 1;
+}
+
 /* The file a shared segment maps, for msync(); NULL if none. */
 struct vnode *
 segvn_shared_vnode(struct seg *seg)

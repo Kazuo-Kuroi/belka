@@ -27,6 +27,7 @@
 #include <sys/auxv.h>
 #include <sys/epoll.h>
 #include <sys/pidfd.h>
+#include <mqueue.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/mount.h>

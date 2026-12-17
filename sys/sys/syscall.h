@@ -189,7 +189,13 @@
 #define SYS_pidfd_open  266     /* Linux's interface, Belka's numbers */
 #define SYS_pidfd_send_signal 267
 #define SYS_pidfd_getpid 268
+#define SYS_mq_open     269     /* POSIX message queues, Belka's numbers */
+#define SYS_mq_unlink   270
+#define SYS_mq_timedsend 271   /* a relative timeout */
+#define SYS_mq_timedreceive 272
+#define SYS_mq_notify   273
+#define SYS_mq_getsetattr 274
 
-#define NSYSCALL        269     /* table size: UnixWare's 210, and Belka's */
+#define NSYSCALL        275     /* table size: UnixWare's 210, and Belka's */
 
 #endif /* _SYS_SYSCALL_H_ */

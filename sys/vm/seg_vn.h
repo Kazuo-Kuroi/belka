@@ -14,16 +14,20 @@
  * pages are mapped directly while nobody writes them, each mapping
  * holding the page.
  *
- * Shared writable mappings of files are not supported yet: they need
- * write-back of pages modified through the mapping.
+ * Shared writable mappings of files are written back by the file
+ * system's VOP_PUTPAGE (msync, the flusher), and tmpfs's pages are its
+ * storage (decisions, 2026-12-07 and 2026-12-15).
  */
 
 #ifndef _VM_SEG_VN_H_
 #define _VM_SEG_VN_H_
 
 #include <stddef.h>
+#include <stdint.h>
 
 #include <sys/types.h>
+
+#include <machine/types.h>
 
 struct anon_map;
 struct seg;
@@ -50,5 +54,6 @@ struct segvn_data {
 int segvn_create(struct seg *, void *);
 int segvn_extend(struct seg *, size_t);
 struct vnode *segvn_shared_vnode(struct seg *);
+int segvn_shared_key(struct seg *, vaddr_t, const void **, uint64_t *);
 
 #endif /* _VM_SEG_VN_H_ */

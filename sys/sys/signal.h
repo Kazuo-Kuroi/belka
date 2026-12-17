@@ -113,6 +113,7 @@ typedef struct siginfo {
 #define SI_LWP          (-1)    /* sent by _lwp_kill */
 #define SI_QUEUE        (-2)    /* sent by sigqueue */
 #define SI_ASYNCIO      (-4)    /* asynchronous I/O completion */
+#define SI_MESGQ        (-5)    /* a message reached an empty queue */
 #define SI_FROMUSER(sip) ((sip)->si_code <= 0)
 
 #define POLL_IN         1

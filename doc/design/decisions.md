@@ -8442,3 +8442,70 @@ the length against it, so an overrun is reported instead of silently
 writing someone else's stack. The largest self-test frame is still the
 record writer's 4 KB, well within the 16 KB boot stack. With this the
 Clang self-test passes, and epolltest and pidfdtest run under Clang.
+
+## POSIX semaphores and message queues (2026-12-17)
+
+**Semaphores** are mlibc's, over Belka's address waits
+(`_lwp_addr_wait`, `_lwp_addr_wake`), which now meet across processes:
+
+- **Shared waits.** A wait's key is what the word is, not where: in a
+  `MAP_SHARED` mapping, the file's vnode (or the shared anon map) and the
+  offset in it (`segvn_shared_key`); otherwise the address space and the
+  address, as before. Processes that map the same word at different
+  addresses meet. The LWP semaphores (`_lwp_sema_*`) share the keying.
+  A key is not held: a waiter whose mapping goes while it sleeps is
+  ended only by its timeout, a signal, or a spurious wake.
+- **`sem_init(sem, 1, n)`** works in shared memory (mlibc refused it).
+- **Named semaphores** (`sem_open`, `sem_close`, `sem_unlink`) are
+  files in `/dev/shm`, as `shm_open`'s objects are: `/name` is
+  `/dev/shm/sem.name`, one `sem_t` that each opener maps shared. A new one
+  is made under a temporary name, initialised and then linked to its
+  name, so nobody opens it half made. Opening one again in a process
+  gives the same address (POSIX asks it), so mlibc counts its mappings by
+  file, up to 256 (`_POSIX_SEM_NSEMS_MAX`).
+
+**Message queues** are the kernel's (the user's choice over illumos's
+userland queues in shared memory): a queue is a vnode of its own, as an
+epoll instance is, and a queue descriptor a file descriptor, so poll and
+epoll wait on queues with everything else. Calls 269-274: `mq_open`,
+`mq_unlink`, `mq_timedsend`, `mq_timedreceive`, `mq_notify`,
+`mq_getsetattr` (`sys/mqueue.h`).
+
+- **Names** are a flat table, not a file system (Linux mounts one; that
+  waits until something wants to list queues). A name is up to 255 bytes
+  with no `/` past its first. The table holds each named queue; an
+  unlinked one lives until its last close.
+- **Messages** are kept highest priority first, in order within a
+  priority (`MQ_PRIO_MAX` 32), each allocated when sent, so a queue
+  costs what it holds. Limits are fixed at creation: at most 256
+  messages of 64 KB, defaults 10 of 8 KB (Linux's); 256 queues named.
+- **Access** is the queue's mode against the opener, as for a file; only
+  its owner or root unlinks it. Descriptors are closed on exec.
+- **Timeouts** go to the kernel relative, as every other Belka wait;
+  libc measures the absolute one against `CLOCK_REALTIME`. A bad one is
+  refused only if the call would wait, as POSIX says.
+- **Notification** registers one process at a time, which is sent its
+  signal (`SI_MESGQ`, with its value) when a message reaches the empty
+  queue and no receiver waits, once. The registration names the process
+  by its process descriptor handle (`proc_handle_hold`, exported from
+  `sys_pidfd.c`), never its id, so it lapses when the process exits and
+  can never signal another that took the id; it also goes when the
+  process closes the queue's file for the last time. `SIGEV_THREAD` is
+  refused (EINVAL): it needs a libc thread waiting for a signal on the
+  caller's behalf, which nothing has asked for yet.
+- **mlibc** had `mq_open`, `mq_unlink`, `mq_getattr` and `mq_setattr`
+  over sysdeps, and an `mq_receive` that returned 0. Its generic code
+  gains `mq_send`, `mq_timedsend`, `mq_timedreceive`, `mq_notify` and
+  `mq_close` over three new sysdeps (`MqTimedSend`, `MqTimedReceive`,
+  `MqNotify`), and `mq_receive` returns the length; Belka's sysdeps
+  implement them all.
+
+**Tests.** mqtest (process self-test, which now mounts a tmpfs on
+`/dev/shm` as vfstab does): unnamed semaphores in shared anonymous memory
+across fork, a sleeping waiter, timed waits, a thousand round trips;
+named semaphores' errors, same-address reopening, a child posting by
+name; queues' errors and limits, priority order, non-blocking and timed
+calls, read- and write-only descriptors, unlink while open, poll and
+epoll, a hundred messages through a two-message queue to a child,
+notification and its lapsing, another user refused, and 1280 queues made
+and closed. The ABI check compares `struct mq_attr` and `SI_MESGQ`.

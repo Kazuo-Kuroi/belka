@@ -55,6 +55,7 @@
 
 #include <vm/as.h>
 #include <vm/hat.h>
+#include <vm/seg_vn.h>
 
 #define USER_PRI        PRI_KERNEL      /* until the thread joins TS */
 #define SEMA_HASH       64
@@ -602,9 +603,14 @@ sys_lwpcontinue(const uint64_t *args, uint64_t *rv __unused)
 }
 
 /*
- * LWP semaphores and address waits. Both are keyed by address space
- * and user address, hashed to a bucket whose mutex orders them and on
- * whose sync variable their waiters sleep.
+ * LWP semaphores and address waits. Both are keyed by what the word is
+ * (wait_key): in a shared mapping, the file or shared anon map and the
+ * offset in it, so that processes sharing the word meet (process-shared
+ * semaphores, mutexes and condition variables); otherwise the address
+ * space and user address. The key is hashed to a bucket whose mutex
+ * orders them and on whose sync variable their waiters sleep. A key is
+ * not held: a waiter whose mapping goes while it sleeps can only be
+ * woken by its timeout or a signal, or spuriously.
  *
  * A semaphore's count lives in user memory; the kernel changes it only
  * under the bucket's mutex, and waiters recheck it each time one is
@@ -616,10 +622,14 @@ sys_lwpcontinue(const uint64_t *args, uint64_t *rv __unused)
  * the check and changed the word first. Waiters sleep on the bucket's
  * sync variable and go back to sleep until marked.
  */
+struct waitkey {
+        const void      *wk_obj;        /* vnode, anon map, or address space */
+        uint64_t        wk_off;         /* offset in it, or user address */
+};
+
 struct addrwaiter {
         struct addrwaiter *aw_next;
-        const void      *aw_as;
-        uint64_t        aw_addr;
+        struct waitkey  aw_key;
         int             aw_woken;
 };
 
@@ -640,24 +650,46 @@ lwp_sema_init(void)
         }
 }
 
-static struct semabucket *
-sema_bucket(uint64_t uaddr)
+/*
+ * What the word at uaddr is (see above). a_lock is taken for access
+ * and dropped before any bucket's mutex, which ranks above it.
+ */
+static void
+wait_key(uint64_t uaddr, struct waitkey *k)
 {
-        uintptr_t key = (uintptr_t)curproc->p_as ^ (uintptr_t)(uaddr >> 4);
+        struct as *as = curproc->p_as;
+        struct seg *seg;
 
-        return &sema_hash[(key ^ (key >> 7)) % SEMA_HASH];
+        k->wk_obj = as;
+        k->wk_off = uaddr;
+        mraccess(&as->a_lock);
+        if ((seg = as_findseg(as, (vaddr_t)uaddr)) != NULL)
+                (void)segvn_shared_key(seg, (vaddr_t)uaddr, &k->wk_obj,
+                    &k->wk_off);
+        mrunlock(&as->a_lock);
+}
+
+static struct semabucket *
+sema_bucket(const struct waitkey *k)
+{
+        uintptr_t key = (uintptr_t)k->wk_obj ^ (uintptr_t)(k->wk_off >> 2);
+
+        return &sema_hash[(key ^ (key >> 7) ^ (key >> 17)) % SEMA_HASH];
 }
 
 static int
 sema_take(uint64_t uaddr, int block)
 {
-        struct semabucket *b = sema_bucket(uaddr);
+        struct waitkey k;
+        struct semabucket *b;
         int32_t *uc = (int32_t *)(uintptr_t)uaddr;
         int32_t count;
         int error, r;
 
         if ((uaddr & 3) != 0)
                 return EINVAL;
+        wait_key(uaddr, &k);
+        b = sema_bucket(&k);
         mutex_lock(&b->sb_lock);
         for (;;) {
                 if ((error = copyin(uc, &count, sizeof(count))) != 0)
@@ -695,13 +727,16 @@ sys_lwp_sema_trywait(const uint64_t *args, uint64_t *rv __unused)
 int
 sys_lwp_sema_post(const uint64_t *args, uint64_t *rv __unused)
 {
-        struct semabucket *b = sema_bucket(args[0]);
         int32_t *uc = (int32_t *)(uintptr_t)args[0];
+        struct semabucket *b;
+        struct waitkey k;
         int32_t count;
         int error;
 
         if ((args[0] & 3) != 0)
                 return EINVAL;
+        wait_key(args[0], &k);
+        b = sema_bucket(&k);
         mutex_lock(&b->sb_lock);
         if ((error = copyin(uc, &count, sizeof(count))) == 0) {
                 count++;
@@ -725,7 +760,7 @@ sys_lwp_addr_wait(const uint64_t *args, uint64_t *rv __unused)
 {
         struct lwp *l = curlwp;
         uint64_t uaddr = args[0];
-        struct semabucket *b = sema_bucket(uaddr);
+        struct semabucket *b;
         struct addrwaiter aw, **link;
         int32_t word;
         long ticks = -1;
@@ -736,6 +771,8 @@ sys_lwp_addr_wait(const uint64_t *args, uint64_t *rv __unused)
                 return EINVAL;
         if (args[2] != 0 && (error = lwp_timeout_ticks(args[2], &ticks)) != 0)
                 return error;
+        wait_key(uaddr, &aw.aw_key);
+        b = sema_bucket(&aw.aw_key);
         mutex_lock(&b->sb_lock);
         if ((error = copyin((const void *)(uintptr_t)uaddr, &word,
             sizeof(word))) != 0 || word != (int32_t)args[1]) {
@@ -746,8 +783,6 @@ sys_lwp_addr_wait(const uint64_t *args, uint64_t *rv __unused)
                 mutex_unlock(&b->sb_lock);
                 return ETIMEDOUT;
         }
-        aw.aw_as = l->l_proc->p_as;
-        aw.aw_addr = uaddr;
         aw.aw_woken = 0;
         aw.aw_next = b->sb_waiters;
         b->sb_waiters = &aw;
@@ -779,24 +814,27 @@ sys_lwp_addr_wait(const uint64_t *args, uint64_t *rv __unused)
 }
 
 /*
- * _lwp_addr_wake(int32_t *addr, int n): wake up to n LWPs of this
- * process waiting on addr (n <= 0: all of them). Returns how many.
+ * _lwp_addr_wake(int32_t *addr, int n): wake up to n LWPs waiting on
+ * addr (n <= 0: all of them): this process's, or, in a shared mapping,
+ * any process's that maps the same word. Returns how many.
  */
 int
 sys_lwp_addr_wake(const uint64_t *args, uint64_t *rv)
 {
         uint64_t uaddr = args[0];
-        struct semabucket *b = sema_bucket(uaddr);
-        const void *as = curproc->p_as;
+        struct semabucket *b;
+        struct waitkey k;
         int n = (int)args[1], woken = 0;
 
         if ((uaddr & 3) != 0)
                 return EINVAL;
+        wait_key(uaddr, &k);
+        b = sema_bucket(&k);
         mutex_lock(&b->sb_lock);
         for (struct addrwaiter *aw = b->sb_waiters; aw != NULL &&
             (n <= 0 || woken < n); aw = aw->aw_next) {
-                if (aw->aw_as == as && aw->aw_addr == uaddr &&
-                    !aw->aw_woken) {
+                if (aw->aw_key.wk_obj == k.wk_obj &&
+                    aw->aw_key.wk_off == k.wk_off && !aw->aw_woken) {
                         aw->aw_woken = 1;
                         woken++;
                 }

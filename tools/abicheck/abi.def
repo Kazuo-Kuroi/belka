@@ -192,6 +192,7 @@ CONST(SIGAIO)
 CONST(SI_USER)
 CONST(SI_QUEUE)
 CONST(SI_ASYNCIO)
+CONST(SI_MESGQ)
 CONST(SIGRTMIN)
 CONST(SIGRTMAX)
 CONST(SI_LWP)
@@ -1044,3 +1045,10 @@ OFF(struct epoll_event, data, struct epoll_event, data)
 
 /* Process descriptors. */
 CONST(PIDFD_NONBLOCK)
+
+/* Message queues. */
+SIZE(struct mq_attr, struct mq_attr)
+OFF(struct mq_attr, mq_flags, struct mq_attr, mq_flags)
+OFF(struct mq_attr, mq_maxmsg, struct mq_attr, mq_maxmsg)
+OFF(struct mq_attr, mq_msgsize, struct mq_attr, mq_msgsize)
+OFF(struct mq_attr, mq_curmsgs, struct mq_attr, mq_curmsgs)

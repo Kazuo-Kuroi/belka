@@ -21,6 +21,10 @@
  * is the process until it is freed and then NULL; hd_exited is set when
  * it becomes a zombie (proc_exit) and never cleared.
  *
+ * Other parts of the kernel that must name a process past its exit
+ * hold its handle too (proc_handle_hold, proc_handle_signal): a message
+ * queue's notification does.
+ *
  * Waiting for the process stays wait's, by its id: for a child, which
  * only its parent can reap, the id cannot be reused while a descriptor
  * says it has not been waited for.
@@ -99,6 +103,67 @@ pidfd_free(struct proc *p)
         mutex_unlock(&proctree_lock);
         hd_exited(hd);
         hd_rele(hd);
+}
+
+/*
+ * p's handle, made if it has none, with a reference for the caller.
+ * proctree_lock is held; fresh is a zeroed handle to use if one must be
+ * made, set to NULL if it was.
+ */
+static struct prochandle *
+hd_get_locked(struct proc *p, struct prochandle **fresh)
+{
+        struct prochandle *hd;
+
+        if ((hd = p->p_handle) == NULL) {
+                hd = *fresh;
+                *fresh = NULL;
+                hd->hd_refs = 1;        /* the process's */
+                hd->hd_pid = p->p_pid;
+                hd->hd_proc = p;
+                hd->hd_exited = p->p_stat == SZOMB;
+                pollhead_init(&hd->hd_poll);
+                p->p_handle = hd;
+        }
+        (void)atomic_inc_32_nv(&hd->hd_refs);
+        return hd;
+}
+
+/* The calling process's handle, held for the caller. */
+struct prochandle *
+proc_handle_hold(void)
+{
+        struct prochandle *hd, *fresh = kmem_zalloc(sizeof(*fresh), KM_SLEEP);
+
+        mutex_lock(&proctree_lock);
+        hd = hd_get_locked(curproc, &fresh);
+        mutex_unlock(&proctree_lock);
+        if (fresh != NULL)
+                kmem_free(fresh, sizeof(*fresh));
+        return hd;
+}
+
+void
+proc_handle_rele(struct prochandle *hd)
+{
+        hd_rele(hd);
+}
+
+/* Whether hd's process has exited (or been freed). */
+int
+proc_handle_exited(const struct prochandle *hd)
+{
+        return __atomic_load_n(&hd->hd_exited, __ATOMIC_ACQUIRE);
+}
+
+/* Send sig, from the kernel, to hd's process if it has not exited. */
+void
+proc_handle_signal(struct prochandle *hd, int sig, const siginfo_t *si)
+{
+        mutex_lock(&proctree_lock);
+        if (hd->hd_proc != NULL && hd->hd_proc->p_stat != SZOMB)
+                (void)sigtoproc(hd->hd_proc, sig, si);
+        mutex_unlock(&proctree_lock);
 }
 
 /* The handle behind fd's file (held by the file), or NULL. */
@@ -181,17 +246,7 @@ sys_pidfd_open(const uint64_t *args, uint64_t *rv)
                 kmem_free(fresh, sizeof(*fresh));
                 return ESRCH;
         }
-        if ((hd = p->p_handle) == NULL) {
-                hd = fresh;
-                fresh = NULL;
-                hd->hd_refs = 1;        /* the process's */
-                hd->hd_pid = pid;
-                hd->hd_proc = p;
-                hd->hd_exited = p->p_stat == SZOMB;
-                pollhead_init(&hd->hd_poll);
-                p->p_handle = hd;
-        }
-        (void)atomic_inc_32_nv(&hd->hd_refs);   /* the vnode's */
+        hd = hd_get_locked(p, &fresh);          /* the vnode's reference */
         mutex_unlock(&proctree_lock);
         if (fresh != NULL)
                 kmem_free(fresh, sizeof(*fresh));

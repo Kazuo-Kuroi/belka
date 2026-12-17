@@ -15,6 +15,7 @@
 #include <sys/elf.h>
 #include <sys/epoll.h>
 #include <sys/pidfd.h>
+#include <sys/mqueue.h>
 #include <sys/errno.h>
 #include <sys/fcntl.h>
 #include <sys/flock.h>

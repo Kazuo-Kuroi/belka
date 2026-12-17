@@ -71,6 +71,8 @@ sy_call_t sys_getgid, sys_getgroups, sys_setgroups, sys_setresuid, sys_setresgid
 sy_call_t sys_getresuid, sys_getresgid, sys_sendmsg, sys_recvmsg, sys_msync;
 sy_call_t sys_epoll_create, sys_epoll_ctl, sys_epoll_wait;
 sy_call_t sys_pidfd_open, sys_pidfd_send_signal, sys_pidfd_getpid;
+sy_call_t sys_mq_open, sys_mq_unlink, sys_mq_timedsend, sys_mq_timedreceive;
+sy_call_t sys_mq_notify, sys_mq_getsetattr;
 /* kern_sproc.c */
 sy_call_t sys_sproc, sys_sprocsp, sys_prctl, sys_procblk;
 sy_call_t sys_getmsg, sys_putmsg, sys_getpmsg, sys_putpmsg;
