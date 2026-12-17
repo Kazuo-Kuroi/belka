@@ -24,9 +24,12 @@
  * held keys repeat (500 ms, then 30 a second). Relative motion moves the
  * pointer, the wheels scroll, and Ctrl+Alt+Backspace quits.
  *
- * The server polls one descriptor, the driver's; the input devices are
- * read when it calls dispatch(), which poll_ms() asks for every 8 ms
- * (sooner for a key's repeat).
+ * The server polls one descriptor, an epoll set of the driver's and the
+ * input devices'; dispatch() reads those with records. poll_ms() asks
+ * for it only when the devices are to be looked for again and when a
+ * held key repeats, and every 8 ms while a device is read by looking:
+ * one epoll refuses (a regular file), or a test's FIFO once its writer
+ * has gone (a hang-up that never ends).
  *
  * If the driver goes, the server is asked to quit: the session is over.
  */
@@ -41,6 +44,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <time.h>
 #include <unistd.h>
@@ -61,11 +65,13 @@
 typedef struct {
     int   fd;
     char *path;
+    bool  polled;                  /* not in the epoll set: read by looking */
 } device;
 
 typedef struct {
     uk_backend      base;
     struct dsp     *d;
+    int             ep;            /* the epoll set: the driver, the devices */
     struct dsp_buf  buf[2];
     int             nbuf;
     int             back;          /* the buffer to draw next */
@@ -194,8 +200,13 @@ static void add_device(belka *k, const char *path, bool grab)
         close(fd);
         return;
     }
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.events = EPOLLIN;
+    ev.data.fd = fd;
     k->dev[k->ndev].fd = fd;
     k->dev[k->ndev].path = p;
+    k->dev[k->ndev].polled = epoll_ctl(k->ep, EPOLL_CTL_ADD, fd, &ev) != 0;
     k->ndev++;
 }
 
@@ -311,8 +322,15 @@ static bool read_device(belka *k, int i)
             continue;
         if (n < 0 && errno == EAGAIN)
             break;
-        if (n == 0 && k->fixed)
-            break; /* a test's FIFO with no writer yet */
+        if (n == 0 && k->fixed) {
+            /* A test's FIFO with no writer: once one has gone, it hangs
+             * up for good, so it is read by looking from now on. */
+            if (!k->dev[i].polled) {
+                (void)epoll_ctl(k->ep, EPOLL_CTL_DEL, k->dev[i].fd, NULL);
+                k->dev[i].polled = true;
+            }
+            break;
+        }
         if (n <= 0)
             return false; /* unplugged */
         for (size_t j = 0; j < (size_t)n / sizeof e[0]; j++) {
@@ -358,21 +376,38 @@ static bool read_device(belka *k, int i)
     return true;
 }
 
+static int device_of(const belka *k, int fd)
+{
+    for (int i = 0; i < k->ndev; i++)
+        if (k->dev[i].fd == fd)
+            return i;
+    return -1;
+}
+
 static void read_input(belka *k)
 {
-    struct pollfd p[DEVICES_MAX];
-    for (int i = 0; i < k->ndev; i++) {
-        p[i].fd = k->dev[i].fd;
-        p[i].events = POLLIN;
-        p[i].revents = 0;
-    }
-    int n = k->ndev;
-    if (n == 0 || poll(p, (nfds_t)n, 0) <= 0)
-        return;
-    /* From the last, as a device dropped moves the last down. */
-    for (int i = n - 1; i >= 0; i--)
-        if (p[i].revents && !read_device(k, i))
+    /* Those the epoll set says have records (or have gone). */
+    struct epoll_event evs[DEVICES_MAX + 1];
+    int n = epoll_wait(k->ep, evs, DEVICES_MAX + 1, 0);
+    for (int j = 0; j < n; j++) {
+        int i = device_of(k, evs[j].data.fd);
+        if (i >= 0 && !k->dev[i].polled && !read_device(k, i))
             drop_device(k, i);
+    }
+
+    /* Those read by looking. */
+    struct pollfd p[DEVICES_MAX];
+    int np = 0;
+    for (int i = 0; i < k->ndev; i++)
+        if (k->dev[i].polled)
+            p[np++] = (struct pollfd){ k->dev[i].fd, POLLIN, 0 };
+    if (np == 0 || poll(p, (nfds_t)np, 0) <= 0)
+        return;
+    for (int j = 0; j < np; j++) {
+        int i = p[j].revents ? device_of(k, p[j].fd) : -1;
+        if (i >= 0 && !read_device(k, i))
+            drop_device(k, i);
+    }
 }
 
 /* ---- Backend interface --------------------------------------------------- */
@@ -380,17 +415,24 @@ static void read_input(belka *k)
 static int belka_fd(uk_backend *b)
 {
     belka *k = (belka *)b;
-    return k->gone ? -1 : dsp_fd(k->d);
+    return k->gone ? -1 : k->ep;
 }
 
 static int belka_poll_ms(uk_backend *b)
 {
     belka *k = (belka *)b;
     uint64_t now = now_ms();
-    int ms = k->ndev ? INPUT_POLL_MS : SCAN_MS;
+    int ms = -1;
+    if (!k->fixed) {
+        int64_t left = (int64_t)(k->scanned + SCAN_MS - now);
+        ms = left < 0 ? 0 : (int)left;
+    }
+    for (int i = 0; i < k->ndev; i++)
+        if (k->dev[i].polled && (ms < 0 || ms > INPUT_POLL_MS))
+            ms = INPUT_POLL_MS;
     if (k->repeat_code) {
         int64_t left = (int64_t)(k->repeat_at - now);
-        if (left < ms)
+        if (ms < 0 || left < ms)
             ms = left < 0 ? 0 : (int)left;
     }
     return ms;
@@ -436,6 +478,8 @@ static void belka_destroy(uk_backend *b)
         return;
     while (k->ndev > 0)
         drop_device(k, k->ndev - 1);
+    if (k->ep >= 0)
+        close(k->ep);
     uk_keymap_destroy(k->keymap);
     if (k->d) {
         if (!k->gone) {
@@ -477,6 +521,7 @@ uk_backend *uk_backend_belka_create(const uk_keymap_config *keyboard)
     belka *k = calloc(1, sizeof *k);
     if (!k)
         return NULL;
+    k->ep = -1;
     k->base.name = "belka";
     k->base.present = belka_present;
     k->base.fd = belka_fd;
@@ -494,6 +539,17 @@ uk_backend *uk_backend_belka_create(const uk_keymap_config *keyboard)
         return NULL;
     }
     unsetenv(DSP_FD_ENV); /* not for the programs the server starts */
+
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.events = EPOLLIN;
+    ev.data.fd = dsp_fd(k->d);
+    if ((k->ep = epoll_create1(EPOLL_CLOEXEC)) < 0 ||
+        epoll_ctl(k->ep, EPOLL_CTL_ADD, ev.data.fd, &ev) != 0) {
+        fprintf(stderr, "ukiyoe: epoll: %s\n", strerror(errno));
+        belka_destroy(&k->base);
+        return NULL;
+    }
 
     /* The preferred mode, else (if the driver cannot drive it) the one
      * the output has. */
