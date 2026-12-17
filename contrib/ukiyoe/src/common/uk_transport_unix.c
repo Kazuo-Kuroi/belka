@@ -2,7 +2,7 @@
 /*
  * uk_transport_unix.c - Unix domain socket transport.
  */
-#if defined(__linux__)
+#if defined(__linux__) || defined(__belka__)
 #define _GNU_SOURCE /* SO_PEERCRED, struct ucred, MSG_CMSG_CLOEXEC */
 #endif
 
@@ -42,6 +42,45 @@ static int set_flags(int fd)
     return 0;
 }
 
+/* Without $XDG_RUNTIME_DIR (systems with no logind, such as Belka and
+ * most BSDs), sockets go in a folder of the user's own under /tmp. */
+static void fallback_dir(char *out, size_t cap)
+{
+    snprintf(out, cap, "/tmp/ukiyoe-%lu", (unsigned long)getuid());
+}
+
+/* The fallback folder is only trusted if it is a real folder (not a
+ * link), owned by the user and closed to everyone else; the server makes
+ * it if it is missing. Another user could otherwise make it first and
+ * catch the connections. */
+static int check_dir(const char *path, int create)
+{
+    char dir[sizeof(((struct sockaddr_un *)0)->sun_path)];
+    char fb[64];
+    const char *slash = strrchr(path, '/');
+    size_t n = slash ? (size_t)(slash - path) : 0;
+    if (getenv("XDG_RUNTIME_DIR") && *getenv("XDG_RUNTIME_DIR"))
+        return 0;
+    fallback_dir(fb, sizeof fb);
+    if (n >= sizeof dir)
+        return 0;
+    memcpy(dir, path, n);
+    dir[n] = '\0';
+    if (strcmp(dir, fb))
+        return 0; /* a path the caller chose */
+    if (create && mkdir(dir, 0700) < 0 && errno != EEXIST)
+        return -1;
+    struct stat st;
+    if (lstat(dir, &st) < 0)
+        return -1;
+    if (!S_ISDIR(st.st_mode) || st.st_uid != getuid() ||
+        (st.st_mode & 077)) {
+        errno = EPERM;
+        return -1;
+    }
+    return 0;
+}
+
 int uk_transport_path(const char *name, char *out, size_t cap)
 {
     int n;
@@ -53,8 +92,11 @@ int uk_transport_path(const char *name, char *out, size_t cap)
         n = snprintf(out, cap, "%s", name);
     } else {
         const char *dir = getenv("XDG_RUNTIME_DIR");
-        if (!dir || !*dir)
-            return -1;
+        char fb[64];
+        if (!dir || !*dir) {
+            fallback_dir(fb, sizeof fb);
+            dir = fb;
+        }
         n = snprintf(out, cap, "%s/%s", dir, name);
     }
     if (n < 0 || (size_t)n >= cap ||
@@ -85,6 +127,8 @@ int uk_transport_listen(const char *path, int *lock_fd)
     if (make_addr(path, &sa) < 0)
         return -1;
     snprintf(lock_path, sizeof lock_path, "%s.lock", path);
+    if (check_dir(path, 1) < 0)
+        return -1;
 
     lfd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
     if (lfd < 0)
@@ -137,7 +181,7 @@ int uk_transport_accept(int listen_fd)
 int uk_transport_connect(const char *path)
 {
     struct sockaddr_un sa;
-    if (make_addr(path, &sa) < 0)
+    if (make_addr(path, &sa) < 0 || check_dir(path, 0) < 0)
         return -1;
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0)
@@ -243,7 +287,7 @@ ssize_t uk_transport_recv(int fd, void *buf, size_t cap, int *fds,
 
 int uk_transport_peer_uid(int fd, uid_t *uid)
 {
-#if defined(SO_PEERCRED) && defined(__linux__)
+#if defined(SO_PEERCRED) && (defined(__linux__) || defined(__belka__))
     struct ucred cr;
     socklen_t len = sizeof cr;
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &len) < 0)

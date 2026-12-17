@@ -30,6 +30,18 @@ The session ends with **Log Out** in the toolchest (it asks first), with
 SIGTERM, or with **Ctrl+Alt+Backspace** on the console. Programs are not
 stopped when the server ends; they lose their connection and exit.
 
+### Logging in on Belka
+
+On Belka, `ukdm` is the display manager: run by root (at boot, or
+`ukdm -f` to watch it), it starts the display driver, shows a login
+panel, and starts your session once your password is checked. The
+session is your `~/.session` if it is executable (a program, or a
+script for `/bin/sh`), else the `session` command in `ukdm.conf`,
+`exec ukiyoe` by default. It runs as you, in your home folder, with its
+output in `~/.session-errors`, and is handed the display as descriptor
+3, named by `DSP_FD`. When it ends, the login panel shows again. The
+`ukdm(8)` manual page has the details and the settings.
+
 ## The toolchest
 
 The panel at the top-left of the desktop is the toolchest. Each of its
@@ -345,12 +357,15 @@ but have no command yet.
 | Variable | Used for |
 |---|---|
 | `UKIYOE_DISPLAY` | the socket programs connect to; set by the server for everything it starts. `--display NAME` overrides it |
-| `XDG_RUNTIME_DIR` | where the server's socket lives (`$XDG_RUNTIME_DIR/ukiyoe-0`) |
+| `XDG_RUNTIME_DIR` | where the server's socket lives (`$XDG_RUNTIME_DIR/ukiyoe-0`; without it, `/tmp/ukiyoe-UID/ukiyoe-0`) |
 | `XDG_CONFIG_HOME` | your `ukiyoe/chestrc` and `ukiyoe/filetypes` (default `~/.config`) |
 | `XDG_DATA_HOME` | the Trash (default `~/.local/share`) |
 | `HOME` | where programs start, and `~` |
 | `PATH` | where commands are found; the server puts its own folder first |
 | `XKB_DEFAULT_LAYOUT` | the keyboard layout on the console (or `--kb-layout`) |
+| `DSP_FD` | on Belka, the display connection `ukdm` hands the session |
+| `DSP_SOCKET` | on Belka without `DSP_FD`, the display driver's socket (default `/var/run/display`) |
+| `UKIYOE_EVDEV` | on Belka, the evdev devices to read (colon-separated) instead of all of `/dev/input`, not grabbed; for tests |
 
 ## Installed files
 
@@ -365,3 +380,4 @@ but have no command yet.
 | `share/ukiyoe/fonts` | the compiled fonts and their licences |
 | `lib`, `include/ukiyoe` | the libraries and headers, for writing programs |
 | `share/doc/ukiyoe/html` | these guides as HTML, when built from a release tarball |
+| `sbin/ukdm`, `etc/ukdm.conf`, `share/man/man8/ukdm.8` | the display manager, on Belka only |

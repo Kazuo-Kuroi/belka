@@ -1,6 +1,30 @@
 Ukiyo-e changes
 ===============
 
+Unreleased
+----------
+
+The display manager (ukdm)
+  * ukdm, a display manager for Belka: it starts Belka's display
+    driver (skld), shows a login panel on keyboards and mice it grabs,
+    checks the password against /etc/passwd and /etc/shadow, and starts
+    the user's ~/.session, or the configured session (`exec ukiyoe` by
+    default), handing it the display as descriptor 3 (DSP_FD). Built
+    with -DUKIYOE_UKDM when Belka's libdisplay is found; see ukdm(8).
+
+The display server (ukiyoe)
+  * The Belka backend (--backend belka, the default where it is
+    built): output through Belka's display driver with libdisplay, on
+    the connection ukdm hands the session or the driver's socket, in
+    the display's preferred mode, each present naming the rows that
+    changed; the driver's hardware cursor; input from Belka's evdev
+    devices. Built with -DUKIYOE_BELKA when libdisplay is found.
+  * A built-in US keyboard layout, for evdev input without xkbcommon.
+  * Without XDG_RUNTIME_DIR, the server's socket goes in
+    /tmp/ukiyoe-UID, which the server makes mode 0700; server and
+    clients refuse it unless it is the user's own and closed to others.
+  * Builds without sealed memfds (bitmaps then go inline).
+
 0.1.0 (Dec 12 2026)
 -------------------
 

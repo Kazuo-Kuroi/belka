@@ -2,8 +2,10 @@
 
 Ukiyo-e's own code is MIT licensed. The files in this directory are
 vendored, unmodified, under their own licences (for Noto Sans CJK, only
-the licence: its fonts are downloaded when needed). They are inputs to
-build-time tools only; nothing here is linked into Ukiyo-e's code.
+the licence: its fonts are downloaded when needed; Misc Fixed's glyphs
+are converted to C). Except `misc-fixed/`, which `ukdm` compiles in,
+they are inputs to build-time tools only; nothing else here is linked
+into Ukiyo-e's code.
 
 ## `unifont/`: GNU Unifont 18.0.02
 
@@ -96,6 +98,19 @@ prerendered strikes may keep the name "Noto Sans CJK". They are a
 Modified Version under the OFL: `fonts/notosanscjk-strikes.tar.xz` and
 the compiled `notosanscjk-*.ukf` are distributed under the OFL 1.1 with
 this `LICENSE` (installed as `NotoSansCJK-OFL.txt`).
+
+## `misc-fixed/`: X.Org Misc Fixed 8x13, ASCII
+
+| File | Source |
+|---|---|
+| `ascii8x13.h` | the 95 ASCII glyphs of `8x13.bdf` (ISO10646-1 Misc Fixed medium, revision 1.57) in `font-misc-misc-1.1.3.tar.xz`, as a C array |
+
+Downloaded from
+<https://www.x.org/releases/individual/font/font-misc-misc-1.1.3.tar.xz>.
+Unlike the others, this file is compiled into a program: `ukdm`'s login
+panel draws its text with it, as Belka's console does.
+
+**Licence.** Public domain ("Public domain font. Share and enjoy.").
 
 ## `unicode/`: Unicode Character Database 18.0.0
 

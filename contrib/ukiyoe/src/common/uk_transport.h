@@ -18,8 +18,10 @@
 
 /* Resolve a display name to a socket path. name may be NULL (use
  * $UKIYOE_DISPLAY, else UK_DEFAULT_DISPLAY). A name containing '/' is a
- * path; otherwise it is relative to $XDG_RUNTIME_DIR. Returns 0, or -1
- * if the path cannot be formed. */
+ * path; otherwise it is relative to $XDG_RUNTIME_DIR, or without it to
+ * /tmp/ukiyoe-UID (which the server makes, mode 0700, and which server
+ * and clients refuse unless it is the user's own and closed to others).
+ * Returns 0, or -1 if the path cannot be formed. */
 int uk_transport_path(const char *name, char *out, size_t cap);
 
 /* Server: create the listening endpoint. Takes a lock (<path>.lock) so a

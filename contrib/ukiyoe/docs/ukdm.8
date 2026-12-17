@@ -1,0 +1,156 @@
+.\" SPDX-License-Identifier: MIT
+.Dd December 16, 2026
+.Dt UKDM 8
+.Os Belka
+.Sh NAME
+.Nm ukdm
+.Nd Ukiyo-e's display manager on Belka
+.Sh SYNOPSIS
+.Nm
+.Op Fl f
+.Op Fl c Ar config
+.Op Fl i Ar device ...
+.Sh DESCRIPTION
+.Nm
+starts the display driver,
+.Xr skld 8
+in its serving mode by default, and shows a graphical login on the
+display: a panel with the host's name, a login and a password field,
+and a line for a message.
+It grabs every keyboard and mouse in
+.Pa /dev/input
+while the login shows, so that their keys do not also type on the
+console; keys are a US keyboard's.
+Tab, Enter or a click moves between the fields, Escape or Control-U
+clears one, and Enter on the password logs in.
+.Pp
+The login is checked against
+.Pa /etc/passwd
+and
+.Pa /etc/shadow ;
+an account whose password has expired, or must be changed, is refused
+with a message to change it on a terminal.
+The user's session is then their
+.Pa ~/.session ,
+if it is executable (a program, or a script that
+.Pa /bin/sh
+runs), or the configuration's
+.Cm session
+command, run by
+.Pa /bin/sh ;
+as the user, in their home directory, in a session of its own, with
+.Ev HOME ,
+.Ev USER ,
+.Ev LOGNAME ,
+.Ev SHELL
+and
+.Ev PATH
+set, and its output in
+.Pa ~/.session-errors .
+.Pp
+The login's buffers are freed and the keyboards let go first, and
+.Nm Ns 's
+connection to the driver is handed to the session as descriptor 3,
+which
+.Ev DSP_FD
+names; libdisplay's
+.Fn dsp_open NULL
+takes it.
+The session's display server is so the driver's one client: the
+driver's socket is root's alone, and the driver refuses a second
+client.
+.Pp
+When the session's first process ends, the rest of its process group
+is sent
+.Dv SIGTERM ,
+then
+.Dv SIGKILL ,
+and the login shows again.
+Should the driver end,
+.Nm
+ends the session and starts the driver again, no sooner than five
+seconds after it last did.
+.Dv SIGTERM ,
+.Dv SIGINT
+or
+.Dv SIGHUP
+end the session and the driver, then
+.Nm .
+.Pp
+Logins, and logins refused, go to
+.Xr syslogd 8
+as
+.Dv LOG_AUTH .
+.Pp
+The options:
+.Bl -tag -width Ds
+.It Fl c Ar config
+Read
+.Ar config
+instead of
+.Pa /etc/ukdm.conf .
+.It Fl f
+Stay in the foreground, and say what is logged on standard error
+too; the driver's output goes there rather than to the log file.
+Otherwise
+.Nm
+goes into the background and writes its process ID to
+.Pa /var/run/ukdm.pid .
+.It Fl i Ar device
+Read the named device, a file or FIFO of evdev records, instead of
+.Pa /dev/input ,
+without grabbing it; for testing.
+May be given more than once.
+.El
+.Sh CONFIGURATION
+.Pa /etc/ukdm.conf
+has lines of
+.Ar key No = Ar value ;
+.Ql #
+begins a comment.
+.Bl -tag -width Ds
+.It Cm driver
+The driver's command, split at spaces, to which
+.Nm
+adds
+.Fl p Ar socket .
+Default:
+.Ql /usr/sbin/skld -S .
+.It Cm socket
+The driver's socket.
+Default:
+.Pa /var/run/display .
+.It Cm session
+The session for a user without an executable
+.Pa ~/.session .
+Default:
+.Ql exec ukiyoe ,
+the Ukiyo-e desktop.
+Set empty, there is none, and the login says there is no session to
+start.
+.It Cm path
+The session's
+.Ev PATH .
+Default:
+.Ql /usr/bin:/bin:/usr/local/bin .
+.It Cm log
+Where the driver's output goes.
+Default:
+.Pa /var/log/ukdm.log .
+.El
+.Sh FILES
+.Bl -tag -width /var/run/ukdm.pid -compact
+.It Pa /etc/ukdm.conf
+.It Pa /var/run/ukdm.pid
+.It Pa ~/.session
+.It Pa ~/.session-errors
+.El
+.Sh SEE ALSO
+.Xr skld 8
+.Sh CAVEATS
+Only a US keyboard's layout is known.
+Logins here are not recorded in
+.Pa utmpx
+or
+.Pa wtmpx .
+The login shows on the driver's one output.

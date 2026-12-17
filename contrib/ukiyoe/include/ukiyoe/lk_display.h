@@ -144,8 +144,8 @@ enum {
 #define LK_SUBMIT_FRAME_DONE 0x1u
 
 /* Connect. name: NULL uses $UKIYOE_DISPLAY, else "ukiyoe-0" in
- * $XDG_RUNTIME_DIR; a name containing '/' is a socket path. Returns NULL
- * on failure. */
+ * $XDG_RUNTIME_DIR (else in /tmp/ukiyoe-UID); a name containing '/' is a
+ * socket path. Returns NULL on failure. */
 LK_API lk_display *lk_connect(const char *name, const char *app_name);
 /* Destroys all windows and closes the connection. */
 LK_API void        lk_disconnect(lk_display *d);

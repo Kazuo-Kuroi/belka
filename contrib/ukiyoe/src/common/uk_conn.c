@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-#if defined(__linux__)
+#if defined(__linux__) || defined(__belka__)
 #define _GNU_SOURCE
 #endif
 

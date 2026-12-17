@@ -1,7 +1,11 @@
 /* SPDX-License-Identifier: MIT */
 #include "uk_hid.h"
 
+#if defined(__belka__)
+#include <sys/input-event-codes.h>
+#else
 #include <linux/input-event-codes.h>
+#endif
 
 /* Indexed by evdev code; 0 = no HID usage. */
 static const uint8_t map[KEY_F24 + 1] = {

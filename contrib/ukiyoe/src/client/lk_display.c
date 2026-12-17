@@ -2,7 +2,7 @@
 /*
  * lk_display.c - client side of the Ukiyo-e protocol.
  */
-#if defined(__linux__)
+#if defined(__linux__) || defined(__belka__)
 #define _GNU_SOURCE
 #endif
 
@@ -1145,6 +1145,7 @@ int lk_clipboard_get(lk_window *w, char **text, size_t *len)
 
 #define INLINE_MAX (64u * 1024u)
 
+#if defined(MFD_ALLOW_SEALING) && defined(F_ADD_SEALS)
 /* Write all of buf to fd. */
 static int write_all(int fd, const void *buf, size_t n)
 {
@@ -1161,7 +1162,6 @@ static int write_all(int fd, const void *buf, size_t n)
     return 0;
 }
 
-#if defined(MFD_ALLOW_SEALING) && defined(F_ADD_SEALS)
 /* A sealed memfd holding the bitmap data, or -1. */
 static int make_memfd(int32_t w, int32_t h, const uint32_t *px,
                       int32_t stride, const uint8_t *mask)

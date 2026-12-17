@@ -1,0 +1,52 @@
+Ukiyo-e
+=======
+
+Ukiyo-e 0.1.0, by Setsuna Software, the display server, window manager,
+desktop and toolkit, from https://setsunasoftware.com/ukiyoe/
+(https://setsunasoftware.com/ukiyoe/ukiyoe-0.1.0.tar.xz). MIT licence:
+LICENSE. Its fonts are compiled from GNU Unifont and prerendered from
+Noto Sans and Noto Sans CJK, used under the SIL Open Font License 1.1;
+third_party/README.md has their sources and terms. ukdm's text is the
+public domain misc-fixed 8x13 (third_party/misc-fixed).
+
+Only what Belka builds is here: the C sources and headers, ukfontc and
+ukunigen (build-host tools), the fonts' sources, data/, the guides and
+the licences. Not here: the C++ binding and the gallery (Belka has no
+libstdc++ yet), the tests and their golden images, the HTML pages, the
+outline fonts (needed only to prerender the strikes again), and the
+release and site tools. CMakeLists.txt is kept, though Belka does not
+use it, as Ukiyo-e's own build carries the changes below upstream.
+
+Belka builds Ukiyo-e without CMake (mk/ukiyoe.mk): ukfontc and ukunigen
+for the build host, the fonts into build/ukiyoe-fonts and the Unicode
+tables, the chestrc and filetypes compiled in as tools/embed.cmake
+would, the libraries as archives, and the programs static. The images
+have /usr/bin/ukiyoe, ukiyoe-hello, ukiyoe-demo, ukiyoe-files and
+ukiyoe-open, /usr/sbin/ukdm, /usr/share/ukiyoe (the fonts, chestrc and
+filetypes), /etc/ukdm.conf and /usr/share/doc/ukiyoe.
+
+Changes, all meant for Ukiyo-e itself:
+
+  - ukdm, the display manager on Belka (src/dm, docs/ukdm.8,
+    data/ukdm.conf; -DUKIYOE_UKDM in CMake): Belka's own display
+    manager, moved here from usr/sbin/ukdm
+  - the Belka backend (src/server/uk_backend_belka.c, and its stub
+    uk_backend_belka_none.c): output through skld -S and libdisplay
+    (the connection $DSP_FD names, else $DSP_SOCKET), the desktop in
+    the display's preferred mode, presents with the changed rows as
+    damage, the hardware cursor; input from /dev/input's evdev
+    devices, grabbed, or those $UKIYOE_EVDEV names (for tests);
+    --backend belka, the default where it is built
+  - a US keyboard layout of its own (src/server/uk_keymap_builtin.c),
+    for evdev input where xkbcommon is not; uk_hid.c takes Belka's
+    <sys/input-event-codes.h>
+  - without $XDG_RUNTIME_DIR, the server's socket goes in
+    /tmp/ukiyoe-UID, which the server makes mode 0700 and server and
+    clients refuse unless it is the user's own and closed to others
+  - __belka__ is taken as __linux__ is for _GNU_SOURCE (mlibc follows
+    glibc's feature macros) and SO_PEERCRED
+  - lk_display.c's write_all is built only with the sealed memfds that
+    use it (Belka has no file seals: bitmaps go inline)
+
+__belka__ is defined by the build (and by belka-cc). Belka's GCC is the
+host's, which also defines __linux__; Clang's target does not.

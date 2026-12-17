@@ -5,6 +5,7 @@ option(UKIYOE_BUILD_TESTS "Build tests" ON)
 option(UKIYOE_SANITIZE "Build with AddressSanitizer and UBSan" OFF)
 option(UKIYOE_WERROR "Treat warnings as errors" OFF)
 set(UKIYOE_SDL "AUTO" CACHE STRING "Build the SDL2 nested backend: AUTO, ON or OFF")
+set(UKIYOE_UKDM "AUTO" CACHE STRING "Build ukdm, the display manager on Belka: AUTO, ON or OFF")
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -33,6 +34,7 @@ endif()
 
 # Shared by client and server.
 include(GNUInstallDirs)
+include(CheckSymbolExists)
 
 # IPC transport. Unix domain sockets everywhere by default; a STREAMS
 # implementation of src/common/uk_transport.h can be selected where it
@@ -381,6 +383,44 @@ if(NOT UKIYOE_HAVE_KMS)
   target_sources(ukiyoe_server_core PRIVATE src/server/uk_backend_kms_none.c)
 endif()
 
+# Belka backend: Belka's display driver through libdisplay, evdev input,
+# and the built-in US keymap where xkbcommon is not. Built where Belka's
+# libdisplay and <sys/input.h> are found (they are also ukdm's).
+set(UKIYOE_BELKA "AUTO" CACHE STRING "Build the Belka backend: AUTO, ON or OFF")
+set(UKIYOE_HAVE_BELKA 0)
+set(UKIYOE_LIBDISPLAY_FOUND 0)
+if(NOT UKIYOE_BELKA STREQUAL "OFF" OR NOT UKIYOE_UKDM STREQUAL "OFF")
+  find_path(BELKA_DISPLAY_INCLUDE display.h)
+  find_path(BELKA_EVDEV_INCLUDE sys/input.h)
+  find_library(BELKA_DISPLAY_LIB display)
+  if(BELKA_DISPLAY_INCLUDE AND BELKA_EVDEV_INCLUDE AND BELKA_DISPLAY_LIB)
+    set(CMAKE_REQUIRED_INCLUDES ${BELKA_DISPLAY_INCLUDE})
+    check_symbol_exists(DSP_FD_ENV display.h UKIYOE_HAVE_LIBDISPLAY)
+    unset(CMAKE_REQUIRED_INCLUDES)
+    if(UKIYOE_HAVE_LIBDISPLAY)
+      set(UKIYOE_LIBDISPLAY_FOUND 1)
+    endif()
+  endif()
+endif()
+if(NOT UKIYOE_BELKA STREQUAL "OFF" AND UKIYOE_LIBDISPLAY_FOUND)
+  set(UKIYOE_HAVE_BELKA 1)
+  target_sources(ukiyoe_server_core PRIVATE src/server/uk_backend_belka.c)
+  if(NOT UKIYOE_HAVE_XKB)
+    target_sources(ukiyoe_server_core PRIVATE
+      src/server/uk_hid.c
+      src/server/uk_keymap_builtin.c)
+  endif()
+  target_include_directories(ukiyoe_server_core PRIVATE
+    ${BELKA_DISPLAY_INCLUDE} ${BELKA_EVDEV_INCLUDE})
+  target_link_libraries(ukiyoe_server_core PUBLIC ${BELKA_DISPLAY_LIB})
+  message(STATUS "Ukiyo-e: Belka backend enabled")
+else()
+  if(UKIYOE_BELKA STREQUAL "ON")
+    message(FATAL_ERROR "UKIYOE_BELKA=ON but Belka's libdisplay or <sys/input.h> were not found")
+  endif()
+  target_sources(ukiyoe_server_core PRIVATE src/server/uk_backend_belka_none.c)
+endif()
+
 # The server.
 add_executable(ukiyoe_server src/server/main.c)
 string(REPLACE ";" "," UI_SIZES_C "${UKIYOE_UI_SIZES}")
@@ -393,7 +433,8 @@ target_compile_definitions(ukiyoe_server PRIVATE
   UKIYOE_UI_PX=${UKIYOE_UI_PX}
   UKIYOE_UI_SIZES=${UI_SIZES_C}
   UKIYOE_HAVE_SDL=${UKIYOE_HAVE_SDL}
-  UKIYOE_HAVE_KMS=${UKIYOE_HAVE_KMS})
+  UKIYOE_HAVE_KMS=${UKIYOE_HAVE_KMS}
+  UKIYOE_HAVE_BELKA=${UKIYOE_HAVE_BELKA})
 add_dependencies(ukiyoe_server ukiyoe_fonts)
 
 # Example client.
@@ -418,6 +459,31 @@ set_target_properties(ukiyoe_files PROPERTIES OUTPUT_NAME ukiyoe-files)
 target_link_libraries(ukiyoe_files PRIVATE ukiyoe_desktop ukiyoe_widgets)
 target_compile_definitions(ukiyoe_files PRIVATE
   UKIYOE_INSTALLED_FILETYPES="${CMAKE_INSTALL_FULL_DATADIR}/ukiyoe/filetypes")
+
+# ukdm, the display manager on Belka: built where the Belka backend's
+# libdisplay and evdev header are, with crypt.
+set(UKIYOE_HAVE_UKDM 0)
+if(NOT UKIYOE_UKDM STREQUAL "OFF")
+  find_library(UKDM_CRYPT_LIB NAMES crypt compat)
+  if(UKIYOE_LIBDISPLAY_FOUND AND UKDM_CRYPT_LIB)
+    set(UKIYOE_HAVE_UKDM 1)
+  elseif(UKIYOE_UKDM STREQUAL "ON")
+    message(FATAL_ERROR "UKIYOE_UKDM=ON but Belka's libdisplay, <sys/input.h> or crypt were not found")
+  endif()
+endif()
+if(UKIYOE_HAVE_UKDM)
+  add_executable(ukdm src/dm/ukdm.c src/dm/ukdm_greet.c src/dm/ukdm_input.c)
+  target_include_directories(ukdm PRIVATE
+    ${BELKA_DISPLAY_INCLUDE} ${BELKA_EVDEV_INCLUDE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/misc-fixed)
+  target_link_libraries(ukdm PRIVATE ${BELKA_DISPLAY_LIB} ${UKDM_CRYPT_LIB})
+  target_compile_definitions(ukdm PRIVATE
+    UKDM_CONFIG="${CMAKE_INSTALL_FULL_SYSCONFDIR}/ukdm.conf"
+    UKDM_PIDFILE="${CMAKE_INSTALL_FULL_LOCALSTATEDIR}/run/ukdm.pid")
+  install(TARGETS ukdm RUNTIME DESTINATION ${CMAKE_INSTALL_SBINDIR})
+  install(FILES data/ukdm.conf DESTINATION ${CMAKE_INSTALL_SYSCONFDIR})
+  install(FILES docs/ukdm.8 DESTINATION ${CMAKE_INSTALL_MANDIR}/man8)
+endif()
 
 install(TARGETS ukiyoe_server ukiyoe_hello ukiyoe_demo ukiyoe_gallery
                 ukiyoe_open ukiyoe_files

@@ -117,4 +117,11 @@ uk_backend *uk_backend_kms_create(const struct uk_keymap_config *keyboard);
 #include <stdio.h>
 int uk_kms_probe(FILE *out);
 
+/* Belka: output through its display driver (libdisplay: the connection
+ * $DSP_FD names, else $DSP_SOCKET), input from its evdev devices and the
+ * keymap. The desktop takes the display's preferred mode. Returns NULL if
+ * Belka support was not built or the driver cannot be used (reason on
+ * stderr). */
+uk_backend *uk_backend_belka_create(const struct uk_keymap_config *keyboard);
+
 #endif /* UKIYOE_UK_BACKEND_H */

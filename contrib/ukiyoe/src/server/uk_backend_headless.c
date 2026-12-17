@@ -4,7 +4,7 @@
  * buffer; input can be injected from any thread through a pipe, which is
  * how tests drive the window manager.
  */
-#if defined(__linux__)
+#if defined(__linux__) || defined(__belka__)
 #define _GNU_SOURCE
 #endif
 

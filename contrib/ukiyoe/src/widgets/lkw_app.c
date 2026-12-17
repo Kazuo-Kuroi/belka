@@ -3,7 +3,7 @@
  * lkw_app.c - the application object: windows, event routing to widgets,
  * keyboard focus, timers, layout and redraw.
  */
-#if defined(__linux__)
+#if defined(__linux__) || defined(__belka__)
 #define _GNU_SOURCE
 #endif
 

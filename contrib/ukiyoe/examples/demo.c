@@ -28,7 +28,7 @@
  * Defining DEMO_NO_MAIN leaves out main() so a test can include this file
  * and drive the demo offline.
  */
-#if defined(__linux__)
+#if defined(__linux__) || defined(__belka__)
 #define _GNU_SOURCE /* mkstemp */
 #endif
 

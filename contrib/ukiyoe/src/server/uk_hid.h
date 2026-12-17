@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * uk_hid.h - Linux evdev key codes to USB HID usage IDs (keyboard page
- * 0x07), the platform-neutral key codes clients receive.
+ * uk_hid.h - evdev key codes (Linux's, and Belka's, which are the
+ * same) to USB HID usage IDs (keyboard page 0x07), the platform-neutral
+ * key codes clients receive.
  */
 #ifndef UKIYOE_UK_HID_H
 #define UKIYOE_UK_HID_H

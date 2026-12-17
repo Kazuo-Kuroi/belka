@@ -2,7 +2,7 @@
 /*
  * uk_server.c - event loop, clients, windows, frame production.
  */
-#if defined(__linux__)
+#if defined(__linux__) || defined(__belka__)
 #define _GNU_SOURCE
 #endif
 

@@ -2,22 +2,24 @@
 /*
  * ukiyoe - the Ukiyo-e server.
  *
- *   ukiyoe [--backend kms|sdl|headless] [--scale N] [--display NAME]
+ *   ukiyoe [--backend belka|kms|sdl|headless] [--scale N] [--display NAME]
  *          [--size WxH] [--font PATH]... [--focus click|pointer]
  *          [--kb-layout L] [--kb-variant V] [--kb-options O]
  *          [--exec COMMAND]... [--chestrc PATH] [--no-toolchest]
  *          [--dump FILE] [--quiet]
  *   ukiyoe --check-chestrc PATH
  *
- * The default backend is sdl (nested in a window) when a host display is
+ * The default backend is belka where it is built (Belka's display
+ * driver); else sdl (nested in a window) when a host display is
  * available, kms (the console) otherwise if built, else headless. With
- * kms, the desktop takes the display's own mode and --size is ignored;
- * Ctrl+Alt+Backspace quits. --dump writes the last rendered desktop as a
- * PPM image on exit. Each --exec COMMAND is run through /bin/sh -c once
- * the server listens, as the shell starts programs (in their own session,
- * in the home folder, with UKIYOE_DISPLAY set): a session's first
- * programs. The toolchest's menus come from --chestrc PATH, else
- * $XDG_CONFIG_HOME/ukiyoe/chestrc, else the installed default.
+ * belka or kms, the desktop takes the display's own mode and --size is
+ * ignored; Ctrl+Alt+Backspace quits. --dump writes the last rendered
+ * desktop as a PPM image on exit. Each --exec COMMAND is run through
+ * /bin/sh -c once the server listens, as the shell starts programs (in
+ * their own session, in the home folder, with UKIYOE_DISPLAY set): a
+ * session's first programs. The toolchest's menus come from --chestrc
+ * PATH, else $XDG_CONFIG_HOME/ukiyoe/chestrc, else the installed
+ * default.
  * --check-chestrc reports a chestrc's errors and warnings and exits: 0 if
  * the server would load it.
  *
@@ -26,7 +28,7 @@
  * toolchest and the file manager find the Ukiyo-e programs built beside
  * it before any installed ones.
  */
-#if defined(__linux__)
+#if defined(__linux__) || defined(__belka__)
 #define _GNU_SOURCE
 #endif
 
@@ -71,7 +73,7 @@ static int dump_ppm(const char *path, const uk_surface *s)
 static void usage(void)
 {
     fprintf(stderr,
-            "usage: ukiyoe [--backend kms|sdl|headless] [--scale N] [--display NAME]\n"
+            "usage: ukiyoe [--backend belka|kms|sdl|headless] [--scale N] [--display NAME]\n"
             "              [--size WxH] [--ui-size PX]\n"
             "              [[--font-size PX] [--font PATH]... [--bold-font PATH]...]...\n"
             "              [--focus click|pointer]\n"
@@ -300,7 +302,7 @@ int main(int argc, char **argv)
     char path[256];
     if (uk_transport_path(display, path, sizeof path) < 0) {
         fprintf(stderr, "ukiyoe: cannot form a socket path "
-                        "(is XDG_RUNTIME_DIR set?)\n");
+                        "(the name is too long)\n");
         return 1;
     }
     cfg.socket_path = path;
@@ -308,7 +310,8 @@ int main(int argc, char **argv)
     if (!backend) {
         const char *x = getenv("DISPLAY"), *wl = getenv("WAYLAND_DISPLAY");
         bool host = (x && *x) || (wl && *wl);
-        backend = (UKIYOE_HAVE_SDL && host) ? "sdl"
+        backend = UKIYOE_HAVE_BELKA ? "belka"
+                  : (UKIYOE_HAVE_SDL && host) ? "sdl"
                   : (UKIYOE_HAVE_KMS && !host) ? "kms" : "headless";
     }
     uk_backend *b;
@@ -318,13 +321,16 @@ int main(int argc, char **argv)
         b = uk_backend_sdl_create(width, height, scale);
     } else if (!strcmp(backend, "kms")) {
         b = uk_backend_kms_create(&kb);
+    } else if (!strcmp(backend, "belka")) {
+        b = uk_backend_belka_create(&kb);
     } else {
         usage();
         return 2;
     }
     if (!b) {
-        if (!strcmp(backend, "kms"))
-            fprintf(stderr, "ukiyoe: cannot start the kms backend\n");
+        if (!strcmp(backend, "kms") || !strcmp(backend, "belka"))
+            fprintf(stderr, "ukiyoe: cannot start the %s backend\n",
+                    backend);
         else
             fprintf(stderr, "ukiyoe: cannot start the %s backend at %dx%d\n",
                     backend, width, height);

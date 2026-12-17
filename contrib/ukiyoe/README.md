@@ -28,6 +28,11 @@ Options:
   GCC this needs `libasan`/`libubsan`; clang brings its own runtime:
   `CC=clang CXX=clang++ cmake -S . -B build-asan -DUKIYOE_SANITIZE=ON`.
 - `-DUKIYOE_WERROR=ON`: treat warnings as errors.
+- `-DUKIYOE_BELKA=AUTO|ON|OFF`: build the Belka backend. `AUTO` builds it
+  when Belka's libdisplay (`display.h`) and `<sys/input.h>` are found.
+- `-DUKIYOE_UKDM=AUTO|ON|OFF`: build `ukdm`, the display manager on
+  Belka. `AUTO` builds it when Belka's libdisplay (`display.h`),
+  `<sys/input.h>` and `crypt` are found.
 
 ## Running
 
@@ -59,6 +64,13 @@ Ctrl+Alt+Backspace quits; Ctrl+Alt+F1..F12 switch VTs. Keyboard layout:
 `--kb-layout de` (or `$XKB_DEFAULT_LAYOUT`). This needs a logind seat
 (a local login) or the `video` and `input` groups.
 
+On Belka it drives the display through Belka's display driver (`skld
+-S`), with libdisplay: in a session `ukdm` started, on the connection
+it was handed (`$DSP_FD`); as root, on the driver's socket
+(`$DSP_SOCKET`, else `/var/run/display`). The desktop takes the
+display's preferred mode. Keys come from Belka's evdev devices with a
+built-in US layout; Ctrl+Alt+Backspace quits.
+
 `--backend headless` runs with no display at all.
 `--exec COMMAND` (repeatable) starts a program once the server is
 listening, through `/bin/sh -c` with `UKIYOE_DISPLAY` set.
@@ -84,7 +96,9 @@ file's type, and `--check PATH` reports a filetypes file's errors.
 [docs/DESKTOP.md](docs/DESKTOP.md) is the guide to using the desktop,
 with the `chestrc` and `filetypes` references.
 `--dump FILE` writes the last rendered desktop as a PPM image on exit.
-The server listens on `$XDG_RUNTIME_DIR/ukiyoe-0`. Clients connect with
+The server listens on `$XDG_RUNTIME_DIR/ukiyoe-0` (without
+`XDG_RUNTIME_DIR`, in `/tmp/ukiyoe-UID`, a folder of the user's own,
+mode 0700, that the server makes). Clients connect with
 `lk_connect()` from [`lk_display.h`](include/ukiyoe/lk_display.h); see
 [`examples/hello.c`](examples/hello.c). Most applications use the widget
 library instead: see [docs/WIDGETS.md](docs/WIDGETS.md),
