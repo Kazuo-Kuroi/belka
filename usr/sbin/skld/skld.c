@@ -2920,7 +2920,7 @@ main(int argc, char **argv)
         static char found[64];
         const char *path;
         int c, dump = 0, raw = 0, scene = 0, test = 0, selftest = 0;
-        int edid = 0, list = 0, service = 0, fake = 0;
+        int edid = 0, list = 0, service = 0, fake = 0, sockset = 0;
 
         while ((c = getopt(argc, argv, "deFg:lm:p:rSstvT")) != -1) {
                 switch (c) {
@@ -2932,6 +2932,7 @@ main(int argc, char **argv)
                         break;
                 case 'p':
                         sockpath = optarg;
+                        sockset = 1;
                         break;
                 case 'S':
                         service = 1;
@@ -2973,7 +2974,7 @@ main(int argc, char **argv)
             (modespec != NULL && !list && !scene && !test && !service) ||
             (fake && (!service || dump || edid || list || modespec != NULL ||
             argc > optind)) ||
-            ((sockgroup != NULL || sockpath != (const char *)DSP_SOCKET) &&
+            ((sockgroup != NULL || sockset) &&
             !service))
                 usage();
         setvbuf(stdout, NULL, _IOLBF, 0);
