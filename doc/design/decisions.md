@@ -8800,3 +8800,77 @@ ends. The device self-test (`make test`) plays QEMU's usb-audio, on a
 hub, and has QEMU unplug it (`QEMU_MONITOR`, after the mouse): the open
 sees POLLHUP and ENODEV, the unit is free, and the close frees the
 rest.
+
+## audiod: the server, its protocol, and its mix (2026-12-17)
+
+The second phase of [the audio interface](#the-audio-interface-devices-audiod-and-ports-decided-2026-12-17):
+
+- **The protocol** (`usr/lib/libaport/aport_proto.h`), libdisplay's
+  framing again: a header and a body on a local stream socket, a
+  sequence number echoed with an errno value, events with sequence 0,
+  and a descriptor riding with a reply. A connection says `AP_HELLO`,
+  then may open one port and start, stop, drain and flush it, set its
+  level, list the devices, choose one and set their levels. libaport
+  is for now only the messages (`ap_msg.c`), which audiod and its test
+  share; the clients' library is the next phase.
+- **A port's ring** is a `/dev/shm` object, unlinked at once and passed
+  with `AP_OPEN`'s reply: a 128-byte header (the client's write index
+  and fill point, and on a cache line of their own the server's read
+  index, dropout count and a (frame, time) pair under a sequence
+  count), then the frames. The indexes are 64-bit frame counts, so
+  neither wraps. The server keeps its own read index and never reads
+  its fields back, checks the client's at each use (one past the ring
+  is read as nothing there: a dropout), and decodes the frames out
+  before it mixes. The client cannot shrink the object under it: tmpfs
+  refuses to cut a file that is mapped (ETXTBSY), so no guard against
+  SIGBUS is needed.
+- **Wakes**: while a port plays, the server sends `AP_EV_WAKE` when the
+  fillable frames reach the fill point, then not again until the client
+  has written (its write index moved). A client that writes in small
+  pieces is woken again; one that does nothing is not woken twice.
+- **Dropouts**: a playing port short of frames is given silence for
+  the rest of the chunk, counted in its ring, and told once per run
+  (`AP_EV_DROPOUT`, with where and when it began). Draining runs the
+  ring dry without a dropout, then stops and says `AP_EV_DRAINED`.
+- **The device**: audiod opens it when a port starts and closes it once
+  none has played for two seconds, so pcmtest and other programs may
+  have it meanwhile. It asks for 32-bit samples if the device has
+  them, 4 periods of 10 ms, and keeps the whole ring mixed ahead of
+  the position (`GETPOS` at each period), 40 ms. If it is late past
+  the position it skips ahead. An unplugged device is closed and the
+  next tried, then each second while ports play. A device chosen with
+  `AP_SETDEVICE` is taken at once if one plays.
+- **Privilege**: started as root, audiod forks a helper that stays
+  root and only opens `/dev/audio/N` for it (`N` checked, the
+  descriptor passed back), then becomes `_audio` (uid and gid 70). The
+  socket is mode 0666: any local user may play and set levels, as on a
+  workstation.
+- **Levels**: a port's, as a gain in the mix (0 dB at most). A
+  device's: on its hardware if it has a control (clamped to its range,
+  applied at each open, and kept per unit until another device takes
+  the unit), else in the mix, from -96 dB.
+- **The mix** is float, stereo, at 48 kHz. 44.1 kHz ports go through a
+  polyphase filter: 160 phases of 48 taps from a Kaiser-windowed sinc
+  (β 6.76) cut at 20 kHz, each phase scaled to pass DC whole. mixtest
+  measures a 1 kHz tone through it within 0.001 dB, with what is left
+  85 dB below, and 15 kHz 89 dB below. Clipping is only on the way
+  out, rounding to the device's samples.
+- **Clients that misbehave** are put off: a body longer than any
+  request's, a reply or event the socket will not take whole (sends
+  never wait), or descriptors sent to the server (closed unread).
+- **Tests** (`make test-boot`, on QEMU's HDA, with audiod started by
+  rc.d): mixtest; and audiodtest, which covers:
+  - the requests' checks;
+  - a 48 kHz port at its rate and woken at its fill point, the device
+    busy to others while it plays;
+  - a 44.1 kHz mono float port beside it;
+  - two dropouts on a starved port while the other plays on;
+  - stop, flush and drain;
+  - the device's choice and levels;
+  - a write index far past the ring, a refused truncation, an
+    oversized body, and a client that goes mid-play;
+  - another user's port;
+  - the device let go once nothing plays.
+- **Left**: a device plugged in while another plays is not taken up
+  until that one closes or is chosen. There is no saved level across
+  restarts; audioctl, in the tools phase, will set them at boot.

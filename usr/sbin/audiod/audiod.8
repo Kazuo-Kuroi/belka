@@ -1,0 +1,83 @@
+.\" Copyright (c) 2026 Setsuna Software L.C.
+.\" Created: 2026-12-17
+.\" SPDX-License-Identifier: MIT
+.Dd December 17, 2026
+.Dt AUDIOD 8
+.Os Belka
+.Sh NAME
+.Nm audiod
+.Nd the audio server
+.Sh SYNOPSIS
+.Nm
+.Op Fl d
+.Op Fl s Ar socket
+.Sh DESCRIPTION
+.Nm
+plays its clients' sound, mixed, on one of the audio devices,
+.Pa /dev/audio/0
+to
+.Pa /dev/audio/7 ,
+and sets the devices' output levels.
+Any local user may connect to its socket,
+.Pa /var/run/audiod.sock ,
+and open a port: a ring of frames shared with the server, in
+16-bit, 32-bit or floating-point samples, mono or stereo, at 44.1 or
+48 kHz.
+.Nm
+mixes the ports in floating point at 48 kHz, each with its own level,
+resampling the 44.1 kHz ones, and gives the device its own native
+format, 32-bit samples if it has them.
+A port that runs dry is given silence and told of the dropout; the
+others play on.
+.Pp
+The device is the first that opens with 48 kHz stereo, or the one a
+client chooses.
+It is opened when a port starts to play and closed once none has
+played for two seconds, so another program may then have it.
+If it is unplugged,
+.Nm
+goes on to the next, and looks again each second while ports play.
+A device's level is set on its hardware if it has a control, and
+otherwise in the mix.
+.Pp
+.Nm
+must be started as root.
+It keeps a helper process that stays root and does nothing but open
+the devices' nodes, and itself runs as the user
+.Sy _audio .
+.Pp
+The options:
+.Bl -tag -width Ds
+.It Fl d
+Stay in the foreground and log to the standard error as well.
+.It Fl s Ar socket
+Listen on
+.Ar socket
+rather than
+.Pa /var/run/audiod.sock .
+.El
+.Pp
+.Pa /etc/rc.d/audiod
+starts it at boot when
+.Va audiod
+is
+.Dq YES
+in
+.Xr rc.conf 5 .
+.Sh FILES
+.Bl -tag -width /var/run/audiod.sock -compact
+.It Pa /dev/audio/N
+the devices
+.It Pa /var/run/audiod.sock
+the clients' socket
+.It Pa /var/run/audiod.pid
+its process ID
+.El
+.Sh DIAGNOSTICS
+It logs to
+.Xr syslogd 8
+as a daemon: the device it plays and closes, a device gone, and
+errors.
+.Sh BUGS
+A device plugged in while another plays is not taken up until the
+playing one closes or a client chooses it.

@@ -634,6 +634,15 @@ check "inputtest" "inputtest: 0 failures" /usr/tests/inputtest
 # played with poll waking each period, stopped, and taken back.
 check "pcmtest" "pcmtest: 0 failures" /usr/tests/pcmtest
 
+# audiod's mixing by itself: the 44.1 kHz resampler's accuracy, the
+# encodings in and out, and the gains.
+check "mixtest" "mixtest: 0 failures" /usr/tests/mixtest
+
+# audiod, as rc.d started it, on that HDA: ports played and mixed, a
+# 44.1 kHz port, dropouts, drain, the levels, clients that misbehave,
+# and the device let go when nothing plays.
+check "audiodtest" "audiodtest: 0 failures" /usr/tests/audiodtest
+
 # Shared memory: shm_open on /dev/shm (a tmpfs mounted at boot), a
 # buffer passed over a local socket, grown while mapped; MAP_ANON shared.
 check "vfstab: /dev/shm" "swap /dev/shm tmpfs" awk '$2 == "/dev/shm" { print $1, $2, $3 }' /etc/mnttab

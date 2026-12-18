@@ -995,7 +995,7 @@ TERM_PROGS      := $(addprefix $(SYS_DIR)/,tic infocmp tput ed) \
 
 SYS_PROGS       := $(addprefix $(SYS_DIR)/,init login getty reboot uadmin dmesg gpt mount rcorder \
                    netcfg spfctl newfs_msdos fsck_msdos mksh tcsh accounts nologin syslogd swap \
-                   uvnetd rv100d skld disptest ukdm)
+                   uvnetd rv100d skld disptest ukdm audiod)
 
 sys-progs: $(SYS_PROGS) $(STAGE3_TOOLS)
 
@@ -1370,6 +1370,7 @@ ROOT_DEPS       := $(STAGE2_TOOLS) $(STAGE3_TOOLS) $(STAGE3_DOCS) \
                    usr/sbin/netcfg/netcfg.8 usr/sbin/spfctl/spfctl.8 \
                    usr/sbin/uvnetd/uvnetd.8 \
                    usr/sbin/rv100d/rv100d.8 usr/sbin/skld/skld.8 \
+                   usr/sbin/audiod/audiod.8 \
                    etc/rc.d/ukdm \
                    usr/sbin/uadmin/uadmin.8) \
                    contrib/ucspi-tcp/README.belka contrib/dropbear/README.belka \
@@ -1492,6 +1493,45 @@ $(SYS_OBJ)/pcmtest.o: usr/tests/pcmtest.c sys/sys/audioio.h $(MLIBC)
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
 $(SYS_DIR)/pcmtest: $(SYS_OBJ)/pcmtest.o $(SYS_DYNDEPS)
 	$(call SYS_DYNLINK,$<)
+
+# libaport (usr/lib/libaport): the ports protocol, audiod's and its
+# clients' (aport_proto.h); a static library.
+APORT_SRCS      := $(wildcard usr/lib/libaport/*.c)
+APORT_OBJS      := $(patsubst usr/lib/libaport/%.c,$(SYS_OBJ)/libaport/%.o,$(APORT_SRCS))
+APORT_LIB       := $(SYS_DIR)/libaport.a
+
+$(SYS_OBJ)/libaport/%.o: usr/lib/libaport/%.c \
+                usr/lib/libaport/aport_proto.h $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(APORT_LIB): $(APORT_OBJS)
+	rm -f $@
+	ar rcs $@ $^
+
+# audiod (usr/sbin/audiod): the audio server.
+AUDIOD_SRCS     := $(wildcard usr/sbin/audiod/*.c)
+AUDIOD_OBJS     := $(patsubst usr/sbin/audiod/%.c,$(SYS_OBJ)/audiod/%.o,$(AUDIOD_SRCS))
+
+$(SYS_OBJ)/audiod/%.o: usr/sbin/audiod/%.c usr/sbin/audiod/audiod.h \
+                usr/lib/libaport/aport_proto.h sys/sys/audioio.h $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/audiod: $(AUDIOD_OBJS) $(APORT_LIB) $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$(AUDIOD_OBJS) $(APORT_LIB))
+
+$(SYS_OBJ)/mixtest.o: usr/tests/mixtest.c usr/sbin/audiod/audiod.h \
+                usr/lib/libaport/aport_proto.h $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/mixtest: $(SYS_OBJ)/mixtest.o $(SYS_OBJ)/audiod/mix.o $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$< $(SYS_OBJ)/audiod/mix.o)
+
+$(SYS_OBJ)/audiodtest.o: usr/tests/audiodtest.c \
+                usr/lib/libaport/aport_proto.h $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/audiodtest: $(SYS_OBJ)/audiodtest.o $(APORT_LIB) $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$< $(APORT_LIB))
 
 $(SYS_OBJ)/shmtest.o: usr/tests/shmtest.c $(MLIBC)
 	@mkdir -p $(dir $@)

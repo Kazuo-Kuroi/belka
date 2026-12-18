@@ -716,7 +716,8 @@ test-reboot: $(REBOOT_ISO) $(LIBC_BINS)
 
 # The system as booted: init, /etc/rc, getty, login and the shell, with
 # A USB keyboard, mouse and tablet, for usr/tests/inputtest.c's /dev/input;
-# an HDA controller and codec playing to nothing, for usr/tests/pcmtest.c.
+# an HDA controller and codec playing to nothing, for usr/tests/pcmtest.c
+# and, through audiod, usr/tests/audiodtest.c.
 # usr/tests/boottest run from /etc/rc.local on the test root image. It
 # halts through uadmin, which must leave the image clean; the console
 # must have shown init's getty.
@@ -732,7 +733,7 @@ test-reboot: $(REBOOT_ISO) $(LIBC_BINS)
 test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
                 $(SYS_DIR)/swaptest $(SYS_DIR)/waittest $(SYS_DIR)/proctest \
                 $(SYS_DIR)/pcitest $(SYS_DIR)/inputtest $(SYS_DIR)/shmtest \
-                $(SYS_DIR)/pcmtest \
+                $(SYS_DIR)/pcmtest $(SYS_DIR)/mixtest $(SYS_DIR)/audiodtest \
                 $(SYS_DIR)/disptest $(SYS_DIR)/dmtest $(SYS_DIR)/uktest \
                 $(SYS_DIR)/uvnettest $(SYS_DIR)/dlpromisc \
                 $(SYS_DIR)/detachtest $(SYS_DIR)/fbtest $(SYS_DIR)/gfxtest \

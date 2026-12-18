@@ -102,6 +102,7 @@ install_prog uvnetd usr/sbin/uvnetd
 install_prog rv100d usr/sbin/rv100d
 install_prog skld usr/sbin/skld
 install_prog ukdm usr/sbin/ukdm
+install_prog audiod usr/sbin/audiod
 # Ukiyo-e (contrib/ukiyoe): the server and desktop, its C programs, the
 # fonts compiled for it (build/ukiyoe-fonts), with their licences, and
 # its default chestrc and filetypes.
@@ -375,6 +376,7 @@ cp usr/sbin/spfctl/spfctl.8 "$src/usr/share/man/man8/spfctl.8"
 cp usr/sbin/uvnetd/uvnetd.8 "$src/usr/share/man/man8/uvnetd.8"
 cp usr/sbin/rv100d/rv100d.8 "$src/usr/share/man/man8/rv100d.8"
 cp usr/sbin/skld/skld.8 "$src/usr/share/man/man8/skld.8"
+cp usr/sbin/audiod/audiod.8 "$src/usr/share/man/man8/audiod.8"
 cp contrib/ukiyoe/docs/ukdm.8 "$src/usr/share/man/man8/ukdm.8"
 cp usr/sbin/uadmin/uadmin.8 "$src/usr/share/man/man8/uadmin.8"
 cp contrib/netbsd/sbin/ping/ping.8 "$src/usr/share/man/man8/ping.8"
@@ -480,6 +482,8 @@ if [ $test -eq 1 ]; then
         install_prog inputtest usr/tests/inputtest
         install_prog shmtest usr/tests/shmtest
         install_prog pcmtest usr/tests/pcmtest
+        install_prog mixtest usr/tests/mixtest
+        install_prog audiodtest usr/tests/audiodtest
         install_prog dmtest usr/tests/dmtest
         install_prog uktest usr/tests/uktest
         install_prog uvnettest usr/tests/uvnettest
