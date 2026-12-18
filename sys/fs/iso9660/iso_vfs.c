@@ -27,6 +27,8 @@ struct iso_node {
         struct vnode            *in_vnode;
         struct iso_record       in_record;
         struct vattr            in_attr;
+        struct iso_extent       *in_extents;
+        size_t                  in_sections;
         char                    in_link[];
 };
 
@@ -41,20 +43,27 @@ iso_hash(uint64_t id)
 static void
 iso_node_free(struct iso_node *np)
 {
+        kmem_free(np->in_extents, np->in_sections * sizeof(*np->in_extents));
         kmem_free(np, sizeof(*np) + (np->in_attr.va_type == VLNK ?
             (size_t)np->in_attr.va_size + 1 : 0));
 }
 
-/* Vnode identity and publication are serialized by im_lock. */
+/*
+ * Vnode identity and publication are serialized by im_lock. Consume the
+ * optional extent map even if the vnode already exists or lookup fails.
+ */
 static int
-iso_vget(struct iso_mount *im, const struct iso_entry *ent, struct vnode **vpp)
+iso_vget(struct iso_mount *im, const struct iso_entry *ent,
+    struct iso_extent *extents, struct vnode **vpp)
 {
         unsigned int h = iso_hash(ent->ie_id);
         struct iso_node *np;
-        size_t linklen;
+        size_t linklen, extent_bytes = ent->ie_sections * sizeof(*extents);
 
-        if (ent->ie_record.ir_unsupported)
+        if (ent->ie_record.ir_unsupported) {
+                kmem_free(extents, extent_bytes);
                 return EOPNOTSUPP;
+        }
         mutex_lock(&im->im_lock);
         for (np = im->im_hash[h]; np != NULL; np = np->in_next) {
                 int matches;
@@ -67,25 +76,31 @@ iso_vget(struct iso_mount *im, const struct iso_entry *ent, struct vnode **vpp)
                         matches = np->in_attr.va_mode == ent->ie_mode &&
                             np->in_attr.va_uid == ent->ie_uid &&
                             np->in_attr.va_gid == ent->ie_gid &&
-                            np->in_record.ir_size == ent->ie_record.ir_size;
+                            np->in_sections == ent->ie_sections;
+                if (matches && ent->ie_type == VREG)
+                        matches = (uint64_t)np->in_attr.va_size == ent->ie_size;
                 if (matches && ent->ie_type == VREG &&
                     ent->ie_record.ir_size != 0)
                         matches = np->in_record.ir_offset ==
                             ent->ie_record.ir_offset;
+                if (matches && extents != NULL)
+                        matches = memcmp(np->in_extents, extents,
+                            extent_bytes) == 0;
                 if (matches && ent->ie_type == VLNK)
                         matches = strcmp(np->in_link, ent->ie_link) == 0;
-                if (!matches) {
-                        mutex_unlock(&im->im_lock);
-                        return EIO;
+                if (matches) {
+                        VN_HOLD(np->in_vnode);
+                        *vpp = np->in_vnode;
                 }
-                VN_HOLD(np->in_vnode);
-                *vpp = np->in_vnode;
                 mutex_unlock(&im->im_lock);
-                return 0;
+                kmem_free(extents, extent_bytes);
+                return matches ? 0 : EIO;
         }
         linklen = ent->ie_type == VLNK ? strlen(ent->ie_link) + 1 : 0;
         np = kmem_zalloc(sizeof(*np) + linklen, KM_SLEEP);
         np->in_record = ent->ie_record;
+        np->in_extents = extents;
+        np->in_sections = ent->ie_sections;
         if (linklen != 0)
                 memcpy(np->in_link, ent->ie_link, linklen);
         np->in_attr = (struct vattr){
@@ -98,13 +113,12 @@ iso_vget(struct iso_mount *im, const struct iso_entry *ent, struct vnode **vpp)
                 .va_nodeid = ent->ie_id,
                 .va_nlink = ent->ie_nlink,
                 .va_size = linklen != 0 ? (off_t)(linklen - 1) :
-                    (off_t)ent->ie_record.ir_size,
+                    (off_t)ent->ie_size,
                 .va_atime = ent->ie_atime,
                 .va_mtime = ent->ie_mtime,
                 .va_ctime = ent->ie_ctime,
                 .va_blksize = im->im_block,
-                .va_nblocks = ((uint64_t)ent->ie_record.ir_size +
-                    im->im_block - 1) / im->im_block * (im->im_block / 512)
+                .va_nblocks = ent->ie_blocks
         };
         np->in_vnode = vn_alloc(im->im_vfs, ent->ie_type, &iso_vnodeops, np);
         np->in_next = im->im_hash[h];
@@ -177,7 +191,7 @@ iso_mount(struct vfs *vfsp, const void *data, struct cred *cr __unused)
         error = iso_probe(im, root);
         if (error == 0) {
                 vfsp->vfs_data = im;
-                error = iso_vget(im, root, &im->im_root);
+                error = iso_vget(im, root, NULL, &im->im_root);
         }
         kmem_free(root, sizeof(*root));
         if (error != 0) {
@@ -311,7 +325,12 @@ iso_lookup(struct vnode *dvp, const char *name, struct vnode **vpp,
         ent = kmem_alloc(sizeof(*ent), KM_SLEEP);
         while ((error = iso_dirnext(im, &dp->in_record, &off, ent)) == 0) {
                 if (strcmp(ent->ie_name, name) == 0) {
-                        error = iso_vget(im, ent, vpp);
+                        struct iso_extent *extents;
+
+                        error = iso_load_extents(im, &dp->in_record, ent,
+                            &extents);
+                        if (error == 0)
+                                error = iso_vget(im, ent, extents, vpp);
                         break;
                 }
         }
@@ -366,6 +385,42 @@ iso_readdir(struct vnode *vp, struct uio *uio, int *eofp,
 }
 
 static int
+iso_file_read(const struct iso_mount *im, const struct iso_node *np,
+    uint64_t off, uint8_t *dst, size_t len)
+{
+        const struct iso_extent *map = np->in_extents;
+        size_t lo = 0, hi = np->in_sections;
+
+        if (map == NULL)
+                return iso_read(im, np->in_record.ir_offset + off, dst, len);
+
+        /* Find the last section that starts at or before the file offset. */
+        while (hi - lo > 1) {
+                size_t mid = lo + (hi - lo) / 2;
+
+                if (map[mid].ix_start <= off)
+                        lo = mid;
+                else
+                        hi = mid;
+        }
+        while (len != 0) {
+                uint64_t end = lo + 1 == np->in_sections ?
+                    (uint64_t)np->in_attr.va_size : map[lo + 1].ix_start;
+                size_t n = end - off < len ? (size_t)(end - off) : len;
+                int error = iso_read(im, map[lo].ix_offset +
+                    (off - map[lo].ix_start), dst, n);
+
+                if (error != 0)
+                        return error;
+                len -= n;
+                off += n;
+                dst += n;
+                lo++;
+        }
+        return 0;
+}
+
+static int
 iso_getpage(struct vnode *vp, off_t off, struct page **ppp,
     struct cred *cr __unused)
 {
@@ -384,12 +439,11 @@ iso_getpage(struct vnode *vp, off_t off, struct page **ppp,
         if (pp == NULL)
                 return ENOMEM;
         if (isnew) {
-                size_t len = np->in_record.ir_size - base;
+                uint64_t left = (uint64_t)np->in_attr.va_size - base;
+                size_t len = left < PAGESIZE ? (size_t)left : PAGESIZE;
                 uint8_t *dst = page_to_kva(pp);
 
-                if (len > PAGESIZE)
-                        len = PAGESIZE;
-                error = iso_read(im, np->in_record.ir_offset + base, dst, len);
+                error = iso_file_read(im, np, base, dst, len);
                 if (error != 0) {
                         page_abort(pp);
                         return error;

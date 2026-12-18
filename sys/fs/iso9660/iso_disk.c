@@ -146,8 +146,7 @@ iso_decode(const struct iso_mount *im, const uint8_t *p, size_t len,
         rec->ir_offset = ((uint64_t)lba + p[1]) * im->im_block;
         rec->ir_size = size;
         rec->ir_flags = p[25];
-        rec->ir_unsupported = sequence != 1 || p[26] != 0 || p[27] != 0 ||
-            (p[25] & ISO_MULTI) != 0;
+        rec->ir_unsupported = sequence != 1 || p[26] != 0 || p[27] != 0;
         if (rec->ir_offset > im->im_size ||
             (!rec->ir_unsupported && size > im->im_size - rec->ir_offset))
                 return EIO;
@@ -170,8 +169,15 @@ iso_rawrecord(const struct iso_mount *im, uint64_t pos, uint64_t end,
         return iso_read(im, pos, p, p[0]);
 }
 
+static uint64_t
+iso_blocks(const struct iso_mount *im, uint32_t len)
+{
+        return ((uint64_t)len + im->im_block - 1) / im->im_block *
+            (im->im_block / 512);
+}
+
 static void
-iso_attr(struct iso_entry *ent)
+iso_attr(const struct iso_mount *im, struct iso_entry *ent)
 {
         const struct iso_record *rec = &ent->ie_record;
 
@@ -181,6 +187,9 @@ iso_attr(struct iso_entry *ent)
         ent->ie_nlink = ent->ie_type == VDIR ? 2 : 1;
         ent->ie_atime = ent->ie_mtime = ent->ie_ctime = rec->ir_time;
         ent->ie_link[0] = '\0';
+        ent->ie_size = rec->ir_size;
+        ent->ie_blocks = iso_blocks(im, rec->ir_size);
+        ent->ie_sections = 1;
 }
 
 static int
@@ -208,10 +217,10 @@ iso_directory(const struct iso_mount *im, uint64_t pos, struct iso_entry *ent)
         if (iso_decode(im, p, p[0], &ent->ie_record, &su) != 0 ||
             p[32] != 1 || p[33] != 0 ||
             ent->ie_record.ir_offset != pos ||
-            (ent->ie_record.ir_flags & ISO_DIR) == 0 ||
+            (ent->ie_record.ir_flags & (ISO_DIR | ISO_MULTI)) != ISO_DIR ||
             ent->ie_record.ir_size < p[0] || ent->ie_record.ir_unsupported)
                 return EIO;
-        iso_attr(ent);
+        iso_attr(im, ent);
         error = iso_system_use(im, p, su, &rr);
         if (error != 0 || ent->ie_type != VDIR)
                 return error != 0 ? error : EIO;
@@ -253,13 +262,10 @@ iso_name(const uint8_t *p, char *name)
             EIO : 0;
 }
 
-/* Consume the remaining records of an unsupported multi-extent file. */
 static int
-iso_skip_sections(const struct iso_mount *im, const struct iso_record *dir,
-    uint64_t *off, const uint8_t *first)
+iso_nextrecord(const struct iso_mount *im, const struct iso_record *dir,
+    uint64_t *off, uint8_t *p)
 {
-        uint8_t p[255];
-
         while (*off < dir->ir_size) {
                 uint64_t pos = dir->ir_offset + *off;
                 int error = iso_rawrecord(im, pos, dir->ir_offset +
@@ -267,20 +273,97 @@ iso_skip_sections(const struct iso_mount *im, const struct iso_record *dir,
 
                 if (error != 0)
                         return error;
-                if (p[0] == 0) {
-                        *off += ISO_SECTOR - pos % ISO_SECTOR;
-                        continue;
+                if (p[0] != 0) {
+                        *off += p[0];
+                        return 0;
                 }
-                if (p[0] < ISO_REC_FIXED + first[32] ||
-                    p[32] != first[32] || (p[25] & ISO_DIR) != 0 ||
+                *off += ISO_SECTOR - pos % ISO_SECTOR;
+        }
+        return ENOENT;
+}
+
+/*
+ * File sections are consecutive directory records, with possible sector
+ * padding between them. Measure the file on the first pass and build its
+ * extent map on lookup. Rock Ridge metadata comes from the first record.
+ */
+static int
+iso_sections(const struct iso_mount *im, const struct iso_record *dir,
+    uint64_t *off, const uint8_t *first, struct iso_entry *ent,
+    struct iso_extent *map)
+{
+        struct iso_record rec = ent->ie_record;
+        size_t capacity = ent->ie_sections;
+        uint64_t size = 0, blocks = 0;
+        size_t count = 0;
+        int unsupported = 0;
+
+        if ((rec.ir_flags & ISO_DIR) != 0)
+                return EIO;
+        for (;;) {
+                uint8_t p[255];
+                size_t su;
+                int error;
+
+                if (rec.ir_size > INT64_MAX - size)
+                        return EOVERFLOW;
+                if (map != NULL) {
+                        if (count == capacity)
+                                return EIO;
+                        map[count] = (struct iso_extent){ size, rec.ir_offset };
+                }
+                count++;
+                size += rec.ir_size;
+                blocks += iso_blocks(im, rec.ir_size);
+                unsupported |= rec.ir_unsupported;
+                if ((rec.ir_flags & ISO_MULTI) == 0)
+                        break;
+                error = iso_nextrecord(im, dir, off, p);
+                if (error != 0)
+                        return error == ENOENT ? EIO : error;
+                if (iso_decode(im, p, p[0], &rec, &su) != 0 ||
+                    p[32] != first[32] ||
+                    ((p[25] ^ first[25]) & ~(ISO_MULTI | 0x10)) != 0 ||
                     memcmp(first + ISO_REC_FIXED, p + ISO_REC_FIXED,
                     p[32]) != 0)
                         return EIO;
-                *off += p[0];
-                if ((p[25] & ISO_MULTI) == 0)
-                        return 0;
         }
-        return EIO;
+        if (map != NULL && (count != capacity || size != ent->ie_size ||
+            blocks != ent->ie_blocks || unsupported))
+                return EIO;
+        ent->ie_size = size;
+        ent->ie_blocks = blocks;
+        ent->ie_sections = count;
+        ent->ie_record.ir_unsupported |= unsupported;
+        return 0;
+}
+
+int
+iso_load_extents(const struct iso_mount *im, const struct iso_record *dir,
+    struct iso_entry *ent, struct iso_extent **mapp)
+{
+        uint64_t off = ent->ie_diroff;
+        uint8_t first[255];
+        size_t bytes = ent->ie_sections * sizeof(**mapp);
+        struct iso_extent *map;
+        int error;
+
+        *mapp = NULL;
+        if (ent->ie_sections == 1 || ent->ie_record.ir_unsupported)
+                return 0;
+        error = iso_nextrecord(im, dir, &off, first);
+        if (error != 0)
+                return error == ENOENT ? EIO : error;
+        map = kmem_alloc(bytes, KM_NOSLEEP);
+        if (map == NULL)
+                return ENOMEM;
+        error = iso_sections(im, dir, &off, first, ent, map);
+        if (error != 0) {
+                kmem_free(map, bytes);
+                return error;
+        }
+        *mapp = map;
+        return 0;
 }
 
 int
@@ -289,30 +372,30 @@ iso_dirnext(const struct iso_mount *im, const struct iso_record *dir,
 {
         uint8_t p[255];
 
-        while (*off < dir->ir_size) {
-                uint64_t pos = dir->ir_offset + *off;
+        for (;;) {
+                uint64_t pos;
                 struct iso_rr rr = { .rr_entry = ent };
-                int error = iso_rawrecord(im, pos, dir->ir_offset +
-                    dir->ir_size, p);
+                int error = iso_nextrecord(im, dir, off, p);
                 size_t su;
 
                 if (error != 0)
                         return error;
-                if (p[0] == 0) {
-                        *off += ISO_SECTOR - pos % ISO_SECTOR;
-                        continue;
-                }
-                *off += p[0];
+                ent->ie_diroff = *off - p[0];
+                pos = dir->ir_offset + ent->ie_diroff;
                 if ((error = iso_decode(im, p, p[0], &ent->ie_record,
                     &su)) != 0 || (error = iso_name(p, ent->ie_name)) != 0)
                         return error;
-                if ((p[25] & ISO_MULTI) != 0 && (error = iso_skip_sections(im,
-                    dir, off, p)) != 0)
+                iso_attr(im, ent);
+                if ((p[25] & ISO_MULTI) != 0 && (error = iso_sections(im,
+                    dir, off, p, ent, NULL)) != 0)
                         return error;
-                iso_attr(ent);
                 rr.rr_names = p[32] != 1 || p[33] > 1;
                 if ((error = iso_system_use(im, p, su, &rr)) != 0)
                         return error;
+                if (ent->ie_sections > 1 && (ent->ie_type == VDIR ||
+                    ent->ie_type == VLNK || rr.rr_child != 0 ||
+                    rr.rr_parent != 0))
+                        return EIO;
                 if (rr.rr_hidden || (ent->ie_record.ir_flags & 0x04) != 0)
                         continue;       /* relocated or associated entry */
                 if ((ent->ie_type == VDIR) !=
@@ -345,7 +428,6 @@ iso_dirnext(const struct iso_mount *im, const struct iso_record *dir,
                         ent->ie_id = pos;
                 return 0;
         }
-        return ENOENT;
 }
 
 int
@@ -385,7 +467,8 @@ iso_probe(struct iso_mount *im, struct iso_entry *root)
                 im->im_block = block;
                 if (iso_decode(im, vd + 156, 34, &root->ie_record, &su) != 0 ||
                     vd[188] != 1 || vd[189] != 0 ||
-                    (root->ie_record.ir_flags & ISO_DIR) == 0 ||
+                    (root->ie_record.ir_flags & (ISO_DIR | ISO_MULTI)) !=
+                    ISO_DIR ||
                     root->ie_record.ir_unsupported ||
                     root->ie_record.ir_offset > size ||
                     root->ie_record.ir_size > size - root->ie_record.ir_offset)

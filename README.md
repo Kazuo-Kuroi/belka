@@ -72,7 +72,7 @@ supported for now.
 | Stock XFS V5 | Mounts are rejected with a diagnostic identifying V5. |
 | ext2 | Read-write support and an alternate root image format. |
 | FAT12, FAT16, FAT32 | Read-write support with long filenames via `dosfs`. |
-| ISO 9660 | Read-only block-device mounts with Rock Ridge names, links, and POSIX metadata. |
+| ISO 9660 | Read-only block-device mounts with Rock Ridge and Level 3 multi-extent files. |
 | tmpfs | Volatile read-write filesystem. |
 | devfs and procfs | Virtual filesystems for device nodes and process interfaces. |
 

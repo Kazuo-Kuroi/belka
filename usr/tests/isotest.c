@@ -22,6 +22,48 @@
                         errx(1, "isotest: line %d: %s", __LINE__, #e);    \
         } while (0)
 
+static void
+large_file(void)
+{
+        const off_t four_gib = 4294967296LL;
+        const off_t size = four_gib + 8193;
+        struct stat st, hard;
+        struct dirent *de;
+        DIR *dir;
+        char buf[16], *mapped;
+        int files = 0, links = 0, fd;
+
+        CHECK(stat("Large File.bin", &st) == 0 && st.st_size == size);
+        CHECK(stat("Large Hard Link.bin", &hard) == 0 &&
+            hard.st_size == size && hard.st_ino == st.st_ino &&
+            hard.st_nlink == 2);
+        CHECK(st.st_blocks == 8388628);
+        CHECK((dir = opendir(".")) != NULL);
+        while ((de = readdir(dir)) != NULL) {
+                if (strcmp(de->d_name, "Large File.bin") == 0)
+                        files++;
+                if (strcmp(de->d_name, "Large Hard Link.bin") == 0)
+                        links++;
+        }
+        CHECK(files == 1 && links == 1 && closedir(dir) == 0);
+
+        CHECK((fd = open("Large File.bin", O_RDONLY)) >= 0);
+        CHECK(pread(fd, buf, 4, 0) == 4 && memcmp(buf, "HEAD", 4) == 0);
+        CHECK(pread(fd, buf, 8, four_gib - 2052) == 8 &&
+            memcmp(buf, "ABCDEFGH", 8) == 0);
+        CHECK(pread(fd, buf, 4, four_gib) == 4 && memcmp(buf, "HIGH", 4) == 0);
+        CHECK(lseek(fd, -3, SEEK_END) == size - 3);
+        CHECK(read(fd, buf, sizeof(buf)) == 3 && memcmp(buf, "END", 3) == 0);
+        CHECK(read(fd, buf, sizeof(buf)) == 0);
+        mapped = mmap(NULL, 16384, PROT_READ, MAP_PRIVATE, fd, four_gib - 4096);
+        CHECK(mapped != MAP_FAILED && memcmp(mapped + 2044, "ABCDEFGH", 8) == 0);
+        CHECK(memcmp(mapped + 4096, "HIGH", 4) == 0);
+        CHECK(memcmp(mapped + 12286, "END", 3) == 0 && mapped[12289] == 0);
+        CHECK(munmap(mapped, 16384) == 0 && close(fd) == 0);
+        printf("isotest: multi-extent file verified (%lld bytes)\n",
+            (long long)size);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -76,6 +118,7 @@ main(int argc, char **argv)
         CHECK(open("Mixed Case.txt", O_WRONLY) < 0 && errno == EROFS);
         CHECK(mkdir("newdir", 0777) < 0 && errno == EROFS);
         CHECK(unlink("relative") < 0 && errno == EROFS);
+        large_file();
         CHECK(chdir(deep) == 0 && stat("leaf", &st) == 0);
         CHECK(getcwd(path, sizeof(path)) != NULL && strstr(path, deep) != NULL);
         CHECK(stat("../../../../../../../../../../Mixed Case.txt", &st) == 0);

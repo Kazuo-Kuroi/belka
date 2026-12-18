@@ -40,8 +40,17 @@ struct iso_record {
         struct timespec         ir_time;
 };
 
+struct iso_extent {
+        uint64_t                ix_start;        /* file offset */
+        uint64_t                ix_offset;       /* volume offset */
+};
+
 struct iso_entry {
         struct iso_record       ie_record;
+        uint64_t                ie_diroff;       /* first record in directory */
+        uint64_t                ie_size;
+        uint64_t                ie_blocks;       /* 512-byte blocks */
+        size_t                  ie_sections;
         uint64_t                ie_id;
         enum vtype              ie_type;
         mode_t                  ie_mode;
@@ -67,6 +76,8 @@ int iso_read(const struct iso_mount *, uint64_t, void *, size_t);
 int iso_probe(struct iso_mount *, struct iso_entry *);
 int iso_dirnext(const struct iso_mount *, const struct iso_record *, uint64_t *,
     struct iso_entry *);
+int iso_load_extents(const struct iso_mount *, const struct iso_record *,
+    struct iso_entry *, struct iso_extent **);
 int iso_dual32(const uint8_t *, uint32_t *);
 int iso_date(const uint8_t *, int, struct timespec *);
 int iso_rr_read(const struct iso_mount *, const uint8_t *, size_t,
