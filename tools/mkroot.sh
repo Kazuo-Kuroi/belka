@@ -103,6 +103,8 @@ install_prog rv100d usr/sbin/rv100d
 install_prog skld usr/sbin/skld
 install_prog ukdm usr/sbin/ukdm
 install_prog audiod usr/sbin/audiod
+install_prog audioplay usr/bin/audioplay
+install_prog audioctl usr/bin/audioctl
 # Ukiyo-e (contrib/ukiyoe): the server and desktop, its C programs, the
 # fonts compiled for it (build/ukiyoe-fonts), with their licences, and
 # its default chestrc and filetypes.
@@ -400,6 +402,7 @@ for name in usermod userdel groupadd groupmod groupdel acctrecover; do
         ln "$src/usr/share/man/man8/useradd.8" "$src/usr/share/man/man8/$name.8"
 done
 cp usr/bin/chsh/chsh.1 contrib/netbsd/usr.bin/gzip/gzip.1 \
+    usr/bin/audioplay/audioplay.1 usr/bin/audioctl/audioctl.1 \
     contrib/netbsd/usr.bin/diff/diff.1 contrib/netbsd/usr.bin/patch/patch.1 \
     "$src/usr/share/man/man1/"
 for name in gunzip gzcat zcat; do
@@ -485,6 +488,8 @@ if [ $test -eq 1 ]; then
         install_prog mixtest usr/tests/mixtest
         install_prog audiodtest usr/tests/audiodtest
         install_prog aporttest usr/tests/aporttest
+        install_prog wavgen usr/tests/wavgen
+        cp usr/tests/mixscene.sh "$src/usr/tests/mixscene.sh"
         install_prog dmtest usr/tests/dmtest
         install_prog uktest usr/tests/uktest
         install_prog uvnettest usr/tests/uvnettest

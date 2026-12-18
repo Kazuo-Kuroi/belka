@@ -714,10 +714,19 @@ test-reboot: $(REBOOT_ISO) $(LIBC_BINS)
 	    $(BUILD)/test-reboot-serial.log \
 	    $(QEMU) $(QEMU_FLAGS) -cdrom $(REBOOT_ISO)
 
+# check-mix: the mixing scene in test-boot's capture (below).
+MIXCHECK        := $(BUILD)/check-mix
+
+$(MIXCHECK): tools/check-mix.c
+	@mkdir -p $(dir $@)
+	$(HOSTCC) -std=c99 -O2 -Wall -Wextra -o $@ $< -lm
+
 # The system as booted: init, /etc/rc, getty, login and the shell, with
 # A USB keyboard, mouse and tablet, for usr/tests/inputtest.c's /dev/input;
 # an HDA controller and codec playing to nothing, for usr/tests/pcmtest.c
-# and, through audiod, usr/tests/audiodtest.c and aporttest.c.
+# and, through audiod, usr/tests/audiodtest.c and aporttest.c; its output
+# is kept (test-boot.wav), and tools/check-mix.c finds and measures the
+# scene usr/tests/mixscene.sh played into it.
 # usr/tests/boottest run from /etc/rc.local on the test root image. It
 # halts through uadmin, which must leave the image clean; the console
 # must have shown init's getty.
@@ -734,7 +743,8 @@ test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
                 $(SYS_DIR)/swaptest $(SYS_DIR)/waittest $(SYS_DIR)/proctest \
                 $(SYS_DIR)/pcitest $(SYS_DIR)/inputtest $(SYS_DIR)/shmtest \
                 $(SYS_DIR)/pcmtest $(SYS_DIR)/mixtest $(SYS_DIR)/audiodtest \
-                $(SYS_DIR)/aporttest \
+                $(SYS_DIR)/aporttest $(SYS_DIR)/wavgen usr/tests/mixscene.sh \
+                $(MIXCHECK) \
                 $(SYS_DIR)/disptest $(SYS_DIR)/dmtest $(SYS_DIR)/uktest \
                 $(SYS_DIR)/uvnettest $(SYS_DIR)/dlpromisc \
                 $(SYS_DIR)/detachtest $(SYS_DIR)/fbtest $(SYS_DIR)/gfxtest \
@@ -747,6 +757,7 @@ test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
 	$(MKROOT_TEST)
 	$(MKDATA_TEST)
 	$(MKFAT_TEST)
+	rm -f $(BUILD)/test-boot.wav
 	QEMU_TIMEOUT="$(if $(QEMU_TIMEOUT),$(QEMU_TIMEOUT),$(if $(wildcard build/native-compiler-sdk/compiler.stamp),600,60))" \
 	QEMU_EXPECT="boottest: 0 failures$$(printf '\nlogin: ')" \
 	    sh tools/qemu-test.sh pass $(BUILD)/test-boot-serial.log \
@@ -771,8 +782,10 @@ test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
 	    -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0,port=1 \
 	    -device usb-mouse,bus=xhci.0,port=2 \
 	    -device usb-tablet,bus=xhci.0,port=3 \
-	    -audiodev none,id=pcmaudio -device ich9-intel-hda,id=hda \
+	    -audiodev wav,id=pcmaudio,path=$(BUILD)/test-boot.wav,out.frequency=48000 \
+	    -device ich9-intel-hda,id=hda \
 	    -device hda-output,bus=hda.0,audiodev=pcmaudio
+	$(MIXCHECK) $(BUILD)/test-boot.wav
 	$(FSCK_FAT) -n $(FAT_TEST_IMG)
 	$(E2FSCK) -fn $(ROOT_TEST_IMG)
 	$(E2FSCK) -fn $(DATA_TEST_IMG)

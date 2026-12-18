@@ -995,7 +995,7 @@ TERM_PROGS      := $(addprefix $(SYS_DIR)/,tic infocmp tput ed) \
 
 SYS_PROGS       := $(addprefix $(SYS_DIR)/,init login getty reboot uadmin dmesg gpt mount rcorder \
                    netcfg spfctl newfs_msdos fsck_msdos mksh tcsh accounts nologin syslogd swap \
-                   uvnetd rv100d skld disptest ukdm audiod)
+                   uvnetd rv100d skld disptest ukdm audiod audioplay audioctl)
 
 sys-progs: $(SYS_PROGS) $(STAGE3_TOOLS)
 
@@ -1370,7 +1370,8 @@ ROOT_DEPS       := $(STAGE2_TOOLS) $(STAGE3_TOOLS) $(STAGE3_DOCS) \
                    usr/sbin/netcfg/netcfg.8 usr/sbin/spfctl/spfctl.8 \
                    usr/sbin/uvnetd/uvnetd.8 \
                    usr/sbin/rv100d/rv100d.8 usr/sbin/skld/skld.8 \
-                   usr/sbin/audiod/audiod.8 \
+                   usr/sbin/audiod/audiod.8 usr/bin/audioplay/audioplay.1 \
+                   usr/bin/audioctl/audioctl.1 \
                    etc/rc.d/ukdm \
                    usr/sbin/uadmin/uadmin.8) \
                    contrib/ucspi-tcp/README.belka contrib/dropbear/README.belka \
@@ -1519,6 +1520,27 @@ $(SYS_OBJ)/audiod/%.o: usr/sbin/audiod/%.c usr/sbin/audiod/audiod.h \
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
 $(SYS_DIR)/audiod: $(AUDIOD_OBJS) $(APORT_LIB) $(SYS_DYNDEPS)
 	$(call SYS_DYNLINK,$(AUDIOD_OBJS) $(APORT_LIB))
+
+# audioplay and audioctl (usr/bin), audiod's clients, on libaport.
+$(SYS_OBJ)/audioplay.o: usr/bin/audioplay/audioplay.c \
+                usr/lib/libaport/aport.h usr/lib/libaport/aport_proto.h $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/audioplay: $(SYS_OBJ)/audioplay.o $(APORT_LIB) $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$< $(APORT_LIB))
+
+$(SYS_OBJ)/audioctl.o: usr/bin/audioctl/audioctl.c \
+                usr/lib/libaport/aport.h usr/lib/libaport/aport_proto.h $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/audioctl: $(SYS_OBJ)/audioctl.o $(APORT_LIB) $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$< $(APORT_LIB))
+
+$(SYS_OBJ)/wavgen.o: usr/tests/wavgen.c $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/wavgen: $(SYS_OBJ)/wavgen.o $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$<)
 
 $(SYS_OBJ)/mixtest.o: usr/tests/mixtest.c usr/sbin/audiod/audiod.h \
                 usr/lib/libaport/aport_proto.h $(MLIBC)

@@ -8908,3 +8908,55 @@ The third phase of [the audio interface](#the-audio-interface-devices-audiod-and
   - the errors;
   - a server of its own, on a private socket, killed under a
     connection.
+
+## audioplay, audioctl, and the mix heard (2026-12-17)
+
+The last phase of [the audio interface](#the-audio-interface-devices-audiod-and-ports-decided-2026-12-17)'s
+first milestone:
+
+- **audioplay** (`usr/bin/audioplay`) plays WAV files, or the standard
+  input, through libaport's `ap_play` and `ap_drain`, a connection per
+  file. It reads integer samples of 8, 16, 24 and 32 bits and floats of
+  32 and 64, mono or stereo, at 44.1 or 48 kHz, and gives the server
+  the nearest format it takes: 8 bits widened to s16, 24 to s32, 64
+  narrowed to f32. Extensible headers are read by their subformat, and
+  a data size of 0 or ~0 (a stream) is read to the end. `-l` plays at a
+  level; `-v` says the format, and at the end the frames played and
+  dropped. A ring of 200 ms.
+- **audioctl** (`usr/bin/audioctl`) lists the devices, chooses the one
+  played on (`-d`), and sets a device's level (`-l`, clamped by the
+  server) and mute (`-m`, `-M`). It acts on the device playing, else
+  the first, unless `-u` names one. Any local user may, as audiod
+  allows; nothing keeps the levels across a restart yet.
+- **The capture test is in test-boot, not test-audio** as the plan
+  had it: audiod needs the system booted, which test-audio's kernel
+  alone is not. test-boot's HDA now writes `test-boot.wav` (it was
+  `-audiodev none`). The scene `usr/tests/mixscene.sh` plays into it
+  with audioplay, from tones usr/tests/wavgen writes:
+  1. A 3 kHz marker at half scale.
+  2. 500 Hz at 48 kHz together with 1250 Hz from a 44.1 kHz mono
+     float file at -6.02 dB.
+  3. 700 Hz for 5 s, beside 900 Hz whose player is stopped (SIGSTOP)
+     for a second.
+
+  tools/check-mix.c, on the host, cuts the capture into 20 ms windows,
+  in which each tone is a whole number of cycles so a DFT bin gives
+  its amplitude alone. It finds the marker, then measures:
+  - 500 Hz at half the marker and 1250 Hz at a quarter, each within
+    1 dB, and 6.02 dB apart within 0.5 dB;
+  - everything besides the two tones at least 40 dB down, and nothing
+    clipped;
+  - 700 Hz within 1 dB of its level in every window for 4.5 s;
+  - 900 Hz present, then out for at least 0.4 s, then back.
+
+  Measured: -6.02 and -12.04 dB of the marker, the rest 106 dB down,
+  and 900 Hz out for 0.82 s (the second stopped, less the ring it had
+  written) while 700 Hz played on. The levels come out exact because
+  the path is transparent: the marker is -6.0 dB of full scale, as
+  written.
+- **utiltest** also covers:
+  - audioplay with each format it converts (`-v`'s count, no
+    dropouts), including the standard input;
+  - its refusals (rate, channels, not a WAV file, a level above 0);
+  - audioctl's list, choice, mute and errors;
+  - the three audio pages under `mandoc -Tlint`.

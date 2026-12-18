@@ -1,0 +1,67 @@
+.\" Copyright (c) 2026 Setsuna Software L.C.
+.\" Created: 2026-12-17
+.\" SPDX-License-Identifier: MIT
+.Dd December 17, 2026
+.Dt AUDIOCTL 1
+.Os Belka
+.Sh NAME
+.Nm audioctl
+.Nd list and set the audio devices
+.Sh SYNOPSIS
+.Nm
+.Nm
+.Fl d Ar unit
+.Nm
+.Op Fl u Ar unit
+.Op Fl l Ar dB
+.Op Fl m | Fl M
+.Sh DESCRIPTION
+.Nm
+asks
+.Xr audiod 8
+about the audio devices, chooses the one it plays on, and sets their
+levels.
+With no options it lists the devices, one to a line: the unit (the
+N of
+.Pa /dev/audio/N ) ,
+the device's name, its level and whether it is muted, the range of
+levels, and whether the device is playing or is busy with another
+program.
+A level the device cannot set on its hardware is set in the mix,
+which the list says.
+.Pp
+The options:
+.Bl -tag -width Ds
+.It Fl d Ar unit
+Play on this device from now on.
+.It Fl l Ar dB
+Set the device's level, in decibels; one beyond its range is taken
+as the nearest end.
+.It Fl m
+Mute the device.
+.It Fl M
+Unmute it.
+.It Fl u Ar unit
+The device for
+.Fl l ,
+.Fl m
+and
+.Fl M :
+by default the one playing, else the first.
+.El
+.Pp
+Any local user may change the devices.
+.Xr audiod 8
+does not keep the levels across restarts.
+.Sh EXIT STATUS
+0 on success; 1 if the server cannot be reached or refuses; 2 for a
+usage error.
+.Sh EXAMPLES
+Listing:
+.Bd -literal -offset indent
+$ audioctl
+0 hda -12.00 dB (-95.25 to 0.00 dB) playing
+.Ed
+.Sh SEE ALSO
+.Xr audioplay 1 ,
+.Xr audiod 8

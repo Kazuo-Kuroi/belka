@@ -1,0 +1,43 @@
+.\" Copyright (c) 2026 Setsuna Software L.C.
+.\" Created: 2026-12-17
+.\" SPDX-License-Identifier: MIT
+.Dd December 17, 2026
+.Dt AUDIOPLAY 1
+.Os Belka
+.Sh NAME
+.Nm audioplay
+.Nd play WAV files
+.Sh SYNOPSIS
+.Nm
+.Op Fl v
+.Op Fl l Ar dB
+.Ar file ...
+.Sh DESCRIPTION
+.Nm
+plays each
+.Ar file ,
+in turn, through
+.Xr audiod 8 .
+A
+.Ar file
+of
+.Sq -
+is the standard input.
+It plays integer samples of 8, 16, 24 or 32 bits and floating-point
+samples of 32 or 64 bits, mono or stereo, at 44.1 or 48 kHz.
+.Pp
+The options:
+.Bl -tag -width Ds
+.It Fl l Ar dB
+Play at this level, in decibels, 0 or less: -6 is about half.
+.It Fl v
+Say each file's format, and at its end how many frames were played
+and how many were lost to dropouts.
+.El
+.Sh EXIT STATUS
+0 if every file played; 1 if one could not be read, was not a WAV
+file of a format played, or the server could not be reached; 2 for a
+usage error.
+.Sh SEE ALSO
+.Xr audioctl 1 ,
+.Xr audiod 8

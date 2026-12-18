@@ -647,6 +647,46 @@ check "audiodtest" "audiodtest: 0 failures" /usr/tests/audiodtest
 # a poll loop's wakes, a dropout, the devices, and a server that goes.
 check "aporttest" "aporttest: 0 failures" /usr/tests/aporttest
 
+# audioplay: each sample format it converts, played whole; and what it
+# refuses. audioctl: the list, the device chosen, and its errors.
+for fmt in "8:" "24:" "32:" "32:-F" "64:-F"; do
+        b=${fmt%%:*}
+        /usr/tests/wavgen -b $b ${fmt#*:} -t 100 /tmp/ap$b${fmt#*:}.wav
+done
+check "audioplay 8-bit" "/tmp/ap8.wav: 48000 Hz, 2 channels, 8-bit integer
+/tmp/ap8.wav: 4800 frames, 0 dropped" audioplay -v /tmp/ap8.wav
+check "audioplay 24-bit" "/tmp/ap24.wav: 48000 Hz, 2 channels, 24-bit integer
+/tmp/ap24.wav: 4800 frames, 0 dropped" audioplay -v /tmp/ap24.wav
+check "audioplay 32-bit" "/tmp/ap32.wav: 48000 Hz, 2 channels, 32-bit integer
+/tmp/ap32.wav: 4800 frames, 0 dropped" audioplay -v /tmp/ap32.wav
+check "audioplay float" "/tmp/ap32-F.wav: 48000 Hz, 2 channels, 32-bit float
+/tmp/ap32-F.wav: 4800 frames, 0 dropped" audioplay -v /tmp/ap32-F.wav
+check "audioplay double" "-: 48000 Hz, 2 channels, 64-bit float
+-: 4800 frames, 0 dropped" sh -c 'audioplay -v - < /tmp/ap64-F.wav'
+/usr/tests/wavgen -r 22050 -t 100 /tmp/ap22k.wav
+/usr/tests/wavgen -c 3 -t 100 /tmp/ap3ch.wav
+check "audioplay rate" "audioplay: /tmp/ap22k.wav: 22050 Hz: not 44100 or 48000
+1" sh -c 'audioplay /tmp/ap22k.wav; echo $?'
+check "audioplay channels" "audioplay: /tmp/ap3ch.wav: 3 channels: not 1 or 2
+1" sh -c 'audioplay /tmp/ap3ch.wav; echo $?'
+check "audioplay not wav" "audioplay: /etc/passwd: not a WAV file
+1" sh -c 'audioplay /etc/passwd; echo $?'
+status "audioplay level" 2 audioplay -l 3 /tmp/ap8.wav
+status "audioctl list" 0 sh -c 'audioctl | grep -q "^0 hda .* dB (.* to .* dB)"'
+status "audioctl device" 0 audioctl -d 0
+status "audioctl no device" 1 audioctl -d 6
+status "audioctl no unit" 1 audioctl -u 6 -l 0
+status "audioctl usage" 2 audioctl -u 0
+check "audioctl mute" "muted" sh -c 'audioctl -m && audioctl | grep -o muted; audioctl -M'
+
+# The audio pages, clean under mandoc's lint.
+check "audio manual pages" "" mandoc -Tlint -Wwarning \
+    /usr/share/man/man1/audioplay.1 /usr/share/man/man1/audioctl.1 \
+    /usr/share/man/man8/audiod.8
+
+# The mixing scene, which the host measures in the capture (check-mix).
+status "mixscene" 0 sh /usr/tests/mixscene.sh
+
 # Shared memory: shm_open on /dev/shm (a tmpfs mounted at boot), a
 # buffer passed over a local socket, grown while mapped; MAP_ANON shared.
 check "vfstab: /dev/shm" "swap /dev/shm tmpfs" awk '$2 == "/dev/shm" { print $1, $2, $3 }' /etc/mnttab
