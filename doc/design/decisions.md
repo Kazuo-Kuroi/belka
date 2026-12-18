@@ -9064,15 +9064,18 @@ it has are Linux's or unsafe: `uunshare`, `uchroot` and `bwrap` use
 namespaces, and `ethereal` builds on the host itself, which it warns
 damages the host. Each mounts the package tree and the cache inside
 the build root. bash (with libedit) is a small port; namespaces are
-not to be emulated. So a Belka style is one of:
-- `chroot(2)` with a loopback mount (as Solaris's lofs) to show the
-  package tree and cache inside the build root: Belka has no such
-  file system yet; or
-- packages built at first on a Linux host for Belka (cross), and
-  native later.
+not to be emulated. The two ways were `chroot(2)` with a loopback
+mount, or building at first on a Linux host for Belka (cross).
+
+**Decided (2026-12-18): packages are built on Belka, and bind mounts
+gate it.** Belka's style for xbps-src is `chroot(2)` with bind mounts
+(a loopback file system, as Solaris's lofs, showing a directory again
+at another place) putting the package tree and the cache inside the
+build root. Bind mounts are a prerequisite: native package building
+does not start until the kernel has them. No Linux host builds
+Belka's packages.
 
 **Open, to settle when the work starts:**
-- Which of those two the first packages are built with.
 - The manual pages' fileset: world's, or their own.
 - A new kernel is in place only after a boot, so applying one at boot
   needs one more reboot into it, made by sysinstall; the previous
@@ -9084,3 +9087,18 @@ not to be emulated. So a Belka style is one of:
 
 **Not decided by this:** the order of work. An installer for a fresh
 disk would use the same filesets and manifests.
+
+## ISO 9660 Level 3 file sections (2026-12-18)
+
+Follow consecutive directory records of a single file in section order,
+including records separated by sector padding. Check the identifier,
+flags, and extent bounds before reporting one directory entry. Record
+the total length in 64 bits and derive allocated blocks from each
+section's length. The first record supplies Rock Ridge metadata.
+
+Lookup builds an immutable array of file and volume offsets for each
+multi-extent file. Page fills use the array to find the starting
+section and read through any boundary inside the page. Cached Rock
+Ridge hard links compare the complete map before sharing vnode identity.
+This extends the [initial contiguous-file profile](#iso-9660-and-rock-ridge-mounts-2026-12-17).
+[ECMA-119, §7.5 and §10.3](https://ecma-international.org/wp-content/uploads/ECMA-119_5th_edition_december_2024.pdf)
