@@ -31,6 +31,7 @@ extern const struct vfsops tmpfs_vfsops;
 extern const struct vfsops ext2fs_vfsops;
 extern const struct vfsops xfs_vfsops;
 extern const struct vfsops dosfs_vfsops;
+extern const struct vfsops iso9660_vfsops;
 extern const struct vfsops devfs_vfsops;
 extern const struct vfsops procfs_vfsops;
 
@@ -41,6 +42,7 @@ const struct vfssw vfssw[] = {
         { "devfs", &devfs_vfsops },
         { "proc", &procfs_vfsops },
         { "xfs", &xfs_vfsops },
+        { "iso9660", &iso9660_vfsops },
         { NULL, NULL }
 };
 

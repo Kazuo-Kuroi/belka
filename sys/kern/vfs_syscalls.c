@@ -768,7 +768,7 @@ sys_mount(const uint64_t *args, uint64_t *rv __unused)
             sizeof(fstype), NULL)) != 0)
                 return error == ENAMETOOLONG ? EINVAL : error;
         if (strcmp(fstype, "ext2fs") == 0 || strcmp(fstype, "dosfs") == 0 ||
-            strcmp(fstype, "xfs") == 0) {
+            strcmp(fstype, "xfs") == 0 || strcmp(fstype, "iso9660") == 0) {
                 if ((error = upath_lookup(AT_FDCWD, args[0], FOLLOW,
                     &vp)) != 0)
                         return error;
@@ -800,6 +800,8 @@ sys_mount(const uint64_t *args, uint64_t *rv __unused)
                 }
                 if (fstype[0] == 'x')
                         data = &xa;
+                else if (fstype[0] == 'i')
+                        data = bd;
                 else
                         data = fstype[0] == 'e' ? (const void *)&ea :
                             (const void *)&da;

@@ -1,0 +1,23 @@
+# Copyright (c) 2026 Setsuna Software L.C.
+# Created: 2026-12-17
+# SPDX-License-Identifier: MIT
+
+expect #\x20 60000
+send mkdir -p /mnt/plain /mnt/rock /mnt/iso4k /mnt/bad\r
+expect #\x20
+send mount /dev/vd1 /mnt/plain && cat /mnt/plain/plain.txt\r
+expect \r\nplain ISO\r\n
+send mount -F iso9660 /dev/vd2 /mnt/rock && /mnt/rock/isotest /mnt/rock\r
+expect \r\nisotest passed\r\n 30000
+send mount -F iso9660 /dev/nvd0 /mnt/iso4k && /mnt/iso4k/isotest /mnt/iso4k\r
+expect \r\nisotest passed\r\n 30000
+send mount -F iso9660 /dev/vd3 /mnt/bad; echo bad-$?\r
+expect \r\nbad-1\r\n
+send (cd /mnt/rock && umount /mnt/rock); echo busy-$?\r
+expect \r\nbusy-1\r\n
+send umount /mnt/iso4k && umount /mnt/rock && umount /mnt/plain && echo unmounted\r
+expect \r\nunmounted\r\n
+send mount -F iso9660 /dev/vd2 /mnt/rock && umount /mnt/rock && echo remounted\r
+expect \r\nremounted\r\n
+send halt\r
+expect halted 30000

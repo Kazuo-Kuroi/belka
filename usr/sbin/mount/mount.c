@@ -27,10 +27,10 @@
  *   special  fsckdev  mount_point  type  fsckpass  at_boot  options
  *
  * where at_boot is "yes" or "no"; fsckdev and fsckpass are for fsck,
- * which Belka does not have yet. The ext2fs, dosfs (FAT), and xfs types need a
- * disk's block device (/dev/vd1) as special; tmpfs takes any name
+ * which Belka does not have yet. The ext2fs, dosfs (FAT), xfs, and iso9660
+ * types need a disk's block device (/dev/vd1) as special; tmpfs takes any name
  * ("swap"). A disk with no type given is what its first sectors say
- * (XFS, ext2, or FAT), else taken to be ext2.
+ * (XFS, ext2, FAT, or ISO 9660), else taken to be ext2.
  */
 
 #define _DEFAULT_SOURCE
@@ -177,7 +177,7 @@ parse_opts(char *opts, int *rdonly, int *xflags)
 }
 
 /*
- * Identify XFS, ext2 or FAT by their on-disk signatures. A full 4 KiB
+ * Identify disk filesystems by their on-disk signatures. A full 4 KiB
  * read also covers block devices with 4 KiB logical sectors.
  */
 static const char *
@@ -203,6 +203,23 @@ probe(const char *special, unsigned int *xfs_version)
                     (bps & (bps - 1)) == 0 && b[13] != 0)
                         type = "dosfs";
         }
+        for (off_t off = 16 * 2048; type == NULL && off < 256 * 2048;
+            off += sizeof(b)) {
+                ssize_t n = pread(fd, b, sizeof(b), off);
+
+                for (ssize_t pos = 0; pos + 7 <= n; pos += 2048) {
+                        if (memcmp(b + pos + 1, "CD001", 5) != 0 ||
+                            b[pos] == 255)
+                                goto out;
+                        if (b[pos] == 1 && b[pos + 6] == 1) {
+                                type = "iso9660";
+                                goto out;
+                        }
+                }
+                if (n < (ssize_t)sizeof(b))
+                        break;
+        }
+out:
         close(fd);
         return type;
 }

@@ -8960,3 +8960,26 @@ first milestone:
   - its refusals (rate, channels, not a WAV file, a level above 0);
   - audioctl's list, choice, mute and errors;
   - the three audio pages under `mandoc -Tlint`.
+
+## ISO 9660 and Rock Ridge mounts (2026-12-17)
+
+The `iso9660` VFS mounts a block device read-only through the standard
+mount syscall. The primary volume descriptor supplies the root and
+logical block size. Volume descriptors and directory-record boundaries
+use ISO logical sectors. Buffered I/O converts byte offsets to the
+device's sector size independently of either ISO unit.
+
+The root System Use field identifies Rock Ridge through SUSP SP and ER.
+The reader assembles NM and SL fragments, follows bounded CE
+continuations, parses PX and TF, and resolves deep directory relocation
+through CL and PL while hiding RE placeholders. Set-ID bits from the
+disc are cleared. Special-file entries remain uninstantiated.
+
+Directories use their data offset as vnode identity. Other entries use
+the Rock Ridge file serial when available, or the directory record's
+offset. Immutable file data fills the normal vnode page cache and
+supports private mappings. The mount mutex protects vnode identity and
+does not cover directory reads or file I/O.
+
+The initial media profile uses one primary ISO volume and contiguous
+file extents. [Supported formats and mount examples](../iso9660.md)

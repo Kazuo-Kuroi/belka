@@ -42,6 +42,7 @@ make xfs-native-tools   # build the Belka native image formatter and checker
 make test-xfs-native    # check native image creation and metadata on the host
 make test-xfs-migration # exercise stock V4 and native copies in both directions
 make test-xfs-root      # boot the native root and recover it after an abrupt halt
+make test-iso9660       # ISO 9660 and Rock Ridge on 512-byte and 4 KiB devices
 make live-image         # a USB stick image: write it with dd, boot it
 ```
 
@@ -219,7 +220,7 @@ downloads a pinned, checksummed Limine release into `build/`.
 | `sys/dev/ic` | drivers for chips, independent of the bus |
 | `sys/dev/acpi`, `sys/dev/pci` | ACPI tables, PCI bus support |
 | `sys/dev/virtio` | virtio transport, virtqueues, and drivers |
-| `sys/fs` | file systems: tmpfs, ext2, FAT (dosfs), stock XFS V4 and Belka native XFS |
+| `sys/fs` | file systems: tmpfs, ext2, FAT (dosfs), ISO 9660 with Rock Ridge, stock XFS V4 and Belka native XFS |
 | `sys/netinet` | IPv4, ICMP and ARP, as the `/dev/ip` STREAMS driver, and UDP and TCP as `/dev/udp` and `/dev/tcp` |
 | `sys/arch/amd64/amd64` | amd64 machine-dependent code |
 | `sys/arch/amd64/include/machine` | amd64 headers (`<machine/...>`) |

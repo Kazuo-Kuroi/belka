@@ -560,7 +560,7 @@ $(LIBC_DBGDIR)/fwdtest: usr/tests/fwdtest.c sys/sys/spf.h
 # tztest's expected lines.
 $(LIBC_DBGDIR)/tztest: usr/tests/tztest-expect.h
 
-$(LIBC_DBGBINS): $(LIBC_DBGDIR)/%: usr/tests/%.c $(LIBC_PROG_DEPS) \
+$(LIBC_DBGBINS) $(LIBC_DBGDIR)/isotest: $(LIBC_DBGDIR)/%: usr/tests/%.c $(LIBC_PROG_DEPS) \
                 $(TESTLIB)
 	@mkdir -p $(LIBC_DBGDIR)
 	$(LIBC_CC) $(LIBC_CFLAGS) -fno-pic -fno-pie \
@@ -808,6 +808,32 @@ test-console: $(BOOT_ISO) $(ROOT_DEPS) $(CONDRIVE) usr/tests/console.script \
 	    $(BUILD)/test-console-serial.log \
 	    $(QEMU) $(call QEMU_ROOT_FLAGS,$(ROOT_CON_IMG)) -cdrom $(BOOT_ISO)
 	$(E2FSCK) -fn $(ROOT_CON_IMG)
+
+ISO9660_TEST_DIR := $(BUILD)/iso9660-test
+
+$(ISO9660_TEST_DIR)/boot.iso: $(KERNEL) $(LIMINE_DIR)/.stamp tools/mkiso.sh
+	@mkdir -p $(dir $@)
+	sh tools/mkiso.sh $(KERNEL) $(LIMINE_DIR) 0 "debugexit single init=/bin/sh" $@
+
+.PHONY: test-iso9660
+test-iso9660: $(ISO9660_TEST_DIR)/boot.iso $(ROOT_DEPS) $(CONDRIVE) \
+          $(LIBC_DBGDIR)/isotest usr/tests/iso9660.script \
+          tools/mkiso9660-test.sh tools/console-test.sh
+	sh tools/mkiso9660-test.sh $(ISO9660_TEST_DIR) $(LIBC_DBGDIR)/isotest
+	sh tools/mkroot.sh $(ISO9660_TEST_DIR)/root.img $(SYS_DIR) $(LIBC_SODIR)
+	sh tools/console-test.sh $(CONDRIVE) usr/tests/iso9660.script \
+	    $(ISO9660_TEST_DIR)/serial.log $(QEMU) \
+	    $(call QEMU_ROOT_FLAGS,$(ISO9660_TEST_DIR)/root.img,$(comma)restrict=on) \
+	    -cdrom $(ISO9660_TEST_DIR)/boot.iso \
+	    -drive file=$(ISO9660_TEST_DIR)/plain.iso,if=none,id=iso1,format=raw,readonly=on \
+	    -device virtio-blk-pci,drive=iso1,disable-legacy=on \
+	    -drive file=$(ISO9660_TEST_DIR)/rock.iso,if=none,id=iso2,format=raw,readonly=on \
+	    -device virtio-blk-pci,drive=iso2,disable-legacy=on \
+	    -drive file=$(ISO9660_TEST_DIR)/bad.iso,if=none,id=iso3,format=raw,readonly=on \
+	    -device virtio-blk-pci,drive=iso3,disable-legacy=on \
+	    -drive file=$(ISO9660_TEST_DIR)/rock-4k.iso,if=none,id=iso4,format=raw,readonly=on \
+	    -device nvme,serial=belka-iso9660,id=isonvme \
+	    -device nvme-ns,bus=isonvme,drive=iso4,logical_block_size=4096,physical_block_size=4096
 
 # Host-only journal format regressions and an offline image inspector.
 XFS_LOGCHECK    := build/tools/xfs-logcheck
