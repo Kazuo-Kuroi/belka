@@ -1495,12 +1495,13 @@ $(SYS_DIR)/pcmtest: $(SYS_OBJ)/pcmtest.o $(SYS_DYNDEPS)
 	$(call SYS_DYNLINK,$<)
 
 # libaport (usr/lib/libaport): the ports protocol, audiod's and its
-# clients' (aport_proto.h); a static library.
+# clients' (aport_proto.h), and the clients' side (aport.h); a static
+# library.
 APORT_SRCS      := $(wildcard usr/lib/libaport/*.c)
 APORT_OBJS      := $(patsubst usr/lib/libaport/%.c,$(SYS_OBJ)/libaport/%.o,$(APORT_SRCS))
 APORT_LIB       := $(SYS_DIR)/libaport.a
 
-$(SYS_OBJ)/libaport/%.o: usr/lib/libaport/%.c \
+$(SYS_OBJ)/libaport/%.o: usr/lib/libaport/%.c usr/lib/libaport/aport.h \
                 usr/lib/libaport/aport_proto.h $(MLIBC)
 	@mkdir -p $(dir $@)
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
@@ -1531,6 +1532,13 @@ $(SYS_OBJ)/audiodtest.o: usr/tests/audiodtest.c \
 	@mkdir -p $(dir $@)
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
 $(SYS_DIR)/audiodtest: $(SYS_OBJ)/audiodtest.o $(APORT_LIB) $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$< $(APORT_LIB))
+
+$(SYS_OBJ)/aporttest.o: usr/tests/aporttest.c usr/lib/libaport/aport.h \
+                usr/lib/libaport/aport_proto.h $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/aporttest: $(SYS_OBJ)/aporttest.o $(APORT_LIB) $(SYS_DYNDEPS)
 	$(call SYS_DYNLINK,$< $(APORT_LIB))
 
 $(SYS_OBJ)/shmtest.o: usr/tests/shmtest.c $(MLIBC)

@@ -643,6 +643,10 @@ check "mixtest" "mixtest: 0 failures" /usr/tests/mixtest
 # and the device let go when nothing plays.
 check "audiodtest" "audiodtest: 0 failures" /usr/tests/audiodtest
 
+# libaport, the clients' library, on that server: played and drained,
+# a poll loop's wakes, a dropout, the devices, and a server that goes.
+check "aporttest" "aporttest: 0 failures" /usr/tests/aporttest
+
 # Shared memory: shm_open on /dev/shm (a tmpfs mounted at boot), a
 # buffer passed over a local socket, grown while mapped; MAP_ANON shared.
 check "vfstab: /dev/shm" "swap /dev/shm tmpfs" awk '$2 == "/dev/shm" { print $1, $2, $3 }' /etc/mnttab

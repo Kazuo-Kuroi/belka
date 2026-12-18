@@ -8874,3 +8874,37 @@ The second phase of [the audio interface](#the-audio-interface-devices-audiod-an
 - **Left**: a device plugged in while another plays is not taken up
   until that one closes or is chosen. There is no saved level across
   restarts; audioctl, in the tools phase, will set them at boot.
+
+## libaport: the clients' library (2026-12-17)
+
+The third phase of [the audio interface](#the-audio-interface-devices-audiod-and-ports-decided-2026-12-17),
+`usr/lib/libaport/aport.h`, a static library as libdisplay is:
+
+- **One handle, `struct aport`, for a connection,** which may open one
+  port, as the server allows; a program that only lists devices or
+  sets levels (audioctl) uses it without a port. `ap_connect(NULL)`
+  takes `$AUDIOD_SOCKET`, else `/var/run/audiod.sock`, and says
+  `AP_HELLO` itself.
+- **Two ways to play.** `ap_play` writes all it is given, starting the
+  port once the ring is full and waiting for wakes as it plays; then
+  `ap_drain` waits for the last frame. A program with its own poll
+  loop polls `ap_fd`, takes what came with `ap_event`, and writes
+  what `ap_fillable` allows with `ap_write`.
+- **Events** that come while a request waits for its reply are kept, in
+  order, for `ap_event`: 16 of them, the oldest dropped past that, and
+  a wake not kept twice. `ap_drain` drops an earlier drain's event.
+- **The position** (`ap_position`) is read from the ring under its
+  sequence count; EAGAIN until the server has published one.
+- **Errors** are -1 with errno: the server's error, or EPIPE once it
+  has gone (a reply out of step is taken as gone too). The ring stays
+  mapped until `ap_close`, so writes after the server goes are
+  harmless.
+- **The test**, aporttest (test-boot), uses only the library:
+  - a second of tone through `ap_play` takes about a second, its
+    position moving at the clock's rate, and drains to its last frame;
+  - the poll loop's wakes, at the fill point;
+  - a dropout seen as an event, then stop and flush;
+  - the devices and their mute;
+  - the errors;
+  - a server of its own, on a private socket, killed under a
+    connection.

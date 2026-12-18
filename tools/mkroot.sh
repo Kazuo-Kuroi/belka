@@ -484,6 +484,7 @@ if [ $test -eq 1 ]; then
         install_prog pcmtest usr/tests/pcmtest
         install_prog mixtest usr/tests/mixtest
         install_prog audiodtest usr/tests/audiodtest
+        install_prog aporttest usr/tests/aporttest
         install_prog dmtest usr/tests/dmtest
         install_prog uktest usr/tests/uktest
         install_prog uvnettest usr/tests/uvnettest
