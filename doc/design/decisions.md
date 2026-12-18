@@ -8983,3 +8983,83 @@ does not cover directory reads or file I/O.
 
 The initial media profile uses one primary ISO volume and contiguous
 file extents. [Supported formats and mount examples](../iso9660.md)
+
+## sysinstall and packages: the base in filesets, xbps for /opt (decided 2026-12-17)
+
+**Direction**, filling in [the file system hierarchy](#the-file-system-hierarchy-2026-11-23)'s
+"the manifest ... and the package manager are to come". Its split
+stands: the base is installed and updated whole by its own tool, never
+by the package manager, and the package manager owns `/opt`,
+`/etc/opt` and `/var/opt` and nothing else. Neither SVR4 packaging nor
+IPS.
+
+- **sysinstall**, the base's tool, installs, updates and removes
+  *filesets*: named sets of files, each an archive with a manifest
+  (every file's path, hash, mode and owner) under a signed release.
+  ```
+  sysinstall -u world                  update the base system
+  sysinstall -i ukiyoe                 add a fileset not installed
+  sysinstall -d personality_unixware   remove one
+  ```
+  The manifests are the manifest the hierarchy promised, so verifying
+  the base against them, and listing what is installed, come with it.
+  Removing a fileset takes exactly what its manifest lists, and is
+  refused while another installed fileset needs it.
+- **The filesets:**
+  - `world`: the base userland tools, mlibc and the other core
+    software, released and updated as one version.
+  - Everything else is a fileset of its own, outside world: Ukiyo-e,
+    an X server, a web server, games, and personalities such as
+    `personality_unixware`.
+- **Updates are applied at the next boot.** `sysinstall -u` and `-i`
+  fetch, check and stage the files; `-d` stages the removal. The
+  change is made at the next boot, early, before the system's
+  services start, by sysinstall itself, a static program in `/sbin`
+  so that it runs whatever state the shared libraries are in. Nothing
+  in use is replaced under a running system.
+- **Configuration:** a fileset writes `/etc/defaults`, and in `/etc`
+  only files that do not exist yet. A changed `/etc` file is never
+  overwritten; rc.conf already reads the defaults first and the
+  administrator's file over them.
+- **Trust:** each release's manifest is signed with ed25519 (in the
+  manner of signify), and every file is checked against its hash. So
+  releases may come over plain HTTP or from a local disk, and the
+  base needs no TLS to update itself.
+- **Packages for outside software: xbps**, BSD-licensed, changed to
+  Belka's paths:
+  - It installs under the one `/opt` prefix (`/opt/bin`, `/opt/lib`,
+    ...). Packages are built with that prefix and RUNPATH `/opt/lib`.
+  - Its database, keys and cache go to `/var/opt/xbps`, not
+    `/var/db/xbps` and `/var/cache/xbps`: `/var/db` is the base's.
+  - Its configuration goes to `/etc/opt/xbps.d`.
+  - Its repository signatures move from RSA through OpenSSL to
+    ed25519, the same verifier as sysinstall's; other choices are open
+    if that proves hard.
+  - Installed filesets are made known to it as virtual packages,
+    naming the shared libraries each provides, so packages can depend
+    on libc or on Ukiyo-e's libraries, and xbps neither thinks them
+    missing nor installs what needs a fileset that is not there.
+- **Building packages: xbps-src**, Void's builder, for now.
+
+**Open, to settle when the work starts:**
+- Which fileset the kernel is in, `world` or one of its own, and the
+  compiler toolchain and the manual pages likewise. A new kernel is
+  in place only after a boot, so applying one at boot needs one more
+  reboot into it, made by sysinstall; the previous kernel is kept in
+  `/stand` to boot from.
+- What survives an apply cut short (a journal of what was done, so
+  the next boot finishes or undoes it), and whether the previous world
+  is kept to roll back to.
+- Where staged files and sysinstall's records live: under `/var/adm`,
+  the base's administrative state.
+- xbps's other needs: libarchive and zlib, and HTTPS in its libfetch,
+  which the signatures make optional. Whether it calls `posix_spawn`,
+  which Belka has not approved.
+- xbps-src needs bash and, as far as is known, Linux's user
+  namespaces for its build sandboxes: whether packages are built at
+  first on a Linux host for Belka (cross), and native later.
+- Per-user installs in `/opt/people/USER` do not come from xbps for
+  free: a package is built for one prefix.
+
+**Not decided by this:** the order of work. An installer for a fresh
+disk would use the same filesets and manifests.
