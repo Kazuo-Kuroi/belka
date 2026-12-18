@@ -9008,6 +9008,7 @@ IPS.
 - **The filesets:**
   - `world`: the base userland tools, mlibc and the other core
     software, released and updated as one version.
+  - `kernel` and `compiler` (the toolchain) are filesets of their own.
   - Everything else is a fileset of its own, outside world: Ukiyo-e,
     an X server, a web server, games, and personalities such as
     `personality_unixware`.
@@ -9017,6 +9018,9 @@ IPS.
   services start, by sysinstall itself, a static program in `/sbin`
   so that it runs whatever state the shared libraries are in. Nothing
   in use is replaced under a running system.
+- **Staging** is `/var/adm/staging`, under the base's administrative
+  state, on the root file system, so the apply is renames.
+- **The previous world is kept** by default, to roll back to.
 - **Configuration:** a fileset writes `/etc/defaults`, and in `/etc`
   only files that do not exist yet. A changed `/etc` file is never
   overwritten; rc.conf already reads the defaults first and the
@@ -9041,25 +9045,42 @@ IPS.
     missing nor installs what needs a fileset that is not there.
 - **Building packages: xbps-src**, Void's builder, for now.
 
+**xbps checked** (its source at b834536, 2026-11-03; BSD 2-clause):
+- **No `posix_spawn`**, which would have ended this plan: it runs
+  package scripts with `fork` and `execv`, `chroot`ing first for
+  another root directory (`lib/external/fexec.c`). Linux's namespaces
+  are only in two optional helpers for building, `xbps-uunshare` and
+  `xbps-uchroot`, which Belka does without.
+- **Its needs:** libarchive 3.3.3 or later and OpenSSL or LibreSSL,
+  both found by pkg-config. The RSA signatures (`lib/verifysig.c`,
+  `bin/xbps-rindex/sign.c`, `lib/pubkey2fp.c`) are what ed25519
+  replaces; hashing (`lib/util_hash.c`) and HTTPS in its libfetch
+  (`lib/fetch`, `lib/download.c`) use OpenSSL too. With hashes and TLS
+  taken elsewhere or left out, OpenSSL is not needed.
+
+**xbps-src's sandbox:** it runs each build through a script,
+`common/chroot-style/NAME.sh`, chosen by `XBPS_CHROOT_CMD`. The four
+it has are Linux's or unsafe: `uunshare`, `uchroot` and `bwrap` use
+namespaces, and `ethereal` builds on the host itself, which it warns
+damages the host. Each mounts the package tree and the cache inside
+the build root. bash (with libedit) is a small port; namespaces are
+not to be emulated. So a Belka style is one of:
+- `chroot(2)` with a loopback mount (as Solaris's lofs) to show the
+  package tree and cache inside the build root: Belka has no such
+  file system yet; or
+- packages built at first on a Linux host for Belka (cross), and
+  native later.
+
 **Open, to settle when the work starts:**
-- Which fileset the kernel is in, `world` or one of its own, and the
-  compiler toolchain and the manual pages likewise. A new kernel is
-  in place only after a boot, so applying one at boot needs one more
-  reboot into it, made by sysinstall; the previous kernel is kept in
-  `/stand` to boot from.
-- What survives an apply cut short (a journal of what was done, so
-  the next boot finishes or undoes it), and whether the previous world
-  is kept to roll back to.
-- Where staged files and sysinstall's records live: under `/var/adm`,
-  the base's administrative state.
-- xbps's other needs: libarchive and zlib, and HTTPS in its libfetch,
-  which the signatures make optional. Whether it calls `posix_spawn`,
-  which Belka has not approved.
-- xbps-src needs bash and, as far as is known, Linux's user
-  namespaces for its build sandboxes: whether packages are built at
-  first on a Linux host for Belka (cross), and native later.
-- Per-user installs in `/opt/people/USER` do not come from xbps for
-  free: a package is built for one prefix.
+- Which of those two the first packages are built with.
+- The manual pages' fileset: world's, or their own.
+- A new kernel is in place only after a boot, so applying one at boot
+  needs one more reboot into it, made by sysinstall; the previous
+  kernel is kept in `/stand` to boot from.
+- What survives an apply cut short: a journal of what was done, so
+  the next boot finishes or undoes it.
+- **Tabled:** per-user installs in `/opt/people/USER`, which do not
+  come from xbps for free (a package is built for one prefix).
 
 **Not decided by this:** the order of work. An installer for a fresh
 disk would use the same filesets and manifests.
