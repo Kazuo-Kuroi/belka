@@ -5,7 +5,7 @@
  */
 
 /*
- * Recoverable text passwd/shadow/group updates under the lckpwdf lock.
+ * Recoverable account and UID history updates under the lckpwdf lock.
  * Backups and staged copies stay on the same file system in a root-only
  * directory. A durable ready marker precedes publication. Recovery rolls
  * back unless a committed marker records completion of all renames.
@@ -23,9 +23,10 @@
 #define JOURNAL "/etc/.accttxn"
 #define READY JOURNAL "/ready"
 #define COMMITTED JOURNAL "/committed"
+#define UID_HISTORY_ABSENT JOURNAL "/uid-history.absent"
 
 const char *const acct_files[ACCT_FILES] = {
-        "/etc/passwd", "/etc/shadow", "/etc/group"
+        "/etc/passwd", "/etc/shadow", "/etc/group", "/etc/uid.history"
 };
 
 static void
@@ -72,6 +73,8 @@ discard_journal(void)
                 if (unlink(path) != 0 && errno != ENOENT)
                         return -1;
         }
+        if (unlink(UID_HISTORY_ABSENT) != 0 && errno != ENOENT)
+                return -1;
         if (unlink(READY) != 0 && errno != ENOENT)
                 return -1;
         if (unlink(COMMITTED) != 0 && errno != ENOENT)
@@ -100,7 +103,17 @@ recover(void)
         if (ready < 0 || committed < 0)
                 return -1;
         if (ready && !committed) {
+                int history_absent = exists(UID_HISTORY_ABSENT);
+
+                if (history_absent < 0)
+                        return -1;
                 for (int i = 0; i < ACCT_FILES; i++) {
+                        if (i == ACCT_UID_HISTORY && history_absent) {
+                                if (unlink(acct_files[i]) != 0 &&
+                                    errno != ENOENT)
+                                        return -1;
+                                continue;
+                        }
                         journal_path(path, sizeof(path), i, "old");
                         if (rename(path, acct_files[i]) != 0 &&
                             errno != ENOENT)
@@ -133,6 +146,22 @@ acct_unlock(void)
         ulckpwdf();
 }
 
+static int
+create_marker(const char *path)
+{
+        int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+        int saved;
+
+        if (fd < 0)
+                return -1;
+        if (fsync(fd) == 0)
+                return close(fd);
+        saved = errno;
+        close(fd);
+        errno = saved;
+        return -1;
+}
+
 /* Create and persist one complete replacement before publishing anything. */
 static int
 stage_file(int index, const char *text)
@@ -142,11 +171,17 @@ stage_file(int index, const char *text)
         size_t size = strlen(text), written = 0;
         int fd = -1, result = -1, saved;
 
-        if (stat(acct_files[index], &st) != 0)
-                return -1;
-        journal_path(path, sizeof(path), index, "old");
-        if (link(acct_files[index], path) != 0)
-                return -1;
+        if (stat(acct_files[index], &st) == 0) {
+                journal_path(path, sizeof(path), index, "old");
+                if (link(acct_files[index], path) != 0)
+                        return -1;
+        } else {
+                if (index != ACCT_UID_HISTORY || errno != ENOENT ||
+                    create_marker(UID_HISTORY_ABSENT) != 0)
+                        return -1;
+                st.st_uid = st.st_gid = 0;
+                st.st_mode = 0600;
+        }
         journal_path(path, sizeof(path), index, "new");
         fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
         if (fd < 0)
@@ -176,23 +211,14 @@ int
 acct_commit(const char *const text[ACCT_FILES])
 {
         char path[80];
-        int fd, saved;
+        int saved;
 
         if (mkdir(JOURNAL, 0700) != 0)
                 return -1;
         for (int i = 0; i < ACCT_FILES; i++)
                 if (stage_file(i, text[i]) != 0)
                         goto failed;
-        fd = open(READY, O_WRONLY | O_CREAT | O_EXCL, 0600);
-        if (fd < 0)
-                goto failed;
-        if (fsync(fd) != 0) {
-                saved = errno;
-                close(fd);
-                errno = saved;
-                goto failed;
-        }
-        if (close(fd) != 0 || sync_directory(JOURNAL) != 0 ||
+        if (create_marker(READY) != 0 || sync_directory(JOURNAL) != 0 ||
             sync_directory("/etc") != 0)
                 goto failed;
         for (int i = 0; i < ACCT_FILES; i++) {

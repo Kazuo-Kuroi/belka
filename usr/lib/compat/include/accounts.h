@@ -7,7 +7,9 @@
 #ifndef BELKA_ACCOUNTS_H
 #define BELKA_ACCOUNTS_H
 
-#define ACCT_FILES 3
+#define ACCT_DATABASES 3
+#define ACCT_UID_HISTORY ACCT_DATABASES
+#define ACCT_FILES (ACCT_DATABASES + 1)
 
 extern const char *const acct_files[ACCT_FILES];
 

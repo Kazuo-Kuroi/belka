@@ -9102,3 +9102,19 @@ section and read through any boundary inside the page. Cached Rock
 Ridge hard links compare the complete map before sharing vnode identity.
 This extends the [initial contiguous-file profile](#iso-9660-and-rock-ridge-mounts-2026-12-17).
 [ECMA-119, §7.5 and §10.3](https://ecma-international.org/wp-content/uploads/ECMA-119_5th_edition_december_2024.pdf)
+
+## Local UID history (2026-12-18)
+
+Account administration keeps a root-only `/etc/uid.history` with one
+issued UID per line. Image assembly seeds the file from the installed
+passwd records. An account operation merges live UIDs before editing
+those records, which also seeds an older installation on its first
+account update. Deletion and UID changes retain the old UID. Automatic
+allocation and explicit UID changes consult the history. The same
+account may keep its current UID.
+
+The password-file lock and account transaction cover the history.
+A marker records first creation on an older root so rollback restores
+the previous absence of the file. Recovery also accepts three-file
+journals from the earlier account tools. Preserve the history with
+backups and retained file ownership across reinstalls.

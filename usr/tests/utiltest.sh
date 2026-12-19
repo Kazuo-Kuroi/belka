@@ -378,8 +378,23 @@ status "patch mismatch" 1 sh -c 'printf "unrelated\n" > mismatch && patch -f mis
 check "patch mismatch preserved" unrelated cat mismatch
 status "patch rejects" 0 test -s mismatch.rej
 
-# Local account administration uses passwd/shadow/group as one transaction.
+# New images reserve all installed UIDs. Simulate interrupted creation of
+# the history on a pre-upgrade image, then let groupadd seed it from passwd.
+awk -F: 'NF == 7 { print $3 }' /etc/passwd | sort -nu > account-base-uids
+status "base UIDs seeded" 0 cmp account-base-uids /etc/uid.history
+check "UID history mode" 600 stat -f %Lp /etc/uid.history
+status "simulate a root from before UID history" 0 rm /etc/uid.history
+mkdir -m 700 /etc/.accttxn
+ln /etc/passwd /etc/.accttxn/0.old
+ln /etc/shadow /etc/.accttxn/1.old
+ln /etc/group /etc/.accttxn/2.old
+touch /etc/.accttxn/uid-history.absent /etc/.accttxn/ready
+printf '59999\n' > /etc/uid.history
+status "UID history first publication rollback" 0 acctrecover
+status "UID history restored to absent" 1 test -e /etc/uid.history
 status "groupadd" 0 groupadd -g 2200 acct-primary
+status "first transaction seeds legacy UIDs" 0 cmp account-base-uids /etc/uid.history
+check "upgraded UID history mode" 600 stat -f %Lp /etc/uid.history
 status "groupadd supplementary" 0 groupadd -g 2201 acct-extra
 status "useradd" 0 useradd -m -u 2200 -g acct-primary -G acct-extra -s /bin/tcsh -c 'Account test' acct-test
 check "useradd uid" 2200 id -u acct-test
@@ -414,6 +429,19 @@ status "userdel" 0 userdel acct-final
 status "userdel passwd absent" 1 id acct-final
 status "userdel shadow absent" 1 sh -c 'grep -q "^acct-final:" /etc/shadow'
 check "userdel removes supplementary" "" awk -F: '$1 == "acct-extra" { print $4 }' /etc/group
+status "old UID retired by usermod" 1 useradd -u 2200 acct-reuse
+status "deleted UID cannot be assigned explicitly" 1 useradd -u 2203 acct-reuse
+status "automatic UID on first creation" 0 useradd acct-cycle
+retired_uid=$(id -u acct-cycle)
+status "delete automatic UID" 0 userdel acct-cycle
+status "recreate login after deletion" 0 useradd acct-cycle
+fresh_uid=$(id -u acct-cycle)
+status "recreated login receives a fresh UID" 0 test "$retired_uid" != "$fresh_uid"
+status "useradd rejects retired automatic UID" 1 useradd -u "$retired_uid" acct-reuse
+status "usermod rejects retired automatic UID" 1 usermod -u "$retired_uid" acct-cycle
+check "rejected usermod preserves UID" "$fresh_uid" id -u acct-cycle
+status "usermod may keep the same UID" 0 usermod -u "$fresh_uid" acct-cycle
+status "remove recreated login" 0 userdel acct-cycle
 status "groupdel primary" 0 groupdel acct-primary-new
 status "groupdel supplementary" 0 groupdel acct-extra
 status "account journal clean" 1 test -e /etc/.accttxn
@@ -423,17 +451,23 @@ status "home separately removable" 0 rmdir /usr/people/acct-test
 cp /etc/passwd account-passwd-before
 cp /etc/shadow account-shadow-before
 cp /etc/group account-group-before
+cp /etc/uid.history account-history-before
 mkdir -m 700 /etc/.accttxn
 ln /etc/passwd /etc/.accttxn/0.old
 ln /etc/shadow /etc/.accttxn/1.old
 ln /etc/group /etc/.accttxn/2.old
+ln /etc/uid.history /etc/.accttxn/3.old
 touch /etc/.accttxn/ready
 sed 's/Superuser/Interrupted update/' /etc/passwd > /etc/acct-test-new
 mv /etc/acct-test-new /etc/passwd
+{ cat /etc/uid.history; printf '59999\n'; } > /etc/acct-test-new
+chmod 600 /etc/acct-test-new
+mv /etc/acct-test-new /etc/uid.history
 status "account rollback" 0 acctrecover
 status "account passwd restored" 0 cmp account-passwd-before /etc/passwd
 status "account shadow restored" 0 cmp account-shadow-before /etc/shadow
 status "account group restored" 0 cmp account-group-before /etc/group
+status "UID history restored" 0 cmp account-history-before /etc/uid.history
 status "account rollback cleanup" 1 test -e /etc/.accttxn
 check "shadow mode preserved" 400 stat -f %Lp /etc/shadow
 status "account writers serialize" 0 sh -c 'groupadd acct-parallel-a & first=$!; groupadd acct-parallel-b & second=$!; wait "$first"; a=$?; wait "$second"; b=$?; [ "$a" -eq 0 ] && [ "$b" -eq 0 ]'
@@ -448,11 +482,16 @@ mkdir -m 700 /etc/.accttxn
 ln /etc/passwd /etc/.accttxn/0.old
 ln /etc/shadow /etc/.accttxn/1.old
 ln /etc/group /etc/.accttxn/2.old
+ln /etc/uid.history /etc/.accttxn/3.old
 touch /etc/.accttxn/committed
 sed 's/Superuser/Committed account update/' /etc/passwd > /etc/acct-test-new
 mv /etc/acct-test-new /etc/passwd
+{ cat /etc/uid.history; printf '59999\n'; } > /etc/acct-test-new
+chmod 600 /etc/acct-test-new
+mv /etc/acct-test-new /etc/uid.history
 status "account committed cleanup" 0 acctrecover
 status "account committed data retained" 0 grep -q 'Committed account update' /etc/passwd
+status "committed UID stays reserved" 1 useradd -u 59999 acct-reuse
 status "restore root comment" 0 usermod -c Superuser root
 status "restored root record" 0 cmp account-passwd-before /etc/passwd
 status "oversized uid refused" 1 useradd -u 4294967295 acct-invalid
