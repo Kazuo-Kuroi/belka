@@ -1,0 +1,50 @@
+Selected zsh 5.9 files from the upstream release, unchanged.
+The upstream licence is kept in LICENCE.
+
+Source: https://sourceforge.net/projects/zsh/files/zsh/5.9/zsh-5.9.tar.xz
+SHA-256: 9b8d1ecedd5b5e81fbf1918e876752a7dd948e05c1a0dba10ab863842d45acd5
+
+Imported:
+
+  Src/              the shell's C sources and module descriptions (.mdd),
+                    for the core and the modules Belka builds (below);
+                    patchlevel.h.release; Zle/iwidgets.list
+  Functions/        the function library, less Example and Compctl, which
+                    zsh's own build does not install either
+  Completion/       compinit and its companions, and the Base, Unix, Zsh,
+                    BSD, Solaris and X completions
+  Scripts/newuser   the script the zsh/newuser module runs
+  Doc/*.1           the manual pages, as released (built from yodl)
+  LICENCE, README
+
+Left out:
+
+  - files under the GNU GPL, which LICENCE says may be omitted:
+    Completion/Unix/Command/_darcs, Completion/Linux/Command/_qdbus,
+    Completion/openSUSE/Command/_zypper and _osc (Belka does not
+    import the Linux and openSUSE completions in any case);
+  - the completions for other systems (AIX, Cygwin, Darwin, Debian,
+    Linux, Mandriva, openSUSE, Redhat);
+  - the modules that need what Belka lacks: zsh/attr (extended
+    attributes), zsh/cap (capabilities), zsh/curses, zsh/db/gdbm,
+    zsh/pcre, and zsh/example; Src/modentry.c, which only loadable
+    modules use;
+  - the build system: configure and its inputs, the Makefiles,
+    makepro.awk, mkmakemod.sh, mkbltnmlst.sh, the signal and error name
+    scripts and zle's sed scripts, and the .distfiles lists.
+
+Belka builds zsh with its own make rules (mk/zsh.mk) and generators
+(tools/zsh-makepro.awk, tools/zsh-modules.awk, tools/zsh-signames.sh,
+tools/zsh-widgets.awk), from a configuration written by hand
+(usr/lib/compat/zsh/config.h). Every module is linked into the one
+program; nothing is loaded at run time. The function library is
+installed flat in /usr/share/zsh/5.9/functions, the shell's default
+$fpath, with /usr/share/zsh/site-functions before it. The global
+startup files would be /etc/zsh/zshenv, zprofile, zshrc, zlogin and
+zlogout; Belka installs none.
+
+zsh 5.9's configure fails some of its probes under GCC 14, which
+rejects implicit declarations: it then decides POSIX sigsuspend() and
+kill(pid, 0) are broken, and the shell it builds hangs after every
+command substitution. Belka's hand-written configuration avoids the
+probes; a build with configure needs implicit declarations allowed.
