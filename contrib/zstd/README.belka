@@ -21,3 +21,6 @@ Built by mk/zstd.mk with ZSTD_MULTITHREAD, ZSTD_DISABLE_ASM (the C
 Huffman decoder; huf_decompress_amd64.S is not assembled),
 ZSTD_LEGACY_SUPPORT=0 and XXH_NAMESPACE=ZSTD_: libzstd.a, linked into
 libarchive, and /usr/bin/zstd with unzstd, zstdcat and zstdmt as links.
+
+Belka's change, marked in the file: programs/util.c counts processors
+through sysconf on Belka (__belka__), as on NetBSD.
