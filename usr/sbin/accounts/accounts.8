@@ -69,8 +69,8 @@ Use
 to set the initial password.
 Automatic user and group identifiers are selected in the range 1000
 through 59999.
-User identifiers remain reserved after account deletion or a UID change.
-Group identifiers are selected from unused values in the current group file.
+User and group identifiers remain reserved after deletion or an identifier
+change.
 .Pp
 The options have the following meanings:
 .Bl -tag -width "-G groups"
@@ -82,6 +82,9 @@ may keep the account's current UID.
 .It Fl g Ar group
 For user commands, select an existing primary group by name or number.
 For group commands, set a unique numeric group identifier.
+An identifier in the GID history is refused.
+.Nm groupmod
+may keep the group's current GID.
 .It Fl G Ar groups
 Set supplementary groups from a comma-separated list of group names or numbers.
 An empty list clears supplementary membership.
@@ -115,12 +118,15 @@ removes the account, shadow record, and supplementary memberships.
 Home contents can be removed separately with
 .Xr rm 1 .
 .Pp
-The root-only
+The root-only files
 .Pa /etc/uid.history
-records issued UIDs, one decimal number per line.
-New images seed it from the installed passwd file.
-The first account update on an older system seeds it from the live accounts.
-Preserve the history when restoring a system that retains its files.
+and
+.Pa /etc/gid.history
+record issued UIDs and GIDs, one decimal number per line.
+New images seed them from the installed passwd and group files.
+The first account update on an older system seeds missing histories from
+the live users and groups.
+Preserve both histories when restoring a system that retains its files.
 .Pp
 Names begin with a letter or underscore and contain letters, digits,
 underscores, dots, or hyphens.
@@ -130,7 +136,7 @@ current libc account parser.
 Passwd records must fit within the libc record buffer.
 The supplementary group limit is obtained through sysconf.
 .Sh RECOVERY
-Updates stage the three account files and the UID history in the root-only
+Updates stage the three account files and both histories in the root-only
 .Pa /etc/.accttxn
 directory.
 A ready marker records complete, synced backups and replacements before

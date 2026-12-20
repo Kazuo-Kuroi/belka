@@ -589,9 +589,11 @@ net_interfaces="vionet0 e1000g0"
 ifaddr_e1000g0="DHCP"
 EOF
 fi
-# Reserve the UIDs in the finished base account list, including test users.
+# Reserve the IDs in the finished base account lists.
 awk -F: 'NF == 7 { print $3 }' "$src/etc/passwd" |
     sort -nu > "$src/etc/uid.history"
+awk -F: 'NF == 4 { print $3 }' "$src/etc/group" |
+    sort -nu > "$src/etc/gid.history"
 rm -f "$img"
 $FAKEROOT sh -c '
         set -e
@@ -604,7 +606,7 @@ $FAKEROOT sh -c '
             "$src/usr/bin/ping" "$src/usr/bin/traceroute" \
             "$src/usr/bin/crontab" "$src/usr/bin/newgrp"
         chmod 0400 "$src/etc/shadow"
-        chmod 0600 "$src/etc/uid.history"
+        chmod 0600 "$src/etc/uid.history" "$src/etc/gid.history"
         chmod 1777 "$src/tmp" "$src/var/tmp" "$src/var/tmp/vi.recover"
         chmod 0700 "$src/adm"
         chmod 0700 "$src/var/cron" "$src/var/cron/tabs"

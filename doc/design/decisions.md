@@ -9118,3 +9118,17 @@ A marker records first creation on an older root so rollback restores
 the previous absence of the file. Recovery also accepts three-file
 journals from the earlier account tools. Preserve the history with
 backups and retained file ownership across reinstalls.
+
+## Local GID history (2026-12-19)
+
+Group administration applies the [UID history policy](#local-uid-history-2026-12-18)
+to a separate root-only `/etc/gid.history`. Image assembly seeds it from
+the installed group list. Account updates merge live groups into the
+history before edits. Group deletion and GID changes leave the old GID
+reserved for automatic and explicit assignment. A group can keep its
+current GID.
+
+Both histories participate in the password-file lock and account
+transaction. First-creation markers distinguish independent UID and GID
+migration during rollback. Recovery accepts the earlier three-file and
+UID-only journals.

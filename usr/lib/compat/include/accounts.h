@@ -9,7 +9,8 @@
 
 #define ACCT_DATABASES 3
 #define ACCT_UID_HISTORY ACCT_DATABASES
-#define ACCT_FILES (ACCT_DATABASES + 1)
+#define ACCT_GID_HISTORY (ACCT_DATABASES + 1)
+#define ACCT_FILES (ACCT_DATABASES + 2)
 
 extern const char *const acct_files[ACCT_FILES];
 

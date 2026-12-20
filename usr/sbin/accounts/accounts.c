@@ -37,12 +37,17 @@ struct table {
         int fields;
 };
 
+struct id_history {
+        uint32_t *ids;
+        size_t count;
+        size_t capacity;
+};
+
 static const char *program;
 static struct table tables[ACCT_DATABASES] = {
         { NULL, 0, 7 }, { NULL, 0, 9 }, { NULL, 0, 4 }
 };
-static uint32_t *uid_history;
-static size_t uid_count, uid_capacity;
+static struct id_history uid_history, gid_history;
 
 static void
 fail(const char *message)
@@ -188,39 +193,39 @@ setnumber(struct row *row, int field, uint32_t value)
 }
 
 static void
-remember_uid(uint32_t uid)
+remember_id(struct id_history *history, uint32_t id)
 {
-        if (uid_count == uid_capacity) {
+        if (history->count == history->capacity) {
                 uint32_t *ids;
                 size_t capacity;
 
-                if (uid_capacity > SIZE_MAX / sizeof(*ids) / 2)
-                        fail("UID history is too large");
-                capacity = uid_capacity != 0 ? uid_capacity * 2 : 64;
-                ids = realloc(uid_history, capacity * sizeof(*ids));
+                if (history->capacity > SIZE_MAX / sizeof(*ids) / 2)
+                        fail("identifier history is too large");
+                capacity = history->capacity != 0 ? history->capacity * 2 : 64;
+                ids = realloc(history->ids, capacity * sizeof(*ids));
                 if (ids == NULL)
                         fail("out of memory");
-                uid_history = ids;
-                uid_capacity = capacity;
+                history->ids = ids;
+                history->capacity = capacity;
         }
-        uid_history[uid_count++] = uid;
+        history->ids[history->count++] = id;
 }
 
 static int
-compare_uid(const void *a, const void *b)
+compare_id(const void *a, const void *b)
 {
         uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
 
         return (x > y) - (x < y);
 }
 
-/* Merge live UIDs before any edits, including when upgrading an old root. */
+/* Merge live IDs before any edits, including when upgrading an old root. */
 static void
-load_uid_history(void)
+load_history(struct id_history *history, const char *path,
+    const struct table *table)
 {
         struct stat st;
-        int fd = open(acct_files[ACCT_UID_HISTORY],
-            O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+        int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
         size_t unique = 0;
 
         if (fd >= 0) {
@@ -231,59 +236,59 @@ load_uid_history(void)
 
                 if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
                     st.st_uid != 0 || (st.st_mode & 077) != 0)
-                        fail("UID history must be a root-owned private file");
+                        fail("identifier history must be a root-owned private file");
                 file = fdopen(fd, "r");
                 if (file == NULL)
-                        fail("cannot open UID history");
+                        fail("cannot open identifier history");
                 while ((len = getline(&line, &cap, file)) >= 0) {
                         if ((size_t)len != strlen(line) || len == 0)
-                                fail("malformed UID history");
+                                fail("malformed identifier history");
                         if (line[len - 1] == '\n')
                                 line[len - 1] = '\0';
-                        remember_uid(number(line));
+                        remember_id(history, number(line));
                 }
                 if (!feof(file) || ferror(file) || fclose(file) != 0)
-                        fail("cannot read UID history");
+                        fail("cannot read identifier history");
                 free(line);
         } else if (errno != ENOENT) {
-                fail("cannot read UID history");
+                fail("cannot read identifier history");
         }
-        for (size_t i = 0; i < tables[0].count; i++) {
-                const struct row *row = tables[0].row[i];
+        for (size_t i = 0; i < table->count; i++) {
+                const struct row *row = table->row[i];
 
                 if (row->active)
-                        remember_uid(number(row->field[2]));
+                        remember_id(history, number(row->field[2]));
         }
-        if (uid_count == 0)
+        if (history->count == 0)
                 return;
-        qsort(uid_history, uid_count, sizeof(*uid_history), compare_uid);
-        for (size_t i = 0; i < uid_count; i++)
-                if (unique == 0 || uid_history[i] != uid_history[unique - 1])
-                        uid_history[unique++] = uid_history[i];
-        uid_count = unique;
+        qsort(history->ids, history->count, sizeof(*history->ids), compare_id);
+        for (size_t i = 0; i < history->count; i++)
+                if (unique == 0 || history->ids[i] != history->ids[unique - 1])
+                        history->ids[unique++] = history->ids[i];
+        history->count = unique;
 }
 
 static int
-uid_issued(uint32_t uid)
+id_issued(const struct id_history *history, uint32_t id)
 {
-        return uid_count != 0 && bsearch(&uid, uid_history, uid_count,
-            sizeof(*uid_history), compare_uid) != NULL;
+        return history->count != 0 && bsearch(&id, history->ids, history->count,
+            sizeof(*history->ids), compare_id) != NULL;
 }
 
 static char *
-serialize_uid_history(void)
+serialize_history(const struct id_history *history)
 {
         /* INT_MAX has at most 10 decimal digits on Belka. */
         const size_t record_size = sizeof("2147483647\n") - 1;
         size_t left;
         char *text, *out;
 
-        if (uid_count > (SIZE_MAX - 1) / record_size)
-                fail("UID history is too large");
-        left = uid_count * record_size + 1;
+        if (history->count > (SIZE_MAX - 1) / record_size)
+                fail("identifier history is too large");
+        left = history->count * record_size + 1;
         out = text = allocate(left);
-        for (size_t i = 0; i < uid_count; i++) {
-                int n = snprintf(out, left, "%" PRIu32 "\n", uid_history[i]);
+        for (size_t i = 0; i < history->count; i++) {
+                int n = snprintf(out, left, "%" PRIu32 "\n", history->ids[i]);
 
                 out += n;
                 left -= (size_t)n;
@@ -304,11 +309,10 @@ byid(struct table *table, uint32_t id, struct row *except)
 }
 
 static uint32_t
-nextid(int user)
+nextid(const struct id_history *history)
 {
         for (uint32_t id = 1000; id < 60000; id++)
-                if (user ? !uid_issued(id) :
-                    byid(&tables[2], id, NULL) == NULL)
+                if (!id_issued(history, id))
                         return id;
         fail("no unused identifier in the automatic range");
         return 0;
@@ -577,7 +581,8 @@ main(int argc, char **argv)
                 fail("cannot lock or recover the account files");
         for (int i = 0; i < ACCT_DATABASES; i++)
                 load(i);
-        load_uid_history();
+        load_history(&uid_history, acct_files[ACCT_UID_HISTORY], &tables[0]);
+        load_history(&gid_history, acct_files[ACCT_GID_HISTORY], &tables[2]);
         record = find(&tables[user ? 0 : 2], name);
         if (add ? record != NULL : record == NULL)
                 fail(add ? "account already exists" : "unknown account");
@@ -588,14 +593,17 @@ main(int argc, char **argv)
             (remove || id != NULL || rename_to != NULL))
                 fail("cannot remove or change root's identity");
         if (!remove) {
+                struct id_history *history = user ? &uid_history : &gid_history;
+
                 uid = id != NULL ? number(id) :
-                    add ? nextid(user) : number(record->field[2]);
+                    add ? nextid(history) : number(record->field[2]);
                 if (byid(&tables[user ? 0 : 2], uid, record) != NULL)
                         fail("numeric identifier is already in use");
-                if (user && (add || uid != number(record->field[2]))) {
-                        if (uid_issued(uid))
-                                fail("UID was previously assigned");
-                        remember_uid(uid);
+                if (add || uid != number(record->field[2])) {
+                        if (id_issued(history, uid))
+                                fail(user ? "UID was previously assigned" :
+                                    "GID was previously assigned");
+                        remember_id(history, uid);
                 }
         }
         if (user) {
@@ -681,7 +689,8 @@ main(int argc, char **argv)
         }
         for (int i = 0; i < ACCT_DATABASES; i++)
                 text[i] = serialize(&tables[i]);
-        text[ACCT_UID_HISTORY] = serialize_uid_history();
+        text[ACCT_UID_HISTORY] = serialize_history(&uid_history);
+        text[ACCT_GID_HISTORY] = serialize_history(&gid_history);
         if (create_home) {
                 int fd;
                 struct stat st;

@@ -381,8 +381,11 @@ status "patch rejects" 0 test -s mismatch.rej
 # New images reserve all installed UIDs. Simulate interrupted creation of
 # the history on a pre-upgrade image, then let groupadd seed it from passwd.
 awk -F: 'NF == 7 { print $3 }' /etc/passwd | sort -nu > account-base-uids
+awk -F: 'NF == 4 { print $3 }' /etc/group | sort -nu > account-base-gids
 status "base UIDs seeded" 0 cmp account-base-uids /etc/uid.history
+status "base GIDs seeded" 0 cmp account-base-gids /etc/gid.history
 check "UID history mode" 600 stat -f %Lp /etc/uid.history
+check "GID history mode" 600 stat -f %Lp /etc/gid.history
 status "simulate a root from before UID history" 0 rm /etc/uid.history
 mkdir -m 700 /etc/.accttxn
 ln /etc/passwd /etc/.accttxn/0.old
@@ -395,7 +398,24 @@ status "UID history restored to absent" 1 test -e /etc/uid.history
 status "groupadd" 0 groupadd -g 2200 acct-primary
 status "first transaction seeds legacy UIDs" 0 cmp account-base-uids /etc/uid.history
 check "upgraded UID history mode" 600 stat -f %Lp /etc/uid.history
+
+# Recover an interrupted first GID history publication on a UID-aware root.
+status "simulate a root from before GID history" 0 rm /etc/gid.history
+mkdir -m 700 /etc/.accttxn
+ln /etc/passwd /etc/.accttxn/0.old
+ln /etc/shadow /etc/.accttxn/1.old
+ln /etc/group /etc/.accttxn/2.old
+ln /etc/uid.history /etc/.accttxn/3.old
+touch /etc/.accttxn/gid-history.absent /etc/.accttxn/ready
+printf '59999\n' > /etc/gid.history
+status "GID history first publication rollback" 0 acctrecover
+status "GID history restored to absent" 1 test -e /etc/gid.history
+status "UID history survives GID rollback" 0 cmp account-base-uids /etc/uid.history
 status "groupadd supplementary" 0 groupadd -g 2201 acct-extra
+awk -F: 'NF == 4 { print $3 }' /etc/group | sort -nu > account-live-gids
+sort -nu /etc/gid.history > account-issued-gids
+status "first transaction seeds legacy GIDs" 0 cmp account-live-gids account-issued-gids
+check "upgraded GID history mode" 600 stat -f %Lp /etc/gid.history
 status "useradd" 0 useradd -m -u 2200 -g acct-primary -G acct-extra -s /bin/tcsh -c 'Account test' acct-test
 check "useradd uid" 2200 id -u acct-test
 check "useradd gid" 2200 id -g acct-test
@@ -444,6 +464,19 @@ status "usermod may keep the same UID" 0 usermod -u "$fresh_uid" acct-cycle
 status "remove recreated login" 0 userdel acct-cycle
 status "groupdel primary" 0 groupdel acct-primary-new
 status "groupdel supplementary" 0 groupdel acct-extra
+status "old GID retired by groupmod" 1 groupadd -g 2200 acct-group-reuse
+status "deleted GID cannot be assigned explicitly" 1 groupadd -g 2202 acct-group-reuse
+status "automatic GID on first creation" 0 groupadd acct-group-cycle
+retired_gid=$(awk -F: '$1 == "acct-group-cycle" { print $3 }' /etc/group)
+status "delete automatic GID" 0 groupdel acct-group-cycle
+status "recreate group after deletion" 0 groupadd acct-group-cycle
+fresh_gid=$(awk -F: '$1 == "acct-group-cycle" { print $3 }' /etc/group)
+status "recreated group receives a fresh GID" 0 test "$retired_gid" != "$fresh_gid"
+status "groupadd rejects retired automatic GID" 1 groupadd -g "$retired_gid" acct-group-reuse
+status "groupmod rejects retired automatic GID" 1 groupmod -g "$retired_gid" acct-group-cycle
+check "rejected groupmod preserves GID" "$fresh_gid" awk -F: '$1 == "acct-group-cycle" { print $3 }' /etc/group
+status "groupmod may keep the same GID" 0 groupmod -g "$fresh_gid" acct-group-cycle
+status "remove recreated group" 0 groupdel acct-group-cycle
 status "account journal clean" 1 test -e /etc/.accttxn
 status "home separately removable" 0 rmdir /usr/people/acct-test
 
@@ -452,22 +485,28 @@ cp /etc/passwd account-passwd-before
 cp /etc/shadow account-shadow-before
 cp /etc/group account-group-before
 cp /etc/uid.history account-history-before
+cp /etc/gid.history account-gid-history-before
 mkdir -m 700 /etc/.accttxn
 ln /etc/passwd /etc/.accttxn/0.old
 ln /etc/shadow /etc/.accttxn/1.old
 ln /etc/group /etc/.accttxn/2.old
 ln /etc/uid.history /etc/.accttxn/3.old
+ln /etc/gid.history /etc/.accttxn/4.old
 touch /etc/.accttxn/ready
 sed 's/Superuser/Interrupted update/' /etc/passwd > /etc/acct-test-new
 mv /etc/acct-test-new /etc/passwd
 { cat /etc/uid.history; printf '59999\n'; } > /etc/acct-test-new
 chmod 600 /etc/acct-test-new
 mv /etc/acct-test-new /etc/uid.history
+{ cat /etc/gid.history; printf '59999\n'; } > /etc/acct-test-new
+chmod 600 /etc/acct-test-new
+mv /etc/acct-test-new /etc/gid.history
 status "account rollback" 0 acctrecover
 status "account passwd restored" 0 cmp account-passwd-before /etc/passwd
 status "account shadow restored" 0 cmp account-shadow-before /etc/shadow
 status "account group restored" 0 cmp account-group-before /etc/group
 status "UID history restored" 0 cmp account-history-before /etc/uid.history
+status "GID history restored" 0 cmp account-gid-history-before /etc/gid.history
 status "account rollback cleanup" 1 test -e /etc/.accttxn
 check "shadow mode preserved" 400 stat -f %Lp /etc/shadow
 status "account writers serialize" 0 sh -c 'groupadd acct-parallel-a & first=$!; groupadd acct-parallel-b & second=$!; wait "$first"; a=$?; wait "$second"; b=$?; [ "$a" -eq 0 ] && [ "$b" -eq 0 ]'

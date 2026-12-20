@@ -5,7 +5,7 @@
  */
 
 /*
- * Recoverable account and UID history updates under the lckpwdf lock.
+ * Recoverable account and identifier history updates under the lckpwdf lock.
  * Backups and staged copies stay on the same file system in a root-only
  * directory. A durable ready marker precedes publication. Recovery rolls
  * back unless a committed marker records completion of all renames.
@@ -23,10 +23,16 @@
 #define JOURNAL "/etc/.accttxn"
 #define READY JOURNAL "/ready"
 #define COMMITTED JOURNAL "/committed"
-#define UID_HISTORY_ABSENT JOURNAL "/uid-history.absent"
 
 const char *const acct_files[ACCT_FILES] = {
-        "/etc/passwd", "/etc/shadow", "/etc/group", "/etc/uid.history"
+        "/etc/passwd", "/etc/shadow", "/etc/group", "/etc/uid.history",
+        "/etc/gid.history"
+};
+
+/* Keep the UID marker compatible with journals from before GID history. */
+static const char *const absent_markers[ACCT_FILES] = {
+        [ACCT_UID_HISTORY] = JOURNAL "/uid-history.absent",
+        [ACCT_GID_HISTORY] = JOURNAL "/gid-history.absent"
 };
 
 static void
@@ -72,9 +78,10 @@ discard_journal(void)
                 journal_path(path, sizeof(path), i, "old");
                 if (unlink(path) != 0 && errno != ENOENT)
                         return -1;
+                if (absent_markers[i] != NULL &&
+                    unlink(absent_markers[i]) != 0 && errno != ENOENT)
+                        return -1;
         }
-        if (unlink(UID_HISTORY_ABSENT) != 0 && errno != ENOENT)
-                return -1;
         if (unlink(READY) != 0 && errno != ENOENT)
                 return -1;
         if (unlink(COMMITTED) != 0 && errno != ENOENT)
@@ -103,12 +110,13 @@ recover(void)
         if (ready < 0 || committed < 0)
                 return -1;
         if (ready && !committed) {
-                int history_absent = exists(UID_HISTORY_ABSENT);
-
-                if (history_absent < 0)
-                        return -1;
                 for (int i = 0; i < ACCT_FILES; i++) {
-                        if (i == ACCT_UID_HISTORY && history_absent) {
+                        int absent = absent_markers[i] != NULL ?
+                            exists(absent_markers[i]) : 0;
+
+                        if (absent < 0)
+                                return -1;
+                        if (absent) {
                                 if (unlink(acct_files[i]) != 0 &&
                                     errno != ENOENT)
                                         return -1;
@@ -176,8 +184,8 @@ stage_file(int index, const char *text)
                 if (link(acct_files[index], path) != 0)
                         return -1;
         } else {
-                if (index != ACCT_UID_HISTORY || errno != ENOENT ||
-                    create_marker(UID_HISTORY_ABSENT) != 0)
+                if (absent_markers[index] == NULL || errno != ENOENT ||
+                    create_marker(absent_markers[index]) != 0)
                         return -1;
                 st.st_uid = st.st_gid = 0;
                 st.st_mode = 0600;
