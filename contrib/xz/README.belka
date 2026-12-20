@@ -1,0 +1,24 @@
+XZ Utils 5.8.5 for Belka
+========================
+
+Source: https://github.com/tukaani-project/xz/releases/download/v5.8.5/xz-5.8.5.tar.gz
+SHA-256: 7393bd41ebac79c9817547f27b599a55db5574978f5902453f5a9e6665fec789
+(the same as Void's template records)
+
+Licence: 0BSD (COPYING.0BSD) for everything imported; COPYING is the
+package's licensing summary.
+
+Imported unchanged: COPYING, COPYING.0BSD, AUTHORS, README, NEWS;
+src/liblzma and src/common (less their automake files, symbol maps and
+Windows resources); src/xz's sources and xz.1.
+
+Left out: lib/ (GNU getopt_long, LGPL; mlibc has getopt_long), the
+xzgrep, xzdiff, xzless and xzmore scripts (GPL), xzdec, lzmainfo,
+translations, the autotools and CMake builds, tests, debug/, extra/,
+doc/ and the Windows and DOS files.
+
+Built by mk/xz.mk, configured by usr/lib/compat/xz/config.h: liblzma.a
+(every filter, match finder and check, with POSIX threads), linked
+into libarchive, and /usr/bin/xz with unxz, xzcat, lzma, unlzma and
+lzcat as links. Belka gives programs no CPU count or memory size yet:
+-T0 is one thread, and the memory limits assume 128 MiB.
