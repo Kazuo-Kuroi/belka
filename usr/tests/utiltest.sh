@@ -288,6 +288,39 @@ check "zsh terminfo" "80" zsh -fc 'zmodload zsh/terminfo; TERM=vt100; print $ter
 check "zsh compinit" "ok" zsh -fc 'autoload -Uz compinit && compinit -u -d ./zcompdump && (( $+_comps[ls] )) && print ok'
 status "zsh manual page" 0 sh -c 'MANPAGER=cat man zsh | grep "the Z shell" > /dev/null'
 
+# pkgconf, as pkg-config: a package in a directory of its own, one that
+# requires it, and the system directories left out of the flags.
+mkdir -p $work/pc
+cat > $work/pc/foo.pc <<'PC'
+prefix=/opt
+libdir=${prefix}/lib
+includedir=${prefix}/include
+
+Name: foo
+Description: test package
+Version: 1.2.3
+Libs: -L${libdir} -lfoo
+Cflags: -I${includedir}/foo -DFOO
+PC
+cat > $work/pc/bar.pc <<'PC'
+Name: bar
+Description: needs foo
+Version: 0.1
+Requires: foo >= 1.0
+Libs: -L/usr/lib64 -lbar
+Cflags: -I/usr/include
+PC
+check "pkgconf version" "2.5.1" pkgconf --version
+check "pkg-config is pkgconf" "2.5.1" pkg-config --version
+check "pkg-config modversion" "1.2.3" env PKG_CONFIG_PATH=$work/pc pkg-config --modversion foo
+check "pkg-config libs" "-L/opt/lib -lfoo" env PKG_CONFIG_PATH=$work/pc pkg-config --libs foo
+check "pkg-config requires" "-I/opt/include/foo -DFOO -lbar -L/opt/lib -lfoo" env PKG_CONFIG_PATH=$work/pc pkg-config --cflags --libs bar
+status "pkg-config version check" 0 env PKG_CONFIG_PATH=$work/pc pkg-config --atleast-version=1.2 foo
+status "pkg-config version too old" 1 env PKG_CONFIG_PATH=$work/pc pkg-config "foo >= 2"
+status "pkg-config missing package" 1 env PKG_CONFIG_PATH=$work/pc pkg-config --exists nosuch
+check "pkg-config search path" "/opt/lib/pkgconfig:/opt/share/pkgconfig:/usr/lib64/pkgconfig:/usr/share/pkgconfig" pkg-config --variable=pc_path pkg-config
+status "pkgconf manual page" 0 sh -c 'MANPAGER=cat man pkg-config | grep "a system for configuring build" > /dev/null'
+
 # su: root becomes anyone without a password.
 check "su as root" "test" su test -c 'id -un'
 

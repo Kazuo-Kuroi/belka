@@ -145,6 +145,8 @@ install_prog getty usr/libexec/getty
 install_prog login usr/bin/login
 install_prog chsh usr/bin/chsh
 install_prog getopt usr/bin/getopt
+install_prog pkgconf usr/bin/pkgconf
+ln "$src/usr/bin/pkgconf" "$src/usr/bin/pkg-config"
 install_prog mksh usr/bin/mksh
 install_prog tcsh usr/bin/tcsh
 install_prog zsh usr/bin/zsh
@@ -244,6 +246,9 @@ mkdir -p "$src/usr/share/licenses/tcsh"
 cp contrib/tcsh/Copyright contrib/tcsh/NOTICE "$src/usr/share/licenses/tcsh/"
 mkdir -p "$src/usr/share/licenses/zsh"
 cp contrib/zsh/LICENCE contrib/zsh/README.belka "$src/usr/share/licenses/zsh/"
+mkdir -p "$src/usr/share/licenses/pkgconf"
+cp contrib/pkgconf/COPYING contrib/pkgconf/AUTHORS contrib/pkgconf/README.belka \
+    "$src/usr/share/licenses/pkgconf/"
 ln "$src/usr/bin/mksh" "$src/usr/bin/sh"
 # /sbin's own static copies, apart from /usr's, for recovery.
 install_prog mksh sbin/sh
@@ -397,6 +402,10 @@ sed -e 's/@PACKAGE_VERSION@/6.24.16/g' \
     -e 's|@PACKAGE_MAILLIST@|https://www.tcsh.org/|g' contrib/tcsh/tcsh.man.in \
     > "$src/usr/share/man/man1/tcsh.1"
 cp contrib/zsh/Doc/*.1 "$src/usr/share/man/man1/"
+cp contrib/pkgconf/man/pkgconf.1 "$src/usr/share/man/man1/"
+ln "$src/usr/share/man/man1/pkgconf.1" "$src/usr/share/man/man1/pkg-config.1"
+cp contrib/pkgconf/man/pc.5 contrib/pkgconf/man/pkgconf-personality.5 \
+    "$src/usr/share/man/man5/"
 cp usr/sbin/accounts/accounts.8 "$src/usr/share/man/man8/useradd.8"
 cp usr/sbin/netcfg/netcfg.8 "$src/usr/share/man/man8/netcfg.8"
 cp usr/sbin/spfctl/spfctl.8 "$src/usr/share/man/man8/spfctl.8"

@@ -9470,3 +9470,32 @@ signal names), the modules xbps-src's prelude leans on (parameter for
 `$functions`, regex and `BASH_REMATCH`, `emulate ksh` with
 KSH_ARRAYS), getopt with `eval`, zstat, ulimit, datetime, terminfo,
 compinit over the function library, and the manual page.
+
+## pkgconf 2.5.1 as pkg-config (2026-12-20)
+
+The freedesktop pkg-config is GPL, so Belka's is pkgconf (ISC), which
+reads the same `.pc` files and takes the same options. 2.5.1 is the
+last 2.x release; 3.0 is left for later.
+
+- **Imported** (`contrib/pkgconf`): libpkgconf, the `pkgconf` program
+  and three manual pages, unchanged. Left out: its meson and autotools
+  builds, Windows files, bomtool, its kyua test suite, and `pkg.m4`
+  (GPL with the autoconf exception, and the base has no aclocal; the
+  build root can carry it later if a package regenerates `configure`).
+- **Built** by `mk/userland.mk` from a hand-written `config.h`
+  (`usr/lib/compat/pkgconf/libpkgconf/config.h`): mlibc has strlcpy,
+  strlcat, strndup and reallocarray, so pkgconf's stand-ins compile
+  to nothing. libpkgconf is linked into the program (no shared
+  library: nothing else in the base uses it).
+- **Installed** as `/usr/bin/pkgconf`, with `pkg-config` a hard link
+  (and `pkg-config.1` beside `pkgconf.1`), so autoconf, meson and
+  xbps's configure find it by either name.
+- **Search path**: `/opt/lib/pkgconfig:/opt/share/pkgconfig`, then
+  `/usr/lib64/pkgconfig:/usr/share/pkgconfig`: packages first, as
+  their libraries are found by RUNPATH before the base's. Personality
+  files likewise under `/opt/share` and `/usr/share`. `/usr/lib64` and
+  `/usr/include` are the system directories pkgconf leaves out of
+  `--libs` and `--cflags`.
+- **Open**: whether the base filesets ship `.pc` files of their own
+  (libc's, Ukiyo-e's, terminfo's) for packages to name; and, for
+  cross builds in xbps-src, a personality file for Belka's triplet.

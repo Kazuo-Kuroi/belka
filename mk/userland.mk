@@ -342,6 +342,31 @@ $(SYS_DIR)/tcsh: $(TCSH_OBJS) $(TI_LIB) $(SYS_DEPS)
 # zsh 5.9, the shell xbps-src runs under: its rules are in mk/zsh.mk.
 include mk/zsh.mk
 
+# pkgconf 2.5.1 (contrib/pkgconf), as pkgconf and pkg-config: the
+# library linked in statically, configured by
+# usr/lib/compat/pkgconf/libpkgconf/config.h, without its meson build.
+PKGCONF         := contrib/pkgconf
+PKGCONF_OBJ     := $(SYS_OBJ)/pkgconf
+PKGCONF_LIB_SRCS := argvsplit audit buffer bsdstubs cache client dependency \
+                   fileio fragment parser path personality pkg queue tuple
+PKGCONF_OBJS    := $(addprefix $(PKGCONF_OBJ)/,$(addsuffix .o,$(PKGCONF_LIB_SRCS)) \
+                   main.o getopt_long.o renderer-msvc.o)
+PKGCONF_CFLAGS  := $(IMPORT_CFLAGS) -D_BSD_SOURCE -DPKGCONFIG_IS_STATIC \
+                   -Iusr/lib/compat/pkgconf -I$(PKGCONF) -I$(PKGCONF)/cli
+PKGCONF_HDRS    := $(wildcard $(PKGCONF)/libpkgconf/*.h $(PKGCONF)/cli/*.h) \
+                   usr/lib/compat/pkgconf/libpkgconf/config.h
+
+$(PKGCONF_OBJ)/%.o: $(PKGCONF)/libpkgconf/%.c $(PKGCONF_HDRS) $(MLIBC) $(COMPAT_HDRS)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(PKGCONF_CFLAGS) -c -o $@ $<
+
+$(PKGCONF_OBJ)/%.o: $(PKGCONF)/cli/%.c $(PKGCONF_HDRS) $(MLIBC) $(COMPAT_HDRS)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(PKGCONF_CFLAGS) -c -o $@ $<
+
+$(SYS_DIR)/pkgconf: $(PKGCONF_OBJS) $(SYS_DEPS)
+	$(call SYS_LINK,$(PKGCONF_OBJS))
+
 $(TI_OBJ)/hash.c: $(TI)/term.h tools/terminfo-hash.awk
 	@mkdir -p $(dir $@)
 	LC_ALL=C awk -f tools/terminfo-hash.awk $(TI)/term.h > $@.tmp && \
@@ -1019,7 +1044,7 @@ TERM_PROGS      := $(addprefix $(SYS_DIR)/,tic infocmp tput ed) \
                    $(SYS_DIR)/passwd $(SYS_DIR)/su $(TEXT_PROGS)
 
 SYS_PROGS       := $(addprefix $(SYS_DIR)/,init login getty reboot uadmin dmesg gpt mount chroot bindroot rcorder \
-                   netcfg spfctl newfs_msdos fsck_msdos mksh tcsh zsh accounts nologin syslogd swap \
+                   netcfg spfctl newfs_msdos fsck_msdos mksh tcsh zsh pkgconf accounts nologin syslogd swap \
                    uvnetd rv100d skld disptest ukdm audiod audioplay audioctl)
 
 sys-progs: $(SYS_PROGS) $(STAGE3_TOOLS)
@@ -1377,6 +1402,8 @@ ROOT_DEPS       := $(STAGE2_TOOLS) $(STAGE3_TOOLS) $(STAGE3_DOCS) \
                    contrib/tcsh/Copyright contrib/tcsh/NOTICE \
                    contrib/zsh/LICENCE contrib/zsh/README.belka \
                    contrib/zsh/Scripts/newuser $(wildcard contrib/zsh/Doc/*.1) \
+                   contrib/pkgconf/COPYING contrib/pkgconf/AUTHORS contrib/pkgconf/README.belka \
+                   $(wildcard contrib/pkgconf/man/*.[15]) \
                    contrib/netbsd/bin/stty/NOTICE tools/mkroot.sh \
                    $(wildcard contrib/mandoc/*.[1578] contrib/mandoc/NOTICE \
                    contrib/netbsd/bin/pax/*.1 contrib/netbsd/bin/pax/NOTICE \
