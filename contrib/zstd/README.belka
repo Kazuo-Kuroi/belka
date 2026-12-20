@@ -1,0 +1,23 @@
+Zstandard 1.6.0 for Belka
+=========================
+
+Source: https://github.com/facebook/zstd/releases/download/v1.6.0/zstd-1.6.0.tar.gz
+SHA-256: 2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8
+(the same as the release's own .sha256 and Void's template)
+
+Licence: Zstandard is dual-licensed, BSD or GPLv2; Belka takes it under
+the BSD licence (LICENSE), and the GPLv2 text (COPYING) is not
+imported. lib/dictBuilder/divsufsort.[ch] are MIT.
+
+Imported unchanged: LICENSE, README.md, CHANGELOG; lib/'s public
+headers and its common, compress, decompress and dictBuilder
+directories; programs/'s sources and zstd.1.
+
+Left out: lib/legacy (formats before v0.8) and lib/deprecated, lib/dll,
+the make, CMake, Meson and BUCK builds, zstdgrep and zstdless, tests,
+contrib/, zlibWrapper/, examples and doc/.
+
+Built by mk/zstd.mk with ZSTD_MULTITHREAD, ZSTD_DISABLE_ASM (the C
+Huffman decoder; huf_decompress_amd64.S is not assembled),
+ZSTD_LEGACY_SUPPORT=0 and XXH_NAMESPACE=ZSTD_: libzstd.a, linked into
+libarchive, and /usr/bin/zstd with unzstd, zstdcat and zstdmt as links.
