@@ -9554,3 +9554,37 @@ unpacks sources with bsdtar, so both come in now; xbps itself next.
 - **Installed:** `/usr/bin/bsdtar`, its manual page, and tar.5, cpio.5,
   mtree.5 and libarchive-formats.5. The library and headers are not on
   the image: xbps is built in the tree.
+
+## XZ Utils 5.8.5 and Zstandard 1.6.0, into libarchive (2026-12-20)
+
+The open item of the libarchive entry: xbps packages default to zstd
+and many source tarballs are `.tar.xz`, so both libraries are built
+in and linked into libarchive (and bsdtar), and their programs go on
+the image.
+
+- **xz** (`contrib/xz`): liblzma, its tuklib helpers and the xz
+  program, all 0BSD. Left out: GNU getopt_long (LGPL; mlibc has
+  one), the xzgrep/xzdiff/xzless/xzmore scripts (GPL), xzdec and
+  lzmainfo. Every filter, match finder and check, with POSIX threads
+  (liblzma's threaded encoder, which libarchive uses).
+- **zstd** (`contrib/zstd`): dual-licensed BSD or GPLv2; Belka takes
+  the BSD licence and does not import the GPL text. The library and
+  the zstd program, with `ZSTD_MULTITHREAD`; no legacy formats, no
+  assembly (`ZSTD_DISABLE_ASM`), and its xxHash renamed into `ZSTD_`
+  as upstream builds it, so it cannot meet libarchive's.
+- **Built** by `mk/xz.mk` and `mk/zstd.mk` (xz from a hand-written
+  `usr/lib/compat/xz/config.h`; zstd needs only macros), static
+  libraries like libarchive's.
+- **Installed:** `/usr/bin/xz` (with unxz, xzcat, lzma, unlzma,
+  lzcat) and `/usr/bin/zstd` (with unzstd, zstdcat, zstdmt), their
+  manual pages and licences.
+- **CPU count and memory:** the kernel offers programs neither yet.
+  mlibc's generic `sysconf` answered `_SC_NPROCESSORS_ONLN` with 1
+  and a warning on stderr, which zstd asks on every run; Belka's
+  sysdeps now say -1 (indeterminate), as they already did for the page
+  counts, and both programs take one CPU. `-T0` is thus one thread,
+  and xz's memory limits assume 128 MiB. **Open:** a kernel query
+  for the online CPUs and physical memory, behind these `sysconf`
+  names.
+- bzip2, lz4 and lzo remain external programs to libarchive, which
+  Belka lacks; none is needed for xbps.

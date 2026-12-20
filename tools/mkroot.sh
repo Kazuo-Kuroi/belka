@@ -148,6 +148,14 @@ install_prog getopt usr/bin/getopt
 install_prog pkgconf usr/bin/pkgconf
 ln "$src/usr/bin/pkgconf" "$src/usr/bin/pkg-config"
 install_prog bsdtar usr/bin/bsdtar
+install_prog xz usr/bin/xz
+for name in unxz xzcat lzma unlzma lzcat; do
+        ln "$src/usr/bin/xz" "$src/usr/bin/$name"
+done
+install_prog zstd usr/bin/zstd
+for name in unzstd zstdcat zstdmt; do
+        ln "$src/usr/bin/zstd" "$src/usr/bin/$name"
+done
 install_prog mksh usr/bin/mksh
 install_prog tcsh usr/bin/tcsh
 install_prog zsh usr/bin/zsh
@@ -253,6 +261,10 @@ cp contrib/pkgconf/COPYING contrib/pkgconf/AUTHORS contrib/pkgconf/README.belka 
 mkdir -p "$src/usr/share/licenses/libarchive"
 cp contrib/libarchive/COPYING contrib/libarchive/README.belka \
     "$src/usr/share/licenses/libarchive/"
+mkdir -p "$src/usr/share/licenses/xz" "$src/usr/share/licenses/zstd"
+cp contrib/xz/COPYING contrib/xz/COPYING.0BSD contrib/xz/README.belka \
+    "$src/usr/share/licenses/xz/"
+cp contrib/zstd/LICENSE contrib/zstd/README.belka "$src/usr/share/licenses/zstd/"
 ln "$src/usr/bin/mksh" "$src/usr/bin/sh"
 # /sbin's own static copies, apart from /usr's, for recovery.
 install_prog mksh sbin/sh
@@ -411,6 +423,13 @@ ln "$src/usr/share/man/man1/pkgconf.1" "$src/usr/share/man/man1/pkg-config.1"
 cp contrib/pkgconf/man/pc.5 contrib/pkgconf/man/pkgconf-personality.5 \
     "$src/usr/share/man/man5/"
 cp contrib/libarchive/tar/bsdtar.1 "$src/usr/share/man/man1/"
+cp contrib/xz/src/xz/xz.1 contrib/zstd/programs/zstd.1 "$src/usr/share/man/man1/"
+for name in unxz xzcat lzma unlzma lzcat; do
+        ln "$src/usr/share/man/man1/xz.1" "$src/usr/share/man/man1/$name.1"
+done
+for name in unzstd zstdcat zstdmt; do
+        ln "$src/usr/share/man/man1/zstd.1" "$src/usr/share/man/man1/$name.1"
+done
 cp contrib/libarchive/libarchive/libarchive-formats.5 \
     contrib/libarchive/libarchive/tar.5 contrib/libarchive/libarchive/cpio.5 \
     contrib/libarchive/libarchive/mtree.5 "$src/usr/share/man/man5/"

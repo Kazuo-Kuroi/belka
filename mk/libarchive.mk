@@ -4,8 +4,8 @@
 #
 # libarchive 3.8.11 (contrib/libarchive): libarchive.a, for xbps, and
 # bsdtar, without libarchive's configure or CMake build. Configured by
-# usr/lib/compat/libarchive/config.h; gzip through zlib, the other
-# compressors through their programs when Belka has them.
+# usr/lib/compat/libarchive/config.h; gzip through zlib, xz through
+# liblzma, zstd through libzstd, the others through their programs.
 
 LA              := contrib/libarchive
 LA_OBJ          := $(SYS_OBJ)/libarchive
@@ -21,10 +21,11 @@ BSDTAR_OBJS     := $(patsubst $(LA)/tar/%.c,$(LA_OBJ)/tar/%.o, \
                    $(wildcard $(LA)/tar/*.c))
 LA_CFLAGS       := $(IMPORT_CFLAGS) -DHAVE_CONFIG_H \
                    -Iusr/lib/compat/libarchive -I$(LA)/libarchive \
-                   -I$(LA)/libarchive_fe -I$(ZLIB)
+                   -I$(LA)/libarchive_fe -I$(ZLIB) -I$(LZMA_INC) -I$(ZSTD_INC)
 LA_HDRS         := $(wildcard $(LA)/libarchive/*.h $(LA)/libarchive_fe/*.h \
                    $(LA)/tar/*.h) usr/lib/compat/libarchive/config.h \
-                   $(wildcard $(ZLIB)/*.h)
+                   $(wildcard $(ZLIB)/*.h $(LZMA_INC)/*.h $(LZMA_INC)/lzma/*.h) \
+                   $(ZSTD_INC)/zstd.h
 
 $(LA_OBJ)/%.o: $(LA)/libarchive/%.c $(LA_HDRS) $(MLIBC) $(COMPAT_HDRS)
 	@mkdir -p $(dir $@)
@@ -42,5 +43,7 @@ $(LA_LIB): $(LA_OBJS)
 	rm -f $@
 	ar rcs $@ $^
 
-$(SYS_DIR)/bsdtar: $(BSDTAR_OBJS) $(LAFE_OBJS) $(LA_LIB) $(ZLIB_LIB) $(SYS_DEPS)
-	$(call SYS_LINK,$(BSDTAR_OBJS) $(LAFE_OBJS) $(LA_LIB) $(ZLIB_LIB))
+LA_LIBS         := $(LA_LIB) $(LZMA_LIB) $(ZSTD_LIB) $(ZLIB_LIB)
+
+$(SYS_DIR)/bsdtar: $(BSDTAR_OBJS) $(LAFE_OBJS) $(LA_LIBS) $(SYS_DEPS)
+	$(call SYS_LINK,$(BSDTAR_OBJS) $(LAFE_OBJS) $(LA_LIBS))

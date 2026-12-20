@@ -7,11 +7,11 @@
  * configure or CMake build makes. The headers and functions below were
  * checked against mlibc's headers and libc.a and the compat library.
  *
- * Compression: zlib only (gzip, zip's deflate); bzip2, xz, lz4, zstd and
- * lzo are left to libarchive's external-program filters until Belka has
- * their libraries. No iconv, no ACLs, no extended attributes, no file
- * flags, and no crypto library: digests and encrypted formats are not
- * available.
+ * Compression: zlib (gzip, zip's deflate), liblzma (xz, lzma, lzip, 7-Zip's
+ * LZMA) and libzstd (zstd), linked in; bzip2, lz4 and lzo are left to
+ * libarchive's external-program filters until Belka has their libraries.
+ * No iconv, no ACLs, no extended attributes, no file flags, and no
+ * crypto library: digests and encrypted formats are not available.
  */
 
 #ifndef BELKA_LIBARCHIVE_CONFIG_H
@@ -81,6 +81,8 @@
 #define HAVE_WCTYPE_H 1
 #define HAVE_STDARG_H 1
 #define HAVE_ZLIB_H 1
+#define HAVE_LZMA_H 1
+#define HAVE_ZSTD_H 1
 #define MAJOR_IN_SYSMACROS 1
 
 /* Functions. */
@@ -214,5 +216,10 @@
 
 /* Libraries. */
 #define HAVE_LIBZ 1
+#define HAVE_LIBLZMA 1
+#define HAVE_LZMA_STREAM_ENCODER_MT 1
+#define HAVE_LIBZSTD 1
+#define HAVE_ZSTD_compressStream 1
+#define HAVE_ZSTD_minCLevel 1
 
 #endif /* !BELKA_LIBARCHIVE_CONFIG_H */

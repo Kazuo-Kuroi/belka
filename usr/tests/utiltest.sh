@@ -359,6 +359,35 @@ check "bsdtar substitution" "x/b" sh -c "bsdtar -cf - -C $work/la/src -s ',^sub/
 check "bsdtar exclude" "a" sh -c "bsdtar -cf - -C $work/la/src --exclude sub --exclude link --exclude hard a sub link hard | bsdtar -tf -"
 status "bsdtar manual page" 0 sh -c 'MANPAGER=cat man bsdtar | grep -i "manipulate tape archives" > /dev/null'
 
+# xz and zstd: round trips, threads, their alternate names, damage
+# found, and bsdtar compressing and reading through liblzma and libzstd.
+mkdir -p $work/cz
+awk 'BEGIN { for (i = 0; i < 20000; i++) print i, i * i, "the quick brown fox" }' > $work/cz/data
+sum=$(cksum < $work/cz/data)
+check "xz version" "xz (XZ Utils) 5.8.5" sh -c 'xz --version | head -n 1'
+check "xz round trip" "$sum" sh -c "xz -c $work/cz/data | xz -dc | cksum"
+check "xz threads" "$sum" sh -c "xz -T2 -6 -c $work/cz/data | unxz -c | cksum"
+check "xz -T0" "$sum" sh -c "xz -T0 -c $work/cz/data | xzcat | cksum"
+check "xz XZ_OPT" "$sum" sh -c "XZ_OPT=-9e xz -c $work/cz/data | xz -dc | cksum"
+check "lzma format" "$sum" sh -c "lzma -c $work/cz/data | unlzma -c | cksum"
+status "xz test" 0 sh -c "xz -k $work/cz/data && xz -t $work/cz/data.xz"
+check "xz list" "1" sh -c "xz -l --robot $work/cz/data.xz | grep -c '^file'"
+status "xz finds damage" 1 sh -c "dd if=$work/cz/data.xz bs=1 count=200 2>/dev/null | xz -t"
+check "zstd version" "1.6.0" sh -c "zstd --version | sed 's/.* v\([0-9.]*\),.*/\1/'"
+check "zstd round trip" "$sum" sh -c "zstd -q -c $work/cz/data | zstd -dc | cksum"
+check "zstd -19" "$sum" sh -c "zstd -q -19 -c $work/cz/data | unzstd -c | cksum"
+check "zstd threads" "$sum" sh -c "zstd -q -T2 -c $work/cz/data | zstdcat | cksum"
+check "zstd -T0" "$sum" sh -c "zstd -q -T0 -c $work/cz/data | zstdcat | cksum"
+status "zstd test" 0 sh -c "zstd -q -k $work/cz/data && zstd -q -t $work/cz/data.zst"
+status "zstd finds damage" 1 sh -c "dd if=$work/cz/data.zst bs=1 count=100 2>/dev/null | zstd -q -t"
+check "bsdtar xz" "$sum" sh -c "bsdtar -cJf $work/cz/t.txz -C $work/cz data && bsdtar -xOf $work/cz/t.txz data | cksum"
+check "bsdtar zstd" "$sum" sh -c "bsdtar --zstd -cf $work/cz/t.tzst -C $work/cz data && bsdtar -xOf $work/cz/t.tzst data | cksum"
+check "bsdtar reads xz's" "$sum" sh -c "cd $work/cz && tar cf - data | xz > p.txz && bsdtar -xOf p.txz data | cksum"
+check "zstd reads bsdtar's" "$sum" sh -c "zstd -dc $work/cz/t.tzst | bsdtar -xOf - data | cksum"
+check "bsdtar sees xz" "XZ compressed data" sh -c "file -b $work/cz/t.txz | cut -c1-18"
+status "xz manual page" 0 sh -c 'MANPAGER=cat man unxz | grep -i "compress or decompress .xz" > /dev/null'
+status "zstd manual page" 0 sh -c 'MANPAGER=cat man zstd | grep -i "zstandard" > /dev/null'
+
 # su: root becomes anyone without a password.
 check "su as root" "test" su test -c 'id -un'
 
