@@ -177,11 +177,15 @@ static const struct conf_variable conf_table[] =
   { "GETGR_R_SIZE_MAX",		SYSCONF,	_SC_GETGR_R_SIZE_MAX	},
   { "GETPW_R_SIZE_MAX",		SYSCONF,	_SC_GETPW_R_SIZE_MAX	},
 
-#ifdef _NETBSD_SOURCE
+#if defined(_NETBSD_SOURCE) || defined(_SC_NPROCESSORS_ONLN) /* Belka: these too */
   /* Commonly provided extensions */
   { "NPROCESSORS_CONF",		SYSCONF,	_SC_NPROCESSORS_CONF	},
   { "NPROCESSORS_ONLN",		SYSCONF,	_SC_NPROCESSORS_ONLN	},
 #endif	/* _NETBSD_SOURCE */
+#ifdef _SC_PHYS_PAGES	/* Belka: the page counts, as other systems have */
+  { "PHYS_PAGES",		SYSCONF,	_SC_PHYS_PAGES		},
+  { "AVPHYS_PAGES",		SYSCONF,	_SC_AVPHYS_PAGES	},
+#endif
 
   { NULL, CONSTANT, 0L }
 };
