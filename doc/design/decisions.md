@@ -9499,3 +9499,24 @@ last 2.x release; 3.0 is left for later.
 - **Open**: whether the base filesets ship `.pc` files of their own
   (libc's, Ukiyo-e's, terminfo's) for packages to name; and, for
   cross builds in xbps-src, a personality file for Belka's triplet.
+
+## MB_CUR_MAX follows the locale; NetBSD regex bytes unsigned (2026-12-20)
+
+`grep -i` crashed on a byte the C locale has no character for (0xA0,
+which man printed for a non-breaking space). Two faults met:
+
+- **mlibc's `MB_CUR_MAX` was the constant 4**, even in the C locale,
+  whose encoding is a byte to a character. Programs that pick a path
+  by it took their multibyte ones: NetBSD's regex its multibyte
+  matcher, mandoc its UTF-8 output after it had chosen ASCII for the
+  C locale (so U+00A0 went out as the byte 0xA0). It is now the active
+  locale's `_NL_CTYPE_MB_CUR_MAX` (1 in C and POSIX, 4 in a UTF-8
+  locale's data), through `__mlibc_mb_cur_max()`, as glibc and musl
+  do. Nothing may size a static array by it; `MB_LEN_MAX` is for that.
+- **NetBSD's regex, built without `NLS`**, read a byte as plain
+  `char` in its fallbacks (`xmbrtowc` in regexec.c; `wgetnext` and
+  `p_b_coll_elem` in regcomp.c), so 0xA0 became 0xFFFFFFA0 and
+  indexed far past a set's bitmap. Read as `unsigned char` now, as its
+  own `xmbrtowc_dummy` does; this is still needed in a UTF-8 locale,
+  where the multibyte matcher is right. Building it with `NLS` (real
+  multibyte regex) is left for when Belka ships UTF-8 locales.

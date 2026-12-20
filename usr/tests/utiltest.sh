@@ -321,6 +321,16 @@ status "pkg-config missing package" 1 env PKG_CONFIG_PATH=$work/pc pkg-config --
 check "pkg-config search path" "/opt/lib/pkgconfig:/opt/share/pkgconfig:/usr/lib64/pkgconfig:/usr/share/pkgconfig" pkg-config --variable=pc_path pkg-config
 status "pkgconf manual page" 0 sh -c 'MANPAGER=cat man pkg-config | grep "a system for configuring build" > /dev/null'
 
+# A byte the C locale has no character for, through grep -i (NetBSD's
+# regex once sign-extended it and read far outside a set) and as a
+# character of its own; and man, which in the C locale writes ASCII.
+check "grep -i past 0xA0" "1" sh -c 'printf "a\240b\n" | grep -i x; echo $?'
+check "grep -i beside 0xA0" "1" sh -c 'printf "The PKGconf\240x\n" | grep -ci pkgconf'
+check "grep dot over 0xA0" "1" sh -c 'printf "a\240b\n" | grep -ci "a.b"'
+check "grep 0xA0 in a bracket" "1" sh -c "printf 'a\240b\n' | grep -c '[$(printf '\240')]'"
+status "man -i through grep" 0 sh -c 'MANPAGER=cat man pkg-config | grep -i "UTILITY exits 0 on success" > /dev/null'
+check "man in ASCII" "0" sh -c 'MANPAGER=cat man pkg-config | LC_ALL=C tr -d "\000-\177" | wc -c | tr -d " "'
+
 # su: root becomes anyone without a password.
 check "su as root" "test" su test -c 'id -un'
 
