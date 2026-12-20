@@ -211,7 +211,48 @@ check "lofs gone" "" awk '$3 == "lofs"' /etc/mnttab
 check "lofs: covered again" "" ls /tmp/lb
 rm -rf $croot /tmp/lb /tmp/lbro /mnt/lsrc
 status "umount vd1 after lofs" 0 umount /mnt
-check "chroot manual page" "" mandoc -Tlint -Wwarning /usr/share/man/man8/chroot.8 /usr/share/man/man8/mount.8
+
+# bindroot: a root of loopback mounts for a user of the group build,
+# as xbps-src's chroot style (belka.sh) uses it; test is in build, and
+# test2 is not. sid is a set-user-ID root copy of id in the user's root.
+br=/tmp/brt
+mkdir -p $br/root/usr/lib64 $br/root/usr/bin $br/root/src $br/root/cache \
+    $br/root/etc $br/src $br/cache $br/xtra $br/secret
+ln -s usr/bin $br/root/bin
+ln -s /etc $br/root/evil
+echo source > $br/src/f
+echo extra > $br/xtra/e
+cp /usr/bin/id $br/root/sid
+chown -R test $br
+chown root $br/root/sid $br/secret
+chmod 4755 $br/root/sid
+chmod 700 $br/secret
+BR="/usr/sbin/bindroot -r /usr/lib64:/usr/lib64 -r /usr/bin:/usr/bin"
+check "bindroot mode" "-rwsr-x--- root build" sh -c 'set -- $(ls -l /usr/sbin/bindroot) && echo $1 $3 $4'
+status "bindroot: not for others" 126 su test2 -c "$BR $br/root /bin/true"
+check "bindroot: as the caller" "100" su test -c "$BR $br/root /bin/id -u"
+check "set-user-ID outside" "0" su test -c "$br/root/sid -u"
+check "bindroot: nosuid" "100" su test -c "$BR $br/root /sid -u"
+check "bindroot: source read" "source" su test -c "$BR -r $br/src:/src $br/root /bin/cat /src/f"
+check "bindroot: source read-only" "refused" su test -c "$BR -r $br/src:/src $br/root /bin/sh -c 'exec 2>&-; { echo x > /src/g; } || echo refused'"
+check "bindroot: cache written" "built" sh -c "su test -c \"$BR -b $br/cache:/cache $br/root /bin/sh -c 'echo built > /cache/out'\" && cat $br/cache/out"
+check "bindroot: root written" "in root" sh -c "su test -c \"$BR $br/root /bin/sh -c 'echo in root > /etc/r'\" && cat $br/root/etc/r"
+check "bindroot: a link stays inside" "built" su test -c "$BR -b $br/cache:/evil $br/root /bin/cat /etc/out"
+status "bindroot: unreadable source" 125 su test -c "$BR -r $br/secret:/src $br/root /bin/true"
+status "bindroot: .. refused" 125 su test -c "$BR -b $br/cache:/src/../cache $br/root /bin/true"
+status "bindroot: command's status" 3 su test -c "$BR $br/root /bin/sh -c 'exit 3'"
+status "bindroot: not found" 127 su test -c "$BR $br/root /nonexistent"
+check "bindroot: mnttab" "/var/run/bindroot/100.P rw,nosuid /var/run/bindroot/100.P/src ro,nosuid /var/run/bindroot/100.P/usr/bin ro,nosuid /var/run/bindroot/100.P/usr/lib64 ro,nosuid" sh -c "su test -c \"$BR -r $br/src:/src $br/root /bin/sleep 2\" & sleep 1; echo \$(grep bindroot /etc/mnttab | cut -f2,4 | sed 's/100\.[0-9]*/100.P/' | sort); wait"
+check "bindroot: all unmounted" "" sh -c 'grep bindroot /etc/mnttab; ls /var/run/bindroot'
+check "bindroot: busy, left" "left" sh -c "su test -c \"$BR -b $br/cache:/cache $br/root /bin/sh -c 'cd /cache && exec >&- 2>&- && /usr/bin/sleep 14 &'\" 2>&1 | grep -q 'left mounted' && echo left"
+status "bindroot -u: busy" 1 su test -c "/usr/sbin/bindroot -u $br/root"
+sleep 5
+status "bindroot -u" 0 su test -c "/usr/sbin/bindroot -u $br/root"
+check "bindroot -u: all gone" "" sh -c 'grep bindroot /etc/mnttab; ls /var/run/bindroot'
+check "xbps-src style" "source extra built devnull proc" su test -c "/usr/share/xbps-src/chroot-style/belka.sh $br/root $br/src $br/cache '-b /usr/bin:/usr/bin -b /usr/lib64:/usr/lib64 -b $br/xtra:/xtra' /bin/sh -c 'echo \$(cat /void-packages/f /xtra/e /host/out) \$(echo x > /dev/null && echo devnull) \$(test -f /proc/1 && echo proc)'"
+check "xbps-src style: unmounted" "" sh -c 'grep bindroot /etc/mnttab; ls /var/run/bindroot'
+rm -rf $br
+check "chroot manual page" "" mandoc -Tlint -Wwarning /usr/share/man/man8/chroot.8 /usr/share/man/man8/mount.8 /usr/share/man/man8/bindroot.8
 
 # su: root becomes anyone without a password.
 check "su as root" "test" su test -c 'id -un'

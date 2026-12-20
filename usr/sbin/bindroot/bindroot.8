@@ -1,0 +1,139 @@
+.\" Copyright (c) 2026 Setsuna Software L.C.
+.\" Created: 2026-12-19
+.\" SPDX-License-Identifier: MIT
+.Dd December 19, 2026
+.Dt BINDROOT 8
+.Os Belka
+.Sh NAME
+.Nm bindroot
+.Nd run a command in a root directory built from loopback mounts
+.Sh SYNOPSIS
+.Nm
+.Op Fl b Ar src : Ns Ar dst
+.Op Fl r Ar src : Ns Ar dst
+.Op Fl d Ar dir
+.Ar root
+.Ar command
+.Op Ar argument ...
+.Nm
+.Fl u
+.Ar root
+.Sh DESCRIPTION
+.Nm
+runs
+.Ar command ,
+as the user who runs
+.Nm ,
+with
+.Ar root
+as its root directory and other directories shown inside it by
+loopback mounts
+.Pq Xr mount 8 , Fl F Cm lofs .
+It is how package builds are kept to a tree of their own
+.Pq xbps-src .
+.Bl -tag -width Ds
+.It Fl b Ar src : Ns Ar dst
+Show the directory
+.Ar src
+at
+.Ar dst ,
+read-write.
+.Ar dst
+is an absolute path inside
+.Ar root ,
+without
+.Pa \&.
+or
+.Pa .. ,
+and must be a directory there.
+.It Fl r Ar src : Ns Ar dst
+The same, read-only.
+.It Fl d Ar dir
+Start the command in
+.Ar dir
+inside
+.Ar root ,
+instead of
+.Pa / .
+.It Fl u
+Remove what a
+.Nm
+of
+.Ar root
+left mounted, for instance because a process the command started was
+still using it.
+Only views the user made, whose
+.Nm
+has exited, are removed.
+.El
+.Pp
+The mounts are made in the order given, so a later one may be inside
+an earlier one.
+.Nm
+waits for the command, passing on
+.Dv SIGHUP
+and
+.Dv SIGTERM ,
+and unmounts everything when it ends.
+.Sh SECURITY
+.Nm
+is set-user-ID root and may be run only by the group
+.Li build .
+It gives its user nothing beyond what that user has:
+.Bl -bullet
+.It
+.Ar root
+and every
+.Ar src
+are opened with the user's permissions, and mounted by that
+descriptor, so only directories the user may read can be shown.
+.It
+.Ar root
+is shown at a directory of its own,
+.Pa /var/run/bindroot/ Ns Ar uid . Ns Ar pid ,
+and the other mounts are made inside that view after
+.Nm
+has changed its root to it, so a symbolic link in
+.Ar root
+cannot place a mount outside.
+Nothing is mounted inside
+.Ar root
+itself, so removing it never reaches into another file system.
+.It
+Every mount is
+.Cm nosuid :
+set-user-ID and set-group-ID programs run with the user's ids.
+.It
+The command runs with the user's real, effective and saved ids, and
+none of
+.Nm Ns 's
+open files.
+.El
+.Sh FILES
+.Bl -tag -width Ds -compact
+.It Pa /var/run/bindroot
+where the views are mounted
+.El
+.Sh EXIT STATUS
+The command's status, or 128 and the signal's number if a signal ended
+it; 125 if
+.Nm
+fails, 126 if the command cannot be run, and 127 if it is not found.
+With
+.Fl u ,
+0 if everything was removed, and 1 otherwise.
+A mount that could not be removed is reported, and
+.Nm
+then returns the command's status.
+.Sh EXAMPLES
+Run a shell in a build tree with the sources read-only and a cache
+read-write:
+.Bd -literal -offset indent
+bindroot -r /usr/people/me/src:/src -b /var/tmp/cache:/cache \e
+    -r /dev:/dev /usr/people/me/root /bin/sh
+.Ed
+.Sh SEE ALSO
+.Xr chroot 2 ,
+.Xr mount 2 ,
+.Xr chroot 8 ,
+.Xr mount 8

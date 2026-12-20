@@ -9225,3 +9225,105 @@ busy and clean unmounts, mounts inside a view, FIFOs), by `boottest`
 `utiltest.sh` (an ext2 directory shown in tmpfs, read-only views, and a
 chroot of read-only views of `/usr/bin` and `/usr/lib64` that runs
 dynamic programs, mapping `ld.so.1` and `libc.so.1` through lofs).
+
+## bindroot: xbps-src's sandbox, over lofs (2026-12-19)
+
+Follows [packages](#sysinstall-and-packages-the-base-in-filesets-xbps-for-opt-decided-2026-12-17)'
+"chroot(2) with bind mounts" and [lofs](#loopback-mounts-lofs-2026-12-19).
+xbps-src runs every build through `common/chroot-style/NAME.sh
+MASTERDIR DISTDIR HOSTDIR EXTRA_ARGS COMMAND...`, which must show the
+package tree at `/void-packages`, the cache at `/host` and each `-b
+FROM:TO`, and run the command chrooted. Void's styles do that with
+Linux namespaces or bubblewrap. Belka's mount(2) and chroot(2) are the
+superuser's, and xbps-src refuses to run as root, so a privileged
+helper is needed, as Void's `xbps-uchroot` is.
+
+**Decided: `bindroot(8)`, set-user-ID root, mode 4750, group `build`
+(gid 80).** `bindroot [-b src:dst] [-r src:dst] [-d dir] root command`
+runs command as the caller in root with the directories shown inside;
+`bindroot -u root` removes what one left mounted. Its style script is
+`/usr/share/xbps-src/chroot-style/belka.sh` (in the tree at
+`usr/share/xbps-src`), for the void-packages fork to link: the tree
+read-only at `/void-packages`, HOSTDIR read-write at `/host`, `/dev` and
+`/proc` read-only (devices and processes still work through them),
+`-b` read-write. No `/sys` (Belka has none), and `/tmp` is the
+masterdir's own. xbps-src's temporary masterdirs (`-t`, overlayfs) are
+not offered.
+
+Membership of `build` is meant to give nothing beyond the member's own
+rights:
+
+- **Every directory is opened as the caller and mounted by its
+  descriptor.** mount(2) takes a `struct lofs_mount_data` (version and
+  descriptor; spec still names it, absolute, for the mount table), so
+  only what the caller can read can be shown, and a path changed
+  between the check and the mount changes nothing.
+- **Nothing is mounted on a path the caller controls.** root is shown
+  at `/var/run/bindroot/UID.PID` (a directory of root's, on tmpfs), and
+  bindroot chroots into that view before mounting the rest, so their
+  mount points are looked up inside the view: a symbolic link there
+  (`/evil -> /etc`) resolves inside, and a mount on a lofs vnode covers
+  only the view. A side effect xbps-src wants: no mount is ever inside
+  the masterdir, so `rm -rf` of it cannot cross into the host's cache,
+  whatever state a build was left in.
+- **Every mount is nosuid.** A host set-user-ID program shown in the
+  root (`su`, through the `/usr/bin` view), or a hard link to one in
+  the caller's tree, would otherwise read the caller's `/etc/passwd` as
+  root's. The root itself is a nosuid view, which covers the hard
+  links.
+- **The command runs with the caller's real, effective and saved ids**
+  (checked: setuid(0) must then fail) and none of bindroot's
+  descriptors (all close-on-exec; the system root's descriptor, which
+  would let it out, especially). bindroot itself becomes root through
+  and through before it mounts, so the caller can neither trace nor
+  signal it; it ignores SIGINT and SIGQUIT (the terminal sends them to
+  the command too), passes on SIGHUP and SIGTERM, waits, and unmounts,
+  newest first, retrying a busy mount for ten seconds. What stays busy
+  (a process left running inside) is reported and left; `bindroot -u`
+  removes the caller's views of that root whose bindroot has exited.
+
+**Kernel changes this needed:**
+
+- **`MS_NOSUID`** (was refused): `VFS_NOSUID` on the mount, shown as
+  `,nosuid` in the mount table's options; exec ignores `S_ISUID` and
+  `S_ISGID` of a file found on such a mount, judged by the vnode the
+  path found (so a lofs view's flag counts, not only the real file
+  system's). A lofs view of a nosuid file system or view is nosuid.
+  `mount -o nosuid` and `suid`; `mount`'s listing adds `/nosuid`.
+- **lofs by descriptor**, above (`LOFS_MOUNT_VERSION` 1; in the ABI
+  check).
+- **Mount points made in a chroot are recorded from the system root.**
+  The mount table had the path as given, which inside a chroot names
+  the wrong place, and `-u` (or an administrator) unmounts by those
+  paths. `vfs_mount_named` now finds the path of the caller's root
+  directory, before taking `vfs_mutex`, by climbing `..` (and from a
+  mounted root to what it covers) to `rootdir` and finding each
+  directory's name in its parent by `VOP_READDIR`, inode number first,
+  then a lookup to the same vnode; that path goes in front. If the root
+  cannot be placed (removed, or deeper than `MAXPATHLEN`), the path is
+  recorded as given. Only mounts made inside a chroot pay for the walk.
+  `vfs_mount_named` also takes the `VFS_NOSUID` flag.
+
+No new locks: the walk holds a reference at each step and reads
+`p_rdir` under `p_lock`, as lookup does.
+
+**Known limits:**
+- A build can still use everything the caller can reach through what
+  is shown, and the network; bindroot is a tree of its own, not a jail
+  (Belka has no network namespaces or resource limits per tree).
+- `/dev` is the system's, read-only as a directory: a build can open
+  any device the caller may.
+- Views left by a bindroot killed by the superuser stay until `-u` or
+  a reboot (`/var/run` is tmpfs).
+
+**Tests:** the VFS self-test checks `VFS_NOSUID` asked for and kept by a
+view of the view. utiltest, as the test user (in `build`) and test2
+(not): the mode and group; test2 refused; the command's ids; a
+set-user-ID root copy of `id` in the root running as root outside and
+as the caller inside; a read-only source; writes to a read-write bind
+and to the root; a mount point through `/evil -> /etc` landing inside;
+an unreadable source and a `..` refused; exit statuses 3 and 127; the
+mount table while one runs (paths from the system root, `nosuid`);
+nothing left after; a mount left busy by a background process, `-u`
+refused while it is busy and clean after; and belka.sh with a package
+tree, a cache, an extra bind, `/dev/null` and a process file in `/proc`.

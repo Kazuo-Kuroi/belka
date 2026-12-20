@@ -18,7 +18,10 @@
 #     (tmpfs), /adm (root's home), /usr/people (homes)
 #   /opt, /etc/opt and /var/opt, empty but for their people/ (and
 #     /var/opt/log, which /var/log links to)
-#   /usr/sbin/chroot
+#   /usr/sbin/chroot, and /usr/sbin/bindroot (set-user-ID root, for the
+#     group build)
+#   /usr/share/xbps-src/chroot-style/belka.sh, xbps-src's chroot style
+#     over bindroot, for the void-packages tree to link
 #   /usr/sbin/dnscache, /usr/bin/dnsip, dnsname, dnsq, dnsqr (djbdns),
 #     with dnscache's root in /etc/dnscache/root
 #   /usr/sbin/dhcpcd (NetBSD's DHCP client) and its hook,
@@ -131,6 +134,7 @@ ln "$src/sbin/reboot" "$src/sbin/halt"
 ln "$src/sbin/reboot" "$src/sbin/poweroff"
 install_prog mount sbin/mount
 install_prog chroot usr/sbin/chroot
+install_prog bindroot usr/sbin/bindroot
 install_prog rcorder sbin/rcorder
 install_prog netcfg sbin/netcfg
 install_prog spfctl sbin/spfctl
@@ -386,6 +390,10 @@ cp usr/sbin/uadmin/uadmin.8 "$src/usr/share/man/man8/uadmin.8"
 cp usr/sbin/mount/mount.8 "$src/usr/share/man/man8/mount.8"
 ln "$src/usr/share/man/man8/mount.8" "$src/usr/share/man/man8/umount.8"
 cp usr/sbin/chroot/chroot.8 "$src/usr/share/man/man8/chroot.8"
+cp usr/sbin/bindroot/bindroot.8 "$src/usr/share/man/man8/bindroot.8"
+mkdir -p "$src/usr/share/xbps-src/chroot-style"
+install -m 0755 usr/share/xbps-src/chroot-style/belka.sh \
+    "$src/usr/share/xbps-src/chroot-style/belka.sh"
 cp contrib/netbsd/sbin/ping/ping.8 "$src/usr/share/man/man8/ping.8"
 for page in usr.bin/logger/logger.1 usr.bin/cal/cal.1 usr.bin/nohup/nohup.1 \
     usr.bin/split/split.1 usr.bin/fold/fold.1 bin/kill/kill.1 \
@@ -533,6 +541,10 @@ if [ $test -eq 1 ]; then
         echo "test3:x:102:100:Boot test 3:/usr/people/test:/bin/sh" \
             >> "$src/etc/passwd"
         echo "test3:$hash:$(($(date +%s) / 86400))::::::" >> "$src/etc/shadow"
+        # test may run bindroot; test2 may not.
+        sed 's/^build:\*:80:$/build:*:80:test/' "$src/etc/group" \
+            > "$src/etc/group.new"
+        mv "$src/etc/group.new" "$src/etc/group"
         mkdir -p "$src/usr/people/test"
         echo belkatest > "$src/etc/myname"     # the hostname script
         # A static route, which boottest looks for.
@@ -610,6 +622,8 @@ $FAKEROOT sh -c '
             "$src/usr/bin/su" "$src/usr/bin/chsh" \
             "$src/usr/bin/ping" "$src/usr/bin/traceroute" \
             "$src/usr/bin/crontab" "$src/usr/bin/newgrp"
+        chgrp 80 "$src/usr/sbin/bindroot"
+        chmod 4750 "$src/usr/sbin/bindroot"
         chmod 0400 "$src/etc/shadow"
         chmod 0600 "$src/etc/uid.history" "$src/etc/gid.history"
         chmod 1777 "$src/tmp" "$src/var/tmp" "$src/var/tmp/vi.recover"

@@ -7,3 +7,4 @@ nogroup:*:32766:
 nobody:*:32767:
 dnscache:*:53:
 _audio:*:70:
+build:*:80:
