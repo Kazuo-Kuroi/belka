@@ -339,6 +339,9 @@ $(TCSH_OBJ)/machine.o: $(TCSH_PORT)/machine.c $(TCSH_HDRS) $(TCSH_GEN)
 $(SYS_DIR)/tcsh: $(TCSH_OBJS) $(TI_LIB) $(SYS_DEPS)
 	$(call SYS_LINK,$(TCSH_OBJS) $(TI_LIB))
 
+# zsh 5.9, the shell xbps-src runs under: its rules are in mk/zsh.mk.
+include mk/zsh.mk
+
 $(TI_OBJ)/hash.c: $(TI)/term.h tools/terminfo-hash.awk
 	@mkdir -p $(dir $@)
 	LC_ALL=C awk -f tools/terminfo-hash.awk $(TI)/term.h > $@.tmp && \
@@ -1016,7 +1019,7 @@ TERM_PROGS      := $(addprefix $(SYS_DIR)/,tic infocmp tput ed) \
                    $(SYS_DIR)/passwd $(SYS_DIR)/su $(TEXT_PROGS)
 
 SYS_PROGS       := $(addprefix $(SYS_DIR)/,init login getty reboot uadmin dmesg gpt mount chroot bindroot rcorder \
-                   netcfg spfctl newfs_msdos fsck_msdos mksh tcsh accounts nologin syslogd swap \
+                   netcfg spfctl newfs_msdos fsck_msdos mksh tcsh zsh accounts nologin syslogd swap \
                    uvnetd rv100d skld disptest ukdm audiod audioplay audioctl)
 
 sys-progs: $(SYS_PROGS) $(STAGE3_TOOLS)
@@ -1372,6 +1375,8 @@ ROOT_DEPS       := $(STAGE2_TOOLS) $(STAGE3_TOOLS) $(STAGE3_DOCS) \
                    $(LIBC_SOS) usr/bin/clear/clear.sh \
                    contrib/netbsd/share/terminfo/terminfo \
                    contrib/tcsh/Copyright contrib/tcsh/NOTICE \
+                   contrib/zsh/LICENCE contrib/zsh/README.belka \
+                   contrib/zsh/Scripts/newuser $(wildcard contrib/zsh/Doc/*.1) \
                    contrib/netbsd/bin/stty/NOTICE tools/mkroot.sh \
                    $(wildcard contrib/mandoc/*.[1578] contrib/mandoc/NOTICE \
                    contrib/netbsd/bin/pax/*.1 contrib/netbsd/bin/pax/NOTICE \

@@ -10,7 +10,7 @@
 #   /sbin: init, reboot and halt, uadmin, dmesg, gpt, mount and umount, rcorder,
 #     netcfg, spfctl, newfs_msdos and fsck_msdos, and copies of sh and ed, all
 #     static, to start and recover the system
-#   /usr/bin/sh (mksh), mksh, tcsh, ls, cat, cp ... (ksenon-utils), ps
+#   /usr/bin/sh (mksh), mksh, tcsh, zsh, ls, cat, cp ... (ksenon-utils), ps
 #     (Belka's), and the rest; /bin a link to usr/bin
 #   /usr/libexec/getty, /usr/bin/login, /usr/sbin/nologin
 #   /etc from the tree's etc/, with /etc/mnttab a link to /dev/mnttab
@@ -147,6 +147,21 @@ install_prog chsh usr/bin/chsh
 install_prog getopt usr/bin/getopt
 install_prog mksh usr/bin/mksh
 install_prog tcsh usr/bin/tcsh
+install_prog zsh usr/bin/zsh
+# zsh's function library and completions (contrib/zsh), flat in one
+# directory as its own build lays them out, and the script its newuser
+# module runs.
+zfn="$src/usr/share/zsh/5.9/functions"
+mkdir -p "$zfn" "$src/usr/share/zsh/5.9/scripts" "$src/usr/share/zsh/site-functions"
+for d in Calendar Chpwd Exceptions Math MIME Misc Newuser Prompts TCP VCS_Info \
+    VCS_Info/Backends Zftp Zle; do
+        find "contrib/zsh/Functions/$d" -maxdepth 1 -type f -exec cp {} "$zfn/" \;
+done
+cp contrib/zsh/Completion/*comp* "$zfn/"
+for d in Base BSD Solaris Unix X Zsh; do
+        cp contrib/zsh/Completion/$d/*/* "$zfn/"
+done
+cp contrib/zsh/Scripts/newuser "$src/usr/share/zsh/5.9/scripts/"
 # djbdns' caching resolver and its client tools (contrib/djbdns).
 install_prog dnscache usr/sbin/dnscache
 for prog in dnsip dnsname dnsq dnsqr dnsmx dnstxt dnsipq dnstrace dnsfilter \
@@ -227,6 +242,8 @@ cp contrib/dropbear/LICENSE contrib/dropbear/README.belka \
     "$src/usr/share/licenses/dropbear/"
 mkdir -p "$src/usr/share/licenses/tcsh"
 cp contrib/tcsh/Copyright contrib/tcsh/NOTICE "$src/usr/share/licenses/tcsh/"
+mkdir -p "$src/usr/share/licenses/zsh"
+cp contrib/zsh/LICENCE contrib/zsh/README.belka "$src/usr/share/licenses/zsh/"
 ln "$src/usr/bin/mksh" "$src/usr/bin/sh"
 # /sbin's own static copies, apart from /usr's, for recovery.
 install_prog mksh sbin/sh
@@ -379,6 +396,7 @@ sed -e 's/@PACKAGE_VERSION@/6.24.16/g' \
     -e 's|@PACKAGE_BUGREPORT@|https://www.tcsh.org/|g' \
     -e 's|@PACKAGE_MAILLIST@|https://www.tcsh.org/|g' contrib/tcsh/tcsh.man.in \
     > "$src/usr/share/man/man1/tcsh.1"
+cp contrib/zsh/Doc/*.1 "$src/usr/share/man/man1/"
 cp usr/sbin/accounts/accounts.8 "$src/usr/share/man/man8/useradd.8"
 cp usr/sbin/netcfg/netcfg.8 "$src/usr/share/man/man8/netcfg.8"
 cp usr/sbin/spfctl/spfctl.8 "$src/usr/share/man/man8/spfctl.8"

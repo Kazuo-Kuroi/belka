@@ -9426,3 +9426,47 @@ patched in the fork to run under mksh or zsh, or is not built; real
 builds will say how many there are. Next for this: a zsh port
 (`contrib/zsh`, the release tarball without its GPL functions, built
 with the configure flags above), then pkgconf, libarchive and xbps.
+
+## zsh 5.9: imported, built without its configure (2026-12-20)
+
+xbps-src's shell, after the decision above. Its last paragraph expected
+zsh's configure with the GCC 14 flags; instead zsh is built the way mksh
+and tcsh are, which keeps downloaded scripts out of the build:
+
+- **Import** (`contrib/zsh`, unchanged release files; `README.belka`
+  lists them): the C sources and module descriptions, the function
+  library, the Base, Unix, Zsh, BSD, Solaris and X completions, the
+  manual pages. Left out: the four GPL completions, other systems'
+  completions, the modules Belka cannot back (attr, cap, curses,
+  gdbm, pcre, example) and the whole build system.
+- **Configuration by hand** (`usr/lib/compat/zsh/config.h`): the
+  HAVE_ settings were checked one by one against mlibc's headers and
+  libc.a, libcompat and libterminfo. Belka-specific: utmpx without
+  utmp; `RLIMIT_AS` an alias of `RLIMIT_VMEM` (`RLIMIT_VMEM_IS_AS`);
+  NetBSD's `<term.h>`, which zsh includes only beside a curses header,
+  so `zshcurses.h` is empty; no `prctl` (mlibc has the call but not
+  `PR_SET_NAME`); `SYNCH` for zftp, which mlibc's `<arpa/telnet.h>`
+  lacks; and `wait3()` mapped to `wait4(-1, ...)`, since mlibc's
+  `wait3` is a stub that complains (tcsh met the same).
+- **Generators of Belka's own** in place of zsh's: `zsh-makepro.awk`
+  (prototypes, written `name _((args))` as zsh's are, so that macros
+  named like functions do not expand in them), `zsh-modules.awk` (the
+  `.mdh` headers, `bltinmods.list`, `zshxmods.h` from the `.mdd`
+  files), `zsh-signames.sh` (signal and errno tables, read from
+  mlibc's headers in their order with `cpp -dD`), `zsh-widgets.awk`
+  (zle's tables). The module glue and zle tables match what zsh's own
+  scripts made on the Linux host, less its dynamic-module comments.
+- **One program**: every module is linked in (no `DYNAMIC`), the
+  shell's default set autoloaded as upstream's. Functions are flat in
+  `/usr/share/zsh/5.9/functions`; no global startup files are
+  installed (`/etc/zsh/*` if wanted).
+- **mlibc**: `sysconf(_SC_CHILD_MAX)` now answers -1 (indeterminate:
+  Belka has no per-user process limit) instead of the generic code's
+  25 with a warning on stderr, which zsh's first background job
+  printed.
+
+`utiltest` checks the shell (substitution, pipelines, jobs, traps,
+signal names), the modules xbps-src's prelude leans on (parameter for
+`$functions`, regex and `BASH_REMATCH`, `emulate ksh` with
+KSH_ARRAYS), getopt with `eval`, zstat, ulimit, datetime, terminfo,
+compinit over the function library, and the manual page.

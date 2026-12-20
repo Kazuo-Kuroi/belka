@@ -264,6 +264,30 @@ status "getopt no argument" 1 getopt b: -b
 status "getopt usage" 2 getopt
 check "getopt manual page" "" mandoc -Tlint -Wwarning /usr/share/man/man1/getopt.1
 
+# zsh: the shell itself, its linked-in modules, its function library,
+# and the bash-like ways xbps-src uses it (emulate ksh, $functions,
+# =~ with BASH_REMATCH, getopt and eval).
+check "zsh version" "5.9" zsh -fc 'print -r -- $ZSH_VERSION'
+check "zsh substitution" "hi there" zsh -fc 'x=$(echo hi); y=`echo there`; print -r -- "$x $y"'
+check "zsh pipeline" "B" zsh -fc 'echo a | tr a-z A-Z | tr A b | tr b B'
+check "zsh arithmetic" "42 8" zsh -fc 'integer n=6; print $((n * 7)) $(( 2 ** 3 ))'
+check "zsh arrays" "c 3 a b" zsh -fc 'a=(a b c); print $a[-1] ${#a} ${a[1,2]}'
+check "zsh glob" "/usr/bin/zsh" zsh -fc 'print /usr/bin/zs[h]'
+check "zsh background job" "done 3" zsh -fc 'sh -c "exit 3" & wait $!; print done $?'
+check "zsh trap" "in out" zsh -fc 'trap "print out" EXIT; print -n "in "'
+check "zsh signal names" "HUP INT KILL TERM" zsh -fc 'print $signals[2] $signals[3] $signals[10] $signals[16]'
+check "zsh ksh emulation" "x 2" zsh -fc 'emulate -R ksh; setopt KSH_ARRAYS; a=(x y); print ${a[0]} ${#a[@]}'
+check "zsh \$functions" "f1 f2" zsh -fc 'f1() { :; }; f2() { :; }; print ${(ko)functions[(I)f*]}'
+check "zsh BASH_REMATCH" "abc b" zsh -fc 'setopt BASH_REMATCH; [[ xabcx =~ a(b)c ]] && print $BASH_REMATCH[1] $BASH_REMATCH[2]'
+check "zsh regex module" "yes" zsh -fc 'zmodload zsh/regex; [[ abc -regex-match ^a.c$ ]] && print yes'
+check "zsh getopt and eval" "[-b][a b][--][f]" zsh -fc 'eval set -- $(getopt b: -b "a b" f); printf "[%s]" "$@"'
+check "zsh zstat" "4" zsh -fc 'zmodload zsh/stat; print abc > s; zstat +size s'
+check "zsh ulimit" "64" zsh -fc 'ulimit -S -n 64; ulimit -n'
+check "zsh datetime" "1" zsh -fc 'zmodload zsh/datetime; (( EPOCHSECONDS > 1700000000 )) && print 1'
+check "zsh terminfo" "80" zsh -fc 'zmodload zsh/terminfo; TERM=vt100; print $terminfo[cols]'
+check "zsh compinit" "ok" zsh -fc 'autoload -Uz compinit && compinit -u -d ./zcompdump && (( $+_comps[ls] )) && print ok'
+status "zsh manual page" 0 sh -c 'MANPAGER=cat man zsh | grep "the Z shell" > /dev/null'
+
 # su: root becomes anyone without a password.
 check "su as root" "test" su test -c 'id -un'
 
