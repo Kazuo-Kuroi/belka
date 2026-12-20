@@ -105,6 +105,8 @@ MI_SRCS         := sys/kern/init_main.c \
                    sys/fs/xfs/xfs_attr.c \
                    sys/fs/xfs/xfs_vfs.c \
                    sys/fs/fifofs/fifo_vnops.c \
+                   sys/fs/lofs/lofs_vfsops.c \
+                   sys/fs/lofs/lofs_vnops.c \
                    sys/fs/tmpfs/tmpfs_vfsops.c \
                    sys/fs/devfs/devfs.c \
                    sys/fs/procfs/prctl.c \

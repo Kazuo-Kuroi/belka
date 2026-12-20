@@ -11,9 +11,12 @@
  *   umount(file)
  *
  * mflag must have MS_DATA, so that fstype names the type ("ext2fs",
- * "dosfs", "xfs", "tmpfs"). System V's older form uses a type number.
- * spec names a block device for ext2fs, dosfs or xfs, or a label for
- * tmpfs. dir must be absolute. dataptr and datalen are ignored but for
+ * "dosfs", "xfs", "iso9660", "tmpfs", "lofs"). System V's older form uses
+ * a type number. spec names a block device for ext2fs, dosfs, xfs or
+ * iso9660, a label for tmpfs, or for lofs, the loopback file system, an
+ * absolute path to the directory to show again at dir (a bind mount;
+ * MS_RDONLY makes that view read-only; ELOOP if dir is the directory or
+ * below it). dir must be absolute. dataptr and datalen are ignored but for
  * xfs, which takes either none (datalen 0) or a struct xfs_mount_data
  * (datalen its size). umount takes the mount point or,
  * for a disk, its block device. Only the superuser may do either.

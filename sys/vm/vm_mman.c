@@ -150,7 +150,7 @@ sys_mmap(const uint64_t *args, uint64_t *rv)
                         frele(fp);
                         return EACCES;
                 }
-                a.vp = fp->f_vnode;
+                a.vp = vn_realvp(fp->f_vnode);  /* the file's pages (lofs) */
                 /*
                  * A shared mapping writes the file: it needs a descriptor
                  * open for writing and a file system that writes dirty

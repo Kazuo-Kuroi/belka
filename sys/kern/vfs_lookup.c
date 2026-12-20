@@ -25,7 +25,9 @@
  * - Every directory component must be a directory, else ENOTDIR.
  *
  * The name cache is consulted before VOP_LOOKUP and filled after it,
- * except for "." and "..".
+ * except for "." and "..", and for directories of a file system marked
+ * VFS_NODNLC (lofs, which caches the names it shows under the directory
+ * they are really in).
  */
 
 #include <stddef.h>
@@ -52,17 +54,19 @@ static int lookup_readlink(struct vnode *, char *, size_t *);
 static int
 lookup_component(struct vnode *dvp, const char *name, struct vnode **vpp)
 {
-        int dots = strcmp(name, ".") == 0 || strcmp(name, "..") == 0;
+        int cache = strcmp(name, ".") != 0 && strcmp(name, "..") != 0 &&
+            (dvp->v_vfsp == NULL ||
+            (dvp->v_vfsp->vfs_flag & VFS_NODNLC) == 0);
         struct cred *cr = CRED();
         int error;
 
         if ((error = VOP_ACCESS(dvp, VEXEC, cr)) != 0)
                 return error;
-        if (!dots && (*vpp = dnlc_lookup(dvp, name)) != NULL)
+        if (cache && (*vpp = dnlc_lookup(dvp, name)) != NULL)
                 return 0;
         if ((error = VOP_LOOKUP(dvp, name, vpp, cr)) != 0)
                 return error;
-        if (!dots)
+        if (cache)
                 dnlc_enter(dvp, name, *vpp);
         return 0;
 }

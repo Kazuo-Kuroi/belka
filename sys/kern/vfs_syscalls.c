@@ -36,6 +36,7 @@
 
 #include <fs/dosfs/dosfs.h>
 #include <fs/ext2fs/ext2fs.h>
+#include <fs/lofs/lofs.h>
 #include <fs/xfs/xfs.h>
 
 /*
@@ -742,8 +743,9 @@ sys_utimensat(const uint64_t *args, uint64_t *rv __unused)
 
 /*
  * mount(spec, dir, mflag, fstype, dataptr, datalen): see <sys/mount.h>.
- * ext2fs, dosfs, xfs and tmpfs may be mounted; devfs and /proc are the
- * kernel's. xfs alone reads dataptr: a struct xfs_mount_data.
+ * ext2fs, dosfs, xfs, iso9660, tmpfs and lofs may be mounted; devfs and
+ * /proc are the kernel's. xfs alone reads dataptr: a struct
+ * xfs_mount_data.
  */
 int
 sys_mount(const uint64_t *args, uint64_t *rv __unused)
@@ -753,8 +755,9 @@ sys_mount(const uint64_t *args, uint64_t *rv __unused)
         struct ext2fs_args ea;
         struct dosfs_args da;
         struct xfs_args xa;
+        struct lofs_args la = { NULL, NULL, 0 };
         struct blkdev *bd;
-        struct upath dir;
+        struct upath dir, src = { NULL, NULL };
         struct vnode *vp;
         const void *data = NULL;
         int error;
@@ -812,17 +815,34 @@ sys_mount(const uint64_t *args, uint64_t *rv __unused)
                 if ((error = copyinstr((const char *)(uintptr_t)args[0],
                     special, sizeof(special), NULL)) != 0)
                         return error == ENAMETOOLONG ? EINVAL : error;
+        } else if (strcmp(fstype, "lofs") == 0) {
+                /* spec is the directory to show, which must be absolute. */
+                if ((error = upath_in(AT_FDCWD, args[0], &src)) != 0)
+                        return error;
+                if (src.up_path[0] != '/' ||
+                    (error = lookuppn(src.up_path, FOLLOW, NULL, NULL, NULL,
+                    &la.la_vp)) != 0) {
+                        upath_free(&src);
+                        return error != 0 ? error : EINVAL;
+                }
+                la.la_path = src.up_path;
+                la.la_rdonly = (mflag & MS_RDONLY) != 0;
+                data = &la;
         } else {
                 return EINVAL;
         }
-        if ((error = upath_in(AT_FDCWD, args[1], &dir)) != 0)
-                return error;
-        if (dir.up_path[0] != '/')
-                error = EINVAL;
-        else
-                error = vfs_mount_named(fstype, dir.up_path, data,
-                    special[0] != '\0' ? special : NULL);
-        upath_free(&dir);
+        if ((error = upath_in(AT_FDCWD, args[1], &dir)) == 0) {
+                if (dir.up_path[0] != '/')
+                        error = EINVAL;
+                else
+                        error = vfs_mount_named(fstype, dir.up_path, data,
+                            special[0] != '\0' ? special : NULL);
+                upath_free(&dir);
+        }
+        if (src.up_path != NULL) {
+                VN_RELE(la.la_vp);
+                upath_free(&src);
+        }
         return error;
 }
 

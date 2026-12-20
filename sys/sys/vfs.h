@@ -12,6 +12,10 @@
  * and against lookups crossing a mount point. A lookup that crosses
  * into a file system holds its root vnode, so a busy file system
  * refuses to unmount.
+ *
+ * vfs_vnodecovered is set before VFS_MOUNT runs, so that a file system
+ * may look at where it is going (lofs refuses a loop); VFS_MOUNT runs
+ * with vfs_mutex held.
  */
 
 #ifndef _SYS_VFS_H_
@@ -39,8 +43,16 @@ struct vfs {
         void            *vfs_data;
         struct blkdev   *vfs_blkdev;     /* claimed through unmount */
 
+        /*
+         * The file system a loopback mount (lofs) shows, set by its
+         * VFS_MOUNT: that one refuses to unmount while it is shown.
+         */
+        struct vfs      *vfs_under;
+
         /* For the mount table (/dev/mnttab), set at mount. */
         char            vfs_special[VFS_SPECSZ]; /* device, or the type */
+        char            *vfs_resource;  /* a longer special, kmem_alloc'd
+                                           (lofs: the directory), or NULL */
         char            *vfs_mntpt;     /* where, as given */
         int64_t         vfs_mtime;      /* when, seconds since 1970 */
 };
@@ -48,6 +60,9 @@ struct vfs {
 /* vfs_flag */
 #define VFS_RDONLY      0x0001          /* the file system set it */
 #define VFS_MAPWRITE    0x0002          /* writes back shared mappings (VOP_PUTPAGE) */
+#define VFS_NODNLC      0x0004          /* lookup leaves its names out of the
+                                           name cache (lofs: they are another
+                                           file system's) */
 
 struct vfsops {
         int     (*vfs_mount)(struct vfs *, const void *, struct cred *);

@@ -34,6 +34,7 @@ extern const struct vfsops dosfs_vfsops;
 extern const struct vfsops iso9660_vfsops;
 extern const struct vfsops devfs_vfsops;
 extern const struct vfsops procfs_vfsops;
+extern const struct vfsops lofs_vfsops;
 
 const struct vfssw vfssw[] = {
         { "tmpfs", &tmpfs_vfsops },
@@ -43,6 +44,7 @@ const struct vfssw vfssw[] = {
         { "proc", &procfs_vfsops },
         { "xfs", &xfs_vfsops },
         { "iso9660", &iso9660_vfsops },
+        { "lofs", &lofs_vfsops },
         { NULL, NULL }
 };
 
@@ -205,6 +207,7 @@ vfs_mount_named(const char *fstype, const char *path, const void *data,
         vfsp->vfs_op = vfssw[t].vsw_vfsops;
         vfsp->vfs_fstype = t;
         vfsp->vfs_fsid = vfs_next_fsid++;
+        vfsp->vfs_vnodecovered = vp;    /* keeps our reference, if mounted */
         if ((error = VFS_MOUNT(vfsp, data, kcred)) != 0) {
                 vfs_drop_device(vfsp);
                 mutex_unlock(&vfs_mutex);
@@ -216,7 +219,6 @@ vfs_mount_named(const char *fstype, const char *path, const void *data,
                 snprintf(vfsp->vfs_special, sizeof(vfsp->vfs_special), "%s",
                     special);
         vfs_note(vfsp, path);
-        vfsp->vfs_vnodecovered = vp;            /* keeps our reference */
         vfsp->vfs_next = rootvfs->vfs_next;
         rootvfs->vfs_next = vfsp;
         vp->v_vfsmountedhere = vfsp;
@@ -228,7 +230,8 @@ vfs_mount_named(const char *fstype, const char *path, const void *data,
 
 /*
  * Unmount the file system whose root path names. EBUSY if it is the
- * root, has something mounted inside it, or has vnodes in use.
+ * root, has something mounted inside it, is shown by a loopback mount
+ * (vfs_under), or has vnodes in use.
  */
 int
 vfs_unmount(const char *path)
@@ -250,8 +253,9 @@ vfs_unmount(const char *path)
 
         mutex_lock(&vfs_mutex);
         for (struct vfs *v = rootvfs; v != NULL; v = v->vfs_next) {
-                if (v->vfs_vnodecovered != NULL &&
-                    v->vfs_vnodecovered->v_vfsp == vfsp) {
+                if ((v->vfs_vnodecovered != NULL &&
+                    v->vfs_vnodecovered->v_vfsp == vfsp) ||
+                    v->vfs_under == vfsp) {
                         mutex_unlock(&vfs_mutex);
                         return EBUSY;
                 }
@@ -286,6 +290,8 @@ vfs_unmount(const char *path)
         vfs_drop_device(vfsp);
         mutex_unlock(&vfs_mutex);
         VN_RELE(covered);
+        if (vfsp->vfs_resource != NULL)
+                kmem_free(vfsp->vfs_resource, strlen(vfsp->vfs_resource) + 1);
         kmem_free(vfsp->vfs_mntpt, strlen(vfsp->vfs_mntpt) + 1);
         kmem_free(vfsp, sizeof(*vfsp));
         return 0;
@@ -379,31 +385,35 @@ vfs_statvfs(struct vfs *vfsp, struct statvfs *sp)
  * the time it was mounted, separated by tabs. Up to len bytes go into
  * buf; returns the length of the whole table.
  */
+#define MNTTAB_LINESZ   (2 * MAXPATHLEN + FSTYPSZ + 48)
+
 size_t
 vfs_mnttab(char *buf, size_t len)
 {
+        char *line = kmem_alloc(MNTTAB_LINESZ, KM_SLEEP);
         size_t n = 0;
 
         mutex_lock(&vfs_mutex);
         for (struct vfs *vfsp = rootvfs; vfsp != NULL;
             vfsp = vfsp->vfs_next) {
-                char line[VFS_SPECSZ + MAXPATHLEN + FSTYPSZ + 48];
                 int k;
 
-                k = snprintf(line, sizeof(line), "%s\t%s\t%s\t%s\t%jd\n",
+                k = snprintf(line, MNTTAB_LINESZ, "%s\t%s\t%s\t%s\t%jd\n",
+                    vfsp->vfs_resource != NULL ? vfsp->vfs_resource :
                     vfsp->vfs_special, vfsp->vfs_mntpt,
                     vfssw[vfsp->vfs_fstype].vsw_name,
                     (vfsp->vfs_flag & VFS_RDONLY) != 0 ? "ro" : "rw",
                     (intmax_t)vfsp->vfs_mtime);
                 if (k < 0)
                         continue;
-                if ((size_t)k >= sizeof(line))
-                        k = sizeof(line) - 1;
+                if ((size_t)k >= MNTTAB_LINESZ)
+                        k = MNTTAB_LINESZ - 1;
                 if (n < len)
                         memcpy(buf + n, line,
                             (size_t)k < len - n ? (size_t)k : len - n);
                 n += (size_t)k;
         }
         mutex_unlock(&vfs_mutex);
+        kmem_free(line, MNTTAB_LINESZ);
         return n;
 }

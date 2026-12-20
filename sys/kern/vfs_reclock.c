@@ -34,6 +34,10 @@
  * when the file is last closed (frele). A lock is set only while the
  * caller holds a reference to the open file, so a vnode with locks is
  * always in use, and its list is empty by the time it can be reused.
+ *
+ * Locks belong to the file, not to the name it was opened by: a file
+ * opened through a loopback mount (lofs) keeps them on the vnode
+ * underneath (vn_realvp), which the loopback vnode holds.
  */
 
 #include <stddef.h>
@@ -333,7 +337,7 @@ range(struct file *fp, const struct flock *fl, int64_t *startp,
 int
 reclock_fcntl(struct file *fp, int cmd, struct flock *fl)
 {
-        struct vnode *vp = fp->f_vnode;
+        struct vnode *vp = vn_realvp(fp->f_vnode);
         struct proc *p = curproc;
         struct reclock *rl;
         int64_t start, end;
@@ -389,7 +393,7 @@ reclock_fcntl(struct file *fp, int cmd, struct flock *fl)
 int
 reclock_flock(struct file *fp, int op)
 {
-        struct vnode *vp = fp->f_vnode;
+        struct vnode *vp = vn_realvp(fp->f_vnode);
         int type, error, weaker;
 
         switch (op & ~LOCK_NB) {
@@ -428,6 +432,7 @@ reclock_release(struct vnode *vp, const void *owner)
         struct reclock **rlp, *rl;
         int any = 0;
 
+        vp = vn_realvp(vp);
         /*
          * An unlocked look first: a process's locks are set only by its
          * LWPs, and one that set a lock through a descriptor this close

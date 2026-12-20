@@ -288,7 +288,7 @@ elf_map(struct as *as, struct vnode *vp, const Elf64_Ehdr *eh,
                 a.maxprot = PROT_ALL;
                 a.type = MAP_PRIVATE;
                 if (p->p_filesz != 0) {
-                        a.vp = vp;
+                        a.vp = vn_realvp(vp);   /* the file's pages */
                         a.offset = off;
                         if ((error = as_map(as, vbase, pround(fend) - vbase,
                             segvn_create, &a)) != 0)

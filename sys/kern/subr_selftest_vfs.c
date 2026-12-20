@@ -22,6 +22,7 @@
 #include <sys/kmem.h>
 #include <sys/kthread.h>
 #include <sys/pathname.h>
+#include <sys/statvfs.h>
 #include <sys/synch.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
@@ -31,6 +32,7 @@
 #include <machine/atomic.h>
 #include <machine/param.h>
 
+#include "fs/lofs/lofs.h"
 #include "fs/tmpfs/tmpfs.h"
 
 int selftest_vfs(void);
@@ -426,6 +428,210 @@ test_mounts(void)
         kmem_free(big, 128 * 1024);
 }
 
+
+/* Whether path names the same vnode as want; drops the reference. */
+static int
+same(const char *path, struct vnode *want)
+{
+        struct vnode *vp = look(path, FOLLOW);
+        int r = vp != NULL && vp == want;
+
+        if (vp != NULL)
+                VN_RELE(vp);
+        return r;
+}
+
+static int
+bind(const char *dir, const char *at, int rdonly)
+{
+        struct lofs_args la;
+        struct vnode *vp;
+        int error;
+
+        if ((error = lookupname(dir, FOLLOW, &vp)) != 0)
+                return error;
+        la.la_vp = vp;
+        la.la_path = dir;
+        la.la_rdonly = rdonly;
+        error = vfs_mount("lofs", at, &la);
+        VN_RELE(vp);
+        return error;
+}
+
+/*
+ * Loopback mounts: a tmpfs directory shown again in the same tmpfs and
+ * from another tmpfs, through the kernel file API.
+ */
+static void
+test_lofs(void)
+{
+        struct tmpfs_args args = { 16 };
+        struct vattr va1, va2;
+        struct statvfs sv;
+        struct vnode *rt, *sub, *rsub, *vp;
+        char buf[8];
+
+        CHECK(vn_mkdir("/selftest/ls", 0755) == 0);
+        CHECK(vn_mkdir("/selftest/ls/sub", 0755) == 0);
+        CHECK(put("/selftest/ls/f", "real", 4, 0) == 0);
+        CHECK(vn_mkdir("/selftest/lm", 0755) == 0);
+        CHECK(put("/selftest/lm/hidden", "h", 1, 0) == 0);
+
+        CHECK(bind("/selftest/ls/f", "/selftest/lm", 0) == ENOTDIR);
+        CHECK(bind("/selftest/ls", "/selftest/lm", 0) == 0);
+        CHECK(bind("/selftest/ls", "/selftest/lm", 0) == EBUSY);
+        CHECK(get("/selftest/lm/hidden", buf, 8, 0) == -ENOENT);
+        CHECK(get("/selftest/lm/f", buf, 8, 0) == 4 &&
+            memcmp(buf, "real", 4) == 0);
+
+        /* Writes go through, either way. */
+        CHECK(put("/selftest/lm/g", "bind", 4, 0) == 0);
+        CHECK(get("/selftest/ls/g", buf, 8, 0) == 4 &&
+            memcmp(buf, "bind", 4) == 0);
+        CHECK(put("/selftest/ls/g", "BI", 2, 0) == 0);
+        CHECK(get("/selftest/lm/g", buf, 8, 0) == 4 &&
+            memcmp(buf, "BInd", 4) == 0);
+
+        /* One vnode per directory; ".." stops at the root, then leaves. */
+        rt = look("/selftest/lm", FOLLOW);
+        sub = look("/selftest/lm/sub", FOLLOW);
+        rsub = look("/selftest/ls/sub", FOLLOW);
+        CHECK(rt != NULL && (rt->v_flag & VROOT) != 0 &&
+            rt->v_vfsp != rootvfs);
+        CHECK(sub != NULL && sub != rsub && vn_realvp(sub) == rsub &&
+            sub->v_vfsp == rt->v_vfsp);
+        if (rsub != NULL)
+                VN_RELE(rsub);
+        CHECK(same("/selftest/lm/sub", sub));
+        CHECK(same("/selftest/lm/sub/..", rt));
+        CHECK(same("/selftest/lm/sub/../sub/.", sub));
+        vp = look("/selftest", FOLLOW);
+        CHECK(same("/selftest/lm/..", vp));
+        if (vp != NULL)
+                VN_RELE(vp);
+        if (rt != NULL) {
+                CHECK(VOP_LOOKUP(rt, "..", &vp, kcred) == 0 && vp == rt);
+                if (vp != NULL)
+                        VN_RELE(vp);
+        }
+
+        /* The same file: its number, in another file system. */
+        CHECK(vn_stat("/selftest/lm/f", FOLLOW, &va1) == 0 &&
+            vn_stat("/selftest/ls/f", FOLLOW, &va2) == 0 &&
+            va1.va_nodeid == va2.va_nodeid && va1.va_fsid != va2.va_fsid);
+        CHECK(vfs_statvfs_path("/selftest/lm", &sv) == 0 &&
+            strcmp(sv.f_basetype, "lofs") == 0 &&
+            (sv.f_flag & ST_RDONLY) == 0);
+
+        /* Names change by either path and the other sees it at once. */
+        CHECK(same("/selftest/lm/g", vp = look("/selftest/lm/g", FOLLOW)));
+        if (vp != NULL)
+                VN_RELE(vp);
+        CHECK(vn_remove("/selftest/ls/g") == 0);
+        CHECK(lookupname("/selftest/lm/g", FOLLOW, &vp) == ENOENT);
+        CHECK(put("/selftest/ls/h", "h", 1, 0) == 0);
+        CHECK(get("/selftest/ls/h", buf, 8, 0) == 1);   /* cached there */
+        CHECK(vn_remove("/selftest/lm/h") == 0);
+        CHECK(lookupname("/selftest/ls/h", FOLLOW, &vp) == ENOENT);
+        CHECK(vn_rename("/selftest/lm/f", "/selftest/lm/sub/f2") == 0);
+        CHECK(lookupname("/selftest/ls/f", FOLLOW, &vp) == ENOENT);
+        CHECK(get("/selftest/ls/sub/f2", buf, 8, 0) == 4);
+        CHECK(vn_link("/selftest/lm/sub/f2", "/selftest/lm/f3") == 0);
+        CHECK(get("/selftest/ls/f3", buf, 8, 0) == 4);
+        CHECK(vn_link("/selftest/lm/sub/f2", "/selftest/ls/f4") == EXDEV);
+        CHECK(vn_rename("/selftest/lm/f3", "/selftest/ls/f4") == EXDEV);
+        CHECK(vn_mkdir("/selftest/lm/d", 0755) == 0);
+        CHECK(vn_symlink("d", "/selftest/lm/l") == 0);
+        CHECK(same("/selftest/lm/l", vp = look("/selftest/lm/d", FOLLOW)));
+        if (vp != NULL)
+                VN_RELE(vp);
+        CHECK(vn_rmdir("/selftest/ls/d") == 0);
+        CHECK(lookupname("/selftest/lm/d", FOLLOW, &vp) == ENOENT);
+        CHECK(vn_remove("/selftest/lm/l") == 0);
+
+        /* A FIFO is the same node by either path. */
+        CHECK(vn_mknod("/selftest/lm/p", VFIFO, 0644) == 0);
+        vp = look("/selftest/ls/p", FOLLOW);
+        CHECK(vp != NULL && same("/selftest/lm/p", vp));
+        if (vp != NULL)
+                VN_RELE(vp);
+        CHECK(vn_remove("/selftest/lm/p") == 0);
+
+        /* A mount may not show itself. */
+        CHECK(bind("/selftest/ls", "/selftest/ls/sub", 0) == ELOOP);
+        CHECK(bind("/selftest/ls/sub", "/selftest/ls/sub", 0) == ELOOP);
+        CHECK(bind("/selftest/ls", "/selftest/lm/sub", 0) == ELOOP);
+        CHECK(bind("/selftest", "/selftest/lm/sub", 0) == ELOOP);
+        CHECK(bind("/selftest/lm/sub", "/selftest/lm/sub", 0) == ELOOP);
+
+        /* Something mounted inside keeps it mounted. */
+        CHECK(vfs_mount("tmpfs", "/selftest/lm/sub", &args) == 0);
+        CHECK(lookupname("/selftest/lm/sub/f2", FOLLOW, &vp) == ENOENT);
+        CHECK(get("/selftest/ls/sub/f2", buf, 8, 0) == 4);
+        CHECK(vfs_unmount("/selftest/lm") == EBUSY);
+        CHECK(vfs_unmount("/selftest/lm/sub") == 0);
+
+        /* Busy while a vnode is held, then gone. */
+        CHECK(vfs_unmount("/selftest/lm") == EBUSY);
+        if (sub != NULL)
+                VN_RELE(sub);
+        CHECK(vfs_unmount("/selftest/lm") == EBUSY);    /* rt still */
+        if (rt != NULL)
+                VN_RELE(rt);
+        CHECK(vfs_unmount("/selftest/lm") == 0);
+        CHECK(get("/selftest/lm/hidden", buf, 8, 0) == 1);
+
+        /*
+         * Read-only, and from another file system, which cannot be
+         * unmounted while it is shown.
+         */
+        CHECK(vn_mkdir("/selftest/lt", 0755) == 0);
+        CHECK(vfs_mount("tmpfs", "/selftest/lt", &args) == 0);
+        CHECK(vn_mkdir("/selftest/lt/d", 0755) == 0);
+        CHECK(put("/selftest/lt/d/x", "tmp", 3, 0) == 0);
+        CHECK(bind("/selftest/lt/d", "/selftest/lm", 1) == 0);
+        CHECK(get("/selftest/lm/x", buf, 8, 0) == 3);
+        CHECK(put("/selftest/lm/x", "w", 1, 0) == EROFS);
+        CHECK(put("/selftest/lm/y", "w", 1, 0) == EROFS);
+        CHECK(vn_mkdir("/selftest/lm/e", 0755) == EROFS);
+        CHECK(vn_remove("/selftest/lm/x") == EROFS);
+        CHECK(vn_rename("/selftest/lm/x", "/selftest/lm/z") == EROFS);
+        CHECK(vn_symlink("x", "/selftest/lm/s") == EROFS);
+        CHECK(vfs_statvfs_path("/selftest/lm", &sv) == 0 &&
+            (sv.f_flag & ST_RDONLY) != 0);
+        CHECK(vfs_unmount("/selftest/lt") == EBUSY);
+        CHECK(put("/selftest/lt/d/x", "TMP", 3, 0) == 0);
+        CHECK(get("/selftest/lm/x", buf, 8, 0) == 3 &&
+            memcmp(buf, "TMP", 3) == 0);
+        /*
+         * Shown again through a loopback view: what that shows, flat,
+         * and read-only as it is.
+         */
+        CHECK(bind("/selftest/lm", "/selftest/ls/sub", 0) == 0);
+        vp = look("/selftest/ls/sub/x", FOLLOW);
+        rsub = look("/selftest/lt/d/x", FOLLOW);
+        CHECK(vp != NULL && vn_realvp(vp) == rsub &&
+            vp->v_vfsp->vfs_under == rsub->v_vfsp);
+        CHECK(put("/selftest/ls/sub/x", "rw", 2, 0) == EROFS);
+        if (vp != NULL)
+                VN_RELE(vp);
+        if (rsub != NULL)
+                VN_RELE(rsub);
+        CHECK(vfs_unmount("/selftest/ls/sub") == 0);
+        CHECK(vfs_unmount("/selftest/lm") == 0);
+        CHECK(vn_remove("/selftest/lt/d/x") == 0);
+        CHECK(vn_rmdir("/selftest/lt/d") == 0);
+        CHECK(vfs_unmount("/selftest/lt") == 0);
+
+        CHECK(vn_rmdir("/selftest/lt") == 0);
+        CHECK(vn_remove("/selftest/lm/hidden") == 0);
+        CHECK(vn_rmdir("/selftest/lm") == 0);
+        CHECK(vn_remove("/selftest/ls/sub/f2") == 0);
+        CHECK(vn_remove("/selftest/ls/f3") == 0);
+        CHECK(vn_rmdir("/selftest/ls/sub") == 0);
+        CHECK(vn_rmdir("/selftest/ls") == 0);
+}
+
 static void
 test_dnlc(void)
 {
@@ -528,6 +734,7 @@ selftest_vfs(void)
         test_symlinks();
         test_readdir();
         test_mounts();
+        test_lofs();
         test_dnlc();
         test_concurrency();
 

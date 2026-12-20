@@ -358,4 +358,12 @@ int fs_poll(struct vnode *, short, short *, struct pollhead **, struct cred *);
 /* fifofs: the FIFO node standing for a file system's VFIFO vnode. */
 int fifo_vp(struct vnode *, struct vnode **);
 
+/*
+ * lofs: the vnode a loopback vnode shows, else vp itself; no reference
+ * is taken, and it lasts as long as the caller's on vp. What keys on a
+ * file's identity rather than its name uses it: mappings (their pages
+ * and v_nmap are the file's), and record locks.
+ */
+struct vnode *vn_realvp(struct vnode *);
+
 #endif /* _SYS_VNODE_H_ */
