@@ -1407,8 +1407,8 @@ p_b_coll_elem(struct parse *p,
 		SETERROR(REG_ECOLLATE);		/* neither */
 	return(0);
 #else
-	if (len == 1)
-		return *sp;    /* single character */
+	if (len == 1)		/* Belka: no sign extension */
+		return (unsigned char)*sp;    /* single character */
 	SETERROR(REG_ECOLLATE);                 /* neither */
 	return 0;
 #endif
@@ -1666,7 +1666,7 @@ wgetnext(struct parse *p)
 	p->next += n;
 	return wc;
 #else
-	return *p->next++;
+	return (unsigned char)*p->next++;	/* Belka: no sign extension */
 #endif
 }
 

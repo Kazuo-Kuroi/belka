@@ -95,7 +95,7 @@ xmbrtowc(wint_t *wi, const char *s, size_t n, mbstate_t *mbs, wint_t dummy)
                 return (nr);
 #else
 	if (wi)
-		*wi = *s;
+		*wi = (unsigned char)*s;	/* Belka: no sign extension */
 	return 1;
 #endif
 }
