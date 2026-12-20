@@ -31,7 +31,9 @@
  * group as the effective user or group; either way the saved ids then
  * take the effective ones (POSIX). When the effective ids then differ
  * from the real ones, AT_SECURE tells the dynamic linker to ignore the
- * environment's library paths.
+ * environment's library paths. On a file system mounted nosuid
+ * (VFS_NOSUID; for a file reached through a loopback mount, that mount's
+ * flag counts) the bits are ignored.
  *
  * Errors before the new address space replaces the old one are returned
  * to the caller; after that point there is nothing to return to, and
@@ -56,6 +58,7 @@
 #include <sys/systm.h>
 #include <sys/trace.h>
 #include <sys/uio.h>
+#include <sys/vfs.h>
 #include <sys/vnode.h>
 #include <sys/wait.h>
 
@@ -502,6 +505,8 @@ exec_common(const char *path, struct execargs *ea)
         va.va_mask = AT_ALL;
         if ((error = VOP_GETATTR(vp, &va, CRED())) != 0)
                 goto fail_vp;
+        if ((vp->v_vfsp->vfs_flag & VFS_NOSUID) != 0)
+                va.va_mode &= ~(S_ISUID | S_ISGID);
         bias = eh.e_type == ET_DYN ? VM_PIE_BASE : 0;
         entry = eh.e_entry + bias;
         if (ivp != NULL)

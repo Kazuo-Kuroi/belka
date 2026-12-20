@@ -155,9 +155,12 @@ mounted_on(const char *mountp)
         return 0;
 }
 
-/* mount -o: options separated by commas; sets *rdonly and the xfs *xflags. */
+/*
+ * mount -o: options separated by commas; sets *rdonly, *nosuid and the
+ * xfs *xflags.
+ */
 static int
-parse_opts(char *opts, int *rdonly, int *xflags)
+parse_opts(char *opts, int *rdonly, int *nosuid, int *xflags)
 {
         if (opts == NULL)
                 return 0;
@@ -166,6 +169,10 @@ parse_opts(char *opts, int *rdonly, int *xflags)
                         *rdonly = 1;
                 } else if (strcmp(o, "rw") == 0) {
                         *rdonly = 0;
+                } else if (strcmp(o, "nosuid") == 0) {
+                        *nosuid = 1;
+                } else if (strcmp(o, "suid") == 0) {
+                        *nosuid = 0;
                 } else if (strcmp(o, "recover") == 0) {
                         *xflags |= XFS_MOUNT_RECOVER;
                 } else if (strcmp(o, "writer") == 0) {
@@ -228,7 +235,7 @@ out:
 
 static int
 do_mount(const char *special, const char *mountp, const char *fstype,
-    int rdonly, int xflags)
+    int rdonly, int nosuid, int xflags)
 {
         struct xfs_mount_data xd = { XFS_MOUNT_VERSION, (unsigned int)xflags };
         struct stat st;
@@ -249,7 +256,8 @@ do_mount(const char *special, const char *mountp, const char *fstype,
                     prog, special);
                 return 1;
         }
-        if (mount(special, mountp, MS_DATA | (rdonly ? MS_RDONLY : 0),
+        if (mount(special, mountp, MS_DATA | (rdonly ? MS_RDONLY : 0) |
+            (nosuid ? MS_NOSUID : 0),
             fstype, xflags != 0 ? (const char *)&xd : NULL,
             xflags != 0 ? (int)sizeof(xd) : 0) != 0) {
                 int error = errno;
@@ -281,9 +289,12 @@ list(void)
 
                 strftime(when, sizeof(when), "%a %b %e %H:%M:%S %Y",
                     localtime(&t));
-                printf("%s on %s %s on %s\n", m[i].mountp, m[i].special,
-                    strcmp(m[i].opts, "ro") == 0 ? "read-only" :
-                    "read/write", when);
+                printf("%s on %s %s%s on %s\n", m[i].mountp, m[i].special,
+                    strncmp(m[i].opts, "ro", 2) == 0 &&
+                    (m[i].opts[2] == '\0' || m[i].opts[2] == ',') ?
+                    "read-only" : "read/write",
+                    strstr(m[i].opts, "nosuid") != NULL ? "/nosuid" : "",
+                    when);
         }
         return 0;
 }
@@ -303,7 +314,7 @@ mount_all(const char *type)
                 return 1;
         }
         while (vfstab_next(f, line, sizeof(line), &v)) {
-                int rdonly = 0, xflags = 0;
+                int rdonly = 0, nosuid = 0, xflags = 0;
 
                 if (v.atboot == NULL || strcmp(v.atboot, "yes") != 0 ||
                     v.mountp == NULL || v.special == NULL ||
@@ -312,12 +323,12 @@ mount_all(const char *type)
                         continue;
                 if (mounted_on(v.mountp))
                         continue;
-                if (parse_opts(v.opts, &rdonly, &xflags) != 0) {
+                if (parse_opts(v.opts, &rdonly, &nosuid, &xflags) != 0) {
                         status = 1;
                         continue;
                 }
                 status |= do_mount(v.special, v.mountp, v.fstype, rdonly,
-                    xflags);
+                    nosuid, xflags);
         }
         fclose(f);
         return status;
@@ -344,7 +355,7 @@ static int
 mount_main(int argc, char **argv)
 {
         char *type = NULL, *opts = NULL, line[1400];
-        int c, aflag = 0, rdonly = 0, xflags = 0;
+        int c, aflag = 0, rdonly = 0, nosuid = 0, xflags = 0;
         struct vfsent v;
 
         while ((c = getopt(argc, argv, "aF:o:r")) != -1) {
@@ -381,10 +392,10 @@ mount_main(int argc, char **argv)
                         usage(0);
                 return list();
         }
-        if (parse_opts(opts, &rdonly, &xflags) != 0)
+        if (parse_opts(opts, &rdonly, &nosuid, &xflags) != 0)
                 return 2;
         if (argc == 2)
-                return do_mount(argv[0], argv[1], type, rdonly, xflags);
+                return do_mount(argv[0], argv[1], type, rdonly, nosuid, xflags);
         if (argc != 1)
                 usage(0);
         if (!vfstab_find(argv[0], line, sizeof(line), &v) ||
@@ -393,10 +404,11 @@ mount_main(int argc, char **argv)
                     VFSTAB);
                 return 1;
         }
-        if (opts == NULL && parse_opts(v.opts, &rdonly, &xflags) != 0)
+        if (opts == NULL &&
+            parse_opts(v.opts, &rdonly, &nosuid, &xflags) != 0)
                 return 2;
         return do_mount(v.special, v.mountp, type != NULL ? type :
-            v.fstype, rdonly, xflags);
+            v.fstype, rdonly, nosuid, xflags);
 }
 
 static int

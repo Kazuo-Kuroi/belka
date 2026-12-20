@@ -486,6 +486,10 @@ CONST(XFS_MOUNT_WRITER)
 SIZE(struct xfs_mount_data, struct xfs_mount_data)
 OFF(struct xfs_mount_data, xmd_version, struct xfs_mount_data, xmd_version)
 OFF(struct xfs_mount_data, xmd_flags, struct xfs_mount_data, xmd_flags)
+CONST(LOFS_MOUNT_VERSION)
+SIZE(struct lofs_mount_data, struct lofs_mount_data)
+OFF(struct lofs_mount_data, lmd_version, struct lofs_mount_data, lmd_version)
+OFF(struct lofs_mount_data, lmd_fd, struct lofs_mount_data, lmd_fd)
 
 /* Memory mapping. */
 CONST(PROT_NONE)

@@ -442,7 +442,7 @@ same(const char *path, struct vnode *want)
 }
 
 static int
-bind(const char *dir, const char *at, int rdonly)
+bindf(const char *dir, const char *at, int rdonly, uint32_t vflag)
 {
         struct lofs_args la;
         struct vnode *vp;
@@ -453,9 +453,15 @@ bind(const char *dir, const char *at, int rdonly)
         la.la_vp = vp;
         la.la_path = dir;
         la.la_rdonly = rdonly;
-        error = vfs_mount("lofs", at, &la);
+        error = vfs_mount_named("lofs", at, &la, NULL, vflag);
         VN_RELE(vp);
         return error;
+}
+
+static int
+bind(const char *dir, const char *at, int rdonly)
+{
+        return bindf(dir, at, rdonly, 0);
 }
 
 /*
@@ -619,6 +625,16 @@ test_lofs(void)
                 VN_RELE(rsub);
         CHECK(vfs_unmount("/selftest/ls/sub") == 0);
         CHECK(vfs_unmount("/selftest/lm") == 0);
+        /* nosuid, asked for, and kept by a view of that view. */
+        CHECK(bindf("/selftest/lt/d", "/selftest/ls/sub", 0, VFS_NOSUID) == 0);
+        CHECK(bind("/selftest/ls/sub", "/selftest/lm", 0) == 0);
+        vp = look("/selftest/lm", FOLLOW);
+        CHECK(vp != NULL && (vp->v_vfsp->vfs_flag & VFS_NOSUID) != 0 &&
+            (vp->v_vfsp->vfs_flag & VFS_RDONLY) == 0);
+        if (vp != NULL)
+                VN_RELE(vp);
+        CHECK(vfs_unmount("/selftest/lm") == 0);
+        CHECK(vfs_unmount("/selftest/ls/sub") == 0);
         CHECK(vn_remove("/selftest/lt/d/x") == 0);
         CHECK(vn_rmdir("/selftest/lt/d") == 0);
         CHECK(vfs_unmount("/selftest/lt") == 0);

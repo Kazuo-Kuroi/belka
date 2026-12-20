@@ -77,6 +77,15 @@ Options separated by commas:
 Read-only.
 .It Cm rw
 Read and write, the default.
+.It Cm nosuid
+Run programs without their set-user-ID and set-group-ID bits.
+A loopback mount of a
+.Cm nosuid
+file system is
+.Cm nosuid
+too.
+.It Cm suid
+Honour them, the default.
 .It Cm recover
 For xfs: replay a dirty journal before mounting, which writes to the
 disk.
@@ -173,4 +182,5 @@ umount /mnt
 .Sh SEE ALSO
 .Xr mount 2 ,
 .Xr umount 2 ,
+.Xr bindroot 8 ,
 .Xr chroot 8

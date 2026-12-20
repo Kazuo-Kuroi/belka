@@ -14,6 +14,7 @@
 
 #include <sys/blkdev.h>
 #include <sys/cred.h>
+#include <sys/dirent.h>
 #include <sys/dnlc.h>
 #include <sys/errno.h>
 #include <sys/flock.h>
@@ -21,9 +22,11 @@
 #include <sys/kthread.h>
 #include <sys/param.h>
 #include <sys/pathname.h>
+#include <sys/proc.h>
 #include <sys/synch.h>
 #include <sys/systm.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <sys/vfs.h>
 #include <sys/vnode.h>
 
@@ -97,6 +100,141 @@ vfs_init(void)
 }
 
 /*
+ * Find the name dvp gives vp, a directory in it, by reading dvp: an
+ * entry with vp's inode number that looks up to vp. 0, with the name in
+ * name (MAXNAMELEN bytes), or an error (ENOENT: vp is no longer there).
+ */
+static int
+vfs_name_in(struct vnode *dvp, struct vnode *vp, char *name)
+{
+        char *buf = kmem_alloc(2048, KM_SLEEP);
+        struct vattr va;
+        struct iovec iov;
+        struct uio uio;
+        int eof = 0, error, found = 0;
+
+        va.va_mask = AT_ALL;
+        if ((error = VOP_GETATTR(vp, &va, kcred)) != 0)
+                goto out;
+        uio.uio_offset = 0;
+        while (!eof && !found) {
+                size_t used, pos = 0;
+
+                iov.iov_base = buf;
+                iov.iov_len = 2048;
+                uio.uio_iov = &iov;
+                uio.uio_iovcnt = 1;
+                uio.uio_resid = 2048;
+                uio.uio_segflg = UIO_SYSSPACE;
+                uio.uio_limit = UIO_NOLIMIT;
+                uio.uio_rw = UIO_READ;
+                if ((error = VOP_READDIR(dvp, &uio, &eof, kcred)) != 0)
+                        goto out;
+                used = 2048 - (size_t)uio.uio_resid;
+                if (used == 0)
+                        break;
+                while (pos < used && !found) {
+                        struct dirent *d = (struct dirent *)(void *)(buf + pos);
+                        struct vnode *cvp;
+
+                        pos += d->d_reclen;
+                        if ((uint64_t)d->d_ino != (uint64_t)va.va_nodeid ||
+                            strcmp(d->d_name, ".") == 0 ||
+                            strcmp(d->d_name, "..") == 0 ||
+                            strlen(d->d_name) >= MAXNAMELEN)
+                                continue;
+                        if (VOP_LOOKUP(dvp, d->d_name, &cvp, kcred) != 0)
+                                continue;
+                        if (cvp == vp) {
+                                memcpy(name, d->d_name, strlen(d->d_name) + 1);
+                                found = 1;
+                        }
+                        VN_RELE(cvp);
+                }
+        }
+        error = found ? 0 : ENOENT;
+out:
+        kmem_free(buf, 2048);
+        return error;
+}
+
+/*
+ * The mount table names mount points from the system's root. A mount
+ * made in a chroot(2) gives path from the process's root, so put the
+ * path of that root in front, found by climbing from it to rootdir by
+ * ".." (and, at a mounted root, to the directory it covers) and finding
+ * each directory's name in its parent. Returns a kmem string, or NULL to
+ * record path as given: no chroot, or the root's place cannot be found
+ * (it was removed, or is deeper than MAXPATHLEN).
+ */
+static char *
+vfs_mntpath(const char *path)
+{
+        struct proc *p = curproc;
+        struct vnode *vp, *up;
+        char *buf, *name, *full = NULL;
+        size_t pos, n, plen = strlen(path);
+        int climbs = 0;
+
+        if (p == NULL)
+                return NULL;
+        mutex_lock(&p->p_lock);
+        vp = p->p_rdir;
+        if (vp != NULL)
+                VN_HOLD(vp);
+        mutex_unlock(&p->p_lock);
+        if (vp == NULL)
+                return NULL;
+        buf = kmem_alloc(MAXPATHLEN + MAXNAMELEN, KM_SLEEP);
+        name = buf + MAXPATHLEN;
+        pos = MAXPATHLEN - 1;
+        buf[pos] = '\0';
+        while (vp != rootdir) {
+                if (++climbs > MAXPATHLEN / 2)
+                        goto fail;
+                if ((vp->v_flag & VROOT) != 0) {
+                        if ((up = vp->v_vfsp->vfs_vnodecovered) == NULL)
+                                goto fail;
+                        VN_HOLD(up);
+                        VN_RELE(vp);
+                        vp = up;
+                        continue;
+                }
+                if (VOP_LOOKUP(vp, "..", &up, kcred) != 0)
+                        goto fail;
+                if (up == vp || vfs_name_in(up, vp, name) != 0) {
+                        VN_RELE(up);
+                        goto fail;
+                }
+                n = strlen(name);
+                if (n + 1 > pos) {
+                        VN_RELE(up);
+                        goto fail;
+                }
+                pos -= n;
+                memcpy(buf + pos, name, n);
+                buf[--pos] = '/';
+                VN_RELE(vp);
+                vp = up;
+        }
+        VN_RELE(vp);
+        vp = NULL;
+        n = MAXPATHLEN - 1 - pos;       /* the root's path; "" for rootdir */
+        if (n + plen + 1 <= MAXPATHLEN) {
+                if (n > 0 && strcmp(path, "/") == 0)
+                        plen = 0;       /* the root itself */
+                full = kmem_alloc(n + plen + 1, KM_SLEEP);
+                memcpy(full, buf + pos, n);
+                memcpy(full + n, path, plen + 1);
+        }
+fail:
+        if (vp != NULL)
+                VN_RELE(vp);
+        kmem_free(buf, MAXPATHLEN + MAXNAMELEN);
+        return full;
+}
+
+/*
  * Record a new mount for the mount table: where, when, and, unless the
  * file system named its device in vfs_special, its type.
  */
@@ -166,21 +304,23 @@ vfs_mountroot(const char *fstype, const void *data)
 int
 vfs_mount(const char *fstype, const char *path, const void *data)
 {
-        return vfs_mount_named(fstype, path, data, NULL);
+        return vfs_mount_named(fstype, path, data, NULL, 0);
 }
 
 /*
  * The same, with special the name the mount table gives it if the file
  * system names no device of its own (mount(2) passes what it was given,
- * "swap" for a tmpfs, as System V records it).
+ * "swap" for a tmpfs, as System V records it), and vflag the VFS_NOSUID
+ * a mount may ask for (MS_NOSUID).
  */
 int
 vfs_mount_named(const char *fstype, const char *path, const void *data,
-    const char *special)
+    const char *special, uint32_t vflag)
 {
         int t = vfs_type(fstype);
         struct vnode *vp;
         struct vfs *vfsp;
+        char *full;
         int error;
 
         if (t < 0)
@@ -191,6 +331,7 @@ vfs_mount_named(const char *fstype, const char *path, const void *data,
                 VN_RELE(vp);
                 return ENOTDIR;
         }
+        full = vfs_mntpath(path);       /* before vfs_mutex: it reads */
 
         mutex_lock(&vfs_mutex);
         /*
@@ -201,6 +342,8 @@ vfs_mount_named(const char *fstype, const char *path, const void *data,
         if (vp->v_vfsmountedhere != NULL || (vp->v_flag & VROOT) != 0) {
                 mutex_unlock(&vfs_mutex);
                 VN_RELE(vp);
+                if (full != NULL)
+                        kmem_free(full, strlen(full) + 1);
                 return EBUSY;
         }
         vfsp = kmem_zalloc(sizeof(*vfsp), KM_SLEEP);
@@ -213,12 +356,17 @@ vfs_mount_named(const char *fstype, const char *path, const void *data,
                 mutex_unlock(&vfs_mutex);
                 kmem_free(vfsp, sizeof(*vfsp));
                 VN_RELE(vp);
+                if (full != NULL)
+                        kmem_free(full, strlen(full) + 1);
                 return error;
         }
+        vfsp->vfs_flag |= vflag & VFS_NOSUID;
         if (special != NULL && vfsp->vfs_special[0] == '\0')
                 snprintf(vfsp->vfs_special, sizeof(vfsp->vfs_special), "%s",
                     special);
-        vfs_note(vfsp, path);
+        vfs_note(vfsp, full != NULL ? full : path);
+        if (full != NULL)
+                kmem_free(full, strlen(full) + 1);
         vfsp->vfs_next = rootvfs->vfs_next;
         rootvfs->vfs_next = vfsp;
         vp->v_vfsmountedhere = vfsp;
@@ -398,11 +546,12 @@ vfs_mnttab(char *buf, size_t len)
             vfsp = vfsp->vfs_next) {
                 int k;
 
-                k = snprintf(line, MNTTAB_LINESZ, "%s\t%s\t%s\t%s\t%jd\n",
+                k = snprintf(line, MNTTAB_LINESZ, "%s\t%s\t%s\t%s%s\t%jd\n",
                     vfsp->vfs_resource != NULL ? vfsp->vfs_resource :
                     vfsp->vfs_special, vfsp->vfs_mntpt,
                     vfssw[vfsp->vfs_fstype].vsw_name,
                     (vfsp->vfs_flag & VFS_RDONLY) != 0 ? "ro" : "rw",
+                    (vfsp->vfs_flag & VFS_NOSUID) != 0 ? ",nosuid" : "",
                     (intmax_t)vfsp->vfs_mtime);
                 if (k < 0)
                         continue;

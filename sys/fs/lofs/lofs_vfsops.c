@@ -215,6 +215,9 @@ lofs_mount(struct vfs *vfsp, const void *data, struct cred *cr __unused)
         if (la->la_rdonly || (real->v_vfsp->vfs_flag & VFS_RDONLY) != 0 ||
             (la->la_vp->v_vfsp->vfs_flag & VFS_RDONLY) != 0)
                 vfsp->vfs_flag |= VFS_RDONLY;
+        if (((real->v_vfsp->vfs_flag | la->la_vp->v_vfsp->vfs_flag) &
+            VFS_NOSUID) != 0)
+                vfsp->vfs_flag |= VFS_NOSUID;
         if (la->la_path != NULL) {
                 len = strlen(la->la_path) + 1;
                 vfsp->vfs_resource = kmem_alloc(len, KM_SLEEP);

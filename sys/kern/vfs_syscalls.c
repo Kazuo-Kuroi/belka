@@ -765,7 +765,7 @@ sys_mount(const uint64_t *args, uint64_t *rv __unused)
         if (!CRED_ISROOT(CRED()))
                 return EPERM;
         if ((mflag & MS_DATA) == 0 ||
-            (mflag & ~(MS_RDONLY | MS_DATA)) != 0)
+            (mflag & ~(MS_RDONLY | MS_DATA | MS_NOSUID)) != 0)
                 return EINVAL;
         if ((error = copyinstr((const char *)(uintptr_t)args[3], fstype,
             sizeof(fstype), NULL)) != 0)
@@ -816,12 +816,39 @@ sys_mount(const uint64_t *args, uint64_t *rv __unused)
                     special, sizeof(special), NULL)) != 0)
                         return error == ENAMETOOLONG ? EINVAL : error;
         } else if (strcmp(fstype, "lofs") == 0) {
-                /* spec is the directory to show, which must be absolute. */
-                if ((error = upath_in(AT_FDCWD, args[0], &src)) != 0)
+                /*
+                 * spec is the directory to show, which must be absolute,
+                 * or with a struct lofs_mount_data, only its name, the
+                 * directory being the one open on lmd_fd.
+                 */
+                struct lofs_mount_data ld;
+
+                if (args[4] != 0 || (int)args[5] != 0) {
+                        struct file *fp;
+
+                        if (args[4] == 0 || (int)args[5] != (int)sizeof(ld))
+                                return EINVAL;
+                        if ((error = copyin((const void *)(uintptr_t)args[4],
+                            &ld, sizeof(ld))) != 0)
+                                return error;
+                        if (ld.lmd_version != LOFS_MOUNT_VERSION)
+                                return EINVAL;
+                        if ((fp = fd_get(curproc, ld.lmd_fd)) == NULL)
+                                return EBADF;
+                        la.la_vp = fp->f_vnode;
+                        VN_HOLD(la.la_vp);
+                        frele(fp);
+                }
+                if ((error = upath_in(AT_FDCWD, args[0], &src)) != 0) {
+                        if (la.la_vp != NULL)
+                                VN_RELE(la.la_vp);
                         return error;
-                if (src.up_path[0] != '/' ||
+                }
+                if (src.up_path[0] != '/' || (la.la_vp == NULL &&
                     (error = lookuppn(src.up_path, FOLLOW, NULL, NULL, NULL,
-                    &la.la_vp)) != 0) {
+                    &la.la_vp)) != 0)) {
+                        if (la.la_vp != NULL)
+                                VN_RELE(la.la_vp);
                         upath_free(&src);
                         return error != 0 ? error : EINVAL;
                 }
@@ -836,7 +863,8 @@ sys_mount(const uint64_t *args, uint64_t *rv __unused)
                         error = EINVAL;
                 else
                         error = vfs_mount_named(fstype, dir.up_path, data,
-                            special[0] != '\0' ? special : NULL);
+                            special[0] != '\0' ? special : NULL,
+                            (mflag & MS_NOSUID) != 0 ? VFS_NOSUID : 0);
                 upath_free(&dir);
         }
         if (src.up_path != NULL) {

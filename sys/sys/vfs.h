@@ -63,6 +63,8 @@ struct vfs {
 #define VFS_NODNLC      0x0004          /* lookup leaves its names out of the
                                            name cache (lofs: they are another
                                            file system's) */
+#define VFS_NOSUID      0x0008          /* exec ignores set-id bits (MS_NOSUID;
+                                           lofs: also its file system's) */
 
 struct vfsops {
         int     (*vfs_mount)(struct vfs *, const void *, struct cred *);
@@ -95,7 +97,8 @@ extern int vfs_shutting_down;   /* the last sync: leave them clean */
 int vfs_mount(const char *, const char *, const void *);
 int vfs_unmount(const char *);
 int vfs_mntpt_of(const char *, char *, size_t);
-int vfs_mount_named(const char *, const char *, const void *, const char *);
+int vfs_mount_named(const char *, const char *, const void *, const char *,
+    uint32_t);
 int vfs_statvfs_path(const char *, struct statvfs *);
 int vfs_statvfs(struct vfs *, struct statvfs *);
 size_t vfs_mnttab(char *, size_t);
