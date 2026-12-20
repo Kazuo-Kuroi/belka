@@ -40,6 +40,7 @@
 
 struct cpu_info cpu_info_store[MAXCPUS];
 volatile unsigned int ncpus = 1;
+unsigned int ncpus_conf = 1;
 
 static void cpu_hatch_entry(void *);
 static void cpu_hatch_tables(void *);
@@ -113,6 +114,8 @@ cpu_boot_secondary_processors(void)
         const struct bootinfo *bi = &bootinfo;
         unsigned int next = 1;
 
+        if (bi->bi_ncpu > ncpus_conf)
+                ncpus_conf = (unsigned int)bi->bi_ncpu;
         if (bi->bi_ncpu_dropped != 0)
                 printf("cpu: %ju processors beyond MAXCPUS (%d) ignored\n",
                     (uintmax_t)bi->bi_ncpu_dropped, MAXCPUS);

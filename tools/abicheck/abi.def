@@ -1056,3 +1056,9 @@ OFF(struct mq_attr, mq_flags, struct mq_attr, mq_flags)
 OFF(struct mq_attr, mq_maxmsg, struct mq_attr, mq_maxmsg)
 OFF(struct mq_attr, mq_msgsize, struct mq_attr, mq_msgsize)
 OFF(struct mq_attr, mq_curmsgs, struct mq_attr, mq_curmsgs)
+
+/* sysconfig names (sysconf's processor and memory counts). */
+CONST(_CONFIG_NPROC_CONF)
+CONST(_CONFIG_NPROC_ONLN)
+CONST(_CONFIG_PHYS_PAGES)
+CONST(_CONFIG_AVPHYS_PAGES)

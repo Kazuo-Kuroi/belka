@@ -7,6 +7,8 @@
 # no legacy formats (lib/legacy is not imported) and no assembly (the
 # C Huffman decoder instead of huf_decompress_amd64.S). Its xxHash is
 # renamed into ZSTD_, as upstream's build does, beside libarchive's.
+# Built as a Unix that is not Linux with either compiler (see mk/xz.mk),
+# with programs/util.c counting processors through sysconf on Belka.
 
 ZSTD            := contrib/zstd
 ZSTD_OBJ        := $(SYS_OBJ)/zstd
@@ -17,8 +19,8 @@ ZSTD_LIB_SRCS   := $(wildcard $(addprefix $(ZSTD)/lib/,common/*.c compress/*.c \
 ZSTD_LIB_OBJS   := $(patsubst $(ZSTD)/%.c,$(ZSTD_OBJ)/%.o,$(ZSTD_LIB_SRCS))
 ZSTD_PROG_OBJS  := $(patsubst $(ZSTD)/%.c,$(ZSTD_OBJ)/%.o, \
                    $(wildcard $(ZSTD)/programs/*.c))
-ZSTD_CFLAGS     := $(IMPORT_CFLAGS) -DZSTD_MULTITHREAD -DZSTD_DISABLE_ASM \
-                   -DZSTD_LEGACY_SUPPORT=0 -DXXH_NAMESPACE=ZSTD_ \
+ZSTD_CFLAGS     := $(IMPORT_CFLAGS) $(NOT_LINUX) -DZSTD_MULTITHREAD \
+                   -DZSTD_DISABLE_ASM -DZSTD_LEGACY_SUPPORT=0 -DXXH_NAMESPACE=ZSTD_ \
                    -I$(ZSTD)/lib -I$(ZSTD)/lib/common
 ZSTD_HDRS       := $(shell find $(ZSTD) -name '*.h')
 

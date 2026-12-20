@@ -5,6 +5,12 @@
 # XZ Utils 5.8.5 (contrib/xz): liblzma.a, for libarchive, and xz,
 # without its configure or CMake build; configured by
 # usr/lib/compat/xz/config.h.
+#
+# The host GCC says __linux__ and Clang's ELF target names no system, so
+# both are told the same: a Unix, Belka, not Linux (as dhcpcd is).
+
+NOT_LINUX       := -U__linux__ -U__linux -Ulinux -U__gnu_linux__ -D__unix__=1 \
+                   -D__belka__
 
 XZ              := contrib/xz/src
 XZ_OBJ          := $(SYS_OBJ)/xz
@@ -23,7 +29,7 @@ XZ_PROG_SRCS    := $(wildcard $(XZ)/xz/*.c) \
                    tuklib_mbstr_nonprint.c tuklib_mbstr_width.c \
                    tuklib_mbstr_wrap.c)
 XZ_PROG_OBJS    := $(patsubst $(XZ)/%.c,$(XZ_OBJ)/prog/%.o,$(XZ_PROG_SRCS))
-XZ_CFLAGS       := $(IMPORT_CFLAGS) -DHAVE_CONFIG_H -Iusr/lib/compat/xz \
+XZ_CFLAGS       := $(IMPORT_CFLAGS) $(NOT_LINUX) -DHAVE_CONFIG_H -Iusr/lib/compat/xz \
                    -I$(XZ)/common -I$(LZMA_INC)
 LZMA_CFLAGS     := $(XZ_CFLAGS) $(addprefix -I$(XZ)/liblzma/,common check \
                    lz rangecoder lzma delta simple) -DTUKLIB_SYMBOL_PREFIX=lzma_

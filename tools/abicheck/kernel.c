@@ -22,6 +22,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/sysconfig.h>
 #include <sys/random.h>
 #include <sys/signal.h>
 #include <sys/socket.h>

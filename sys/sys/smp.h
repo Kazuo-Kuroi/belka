@@ -15,6 +15,8 @@
 
 /* Number of processors running in the kernel. */
 extern volatile unsigned int ncpus;
+/* Number the boot loader reported, up to MAXCPUS, running or not. */
+extern unsigned int ncpus_conf;
 
 /* Start every secondary processor. Needs the page allocator. */
 void cpu_boot_secondary_processors(void);

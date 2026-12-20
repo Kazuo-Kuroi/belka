@@ -388,6 +388,18 @@ check "bsdtar sees xz" "XZ compressed data" sh -c "file -b $work/cz/t.txz | cut 
 status "xz manual page" 0 sh -c 'MANPAGER=cat man unxz | grep -i "compress or decompress .xz" > /dev/null'
 status "zstd manual page" 0 sh -c 'MANPAGER=cat man zstd | grep -i "zstandard" > /dev/null'
 
+# The processor and memory counts sysconf gives (the kernel's sysconfig),
+# against what the kernel said at boot, and the programs that use them.
+cpus=$(dmesg | sed -n 's/^cpu: \([0-9]*\) of \([0-9]*\) processors running$/\1 \2/p' | tail -n 1)
+pages=$(dmesg | awk '/^pages: [0-9]+ managed/ { p = $2 } /^reclaimed [0-9]+ KB of boot loader memory$/ { r = $2 } END { print p + r / 4 }')
+check "sysconf: processors running" "${cpus% *}" getconf _NPROCESSORS_ONLN
+check "sysconf: processors found" "${cpus#* }" getconf NPROCESSORS_CONF
+check "sysconf: physical pages" "$pages" getconf _PHYS_PAGES
+status "sysconf: available pages" 0 sh -c 'a=$(getconf AVPHYS_PAGES) && [ "$a" -gt 0 ] && [ "$a" -le $(getconf PHYS_PAGES) ]'
+check "xz: memory and threads" "$((pages * 4096)) ${cpus% *}" sh -c 'xz --robot --info-memory | awk -F "\t" "{ print \$1, \$6 }"'
+check "zstd -T0: one worker each" "${cpus% *}" sh -c "zstd -T0 -vvvv -c $work/cz/data 2>&1 >/dev/null | sed -n 's/^Compressing with \([0-9]*\) worker threads *$/\1/p'"
+check "xz -T0 round trip" "$sum" sh -c "xz -T0 -c $work/cz/data | xz -T0 -dc | cksum"
+
 # su: root becomes anyone without a password.
 check "su as root" "test" su test -c 'id -un'
 

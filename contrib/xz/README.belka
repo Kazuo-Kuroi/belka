@@ -20,5 +20,5 @@ doc/ and the Windows and DOS files.
 Built by mk/xz.mk, configured by usr/lib/compat/xz/config.h: liblzma.a
 (every filter, match finder and check, with POSIX threads), linked
 into libarchive, and /usr/bin/xz with unxz, xzcat, lzma, unlzma and
-lzcat as links. Belka gives programs no CPU count or memory size yet:
--T0 is one thread, and the memory limits assume 128 MiB.
+lzcat as links. -T0 and the memory limits use the processor count and
+memory size sysconf reports.

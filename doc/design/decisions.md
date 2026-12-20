@@ -9585,6 +9585,44 @@ the image.
   counts, and both programs take one CPU. `-T0` is thus one thread,
   and xz's memory limits assume 128 MiB. **Open:** a kernel query
   for the online CPUs and physical memory, behind these `sysconf`
-  names.
+  names. **Settled** by sysconfig, below.
 - bzip2, lz4 and lzo remain external programs to libarchive, which
   Belka lacks; none is needed for xbps.
+
+## sysconfig: processor and memory counts for sysconf (2026-12-20)
+
+Programs could not learn how many processors run or how much memory
+there is: `sysconf` answered -1, so `xz -T0` and `zstd -T0` ran one
+thread and xz assumed 128 MiB.
+
+- **Interface:** `sysconfig(name)`, call 137, the number System V
+  gave its call of that name, which C libraries used for `sysconf`'s
+  values only the kernel knows. One number per call, no buffer, so
+  `sysinfo` (call 139, strings) was not stretched to carry numbers.
+  The names (`<sys/sysconfig.h>`) and their numbers are Belka's own:
+  `_CONFIG_NPROC_CONF`, `_CONFIG_NPROC_ONLN`, `_CONFIG_PHYS_PAGES`,
+  `_CONFIG_AVPHYS_PAGES`; an unknown name is `EINVAL`. They are in
+  the ABI check, and mlibc's copy of the header is installed.
+- **Values:** processors found is the count the boot loader reported,
+  up to `MAXCPUS` (`ncpus_conf`), whether or not each started;
+  processors running is `ncpus`. Physical pages are the pages under
+  the page allocator (`page_managed`), which grows once when the boot
+  loader's memory is reclaimed; available pages are those free or
+  cached (`page_freemem`), cached pages being given up on demand.
+- **mlibc** answers `_SC_NPROCESSORS_CONF`, `_SC_NPROCESSORS_ONLN`,
+  `_SC_PHYS_PAGES` and `_SC_AVPHYS_PAGES` from it. xz now takes both
+  counts from `sysconf` (`TUKLIB_CPUCORES_SYSCONF`,
+  `TUKLIB_PHYSMEM_SYSCONF`); zstd already asked `sysconf`.
+- **getconf** (NetBSD's) lists `NPROCESSORS_CONF` and
+  `NPROCESSORS_ONLN`, which it kept for `_NETBSD_SOURCE`, and gains
+  `PHYS_PAGES` and `AVPHYS_PAGES`; a leading underscore is accepted,
+  so `getconf _NPROCESSORS_ONLN` works as scripts expect.
+- No processor goes offline after boot, so the running count changes
+  only while the secondaries start.
+- **xz and zstd as a Unix, not Linux:** the host GCC defines
+  `__linux__` and Clang's ELF target names no system, so zstd counted
+  processors through its Linux code under GCC and assumed one under
+  Clang. Both are now built as dhcpcd is (`__linux__` and kin
+  undefined, `__unix__` and `__belka__` defined), and zstd's
+  `programs/util.c` takes its POSIX `sysconf` branch on Belka (a
+  marked one-line change).

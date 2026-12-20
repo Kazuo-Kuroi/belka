@@ -25,7 +25,9 @@
 #include <sys/trace.h>
 #include <sys/prctl.h>
 #include <sys/signal.h>
+#include <sys/smp.h>
 #include <sys/syscall.h>
+#include <sys/sysconfig.h>
 #include <sys/sysent.h>
 #include <sys/systm.h>
 #include <sys/spinlock.h>
@@ -36,6 +38,8 @@
 #include <sys/vfs.h>
 
 #include <machine/md_var.h>
+
+#include <vm/page.h>
 
 static int
 sys_getpid(const uint64_t *args __unused, uint64_t *rv)
@@ -151,6 +155,28 @@ sys_systeminfo(const uint64_t *args, uint64_t *rv)
         return 0;
 }
 
+/* sysconfig(name): see <sys/sysconfig.h>. */
+static int
+sys_sysconfig(const uint64_t *args, uint64_t *rv)
+{
+        switch ((int)args[0]) {
+        case _CONFIG_NPROC_CONF:
+                rv[0] = ncpus_conf;
+                return 0;
+        case _CONFIG_NPROC_ONLN:
+                rv[0] = ncpus;
+                return 0;
+        case _CONFIG_PHYS_PAGES:
+                rv[0] = page_managed();
+                return 0;
+        case _CONFIG_AVPHYS_PAGES:
+                rv[0] = page_freemem();
+                return 0;
+        default:
+                return EINVAL;
+        }
+}
+
 /* __lwp_private(void *): the LWP private data pointer, the %fs base. */
 static int
 sys_lwpprivate(const uint64_t *args, uint64_t *rv __unused)
@@ -263,6 +289,7 @@ static sy_call_t *const sysent[NSYSCALL] = {
         [SYS_chroot] = sys_chroot,
         [SYS_rename] = sys_rename,
         [SYS_uname] = sys_uname,
+        [SYS_sysconfig] = sys_sysconfig,
         [SYS_systeminfo] = sys_systeminfo,
         [SYS_setitimer] = sys_setitimer,
         [SYS_getitimer] = sys_getitimer,

@@ -5,10 +5,8 @@
  *
  * XZ Utils' configuration for Belka (liblzma and xz), in place of the
  * config.h its configure or CMake build makes; checked against mlibc.
- * Every filter, match finder and check is in, with POSIX threads.
- * Belka gives no CPU count or memory size to programs yet, so no
- * tuklib method is set: -T0 is one thread and the memory limits take
- * ASSUME_RAM.
+ * Every filter, match finder and check is in, with POSIX threads. The
+ * CPU count and memory size come from sysconf (the kernel's sysconfig).
  */
 
 #ifndef BELKA_XZ_CONFIG_H
@@ -25,6 +23,8 @@
 
 #define ASSUME_RAM 128
 #define SIZEOF_SIZE_T 8
+#define TUKLIB_CPUCORES_SYSCONF 1
+#define TUKLIB_PHYSMEM_SYSCONF 1
 #define STDC_HEADERS 1
 #define NDEBUG 1
 

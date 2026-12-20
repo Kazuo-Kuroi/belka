@@ -32,6 +32,7 @@
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/sysconfig.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/stat.h>
