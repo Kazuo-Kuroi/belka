@@ -9346,7 +9346,7 @@ is single-quoted, so `eval` gives back words with blanks and quotes in
 them. Unknown options and missing arguments are reported and left out
 (status 1); no long options (`-o`, `-l`), which nothing needs yet.
 
-**xbps-src under zsh instead of bash: surveyed, not decided.** bash is
+**xbps-src under zsh instead of bash: surveyed, then decided.** bash is
 GPL-3.0; zsh's licence is permissive (its GPL shell functions, named in
 their headers, would be left out). zsh's `emulate ksh` (KSH_ARRAYS,
 SH_WORD_SPLIT, GLOB_SUBST, KSH_GLOB) with BASH_REMATCH and
@@ -9415,8 +9415,14 @@ declarations as warnings (`-std=gnu99` and `-Wno-error=...`): otherwise
 its sigsuspend, kill and link probes fail quietly and every `$(...)`
 hangs. Belka's zsh port will need the same.
 
-**Open:** zsh for xbps-src (the fork's edits and prelude, now measured),
-or bash as a recorded GPL exception kept in the build root only, or both
-(zsh for xbps-src, bash only for packages that ask for it in their
-`hostmakedepends`). The live run settles xbps-src's side; packages whose
-own builds want `#!/bin/bash` remain, and real builds will count them.
+**Decided (2026-12-20): zsh only; no bash, in the build root or
+anywhere.** Belka stays free of GPL shells. xbps-src runs under zsh in
+Belka's fork of void-packages, with the prelude and edits above; the
+fork's `#!/bin/bash` lines (xbps-src and its build-step scripts) name
+zsh through a wrapper that loads the prelude. In the build root `sh` is
+mksh, as on the rest of Belka. A package whose own build wants bash
+(`#!/bin/bash`, `bash` in `hostmakedepends`, Go's `make.bash`) is
+patched in the fork to run under mksh or zsh, or is not built; real
+builds will say how many there are. Next for this: a zsh port
+(`contrib/zsh`, the release tarball without its GPL functions, built
+with the configure flags above), then pkgconf, libarchive and xbps.
