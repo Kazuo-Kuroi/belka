@@ -1,0 +1,26 @@
+pkgconf 2.5.1 for Belka
+=======================
+
+Source: https://distfiles.ariadne.space/pkgconf/pkgconf-2.5.1.tar.xz
+SHA-256: cd05c9589b9f86ecf044c10a2269822bc9eb001eced2582cfffd658b0a50c243
+(size and SHA-512 checked against Gentoo's Manifest for the same file)
+
+2.5.1 is the last 2.x release; the 2.9.9x tarballs are 3.0 previews.
+Licence: ISC (COPYING); cli/getopt_long.c is ISC, from OpenBSD.
+
+Imported unchanged: COPYING, AUTHORS, README.md, libpkgconf/*.c and the
+headers it uses, cli/main.c, cli/getopt_long.[ch], cli/renderer-msvc.[ch]
+(main.c offers --msvc-syntax), and man/pkgconf.1, pc.5 and
+pkgconf-personality.5.
+
+Left out: the meson and autotools builds (configure, Makefile.in,
+meson.build, the libtool and automake scripts), the Windows files,
+bomtool, the test suite (it needs kyua and atf-sh), pkg.m4 (GPL-2.0 with
+the autoconf exception; aclocal is not in the base) and its manual page.
+
+Built by mk/userland.mk, configured by
+usr/lib/compat/pkgconf/libpkgconf/config.h: libpkgconf is linked into
+the program, which is installed as /usr/bin/pkgconf with pkg-config a
+hard link to it. Search path: /opt/lib/pkgconfig, /opt/share/pkgconfig,
+/usr/lib64/pkgconfig, /usr/share/pkgconfig. System directories, left
+out of --libs and --cflags: /usr/lib64 and /usr/include.
