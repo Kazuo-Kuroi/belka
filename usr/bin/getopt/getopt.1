@@ -1,0 +1,74 @@
+.\" Copyright (c) 2026 Setsuna Software L.C.
+.\" Created: 2026-12-20
+.\" SPDX-License-Identifier: MIT
+.Dd December 20, 2026
+.Dt GETOPT 1
+.Os Belka
+.Sh NAME
+.Nm getopt
+.Nd rewrite a command's arguments for a shell script to parse
+.Sh SYNOPSIS
+.Nm
+.Ar optstring
+.Op Ar argument ...
+.Sh DESCRIPTION
+.Nm
+writes
+.Ar argument Ns s
+again in a regular form: the options first, each in a word of its own
+and its argument in the next word, then
+.Ql -- ,
+then the operands.
+A script uses it as
+.Bd -literal -offset indent
+eval set -- "$(getopt ab:c "$@")"
+.Ed
+.Pp
+and then takes the options off with
+.Ic getopts
+or a loop over
+.Ic case .
+.Pp
+.Ar optstring
+names the options: each letter is one, followed by a colon if it takes
+an argument.
+An option's argument may follow its letter in the same word
+.Pq Fl b Ns Ar value
+or be the next word.
+Options without arguments may be grouped
+.Pq Fl ac .
+.Ql --
+ends the options, and
+.Ql -
+alone is an operand.
+Options may come after operands, and are moved before them; if
+.Ar optstring
+starts with
+.Ql + ,
+the first operand ends the options instead, as for
+.Ic getopts .
+.Pp
+Every argument and operand is written in single quotes, so that
+.Ic eval
+gives back each word as it was, with any blanks and quotes in it.
+.Sh EXIT STATUS
+0 if every option was known and had its argument;
+1 if an unknown option, or an option without its argument, was found,
+which is reported and left out while the rest is written;
+2 if
+.Ar optstring
+is missing or the output cannot be written.
+.Sh EXAMPLES
+.Bd -literal -offset indent
+$ getopt ab:c file -a -b 'two words' -c
+ -a -b 'two words' -c -- 'file'
+.Ed
+.Sh SEE ALSO
+.Xr sh 1
+.Sh STANDARDS
+POSIX specifies the
+.Ic getopts
+command and the
+.Fn getopt
+function, but not this command, which comes from System V.
+System V's does not quote its output.

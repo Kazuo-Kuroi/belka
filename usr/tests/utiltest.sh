@@ -254,6 +254,16 @@ check "xbps-src style: unmounted" "" sh -c 'grep bindroot /etc/mnttab; ls /var/r
 rm -rf $br
 check "chroot manual page" "" mandoc -Tlint -Wwarning /usr/share/man/man8/chroot.8 /usr/share/man/man8/mount.8 /usr/share/man/man8/bindroot.8
 
+# getopt(1): options first, quoted for eval, as xbps-src uses it.
+check "getopt" " -a -b 'two words' -c -- 'file'" getopt ab:c file -a -b "two words" -c
+check "getopt grouped, attached" " -a -c -b 'X' -- '-a'" getopt ab:c -acbX -- -a
+check "getopt +: in order" " -- 'x' '-a'" getopt +ab x -a
+check "getopt quotes" "[-b][it's][--][a  b][]" sh -c 'eval set -- "$(getopt b: -b "it'\''s" "a  b" "")"; printf "[%s]" "$@"'
+status "getopt unknown" 1 getopt a -z
+status "getopt no argument" 1 getopt b: -b
+status "getopt usage" 2 getopt
+check "getopt manual page" "" mandoc -Tlint -Wwarning /usr/share/man/man1/getopt.1
+
 # su: root becomes anyone without a password.
 check "su as root" "test" su test -c 'id -un'
 

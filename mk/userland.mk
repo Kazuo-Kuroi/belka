@@ -949,6 +949,13 @@ $(SYS_OBJ)/chsh.o: usr/bin/chsh/chsh.c usr/lib/compat/include/accounts.h $(MLIBC
 $(SYS_DIR)/chsh: $(SYS_OBJ)/chsh.o $(SYS_DEPS)
 	$(call SYS_LINK,$(SYS_OBJ)/chsh.o)
 
+# getopt: System V's command, Belka's (usr/bin/getopt), for scripts.
+$(SYS_OBJ)/getopt.o: usr/bin/getopt/getopt.c $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/getopt: $(SYS_OBJ)/getopt.o $(SYS_DEPS)
+	$(call SYS_LINK,$(SYS_OBJ)/getopt.o)
+
 # stty: NetBSD's terminal settings utility.
 STTY_SRCS       := cchar gfmt key modes print stty
 STTY_OBJS       := $(addprefix $(SYS_OBJ)/stty/,$(addsuffix .o,$(STTY_SRCS))) \
@@ -1002,7 +1009,7 @@ $(SYS_OBJ)/stat/stat.o: TOOL_XFLAGS := -DHAVE_NBTOOL_CONFIG_H=1
 $(SYS_OBJ)/find/function.o: TOOL_XFLAGS := -DBELKA_ALL_LOCAL
 
 TEXT_PROGS      := $(addprefix $(SYS_DIR)/,sed grep awk vi $(FILE_TOOLS) \
-                   hostname stty chsh less mandoc pax gzip diff patch \
+                   hostname stty chsh getopt less mandoc pax gzip diff patch \
                    bmake tsort yacc lex m4 gmake ld ar nm samu muon)
 
 TERM_PROGS      := $(addprefix $(SYS_DIR)/,tic infocmp tput ed) \
@@ -1381,7 +1388,7 @@ ROOT_DEPS       := $(STAGE2_TOOLS) $(STAGE3_TOOLS) $(STAGE3_DOCS) \
                    contrib/netbsd/usr.bin/whois/whois.1 usr/bin/traceroute/traceroute.1 \
                    usr/bin/xdig/xdig.1 usr/bin/dnstools/host.1 usr/bin/dnstools/dig.1 \
                    usr/bin/dnstools/host.sh usr/bin/dnstools/dig.sh \
-                   contrib/zlib/README usr/bin/chsh/chsh.1 usr/sbin/accounts/accounts.8 \
+                   contrib/zlib/README usr/bin/chsh/chsh.1 usr/bin/getopt/getopt.1 usr/sbin/accounts/accounts.8 \
                    usr/sbin/netcfg/netcfg.8 usr/sbin/spfctl/spfctl.8 \
                    usr/sbin/uvnetd/uvnetd.8 \
                    usr/sbin/rv100d/rv100d.8 usr/sbin/skld/skld.8 \
