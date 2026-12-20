@@ -14,6 +14,7 @@
 #   /usr/sbin/swap      Belka's (usr/sbin/swap), System V's, over swapctl
 #   /sbin/gpt          Belka's (usr/sbin/gpt), a disk's GUID partition table
 #   /sbin/mount, umount Belka's (usr/sbin/mount), System V's, over vfstab
+#   /usr/sbin/chroot    Belka's (usr/sbin/chroot): a command under chroot(2)
 #   /sbin/rcorder       Belka's (usr/sbin/rcorder), for /etc/rc and rc.d
 #   /sbin/netcfg        Belka's (usr/sbin/netcfg), the network's plumbing
 #   /usr/sbin/uvnetd    Belka's (usr/sbin/uvnetd), a virtio-net driver in
@@ -169,6 +170,12 @@ $(SYS_OBJ)/uadmin.o: usr/sbin/uadmin/uadmin.c $(MLIBC)
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
 $(SYS_DIR)/uadmin: $(SYS_OBJ)/uadmin.o $(SYS_DEPS)
 	$(call SYS_LINK,$(SYS_OBJ)/uadmin.o)
+
+$(SYS_OBJ)/chroot.o: usr/sbin/chroot/chroot.c $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/chroot: $(SYS_OBJ)/chroot.o $(SYS_DEPS)
+	$(call SYS_LINK,$(SYS_OBJ)/chroot.o)
 
 $(SYS_OBJ)/dmesg.o: usr/sbin/dmesg/dmesg.c $(MLIBC)
 	@mkdir -p $(dir $@)
@@ -993,7 +1000,7 @@ TEXT_PROGS      := $(addprefix $(SYS_DIR)/,sed grep awk vi $(FILE_TOOLS) \
 TERM_PROGS      := $(addprefix $(SYS_DIR)/,tic infocmp tput ed) \
                    $(SYS_DIR)/passwd $(SYS_DIR)/su $(TEXT_PROGS)
 
-SYS_PROGS       := $(addprefix $(SYS_DIR)/,init login getty reboot uadmin dmesg gpt mount rcorder \
+SYS_PROGS       := $(addprefix $(SYS_DIR)/,init login getty reboot uadmin dmesg gpt mount chroot rcorder \
                    netcfg spfctl newfs_msdos fsck_msdos mksh tcsh accounts nologin syslogd swap \
                    uvnetd rv100d skld disptest ukdm audiod audioplay audioctl)
 
@@ -1373,6 +1380,7 @@ ROOT_DEPS       := $(STAGE2_TOOLS) $(STAGE3_TOOLS) $(STAGE3_DOCS) \
                    usr/sbin/audiod/audiod.8 usr/bin/audioplay/audioplay.1 \
                    usr/bin/audioctl/audioctl.1 \
                    etc/rc.d/ukdm \
+                   usr/sbin/mount/mount.8 usr/sbin/chroot/chroot.8 \
                    usr/sbin/uadmin/uadmin.8) \
                    contrib/ucspi-tcp/README.belka contrib/dropbear/README.belka \
                    contrib/dropbear/LICENSE $(wildcard contrib/dropbear/manpages/*) \

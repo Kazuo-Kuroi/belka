@@ -18,6 +18,7 @@
 #     (tmpfs), /adm (root's home), /usr/people (homes)
 #   /opt, /etc/opt and /var/opt, empty but for their people/ (and
 #     /var/opt/log, which /var/log links to)
+#   /usr/sbin/chroot
 #   /usr/sbin/dnscache, /usr/bin/dnsip, dnsname, dnsq, dnsqr (djbdns),
 #     with dnscache's root in /etc/dnscache/root
 #   /usr/sbin/dhcpcd (NetBSD's DHCP client) and its hook,
@@ -129,6 +130,7 @@ install_prog gpt sbin/gpt
 ln "$src/sbin/reboot" "$src/sbin/halt"
 ln "$src/sbin/reboot" "$src/sbin/poweroff"
 install_prog mount sbin/mount
+install_prog chroot usr/sbin/chroot
 install_prog rcorder sbin/rcorder
 install_prog netcfg sbin/netcfg
 install_prog spfctl sbin/spfctl
@@ -381,6 +383,9 @@ cp usr/sbin/skld/skld.8 "$src/usr/share/man/man8/skld.8"
 cp usr/sbin/audiod/audiod.8 "$src/usr/share/man/man8/audiod.8"
 cp contrib/ukiyoe/docs/ukdm.8 "$src/usr/share/man/man8/ukdm.8"
 cp usr/sbin/uadmin/uadmin.8 "$src/usr/share/man/man8/uadmin.8"
+cp usr/sbin/mount/mount.8 "$src/usr/share/man/man8/mount.8"
+ln "$src/usr/share/man/man8/mount.8" "$src/usr/share/man/man8/umount.8"
+cp usr/sbin/chroot/chroot.8 "$src/usr/share/man/man8/chroot.8"
 cp contrib/netbsd/sbin/ping/ping.8 "$src/usr/share/man/man8/ping.8"
 for page in usr.bin/logger/logger.1 usr.bin/cal/cal.1 usr.bin/nohup/nohup.1 \
     usr.bin/split/split.1 usr.bin/fold/fold.1 bin/kill/kill.1 \

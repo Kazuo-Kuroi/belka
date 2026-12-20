@@ -22,7 +22,8 @@
  * TCP and UDP sockets over the loopback, the gateway answering a ping,
  * and netcfg show; and that /etc/rc.d/dnscache has started dnscache,
  * which resolves names, from a fake root server of the test's, for the
- * C library and djbdns' tools; and that chroot(2) confines a process.
+ * C library and djbdns' tools; that chroot(2) confines a process; and
+ * that a file mapped through a loopback mount (lofs) is the file.
  * And that ssh reaches Dropbear's sshd under inetd, by key and password.
  * Then it halts the system with /sbin/halt, after giving init time to
  * start the console's getty.
@@ -51,6 +52,8 @@
 #include <stropts.h>
 #include <sys/ioctl.h>
 #include <sys/ipconf.h>
+#include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -1610,6 +1613,58 @@ test_chroot(void)
             WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+/*
+ * A file mapped through a loopback mount (lofs) is the file underneath:
+ * a shared writable mapping writes it, and reads by the other path see
+ * the same pages, both ways. The mapping holds the file and not the
+ * mount, which unmounts under it.
+ */
+static void
+test_lofs_map(void)
+{
+        static char page[4096];
+        char buf[16];
+        char *map = MAP_FAILED;
+        int fd;
+
+        memset(page, 'x', sizeof(page));
+        CHECK(mkdir("/tmp/lofsmap", 0755) == 0);
+        CHECK(mkdir("/tmp/lofsmap/real", 0755) == 0);
+        CHECK(mkdir("/tmp/lofsmap/view", 0755) == 0);
+        CHECK((fd = open("/tmp/lofsmap/real/f", O_RDWR | O_CREAT, 0644)) >=
+            0 && write(fd, page, sizeof(page)) == (ssize_t)sizeof(page));
+        if (fd >= 0)
+                close(fd);
+        CHECK(mount("/tmp/lofsmap/real", "/tmp/lofsmap/view", MS_DATA,
+            "lofs", NULL, 0) == 0);
+        if ((fd = open("/tmp/lofsmap/view/f", O_RDWR)) >= 0) {
+                map = mmap(NULL, sizeof(page), PROT_READ | PROT_WRITE,
+                    MAP_SHARED, fd, 0);
+                close(fd);
+        }
+        CHECK(map != MAP_FAILED);
+        if (map != MAP_FAILED) {
+                memcpy(map, "mapped", 6);
+                CHECK(msync(map, sizeof(page), MS_SYNC) == 0);
+                CHECK((fd = open("/tmp/lofsmap/real/f", O_RDWR)) >= 0 &&
+                    pread(fd, buf, 6, 0) == 6 &&
+                    memcmp(buf, "mapped", 6) == 0 &&
+                    pwrite(fd, "direct", 6, 100) == 6 &&
+                    memcmp(map + 100, "direct", 6) == 0);
+                if (fd >= 0)
+                        close(fd);
+                CHECK(umount("/tmp/lofsmap/view") == 0);
+                CHECK(memcmp(map, "mapped", 6) == 0);
+                CHECK(munmap(map, sizeof(page)) == 0);
+        } else {
+                (void)umount("/tmp/lofsmap/view");
+        }
+        CHECK(unlink("/tmp/lofsmap/real/f") == 0);
+        CHECK(rmdir("/tmp/lofsmap/real") == 0);
+        CHECK(rmdir("/tmp/lofsmap/view") == 0);
+        CHECK(rmdir("/tmp/lofsmap") == 0);
+}
+
 /* sh -c script, with arguments a and b, in env: its output, status 0. */
 static int
 run_shc(char *const env[], const char *script, const char *a, const char *b,
@@ -1807,6 +1862,7 @@ main(int argc, char **argv)
         test_dns();
         test_dns_forward();
         test_chroot();
+        test_lofs_map();
         test_login(argv[1], argv[2], argv[3], argv[4]);
         test_utmpx(argv[1]);
         test_ageing(argv[2]);

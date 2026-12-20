@@ -154,6 +154,65 @@ status "umount tmpfs" 0 umount /mnt
 status "mount no type" 1 mount swap /mnt
 status "mount not a disk" 1 mount -F ext2fs /dev/null /mnt
 
+# lofs, the loopback file system (bind mounts): a directory on the ext2
+# disk shown again in /tmp (tmpfs), read and write and read-only; then a
+# tree of loopback mounts that a chroot runs dynamic programs in, their
+# run-time linker and libc mapped through read-only views of the root.
+status "mount vd1 for lofs" 0 mount /dev/vd1 /mnt
+rm -rf /mnt/lsrc
+mkdir -p /mnt/lsrc/sub /tmp/lb /tmp/lbro
+echo ext2 > /mnt/lsrc/f
+status "mount lofs" 0 mount -F lofs /mnt/lsrc /tmp/lb
+check "mnttab lofs" "/mnt/lsrc /tmp/lb lofs rw" awk '$3 == "lofs" { print $1, $2, $3, $4 }' /etc/mnttab
+check "lofs read" "ext2" cat /tmp/lb/f
+check "lofs ls" "f sub" sh -c 'echo $(ls /tmp/lb)'
+check "lofs write" "via lofs" sh -c 'echo "via lofs" > /tmp/lb/g && cat /mnt/lsrc/g'
+check "lofs sees a remove" "gone" sh -c 'rm /mnt/lsrc/g && { test -e /tmp/lb/g || echo gone; }'
+check "lofs mv" "h" sh -c 'echo h > /tmp/lb/h1 && mv /tmp/lb/h1 /tmp/lb/sub/h && cat /mnt/lsrc/sub/h'
+check "lofs inode" "same" sh -c 'set -- $(ls -i /tmp/lb/f) $(ls -i /mnt/lsrc/f) && test "$1" = "$3" && echo same'
+check "df lofs" "/tmp/lb" sh -c 'set -- $(df -P /tmp/lb | tail -n 1) && echo $6'
+check "lofs: pwd -P" "/tmp/lb/sub" sh -c 'cd -P /tmp/lb/sub && /bin/pwd -P'
+check "lofs ..: out to /tmp" "/tmp" sh -c 'cd -P /tmp/lb/sub && cd -P ../.. && /bin/pwd -P'
+status "umount under lofs" 1 umount /mnt
+status "lofs onto itself" 1 mount -F lofs /mnt/lsrc /mnt/lsrc/sub
+status "lofs below itself, through itself" 1 mount -F lofs /mnt/lsrc /tmp/lb/sub
+status "lofs relative" 1 mount -F lofs lsrc /tmp/lbro
+status "lofs of a file" 1 mount -F lofs /mnt/lsrc/f /tmp/lbro
+status "lofs busy" 1 sh -c 'cd /tmp/lb/sub && umount /tmp/lb'
+status "mount lofs ro" 0 mount -F lofs -o ro /mnt/lsrc /tmp/lbro
+check "lofs ro read" "ext2" cat /tmp/lbro/f
+check "lofs ro: no write" "refused" sh -c '{ echo x >> /tmp/lbro/f; } 2>/dev/null || echo refused'
+check "lofs ro: no create" "refused" sh -c '{ echo x > /tmp/lbro/new; } 2>/dev/null || echo refused'
+check "lofs ro: no rm" "refused" sh -c 'rm -f /tmp/lbro/f 2>/dev/null; test -f /tmp/lbro/f && echo refused'
+check "lofs ro: no mkdir" "refused" sh -c 'mkdir /tmp/lbro/d 2>/dev/null || echo refused'
+check "lofs ro: mount says" "read-only" sh -c 'mount | grep "^/tmp/lbro " | { read m on s ro rest; echo $ro; }'
+check "lofs ro: changes underneath" "ok" sh -c 'echo ok > /mnt/lsrc/f2 && cat /tmp/lbro/f2'
+status "umount lofs ro" 0 umount /tmp/lbro
+croot=/tmp/lofsroot
+mkdir -p $croot/usr/lib64 $croot/usr/bin $croot/data
+ln -s usr/bin $croot/bin
+status "lofs: libraries" 0 mount -F lofs -o ro /usr/lib64 $croot/usr/lib64
+status "lofs: programs" 0 mount -F lofs -o ro /usr/bin $croot/usr/bin
+status "lofs: data" 0 mount -F lofs /mnt/lsrc $croot/data
+check "chroot: dynamic cat through lofs" "ext2" chroot $croot /bin/cat /data/f
+check "chroot: pwd -P in lofs" "/data/sub" chroot $croot /bin/sh -c 'cd -P /data/sub && /bin/pwd -P'
+check "chroot: ls of /" "bin data usr" sh -c "echo \$(chroot $croot /bin/ls /)"
+check "chroot: .. stops at its root" "bin data usr" sh -c "echo \$(chroot $croot /bin/ls /data/../../..)"
+check "chroot: writes through lofs" "in chroot" sh -c "chroot $croot /bin/sh -c 'echo in chroot > /data/c' && cat /mnt/lsrc/c"
+check "chroot: read-only view" "refused" chroot $croot /bin/sh -c 'exec 2>&-; { echo x > /usr/lib64/x; } || echo refused'
+status "chroot: no outside" 1 chroot $croot /bin/cat /etc/passwd
+status "chroot: umount busy" 1 sh -c "chroot $croot /bin/sh -c 'cd /data && /usr/bin/sleep 3' & sleep 1; umount $croot/data"
+sleep 3
+status "umount lofs: data" 0 umount $croot/data
+status "umount lofs: programs" 0 umount $croot/usr/bin
+status "umount lofs: libraries" 0 umount $croot/usr/lib64
+status "umount lofs" 0 umount /tmp/lb
+check "lofs gone" "" awk '$3 == "lofs"' /etc/mnttab
+check "lofs: covered again" "" ls /tmp/lb
+rm -rf $croot /tmp/lb /tmp/lbro /mnt/lsrc
+status "umount vd1 after lofs" 0 umount /mnt
+check "chroot manual page" "" mandoc -Tlint -Wwarning /usr/share/man/man8/chroot.8 /usr/share/man/man8/mount.8
+
 # su: root becomes anyone without a password.
 check "su as root" "test" su test -c 'id -un'
 

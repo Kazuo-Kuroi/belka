@@ -1,0 +1,57 @@
+.\" Copyright (c) 2026 Setsuna Software L.C.
+.\" Created: 2026-12-19
+.\" SPDX-License-Identifier: MIT
+.Dd December 19, 2026
+.Dt CHROOT 8
+.Os Belka
+.Sh NAME
+.Nm chroot
+.Nd run a command with another root directory
+.Sh SYNOPSIS
+.Nm
+.Ar newroot
+.Op Ar command Op Ar argument ...
+.Sh DESCRIPTION
+.Nm
+makes
+.Ar newroot
+the root directory, where every absolute path starts and
+.Pa ..
+stops, and the current directory, then runs
+.Ar command
+with its
+.Ar argument Ns s ,
+found through
+.Ev PATH
+under the new root.
+With no
+.Ar command ,
+the shell named by
+.Ev SHELL ,
+or
+.Pa /bin/sh ,
+runs interactively.
+Only the superuser may use it.
+.Pp
+Everything the command runs must be under
+.Ar newroot :
+the program, its run-time linker and libraries, and the files it
+reads.
+Loopback mounts
+.Pq Xr mount 8 , Fl F Cm lofs
+can show directories from elsewhere inside it.
+.Sh EXIT STATUS
+The command's, or 125 if
+.Nm
+fails, 126 if the command cannot be run, and 127 if it is not found.
+.Sh EXAMPLES
+Show the libraries and a work directory read-only inside a tree, and
+run a shell there:
+.Bd -literal -offset indent
+mount -F lofs -o ro /usr/lib64 /build/root/usr/lib64
+mount -F lofs /usr/people/me/src /build/root/src
+chroot /build/root /bin/sh
+.Ed
+.Sh SEE ALSO
+.Xr chroot 2 ,
+.Xr mount 8

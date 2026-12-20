@@ -1,0 +1,176 @@
+.\" Copyright (c) 2026 Setsuna Software L.C.
+.\" Created: 2026-12-19
+.\" SPDX-License-Identifier: MIT
+.Dd December 19, 2026
+.Dt MOUNT 8
+.Os Belka
+.Sh NAME
+.Nm mount ,
+.Nm umount
+.Nd mount and unmount file systems
+.Sh SYNOPSIS
+.Nm
+.Nm
+.Op Fl F Ar type
+.Op Fl r
+.Op Fl o Ar options
+.Ar special mount_point
+.Nm
+.Op Fl F Ar type
+.Op Fl r
+.Op Fl o Ar options
+.Ar special | mount_point
+.Nm
+.Fl a
+.Op Fl F Ar type
+.Nm umount
+.Ar special | mount_point
+.Nm umount
+.Fl a
+.Sh DESCRIPTION
+.Nm
+attaches the file system
+.Ar special
+to the directory
+.Ar mount_point ,
+which then shows the file system's root.
+With no operands it lists what is mounted, from
+.Pa /etc/mnttab .
+With one operand, the rest comes from the
+.Pa /etc/vfstab
+entry whose special or mount point it is.
+.Nm umount
+detaches the file system mounted on
+.Ar mount_point ,
+or on the disk
+.Ar special .
+Only the superuser may mount or unmount.
+.Pp
+The options are:
+.Bl -tag -width Ds
+.It Fl a
+Mount each
+.Pa /etc/vfstab
+entry whose at_boot field is
+.Dq yes ,
+in order, but for those already mounted, and of
+.Ar type
+alone if
+.Fl F
+is given.
+.Nm umount Fl a
+unmounts everything but
+.Pa / ,
+.Pa /dev
+and
+.Pa /proc ,
+the most recently mounted first.
+.It Fl F Ar type
+The file system's type; see
+.Sx TYPES .
+A disk given with no type is what its first sectors say (XFS, ext2,
+FAT or ISO 9660), else taken to be ext2.
+.It Fl o Ar options
+Options separated by commas:
+.Bl -tag -width recover
+.It Cm ro
+Read-only.
+.It Cm rw
+Read and write, the default.
+.It Cm recover
+For xfs: replay a dirty journal before mounting, which writes to the
+disk.
+.It Cm writer
+For xfs: mount read and write with the unfinished XFS V4 writer, on
+geometries outside its ordinary profile.
+.El
+.It Fl r
+The same as
+.Fl o Cm ro .
+.El
+.Sh TYPES
+.Bl -tag -width iso9660
+.It Cm ext2fs , xfs , dosfs , iso9660
+A disk:
+.Ar special
+is its block device, such as
+.Pa /dev/vd1 .
+.It Cm tmpfs
+A file system in memory;
+.Ar special
+is any name, which the mount table records
+.Pq Dq swap .
+.It Cm lofs
+The loopback file system:
+.Ar special
+is an existing directory, given by its absolute path, shown again at
+.Ar mount_point
+(a bind mount).
+The directory and the mount point may be in different file systems.
+Files are the same files by either path: what is written, made,
+renamed or removed by one is seen at once by the other, and record
+locks, mappings and FIFOs are shared.
+.Xr stat 2
+gives the file's own inode number, with the loopback mount's device.
+.Pp
+A file system mounted below the directory is not shown inside the
+loopback mount, which shows the directory underneath instead; mount
+another on top of it there if it is wanted.
+The mount point may not be the directory itself or below it, which
+fails with
+.Er ELOOP .
+A directory that is itself in a loopback mount is shown by what it
+stands for, and a read-only one stays read-only.
+.Pp
+With
+.Cm ro ,
+nothing may be changed through the mount point, though the directory
+may still be changed by its own path.
+.Pp
+While a loopback mount shows a directory, the file system holding it
+cannot be unmounted
+.Pq Er EBUSY ;
+unmount the loopback mount first.
+A loopback mount is busy, as any file system is, while a file in it is
+open or a directory in it is a current or root directory; a mapping of
+a file through it holds the file but not the loopback mount.
+.Pp
+Loopback mounts with
+.Xr chroot 8
+make a tree to run programs in, the way packages are built.
+.El
+.Pp
+devfs on
+.Pa /dev
+and procfs on
+.Pa /proc
+are mounted by the kernel.
+.Sh FILES
+.Bl -tag -width /etc/vfstab -compact
+.It Pa /etc/vfstab
+the file systems to mount: per line, special, fsck device, mount
+point, type, fsck pass, at_boot and options, with
+.Dq -
+for none
+.It Pa /etc/mnttab
+what is mounted: per line, special, mount point, type, options and
+when, separated by tabs
+.El
+.Sh EXIT STATUS
+0 on success, 1 if a mount or unmount fails, and 2 for a usage error.
+.Sh EXAMPLES
+Mount the second disk, then a read-only view of its
+.Pa src
+directory under
+.Pa /tmp :
+.Bd -literal -offset indent
+mount /dev/vd1 /mnt
+mkdir /tmp/src
+mount -F lofs -o ro /mnt/src /tmp/src
+umount /tmp/src
+umount /mnt
+.Ed
+.Sh SEE ALSO
+.Xr mount 2 ,
+.Xr umount 2 ,
+.Xr chroot 8

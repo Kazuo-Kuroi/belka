@@ -9132,3 +9132,96 @@ Both histories participate in the password-file lock and account
 transaction. First-creation markers distinguish independent UID and GID
 migration during rollback. Recovery accepts the earlier three-file and
 UID-only journals.
+
+## Loopback mounts: lofs (2026-12-19)
+
+The loopback file system shows an existing directory again at another
+mount point (a bind mount), after the idea of Solaris's lofs; the code
+is Belka's own (`sys/fs/lofs`). It is the prerequisite that
+[the package plan](#sysinstall-and-packages-the-base-in-filesets-xbps-for-opt-decided-2026-12-17)
+set for building packages on Belka: `chroot(2)` plus loopback mounts
+put the package tree and the cache inside xbps-src's build root.
+
+`mount -F lofs [-o ro] /dir /mnt`, or `mount(2)` with type `"lofs"`,
+an absolute directory as spec and `MS_RDONLY` for a read-only view.
+`chroot(8)` (`usr/sbin/chroot`) is new with it, to run a command in a
+tree built of such mounts.
+
+**Model.** Each lofs vnode stands for one vnode underneath, holds it,
+and passes every operation to it: lookups, attributes, reads and
+writes, directory reads, links and renames, fsync, poll, ioctl, and
+`VOP_GETPAGE`/`VOP_PUTPAGE`. The directory may be in any file system and
+the mount point in any other. A directory that is itself in a loopback
+mount is shown by what it stands for (`vn_realvp()`), so lofs never
+stacks on lofs, and a read-only view shown again stays read-only.
+
+- **Not recursive.** Lookups below the directory do not cross mount
+  points: a directory with a file system mounted on it shows what is
+  in it underneath, as Linux's plain bind does (Solaris's lofs shows
+  submounts). Every vnode underneath therefore belongs to one file
+  system, recorded in the new `vfs_under`. Mounting on top of a
+  directory inside a loopback mount works as anywhere.
+- **Identity.** At most one lofs vnode per vnode underneath per mount,
+  found in a hash under the mount's `lm_lock`. A directory so has one
+  identity, which lookup's `cur == root` test needs: a `chroot(2)` into
+  or across a loopback mount stops `..` at its root. `..` at a lofs root
+  is the root (lookup crosses out to the covered vnode itself). lofs
+  vnodes are shared vnodes that `VOP_INACTIVE` tears down
+  (`VN_INACTIVE_NOCACHE`): an idle mount holds only its root.
+- **Wrapped types.** Directories, regular files and symbolic links.
+  Device files, FIFOs and sockets come back unwrapped, so a FIFO or a
+  local socket's name meets the same node by either path, and devices
+  keep their own vnodes (STREAMS, `vop_map`). The cost: such a node
+  opened through a loopback mount does not keep the mount busy, and a
+  read-only view does not stop writes to a device, as a read-only file
+  system does not.
+- **What keys on the file.** Mappings, exec and record locks use the
+  vnode underneath: `sys_mmap()` and `elf_map()` map `vn_realvp()`, so
+  pages, `v_nmap` (which truncation checks) and address-wait keys are
+  the file's; `vfs_reclock.c` keeps locks on it, so locks taken by
+  either path conflict. A mapping therefore holds the file and not the
+  loopback mount, which can be unmounted under it, as Solaris's does.
+- **Names.** The mount is `VFS_NODNLC`: lookup caches no names under lofs
+  vnodes. lofs looks names up in the name cache of the directory
+  underneath and fills it there, and its remove, rename and rmdir purge
+  them there; changes by either path are seen by the other at once.
+- **Attributes.** `stat(2)` gives the file's own inode number with the
+  loopback mount's device (`vfs_fsid`). mlibc's `getcwd()` compares
+  directory entries' inode numbers on the same device and stats entries
+  across a device change, so this keeps `pwd -P` right even for a
+  directory shown again in its own file system. `statvfs` reports the
+  file system underneath, with basetype `lofs`.
+- **Read-only.** A read-only mount refuses every change with `EROFS`
+  (open for writing, create, remove, link, rename, mkdir, rmdir,
+  symlink, setattr, write) and is listed `ro`; the directory can still
+  change by its own path.
+- **Loops.** The mount point may not be the directory or below it:
+  `ELOOP`. The check climbs from the covered vnode through `..` and out
+  of mounts to the system root, comparing `vn_realvp()` with the
+  directory, and from each lofs vnode on the way also climbs the
+  directory it shows. To give it the mount point, `vfs_mount_named()`
+  now sets `vfs_vnodecovered` before `VFS_MOUNT`.
+- **Unmount.** A loopback mount is busy while any vnode but its root is
+  referenced, or the root beyond the mount's own reference. The file
+  system underneath refuses to unmount (`EBUSY`) while a loopback mount
+  shows it (`vfs_under`, checked in `vfs_unmount()`), rather than
+  leaving binds to a vanished tree; unmount the loopback mounts first.
+  `umount -a` already goes newest first.
+- **Mount table.** A lofs mount lists its directory as special, longer
+  than `VFS_SPECSZ` allows, so `struct vfs` gained `vfs_resource`, which
+  the mount table prints in place of `vfs_special`; its line buffer is
+  now allocated rather than on the stack.
+
+**Known limits.** A directory renamed out of the shown subtree by its
+own path keeps its lofs vnode, and `..` from it climbs the tree
+underneath rather than the view, as a plain `chroot(2)` can be escaped
+the same way. Linking or renaming between the view and the directory's
+own path is `EXDEV`, as between any two mounts.
+
+Tested by `selftest_vfs` (`test_lofs`: tmpfs shown in tmpfs and across
+two tmpfs mounts, identity, the name cache both ways, read-only, loops,
+busy and clean unmounts, mounts inside a view, FIFOs), by `boottest`
+(`test_lofs_map`: a shared writable mapping through a view), and by
+`utiltest.sh` (an ext2 directory shown in tmpfs, read-only views, and a
+chroot of read-only views of `/usr/bin` and `/usr/lib64` that runs
+dynamic programs, mapping `ld.so.1` and `libc.so.1` through lofs).

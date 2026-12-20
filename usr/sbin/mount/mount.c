@@ -28,9 +28,11 @@
  *
  * where at_boot is "yes" or "no"; fsckdev and fsckpass are for fsck,
  * which Belka does not have yet. The ext2fs, dosfs (FAT), xfs, and iso9660
- * types need a disk's block device (/dev/vd1) as special; tmpfs takes any name
- * ("swap"). A disk with no type given is what its first sectors say
- * (XFS, ext2, FAT, or ISO 9660), else taken to be ext2.
+ * types need a disk's block device (/dev/vd1) as special; tmpfs takes any
+ * name ("swap"); lofs, the loopback file system, takes a directory, by
+ * its absolute path, to show again at mount_point (see mount.8). A disk
+ * with no type given is what its first sectors say (XFS, ext2, FAT, or
+ * ISO 9660), else taken to be ext2.
  */
 
 #define _DEFAULT_SOURCE
