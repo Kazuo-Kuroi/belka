@@ -1,0 +1,28 @@
+libarchive 3.8.11 for Belka
+===========================
+
+Source: https://github.com/libarchive/libarchive/releases/download/v3.8.11/libarchive-3.8.11.tar.xz
+SHA-256: a3dc0872b1b39da34dc18ef1b944f0f11ffd37425d70ae04be679279f1cf43d2
+(the same as Void's template records; signed by RSA key
+659C84C0E23EA1FA97E0B58CC040B508D63D2B36, not checked here)
+
+Licences: BSD 2-clause (COPYING), with the exceptions COPYING lists:
+UC Regents 3-clause for the compress filter and mtree.5, public domain
+for archive_parse_date.c, CC0/OpenSSL/Apache-2.0 for the BLAKE2 files.
+No GPL file was imported.
+
+Imported unchanged: COPYING, README.md, NEWS; libarchive/ (sources,
+headers and manual pages) less its Windows files; libarchive_fe/;
+tar/ (bsdtar's sources and bsdtar.1).
+
+Left out: the configure and CMake builds and their scripts, Windows
+files, bsdcpio, bsdcat, bsdunzip, the test suites, examples, contrib/
+and doc/.
+
+Built by mk/libarchive.mk, configured by
+usr/lib/compat/libarchive/config.h: libarchive.a (for xbps) and
+/usr/bin/bsdtar, linked statically with zlib. Gzip and zip's deflate are
+built in; bzip2, xz, lz4, zstd and lzo go through their programs, which
+Belka does not have yet. No iconv, ACLs, extended attributes, file
+flags or crypto library. The platform ACL sources
+(archive_disk_acl_*.c) are not compiled.
