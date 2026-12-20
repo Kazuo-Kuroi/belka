@@ -9349,7 +9349,7 @@ them. Unknown options and missing arguments are reported and left out
 **xbps-src under zsh instead of bash: surveyed, not decided.** bash is
 GPL-3.0; zsh's licence is permissive (its GPL shell functions, named in
 their headers, would be left out). zsh's `emulate ksh` (KSH_ARRAYS,
-SH_WORD_SPLIT, GLOB_SUBST, KSH_GLOB) with BASH_REMATCH, PIPE_FAIL and
+SH_WORD_SPLIT, GLOB_SUBST, KSH_GLOB) with BASH_REMATCH and
 BSD_ECHO set covers most of bash's syntax. A static scan of
 void-packages (f891dcc7, 2026-12-20: 9727 templates, 13594 lines of
 xbps-src and `common/`) for what that leaves out:
@@ -9364,12 +9364,6 @@ xbps-src and `common/`) for what that leaves out:
 | `shopt`, `mapfile`, `read -a`, `BASH_SOURCE`, `FUNCNAME` (a prelude of functions can supply) | 3 | 4 |
 | namerefs, `declare -F`, `type -t`, `PIPESTATUS`, `export -f`, `wait -n`, `[[ -v` | 0 | 0 |
 
-So the edits are a few dozen lines, in eight templates and a handful of
-shared scripts, plus a prelude. What a scan cannot see is behaviour:
-word splitting, globbing, `echo`, errexit in functions and subshells,
-which only running the templates shows. That needs zsh on a host (it
-is not on this one) or on Belka.
-
 **The larger finding: the build root's bash is not only xbps-src's.**
 Void's `base-chroot` installs `chroot-bash`, which also makes
 `/usr/bin/sh` bash, so every package is built with bash as `sh`, and
@@ -9380,8 +9374,49 @@ removes bash from xbps-src, not from what the packages' own build
 systems may want. Belka's `/bin/sh` is mksh, nearer bash than dash is,
 which helps with `sh` scripts but not with `#!/bin/bash` ones.
 
-**Open:** zsh for xbps-src (a fork's prelude and edits), or bash as a
-recorded GPL exception, kept in the build root only, or both (zsh for
-xbps-src, bash only for packages that ask for it in their
-`hostmakedepends`). Measuring needs a zsh run over every template's
-fields (`xbps-src show` for each), and then real builds.
+**The live run (same day): zsh agrees with bash on every template.**
+zsh 5.9, built on the Linux host, ran xbps-src itself through a prelude
+(`emulate ksh`, then KSH_ARRAYS, SH_WORD_SPLIT, BASH_REMATCH, BSD_ECHO,
+NO_NOMATCH, OCTAL_ZEROES, NO_LOCAL_OPTIONS, NO_LOCAL_TRAPS; functions for
+`shopt`, `mapfile`, `read -a`, and bash's quiet `unset`), with stand-ins
+for the xbps binaries, and its output was compared with bash's on an
+untouched tree, three ways:
+
+| Pass | Names | Same as bash |
+|---|---|---|
+| `show` (the template's fields) | 9727 source packages | all |
+| `show-pkg-var-dump` (runs subpackage bodies) | 15166, subpackages too | all |
+| `show -p` 36 more variables (dependencies, flags, build arguments) | 9727 | all |
+
+(sddm's one difference is the tree's own path, which differs by design.)
+Getting there took about 200 changed lines in 43 files
+(`~/devel/upstream/xbps-zsh-survey/`, with the prelude and the drivers):
+
+- the scan's list: case changes, `${!v}` and `${!prefix@}`;
+- what the scan missed: regexes with bare parentheses after `[[ =~`
+  (2 lines; zsh will not parse the file), `export X+=value` (86 template
+  lines and 3 shared files; becomes `export X; X+=value`), quotes in a
+  pattern inside double quotes (`"${v/'usr/'}"`, root's template and
+  `show.sh`; silently different), and `typeset -F` (xbps-src's way of
+  finding subpackages: a reserved word in zsh, where it lists floats, so
+  every subpackage found that way was lost; becomes `${(ko)functions[@]}`
+  with `LC_ALL=C` for bash's order);
+- for the build steps, not reached by `show`: `run_func`'s `set -E` and
+  `trap -p ERR` (zsh has neither; an ERR trap already fires in functions,
+  and the toy version stops on a nested failure as bash does, but
+  reports line 0), the fetch hook's three `${!array[@]}`, and
+  tree-sitter's `compgen -G`.
+
+All 179 shared scripts (build styles, hooks, helpers, xbps-src's build
+steps) parse under the prelude. What `show` does not reach is execution
+of `do_*` and `pre_`/`post_` functions and hooks: that needs real builds.
+Building zsh 5.9 with GCC 14 needs its configure run with implicit
+declarations as warnings (`-std=gnu99` and `-Wno-error=...`): otherwise
+its sigsuspend, kill and link probes fail quietly and every `$(...)`
+hangs. Belka's zsh port will need the same.
+
+**Open:** zsh for xbps-src (the fork's edits and prelude, now measured),
+or bash as a recorded GPL exception kept in the build root only, or both
+(zsh for xbps-src, bash only for packages that ask for it in their
+`hostmakedepends`). The live run settles xbps-src's side; packages whose
+own builds want `#!/bin/bash` remain, and real builds will count them.
