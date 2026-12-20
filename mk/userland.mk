@@ -912,6 +912,7 @@ $(ZLIB_LIB): $(ZLIB_OBJS)
 	rm -f $@
 	ar rcs $@ $^
 
+include mk/libarchive.mk
 include mk/stage2-tools.mk
 include mk/stage3-tools.mk
 
@@ -1044,7 +1045,7 @@ TERM_PROGS      := $(addprefix $(SYS_DIR)/,tic infocmp tput ed) \
                    $(SYS_DIR)/passwd $(SYS_DIR)/su $(TEXT_PROGS)
 
 SYS_PROGS       := $(addprefix $(SYS_DIR)/,init login getty reboot uadmin dmesg gpt mount chroot bindroot rcorder \
-                   netcfg spfctl newfs_msdos fsck_msdos mksh tcsh zsh pkgconf accounts nologin syslogd swap \
+                   netcfg spfctl newfs_msdos fsck_msdos mksh tcsh zsh pkgconf bsdtar accounts nologin syslogd swap \
                    uvnetd rv100d skld disptest ukdm audiod audioplay audioctl)
 
 sys-progs: $(SYS_PROGS) $(STAGE3_TOOLS)
@@ -1404,6 +1405,9 @@ ROOT_DEPS       := $(STAGE2_TOOLS) $(STAGE3_TOOLS) $(STAGE3_DOCS) \
                    contrib/zsh/Scripts/newuser $(wildcard contrib/zsh/Doc/*.1) \
                    contrib/pkgconf/COPYING contrib/pkgconf/AUTHORS contrib/pkgconf/README.belka \
                    $(wildcard contrib/pkgconf/man/*.[15]) \
+                   contrib/libarchive/COPYING contrib/libarchive/README.belka \
+                   contrib/libarchive/tar/bsdtar.1 \
+                   $(wildcard contrib/libarchive/libarchive/*.5) \
                    contrib/netbsd/bin/stty/NOTICE tools/mkroot.sh \
                    $(wildcard contrib/mandoc/*.[1578] contrib/mandoc/NOTICE \
                    contrib/netbsd/bin/pax/*.1 contrib/netbsd/bin/pax/NOTICE \

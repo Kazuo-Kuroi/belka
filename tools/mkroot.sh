@@ -147,6 +147,7 @@ install_prog chsh usr/bin/chsh
 install_prog getopt usr/bin/getopt
 install_prog pkgconf usr/bin/pkgconf
 ln "$src/usr/bin/pkgconf" "$src/usr/bin/pkg-config"
+install_prog bsdtar usr/bin/bsdtar
 install_prog mksh usr/bin/mksh
 install_prog tcsh usr/bin/tcsh
 install_prog zsh usr/bin/zsh
@@ -249,6 +250,9 @@ cp contrib/zsh/LICENCE contrib/zsh/README.belka "$src/usr/share/licenses/zsh/"
 mkdir -p "$src/usr/share/licenses/pkgconf"
 cp contrib/pkgconf/COPYING contrib/pkgconf/AUTHORS contrib/pkgconf/README.belka \
     "$src/usr/share/licenses/pkgconf/"
+mkdir -p "$src/usr/share/licenses/libarchive"
+cp contrib/libarchive/COPYING contrib/libarchive/README.belka \
+    "$src/usr/share/licenses/libarchive/"
 ln "$src/usr/bin/mksh" "$src/usr/bin/sh"
 # /sbin's own static copies, apart from /usr's, for recovery.
 install_prog mksh sbin/sh
@@ -406,6 +410,10 @@ cp contrib/pkgconf/man/pkgconf.1 "$src/usr/share/man/man1/"
 ln "$src/usr/share/man/man1/pkgconf.1" "$src/usr/share/man/man1/pkg-config.1"
 cp contrib/pkgconf/man/pc.5 contrib/pkgconf/man/pkgconf-personality.5 \
     "$src/usr/share/man/man5/"
+cp contrib/libarchive/tar/bsdtar.1 "$src/usr/share/man/man1/"
+cp contrib/libarchive/libarchive/libarchive-formats.5 \
+    contrib/libarchive/libarchive/tar.5 contrib/libarchive/libarchive/cpio.5 \
+    contrib/libarchive/libarchive/mtree.5 "$src/usr/share/man/man5/"
 cp usr/sbin/accounts/accounts.8 "$src/usr/share/man/man8/useradd.8"
 cp usr/sbin/netcfg/netcfg.8 "$src/usr/share/man/man8/netcfg.8"
 cp usr/sbin/spfctl/spfctl.8 "$src/usr/share/man/man8/spfctl.8"

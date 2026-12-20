@@ -9520,3 +9520,37 @@ which man printed for a non-breaking space). Two faults met:
   own `xmbrtowc_dummy` does; this is still needed in a UTF-8 locale,
   where the multibyte matcher is right. Building it with `NLS` (real
   multibyte regex) is left for when Belka ships UTF-8 locales.
+
+## libarchive 3.8.11 and bsdtar (2026-12-20)
+
+xbps reads and writes its packages with libarchive, and xbps-src
+unpacks sources with bsdtar, so both come in now; xbps itself next.
+
+- **Imported** (`contrib/libarchive`, unchanged): the library less its
+  Windows files, libarchive_fe, bsdtar and the manual pages. BSD
+  2-clause with the exceptions its COPYING lists (UC Regents 3-clause,
+  public domain, CC0 for BLAKE2); no GPL file. Left out: configure and
+  CMake, bsdcpio, bsdcat, bsdunzip (pax is Belka's tar and cpio), tests.
+- **Built** by `mk/libarchive.mk` from a hand-written `config.h`
+  (`usr/lib/compat/libarchive/config.h`), its HAVE_ list checked
+  against mlibc's headers and libc.a and the compat library.
+  `libarchive.a` is static, for xbps to link; bsdtar is linked
+  statically with it and zlib.
+- **Two fixes in the configuration, not the sources:** cpio's private
+  `le32dec`/`be32dec` are renamed past the compat `<sys/endian.h>`;
+  `SIGINFO`, which the compat headers make 0 for programs that ignore
+  `sigaction`'s refusal, is undefined, as bsdtar stops on the refusal
+  (it keeps `SIGUSR1` for progress).
+- **Compression: zlib only.** Gzip and zip's deflate are built in.
+  bzip2, xz, lz4 and zstd are read and written through their programs,
+  which Belka does not have. **Open:** xbps packages default to zstd
+  and many source tarballs are `.tar.xz`, so zstd and xz (both with
+  permissive licences: BSD for zstd, 0BSD/public domain for xz) are
+  the next libraries to port, linked into libarchive; bzip2 after.
+- **Not supported:** iconv (names are kept as bytes), ACLs, extended
+  attributes, file flags; no crypto library, so archive digests and
+  encrypted zip, 7-Zip and RAR are not available. xbps does its own
+  hashing.
+- **Installed:** `/usr/bin/bsdtar`, its manual page, and tar.5, cpio.5,
+  mtree.5 and libarchive-formats.5. The library and headers are not on
+  the image: xbps is built in the tree.

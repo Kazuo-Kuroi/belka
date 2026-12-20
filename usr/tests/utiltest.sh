@@ -331,6 +331,34 @@ check "grep 0xA0 in a bracket" "1" sh -c "printf 'a\240b\n' | grep -c '[$(printf
 status "man -i through grep" 0 sh -c 'MANPAGER=cat man pkg-config | grep -i "UTILITY exits 0 on success" > /dev/null'
 check "man in ASCII" "0" sh -c 'MANPAGER=cat man pkg-config | LC_ALL=C tr -d "\000-\177" | wc -c | tr -d " "'
 
+# bsdtar (libarchive): archives in its formats, gzip through zlib, links
+# and modes kept, what Belka's own tar (pax) made, regex substitution.
+mkdir -p $work/la/src/sub $work/la/out
+echo one > $work/la/src/a
+echo two > $work/la/src/sub/b
+chmod 751 $work/la/src/sub/b
+ln -s a $work/la/src/link
+ln $work/la/src/a $work/la/src/hard
+long=$work/la/src/sub/$(printf 'n%.0s' 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79 80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110)
+echo long > $long
+check "bsdtar version" "bsdtar 3.8.11" sh -c 'bsdtar --version | cut -d" " -f1,2'
+status "bsdtar create gzip" 0 bsdtar -czf $work/la/t.tgz -C $work/la/src .
+check "bsdtar sees gzip" "gzip compressed" sh -c "file -b $work/la/t.tgz | cut -d, -f1 | cut -c1-15"
+check "bsdtar list" "5" sh -c "bsdtar -tzf $work/la/t.tgz | grep -v '/\$' | wc -l | tr -d ' '"
+status "bsdtar extract" 0 bsdtar -xpf $work/la/t.tgz -C $work/la/out
+status "bsdtar contents" 0 diff -r $work/la/src $work/la/out
+check "bsdtar symlink" "a" readlink $work/la/out/link
+check "bsdtar hard link" "2" sh -c "ls -l $work/la/out/a | awk '{print \$2}'"
+check "bsdtar mode" "-rwxr-x--x" sh -c "ls -l $work/la/out/sub/b | cut -c1-10"
+check "bsdtar long name" "long" cat $work/la/out/${long#$work/la/src/}
+check "bsdtar reads pax's tar" "two" sh -c "cd $work/la/src && tar cf $work/la/p.tar sub && bsdtar -xOf $work/la/p.tar sub/b"
+check "pax reads bsdtar's" "one" sh -c "bsdtar -cf $work/la/b.tar -C $work/la/src a && cd $work/la && rm -f a && tar xf b.tar && cat a"
+check "bsdtar zip" "two" sh -c "bsdtar --format zip -cf $work/la/t.zip -C $work/la/src sub/b && bsdtar -xOf $work/la/t.zip sub/b"
+check "bsdtar cpio" "one" sh -c "bsdtar --format newc -cf $work/la/t.cpio -C $work/la/src a && bsdtar -xOf $work/la/t.cpio a"
+check "bsdtar substitution" "x/b" sh -c "bsdtar -cf - -C $work/la/src -s ',^sub/,x/,' sub/b | bsdtar -tf -"
+check "bsdtar exclude" "a" sh -c "bsdtar -cf - -C $work/la/src --exclude sub --exclude link --exclude hard a sub link hard | bsdtar -tf -"
+status "bsdtar manual page" 0 sh -c 'MANPAGER=cat man bsdtar | grep -i "manipulate tape archives" > /dev/null'
+
 # su: root becomes anyone without a password.
 check "su as root" "test" su test -c 'id -un'
 
