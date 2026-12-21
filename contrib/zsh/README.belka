@@ -33,6 +33,8 @@ Left out:
     makepro.awk, mkmakemod.sh, mkbltnmlst.sh, the signal and error name
     scripts and zle's sed scripts, and the .distfiles lists.
 
+There is no /dev/fd, so <(...) and >(...) are named pipes under $TMPPREFIX.
+
 Belka builds zsh with its own make rules (mk/zsh.mk) and generators
 (tools/zsh-makepro.awk, tools/zsh-modules.awk, tools/zsh-signames.sh,
 tools/zsh-widgets.awk), from a configuration written by hand

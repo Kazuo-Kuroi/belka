@@ -25,7 +25,7 @@
 #define GLOBAL_ZSHRC "/etc/zsh/zshrc"
 #define GLOBAL_ZLOGIN "/etc/zsh/zlogin"
 #define GLOBAL_ZLOGOUT "/etc/zsh/zlogout"
-#define PATH_DEV_FD "/dev/fd"
+/* No PATH_DEV_FD: there is no /dev/fd, so <(...) uses a named pipe. */
 #define PATH_UTMPX_FILE "/var/adm/utmpx"
 #define PATH_WTMPX_FILE "/var/adm/wtmpx"
 #define MACHTYPE "x86_64"

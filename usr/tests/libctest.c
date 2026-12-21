@@ -166,6 +166,44 @@ test_env(int argc, char **argv)
         CHECK(unsetenv("LIBCTEST") == 0 && getenv("LIBCTEST") == NULL);
 }
 
+/*
+ * Temporary names: two of one pattern differ, and none is taken. Then a
+ * stream whose descriptor has become a pipe, as a shell's standard
+ * output does: a flush must not ask the pipe where it is.
+ */
+static void
+test_tempnames(void)
+{
+        char a[PATH_MAX], b[PATH_MAX], c[PATH_MAX], d[PATH_MAX], f[PATH_MAX];
+        char buf[8];
+        struct stat st;
+        FILE *fp;
+        int fd, p[2];
+
+        strcpy(a, path("/lcXXXXXX"));
+        strcpy(b, a);
+        strcpy(d, a);
+        strcpy(f, a);
+        strcpy(c, path("/lcXXX"));
+        CHECK(mktemp(a) == a && a[0] == '/' && strcmp(a, d) != 0);
+        CHECK(mktemp(b) == b && strcmp(a, b) != 0);
+        CHECK(stat(a, &st) == -1 && errno == ENOENT);
+        CHECK(mktemp(c) == c && c[0] == '\0');
+        CHECK(mkdtemp(d) == d && rmdir(d) == 0);
+        fd = mkstemp(f);
+        CHECK(fd >= 0);
+        if (fd < 0)
+                return;
+        fp = fdopen(fd, "w");
+        CHECK(fp != NULL && fputs("one", fp) >= 0 && fflush(fp) == 0);
+        CHECK(pipe(p) == 0 && dup2(p[1], fd) == fd);
+        CHECK(fputs("two", fp) >= 0 && fflush(fp) == 0 && fflush(fp) == 0);
+        CHECK(poll(&(struct pollfd){ .fd = p[0], .events = POLLIN }, 1, 0) == 1 &&
+            read(p[0], buf, sizeof(buf)) == 3 && memcmp(buf, "two", 3) == 0);
+        CHECK(fclose(fp) == 0 && close(p[0]) == 0 && close(p[1]) == 0);
+        CHECK(unlink(f) == 0);
+}
+
 /* stdio on a real file, stat, errno, and directory reading. */
 static void
 test_files(void)
@@ -2533,6 +2571,7 @@ main(int argc, char **argv)
 {
         dir = argc > 1 ? argv[1] : "";
         test_env(argc, argv);
+        test_tempnames();
         test_strings();
         test_heap();
         test_files();
