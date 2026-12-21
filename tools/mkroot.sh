@@ -308,6 +308,17 @@ for prog in bc file time; do
 done
 cp "$sys/libmagic.so.1" "$src/usr/lib64/"
 ln -s libmagic.so.1 "$src/usr/lib64/libmagic.so"
+belka_release=$(sed -n 's/^#define BELKA_RELEASE *"\(.*\)"$/\1/p' \
+    sys/sys/version.h)
+# curses and terminfo, for packages and vi
+mkdir -p "$src/usr/lib64/pkgconfig" "$src/usr/include"
+for name in curses terminfo; do
+        cp "$sys/lib$name.so.1" "$src/usr/lib64/"
+        ln -s "lib$name.so.1" "$src/usr/lib64/lib$name.so"
+        sed -e "s/@RELEASE@/$belka_release/" "usr/lib/compat/curses/$name.pc" \
+            > "$src/usr/lib64/pkgconfig/$name.pc"
+done
+cp "$sys/curses-include/"*.h "$src/usr/include/"
 
 cp "$sys/hostname" "$src/usr/bin/hostname"
 cp "$sys/stty" "$src/usr/bin/stty"
@@ -685,8 +696,6 @@ fi
 
 # The base's parts, which xbps shows as installed packages: those that
 # are in this image.
-belka_release=$(sed -n 's/^#define BELKA_RELEASE *"\(.*\)"$/\1/p' \
-    sys/sys/version.h)
 mkdir -p "$src/usr/share/xbps.d/base"
 base_parts="world kernel ukiyoe"
 [ ! -f build/native-compiler-sdk/compiler.stamp ] ||

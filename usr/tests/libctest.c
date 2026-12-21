@@ -24,6 +24,7 @@
 #include <aio.h>
 #include <dirent.h>
 #include <errno.h>
+#include <iconv.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
@@ -38,6 +39,7 @@
 #include <stropts.h>
 #include <sys/file.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/socket.h>
@@ -2566,6 +2568,132 @@ test_aio_completion(void)
         close(fd);
 }
 
+/* iconv of in to out between two sets: what it returns, and the output. */
+static size_t
+convert(const char *to, const char *from, const void *in, size_t inlen,
+    char *out, size_t *outlen, size_t *left)
+{
+        iconv_t cd = iconv_open(to, from);
+        char *ip = (char *)in, *op = out;
+        size_t room = *outlen, r;
+
+        CHECK(cd != (iconv_t)-1);
+        if (cd == (iconv_t)-1)
+                return (size_t)-2;
+        errno = 0;
+        r = iconv(cd, &ip, &inlen, &op, &room);
+        *outlen = (size_t)(op - out);
+        *left = inlen;
+        CHECK(iconv_close(cd) == 0);
+        return r;
+}
+
+static void
+convert_is(const char *to, const char *from, const void *in, size_t inlen,
+    const void *want, size_t wantlen, size_t result, int error, size_t left)
+{
+        char out[64];
+        size_t outlen = sizeof(out), l, r;
+
+        r = convert(to, from, in, inlen, out, &outlen, &l);
+        if (r != result || (r == (size_t)-1 && errno != error) || l != left ||
+            outlen != wantlen || memcmp(out, want, wantlen) != 0) {
+                printf("libctest: iconv %s to %s: %zd, errno %d, %zu out, "
+                    "%zu left\n", from, to, (ssize_t)r, errno, outlen, l);
+                failures++;
+        }
+}
+
+static void
+test_iconv(void)
+{
+        const size_t bad = (size_t)-1;
+        wchar_t wide[] = { 'a', 0x20ac, 0x1f600 };
+        char all[256], utf8[1024], back[256], small[4];
+        size_t n, l;
+
+        errno = 0;
+        CHECK(iconv_open("UTF-8", "no-such-set") == (iconv_t)-1 &&
+            errno == EINVAL);
+        convert_is("UTF-8", "latin1", "caf\xe9", 4, "caf\xc3\xa9", 5, 0, 0, 0);
+        convert_is("ISO-8859-15", "utf-8", "\xe2\x82\xac", 3, "\xa4", 1, 0, 0, 0);
+        convert_is("UTF-8", "CP1252", "\x80\x93", 2, "\xe2\x82\xac\xe2\x80\x9c",
+            6, 0, 0, 0);
+        convert_is("UTF-8", "KOI8-R", "\xc1", 1, "\xd0\xb0", 2, 0, 0, 0);
+        convert_is("UTF-16BE", "UTF-8", "\xf0\x9f\x98\x80", 4, "\xd8\x3d\xde\x00",
+            4, 0, 0, 0);
+        convert_is("UTF-8", "UTF-16LE", "\x3d\xd8\x00\xde", 4,
+            "\xf0\x9f\x98\x80", 4, 0, 0, 0);
+        convert_is("UTF-16", "UTF-8", "ab", 2, "\xfe\xff\0a\0b", 6, 0, 0, 0);
+        convert_is("UTF-8", "UTF-16", "\xff\xfe" "a\0", 4, "a", 1, 0, 0, 0);
+        convert_is("UTF-8", "WCHAR_T", wide, sizeof(wide),
+            "a\xe2\x82\xac\xf0\x9f\x98\x80", 8, 0, 0, 0);
+        /* What cannot be converted: stop, leave out, or stand in. */
+        convert_is("ASCII", "UTF-8", "a\xc3\xa9z", 4, "a", 1, bad, EILSEQ, 3);
+        convert_is("ASCII//IGNORE", "UTF-8", "a\xc3\xa9z", 4, "az", 2, bad,
+            EILSEQ, 0);
+        convert_is("ASCII//TRANSLIT", "UTF-8", "a\xc3\xa9z", 4, "a?z", 3, 1,
+            0, 0);
+        /* Broken off, and wrong: overlong, a surrogate, past the end. */
+        convert_is("UTF-16LE", "UTF-8", "a\xe2\x82", 3, "a\0", 2, bad, EINVAL, 2);
+        convert_is("UTF-32LE", "UTF-8", "\xe0\x80\x80", 3, "", 0, bad, EILSEQ, 3);
+        convert_is("UTF-32LE", "UTF-8", "\xed\xa0\x80", 3, "", 0, bad, EILSEQ, 3);
+        convert_is("UTF-32LE", "UTF-8", "\xf4\x90\x80\x80", 4, "", 0, bad,
+            EILSEQ, 4);
+        convert_is("UTF-8", "UTF-16BE", "\xdc\x00", 2, "", 0, bad, EILSEQ, 2);
+        /* No room: whole characters only. */
+        n = sizeof(small);
+        CHECK(convert("UTF-8", "latin1", "abc\xe9", 4, small, &n, &l) == bad &&
+            errno == E2BIG && n == 3 && l == 1);
+        /* A set with every byte used, there and back. */
+        for (int i = 0; i < 256; i++)
+                all[i] = (char)i;
+        n = sizeof(utf8);
+        CHECK(convert("UTF-8", "CP437", all, 256, utf8, &n, &l) == 0);
+        size_t m = sizeof(back);
+        CHECK(convert("CP437", "UTF-8", utf8, n, back, &m, &l) == 0 &&
+            m == 256 && memcmp(all, back, 256) == 0);
+}
+
+/* The BSD numbers: random ones, and strtonum. */
+static void
+test_random_numbers(void)
+{
+        unsigned char a[600], b[600];
+        const char *error;
+        int zero = 0, seen = 0;
+
+        memset(a, 0, sizeof(a));
+        CHECK(getrandom(a, sizeof(a), 0) == sizeof(a));
+        CHECK(getrandom(b, sizeof(b), GRND_NONBLOCK) == sizeof(b));
+        CHECK(memcmp(a, b, sizeof(a)) != 0);
+        for (size_t i = 512; i < sizeof(a); i++)
+                zero += a[i] == 0;
+        CHECK(zero < 20);
+        errno = 0;
+        CHECK(getrandom(a, 1, 0x100) == -1 && errno == EINVAL);
+        arc4random_buf(a, sizeof(a));
+        CHECK(memcmp(a, b, sizeof(a)) != 0);
+        for (int i = 0; i < 200; i++) {
+                uint32_t v = arc4random_uniform(6);
+
+                CHECK(v < 6);
+                seen |= 1 << v;
+        }
+        CHECK(seen == 0x3f && arc4random_uniform(1) == 0);
+
+        CHECK(strtonum("42", 0, 50, &error) == 42 && error == NULL);
+        CHECK(strtonum("-3", -5, 5, NULL) == -3);
+        CHECK(strtonum("51", 0, 50, &error) == 0 && errno == ERANGE &&
+            strcmp(error, "too large") == 0);
+        CHECK(strtonum("99999999999999999999", 0, LLONG_MAX, &error) == 0 &&
+            strcmp(error, "too large") == 0);
+        CHECK(strtonum("-1", 0, 50, &error) == 0 &&
+            strcmp(error, "too small") == 0);
+        CHECK(strtonum("4x", 0, 50, &error) == 0 && errno == EINVAL &&
+            strcmp(error, "invalid") == 0);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -2573,6 +2701,8 @@ main(int argc, char **argv)
         test_env(argc, argv);
         test_tempnames();
         test_strings();
+        test_iconv();
+        test_random_numbers();
         test_heap();
         test_files();
         test_procs();

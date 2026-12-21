@@ -55,9 +55,6 @@ __BEGIN_DECLS
 /* <stdlib.h> */
 const char *getprogname(void);
 void setprogname(const char *);
-uint32_t arc4random(void);
-uint32_t arc4random_uniform(uint32_t);
-long long strtonum(const char *, long long, long long, const char **);
 int reallocarr(void *, size_t, size_t);
 void mi_vector_hash(const void *, size_t, uint32_t, uint32_t[3]);
 intmax_t strtoi(const char *, char **, int, intmax_t, intmax_t, int *);
