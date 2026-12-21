@@ -49,8 +49,9 @@ verify_binpkg(struct xbps_handle *xhp, xbps_dictionary_t pkgd)
 		return -l;
 
 	/*
-	 * For pkgs in local repos check the sha256 hash.
-	 * For pkgs in remote repos check the RSA signature.
+	 * Belka: a remote package must have a good signature, and every
+	 * package must be the one in the index. The signature alone would
+	 * let another signed package, or an old one, be put in its place.
 	 */
 	if ((repo = xbps_rpool_get_repo(repoloc)) == NULL) {
 		rv = errno;
@@ -61,21 +62,21 @@ verify_binpkg(struct xbps_handle *xhp, xbps_dictionary_t pkgd)
 	if (repo->is_remote) {
 		/* remote repo */
 		xbps_set_cb_state(xhp, XBPS_STATE_VERIFY, 0, pkgver,
-			"%s: verifying RSA signature...", pkgver);
+			"%s: verifying signature...", pkgver);
 
 		if (!xbps_verify_file_signature(repo, binfile)) {
 			rv = EPERM;
 			xbps_set_cb_state(xhp, XBPS_STATE_VERIFY_FAIL, rv, pkgver,
-				"%s: the RSA signature is not valid!", pkgver);
+				"%s: the signature is not valid!", pkgver);
 			xbps_set_cb_state(xhp, XBPS_STATE_VERIFY_FAIL, rv, pkgver,
 				"%s: removed pkg archive and its signature.", pkgver);
 			(void)remove(binfile);
-			if (xbps_strlcat(binfile, ".sig2", sizeof(binfile)) < sizeof(binfile))
+			if (xbps_strlcat(binfile, ".sig", sizeof(binfile)) < sizeof(binfile))
 				(void)remove(binfile);
 			return rv;
 		}
-	} else {
-		/* local repo */
+	}
+	{ /* Belka: remote ones too */
 		xbps_set_cb_state(xhp, XBPS_STATE_VERIFY, 0, pkgver,
 			"%s: verifying SHA256 hash...", pkgver);
 		xbps_dictionary_get_cstring_nocopy(pkgd, "filename-sha256", &sha256);
@@ -90,6 +91,12 @@ verify_binpkg(struct xbps_handle *xhp, xbps_dictionary_t pkgd)
 				    rv, pkgver, "%s: failed to checksum: %s",
 				    pkgver, strerror(errno));
 			}
+			if (repo->is_remote) {
+				/* fetch it again next time */
+				(void)remove(binfile);
+				if (xbps_strlcat(binfile, ".sig", sizeof(binfile)) < sizeof(binfile))
+					(void)remove(binfile);
+			}
 			return rv;
 		}
 
@@ -101,11 +108,9 @@ verify_binpkg(struct xbps_handle *xhp, xbps_dictionary_t pkgd)
 static int
 download_binpkg(struct xbps_handle *xhp, xbps_dictionary_t repo_pkgd)
 {
-	struct xbps_repo *repo;
 	char buf[PATH_MAX];
 	char *sigsuffix;
 	const char *pkgver, *arch, *fetchstr, *repoloc;
-	unsigned char digest[XBPS_SHA256_DIGEST_SIZE] = {0};
 	int rv = 0;
 
 	xbps_dictionary_get_cstring_nocopy(repo_pkgd, "repository", &repoloc);
@@ -115,8 +120,8 @@ download_binpkg(struct xbps_handle *xhp, xbps_dictionary_t repo_pkgd)
 	xbps_dictionary_get_cstring_nocopy(repo_pkgd, "pkgver", &pkgver);
 	xbps_dictionary_get_cstring_nocopy(repo_pkgd, "architecture", &arch);
 
-	snprintf(buf, sizeof buf, "%s/%s.%s.xbps.sig2", repoloc, pkgver, arch);
-	sigsuffix = buf+(strlen(buf)-sizeof (".sig2")+1);
+	snprintf(buf, sizeof buf, "%s/%s.%s.xbps.sig", repoloc, pkgver, arch);
+	sigsuffix = buf+(strlen(buf)-sizeof (".sig")+1);
 
 	xbps_set_cb_state(xhp, XBPS_STATE_DOWNLOAD, 0, pkgver,
 		"Downloading `%s' signature (from `%s')...", pkgver, repoloc);
@@ -135,7 +140,7 @@ download_binpkg(struct xbps_handle *xhp, xbps_dictionary_t repo_pkgd)
 	xbps_set_cb_state(xhp, XBPS_STATE_DOWNLOAD, 0, pkgver,
 		"Downloading `%s' package (from `%s')...", pkgver, repoloc);
 
-	if (xbps_fetch_file_sha256(xhp, buf, NULL, digest, sizeof digest) == -1) {
+	if (xbps_fetch_file(xhp, buf, NULL) == -1) {
 		rv = fetchLastErrCode ? fetchLastErrCode : errno;
 		fetchstr = xbps_fetch_error_string();
 		xbps_set_cb_state(xhp, XBPS_STATE_DOWNLOAD_FAIL, rv,
@@ -144,53 +149,8 @@ download_binpkg(struct xbps_handle *xhp, xbps_dictionary_t repo_pkgd)
 		return rv;
 	}
 
-	xbps_set_cb_state(xhp, XBPS_STATE_VERIFY, 0, pkgver,
-		"%s: verifying RSA signature...", pkgver);
-
-	snprintf(buf, sizeof buf, "%s/%s.%s.xbps.sig2", xhp->cachedir, pkgver, arch);
-	sigsuffix = buf+(strlen(buf)-sizeof (".sig2")+1);
-
-	if ((repo = xbps_rpool_get_repo(repoloc)) == NULL) {
-		rv = errno;
-		xbps_dbg_printf("%s: failed to get repository "
-			"%s: %s\n", pkgver, repoloc, strerror(errno));
-		return rv;
-	}
-
-	/*
-	 * If digest is not set, binary package was not downloaded,
-	 * i.e. 304 not modified, verify by file instead.
-	 */
-	rv = 0;
-	if (fetchLastErrCode == FETCH_UNCHANGED) {
-		*sigsuffix = '\0';
-		if (!xbps_verify_file_signature(repo, buf)) {
-			rv = EPERM;
-			/* remove binpkg */
-			(void)remove(buf);
-			/* remove signature */
-			*sigsuffix = '.';
-			(void)remove(buf);
-		}
-	} else {
-		if (!xbps_verify_signature(repo, buf, digest)) {
-			rv = EPERM;
-			/* remove signature */
-			(void)remove(buf);
-			/* remove binpkg */
-			*sigsuffix = '\0';
-			(void)remove(buf);
-		}
-	}
-
-	if (rv == EPERM) {
-		xbps_set_cb_state(xhp, XBPS_STATE_VERIFY_FAIL, rv, pkgver,
-			"%s: the RSA signature is not valid!", pkgver);
-		xbps_set_cb_state(xhp, XBPS_STATE_VERIFY_FAIL, rv, pkgver,
-			"%s: removed pkg archive and its signature.", pkgver);
-	}
-
-	return rv;
+	/* Belka: the files are checked, whether they were fetched or kept. */
+	return verify_binpkg(xhp, repo_pkgd);
 }
 
 int

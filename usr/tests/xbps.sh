@@ -5,8 +5,8 @@
 # xbps, part of utiltest.sh, which defines check, status and $work:
 # packages made, indexed, installed under /opt from a local repository,
 # checked, updated and removed; and files fetched, over HTTP from
-# tcpserver on the loopback, where a repository without a signature is
-# refused.
+# tcpserver on the loopback, where a repository is used only if it is
+# signed by a trusted key.
 
 xd=$work/xbps
 repo=$xd/repo
@@ -106,12 +106,119 @@ status "xbps-fetch: HTTP" 0 sh -c "xbps-fetch $url/xblib-1.0_1.noarch.xbps && cm
 status "xbps-fetch: no such file" 1 xbps-fetch $url/none
 status "xbps-fetch: file" 0 sh -c "xbps-fetch -o f file://$xd/kept.xbps && cmp f ../kept.xbps"
 check "xbps-fetch: https refused" "refused" sh -c "xbps-fetch https://127.0.0.1:8099/none 2>&1 | grep 'https is not supported' > /dev/null && echo refused"
-cd ..
-status "xbps: an unsigned remote repository" 0 sh -c "! xbps-install -i -R $url -S -y xblib && ! test -e /opt/bin/xblib"
-echo forged > "$repo"/xblib-1.0_1.noarch.xbps.sig2
-status "xbps: a forged signature" 0 sh -c "xbps-install -i -R $url -S -y xblib 2>&1 | grep -i 'signature is not valid' > /dev/null && ! test -e /opt/bin/xblib"
+
+# Signatures. refused NAME WORDS COMMAND...: the command fails, saying
+# WORDS, and the package xblib is not installed after it.
+refused() {
+        name=$1
+        words=$2
+        shift 2
+        got=$("$@" 2>&1)
+        st=$?
+        if [ "$st" -ne 0 ] && [ ! -e /opt/bin/xblib ] &&
+            echo "$got" | grep -F "$words" > /dev/null; then
+                pass=$((pass + 1))
+        else
+                fail=$((fail + 1))
+                echo "utiltest: FAIL $name: status $st, want [$words], got [$got]"
+        fi
+}
+# sync WORDS [ANSWER]: xbps-install -S says WORDS.
+sync_says() {
+        echo "${2:-}" | xbps-install -i -R "$url" -S 2>&1 | grep -F "$1" > /dev/null
+}
+cd "$xd"
+index=$repo/$(uname -m)-repodata
+xblib=$repo/xblib-1.0_1.noarch.xbps
+hello=$repo/xbhello-1.1_1.noarch.xbps
+cache=/var/opt/xbps/cache
+kept=/var/opt/xbps/http___127_0_0_1_8099_
+signify -G -n -p one.pub -s one.sec
+signify -G -n -p two.pub -s two.sec
+
+refused "xbps: an unsigned repository" "repodata.sig': Not Found" xbps-install -i -R $url -S -y xblib
+echo forged > "$index.sig"
+refused "xbps: a forged signature" "signature is not valid" xbps-install -i -R $url -S -y xblib
+: > "$index.sig"
+refused "xbps: an empty signature" "signature is not valid" xbps-install -i -R $url -S -y xblib
+status "xbps-rindex: no key" 1 xbps-rindex -s "$repo"
+status "xbps-rindex --sign-pkg" 0 xbps-rindex -S --privkey one.sec "$xblib" "$hello"
+status "xbps-rindex --sign" 0 xbps-rindex -s --privkey one.sec --signedby test "$repo"
+status "signify: xbps's signatures" 0 sh -c "signify -V -q -p one.pub -m $index && signify -V -q -p one.pub -m $xblib && signify -V -q -p $index.pub -m $hello"
+
+# First use: the key is shown, and only a yes will do, -y or not.
+refused "xbps: a new key, no answer" "its key is not trusted" sh -c "xbps-install -i -R $url -S -y xblib < /dev/null"
+refused "xbps: a new key, refused" "its key is not trusted" sh -c "echo n | xbps-install -i -R $url -S -y xblib"
+refused "xbps: a new key, with -M" "not trusted: see xbps-install -S" xbps-install -i -R $url -M -y xblib
+status "xbps: the key itself is shown" 0 sync_says "Public key: $(tail -n 1 one.pub)" n
+status "xbps: a new key, trusted" 0 sh -c "echo y | xbps-install -i -R $url -S -y xblib"
+check "xbps: from a signed repository" "the library" /opt/bin/xblib
+status "xbps: not asked again" 0 sh -c "xbps-install -i -R $url -S < /dev/null"
+check "xbps: a repository's listing" "    2 $url (signed)" xbps-query -i --repository $url -L
+status "xbps: with -M" 0 sh -c "xbps-query -i -M --repository $url -s xblib | grep xblib-1.0_1 > /dev/null"
+xbps-remove -y xblib > /dev/null
+
+# What is in the cache is checked again; so are packages as they come.
+echo more >> $cache/xblib-1.0_1.noarch.xbps
+refused "xbps: a changed package in the cache" "signature is not valid" xbps-install -i -R $url -y xblib
+status "xbps: fetched again" 0 xbps-install -i -R $url -y xblib
+xbps-remove -y xblib > /dev/null
+xbps-remove -OO -y > /dev/null
+cp "$xblib" kept.xbps
+cp "$xblib.sig" kept.xbps.sig
+echo more >> "$xblib"
+refused "xbps: a changed package" "signature is not valid" xbps-install -i -R $url -y xblib
+cp "$hello" "$xblib"
+cp "$hello.sig" "$xblib.sig"
+refused "xbps: another signed package in its place" "checksum does not match" xbps-install -i -R $url -y xblib
+cp kept.xbps "$xblib"
+cp kept.xbps.sig "$xblib.sig"
+
+# The index: changed, an old one put back, and one by another key.
+cp "$index" old
+cp "$index.sig" old.sig
+cp "$index.pub" old.pub
+status "xbps-rindex -c signs again" 0 xbps-rindex -c --privkey one.sec "$repo"
+cp "$index" good
+echo more >> "$index"
+status "xbps: a changed index" 0 sync_says "index's signature is not valid"
+cp good "$index"
+status "xbps-rindex --sign, again" 0 xbps-rindex -s --privkey one.sec "$repo"
+status "xbps: a new index" 0 sh -c "xbps-install -i -R $url -S < /dev/null && cmp $index $kept/${index##*/}"
+cp "$index" newest
+cp old "$index"
+cp old.sig "$index.sig"
+status "xbps: an old index put back" 0 sync_says "older than the one already seen"
+# A signing is later than the index it signs says, so start from the newest.
+cp newest "$index"
+status "xbps-rindex, another key" 0 xbps-rindex -s --privkey two.sec "$repo"
+status "xbps: another key" 0 sync_says "signed by another key than before" y
+status "xbps: what it had is kept" 0 sh -c "xbps-query -i --repository $url -s xblib | grep xblib-1.0_1 > /dev/null"
+mkdir -p /etc/opt/xbps.d/keys
+cp two.pub /etc/opt/xbps.d/keys/two.pub
+status "xbps: the administrator's key" 0 sh -c "xbps-install -i -R $url -S < /dev/null; cmp $index $kept/${index##*/}"
+cp "$index" "$repo/other-repodata"
+cp "$index.sig" "$repo/other-repodata.sig"
+status "xbps: another architecture's index" 0 sh -c "XBPS_ARCH=other xbps-install -i -R $url -S 2>&1 | grep 'was not signed for other' > /dev/null"
+refused "xbps: a package by a key gone" "signature is not valid" sh -c "xbps-rindex -s --privkey two.sec $repo && xbps-rindex -S -f --privkey one.sec $xblib && cp $xblib.sig x.sig && echo x >> x.sig && cp x.sig $xblib.sig && xbps-install -i -R $url -S -y xblib"
+
+# The same by file://, whose index is signed where a path's is not
+# asked to be; and a secret key behind a passphrase.
+XBPS_PASSPHRASE="a phrase"
+export XBPS_PASSPHRASE
+/usr/tests/pksigtest -G three.pub three.sec "$XBPS_PASSPHRASE" > /dev/null
+status "xbps-rindex: a locked key" 0 sh -c "xbps-rindex -S --privkey three.sec $xblib && xbps-rindex -s --privkey three.sec $repo"
+XBPS_PASSPHRASE=wrong
+status "xbps-rindex: a wrong passphrase" 1 xbps-rindex -s --privkey three.sec "$repo"
+unset XBPS_PASSPHRASE
+refused "xbps: file://, not trusted" "its key is not trusted" sh -c "xbps-install -i -R file://$repo -S -y xblib < /dev/null"
+status "xbps: file://" 0 sh -c "echo y | xbps-install -i -R file://$repo -S -y xblib && test -f /opt/bin/xblib"
+xbps-remove -y xblib > /dev/null
+
+# The kept index is checked each time it is read.
+echo more >> $kept/${index##*/}
+status "xbps: a kept index, changed" 0 sh -c "xbps-query -i --repository $url -s xblib 2>&1 | grep 'signature is not valid' > /dev/null"
 kill $httpd
 wait $httpd 2>/dev/null
-status "xbps-rindex: signing refused" 1 xbps-rindex -s --signedby test "$repo"
 status "xbps manual page" 0 sh -c 'MANPAGER=cat man xbps-install | sed "s/.$(printf "\\b")//g" | grep /etc/opt/xbps.d > /dev/null'
 cd /

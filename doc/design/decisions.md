@@ -9808,3 +9808,60 @@ found and put back; an update that keeps a changed configuration file
 and removes a file the new version lacks; a package that is not the one
 indexed refused; removal; fetching by HTTP and from a file; https, and
 a remote package with no signature or a forged one, refused.
+
+## xbps's signatures (2026-12-20)
+
+Phase 3 of the plan: `usr/lib/compat/xbps/sig.c` checks and `sign.c`
+signs, through libsig, in place of upstream's RSA. A repository has,
+beside its packages, `ARCH-repodata` with its `.sig` and `.pub`, and a
+`.sig` for each package. All are signify's files, so signify checks
+them by hand.
+
+- **Nothing remote is parsed unchecked.** The signature and key are
+  short text read by libsig; the index is read into memory once,
+  checked there, and given to libarchive and the plist parser from that
+  same memory. It is checked again each time the kept copy is opened.
+- **A package must be signed and must be the one in the index.** The
+  signature alone would let any package the key ever signed stand in
+  for another, or an old version for a new one; so the SHA-256 in the
+  signed index is compared for remote packages too, which upstream does
+  only for local ones. Packages in the cache are checked again.
+- **An index says when it was signed and for which architecture**, in
+  its `index-meta`. One older than the kept one is refused, and the
+  kept one stays in use. No separate record of the newest time is
+  needed: the kept index is it. `xbps-rindex` makes each time later than
+  the last, whatever its clock says.
+- **Keys are trusted per repository**, a change from the plan, which had
+  one directory for all. A key accepted for a repository is in that
+  repository's directory under `/var/opt/xbps`, as `trusted.pub`, and
+  good for it alone, so the owner of one repository cannot sign for
+  another. Keys in `/usr/share/xbps.d/keys` (the base's) and
+  `/etc/opt/xbps.d/keys` (the administrator's) are good for any.
+- **The question is asked once, and its default is no.** `-y` does not
+  answer it. A repository already in use that turns up with another key
+  is refused, not asked about; the message says which directory to
+  remove if its owner did change keys.
+- **`file://` is a remote repository**, signed, as for one on a disc or
+  a stick from elsewhere. A plain path is local, and trusted as its
+  directory is: only the hashes are checked.
+- **`xbps-rindex --sign` signs the index**, where upstream's only put a
+  public key in it, and is needed after each change. `--add` and
+  `--clean` do it themselves if given `--privkey`, and otherwise warn.
+- **Belka's own key is still to be made.** Its public half goes in
+  `usr/share/xbps.d/keys/`, from which the image gets it; the secret
+  half is never in the tree.
+
+**What this does not stop:** a server or network that serves the same
+old index for ever, since nothing says how old is too old; one
+repository's index served as another's, if both are signed by one key;
+and `xbps-query -R`'s listing of files in a package not yet fetched,
+which reads the package unchecked, as upstream does. It installs
+nothing.
+
+**Tests** (`usr/tests/xbps.sh`): an index with no signature, a forged
+or empty one; a new key unanswered, refused and accepted; a package
+changed on the server or in the cache, or replaced by another signed
+one; an index changed, replaced by an old one, signed by another key,
+for another architecture, or changed after it was kept; the
+administrator's key; a locked secret key; `-M` and `file://`; and
+signify on what xbps-rindex signs.

@@ -42,6 +42,8 @@ int	remove_obsoletes(struct xbps_handle *, const char *);
 /* From sign.c */
 int	sign_repo(struct xbps_handle *, const char *, const char *,
 		const char *, const char *);
+int	sign_again(struct xbps_handle *, const char *, const char *,
+		const char *, const char *); /* Belka */
 int	sign_pkgs(struct xbps_handle *, int, int, char **, const char *, bool);
 
 /* From repoflush.c */

@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <getopt.h>
+#include <libgen.h>
 
 #include "defs.h"
 
@@ -44,13 +45,13 @@ usage(bool fail)
 	    " -V, --version                      Show XBPS version\n"
 	    " -C, --hashcheck                    Consider file hashes for cleaning up packages\n"
 	    "     --compression <fmt>            Compression format: none, gzip, bzip2, lz4, xz, zstd (default)\n"
-	    "     --privkey <key>                Path to the private key for signing\n"
+	    "     --privkey <key>                Secret key for signing, of signify's\n"
 	    "     --signedby <string>            Signature details, i.e \"name <email>\"\n\n"
 	    "MODE\n"
 	    " -a, --add <repodir/file.xbps> ...  Add package(s) to repository index\n"
 	    " -c, --clean <repodir>              Clean repository index\n"
 	    " -r, --remove-obsoletes <repodir>   Removes obsolete packages from repository\n"
-	    " -s, --sign <repodir>               Initialize repository metadata signature\n"
+	    " -s, --sign <repodir>               Sign the repository index\n"
 	    " -S, --sign-pkg <file.xbps> ...     Sign binary package archive\n");
 	exit(fail ? EXIT_FAILURE : EXIT_SUCCESS);
 }
@@ -169,6 +170,12 @@ main(int argc, char **argv)
 		rv = sign_repo(&xh, argv[optind], privkey, signedby, compression);
 	else if (sign_pkg_mode)
 		rv = sign_pkgs(&xh, optind, argc, argv, privkey, force);
+
+	/* Belka: a changed index needs a new signature. */
+	if (rv == 0 && add_mode)
+		rv = sign_again(&xh, dirname(argv[optind]), privkey, signedby, compression);
+	else if (rv == 0 && clean_mode)
+		rv = sign_again(&xh, argv[optind], privkey, signedby, compression);
 
 	exit(rv);
 }

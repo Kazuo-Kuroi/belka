@@ -1427,7 +1427,7 @@ ROOT_DEPS       := $(STAGE2_TOOLS) $(STAGE3_TOOLS) $(STAGE3_DOCS) \
                    contrib/openbsd/usr.bin/signify/signify.1 \
                    $(addprefix contrib/xbps/,LICENSE LICENSE.3RDPARTY 3RDPARTY \
                    README.belka data/xbps.7 data/xbps.d.5 data/xbps.conf) \
-                   $(wildcard contrib/xbps/bin/*/*.1) \
+                   $(wildcard contrib/xbps/bin/*/*.1 usr/share/xbps.d/keys/*.pub) \
                    $(wildcard contrib/libarchive/libarchive/*.5) \
                    contrib/netbsd/bin/stty/NOTICE tools/mkroot.sh \
                    $(wildcard contrib/mandoc/*.[1578] contrib/mandoc/NOTICE \

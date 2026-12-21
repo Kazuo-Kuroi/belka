@@ -89,7 +89,7 @@ xbps_repo_unlock(const char *repodir, const char *arch, int fd)
 	int r;
 
 	if (fd != -1)
-		close(0);
+		close(fd); /* Belka: was close(0) */
 
 	r = snprintf(path, sizeof(path), "%s/%s-repodata.lock", repodir, arch);
 	if (r < 0 || (size_t)r > sizeof(path))
@@ -306,21 +306,7 @@ repo_open_local(struct xbps_repo *repo, struct archive *ar)
 	char path[PATH_MAX];
 	int r;
 
-	if (repo->is_remote) {
-		char *cachedir;
-		cachedir = xbps_get_remote_repo_string(repo->uri);
-		if (!cachedir) {
-			r = -EINVAL;
-			xbps_error_printf("failed to open repository: %s: invalid repository url\n",
-			    repo->uri);
-			goto err;
-		}
-		r = snprintf(path, sizeof(path), "%s/%s/%s-repodata",
-		    repo->xhp->metadir, cachedir, repo->arch);
-		free(cachedir);
-	} else {
-		r = snprintf(path, sizeof(path), "%s/%s-repodata", repo->uri, repo->arch);
-	}
+	r = snprintf(path, sizeof(path), "%s/%s-repodata", repo->uri, repo->arch);
 	if (r < 0 || (size_t)r >= sizeof(path)) {
 		r = -ENAMETOOLONG;
 		xbps_error_printf("failed to open repository: %s: repository path too long\n",
@@ -342,32 +328,30 @@ err:
 	return r;
 }
 
+/* Belka: from memory, where its signature was checked (sig.c). */
 static int
-repo_open_remote(struct xbps_repo *repo, struct archive *ar)
+repo_open_remote(struct xbps_repo *repo, struct archive *ar, char **buf)
 {
-	char url[PATH_MAX];
+	size_t len;
 	int r;
 
-	r = snprintf(url, sizeof(url), "%s/%s-repodata", repo->uri, repo->arch);
-	if (r < 0 || (size_t)r >= sizeof(url)) {
-		xbps_error_printf("failed to open repository: %s: repository url too long\n",
-		    repo->uri);
-		return -ENAMETOOLONG;
-	}
-
-	r = xbps_archive_read_open_remote(ar, url);
-	if (r < 0) {
-		xbps_error_printf("failed to open repository: %s: %s\n", repo->uri, strerror(-r));
+	r = xbps_repo_read_signed(repo, buf, &len);
+	if (r < 0)
 		return r;
+	r = archive_read_open_memory(ar, *buf, len);
+	if (r != ARCHIVE_OK) {
+		xbps_error_printf("failed to open repository: %s: %s\n", repo->uri,
+		    archive_error_string(ar));
+		return -EIO;
 	}
-
 	return 0;
 }
 
 static int
-repo_open(struct xbps_handle *xhp, struct xbps_repo *repo)
+repo_open(struct xbps_handle *xhp UNUSED, struct xbps_repo *repo)
 {
 	struct archive *ar;
+	char *buf = NULL;
 	int r;
 
 	ar = xbps_archive_read_new();
@@ -377,8 +361,8 @@ repo_open(struct xbps_handle *xhp, struct xbps_repo *repo)
 		return r;
 	}
 
-	if (repo->is_remote && (xhp->flags & XBPS_FLAG_REPOS_MEMSYNC))
-		r = repo_open_remote(repo, ar);
+	if (repo->is_remote)
+		r = repo_open_remote(repo, ar, &buf);
 	else
 		r = repo_open_local(repo, ar);
 	if (r < 0)
@@ -396,9 +380,11 @@ repo_open(struct xbps_handle *xhp, struct xbps_repo *repo)
 	}
 
 	archive_read_free(ar);
+	free(buf);
 	return 0;
 err:
 	archive_read_free(ar);
+	free(buf);
 	return r;
 }
 
@@ -774,105 +760,4 @@ xbps_repo_get_pkg_revdeps(struct xbps_repo *repo, const char *pkg)
 		revdeps = revdeps_match(repo, pkgd, NULL);
 
 	return revdeps;
-}
-
-int
-xbps_repo_key_import(struct xbps_repo *repo)
-{
-	xbps_dictionary_t repokeyd = NULL;
-	xbps_data_t pubkey = NULL;
-	uint16_t pubkey_size = 0;
-	const char *signedby = NULL;
-	char *hexfp = NULL;
-	char *p, *dbkeyd, *rkeyfile = NULL;
-	int import, rv = 0;
-
-	assert(repo);
-	/*
-	 * If repository does not have required metadata plist, ignore it.
-	 */
-	if (!xbps_dictionary_count(repo->idxmeta)) {
-		xbps_dbg_printf("[repo] `%s' unsigned repository!\n", repo->uri);
-		return 0;
-	}
-	/*
-	 * Check for required objects in index-meta:
-	 * 	- signature-by (string)
-	 * 	- public-key (data)
-	 * 	- public-key-size (number)
-	 */
-	xbps_dictionary_get_cstring_nocopy(repo->idxmeta, "signature-by", &signedby);
-	xbps_dictionary_get_uint16(repo->idxmeta, "public-key-size", &pubkey_size);
-	pubkey = xbps_dictionary_get(repo->idxmeta, "public-key");
-
-	if (signedby == NULL || pubkey_size == 0 ||
-	    xbps_object_type(pubkey) != XBPS_TYPE_DATA) {
-		xbps_dbg_printf("[repo] `%s': incomplete signed repository "
-		    "(missing objs)\n", repo->uri);
-		rv = EINVAL;
-		goto out;
-	}
-	hexfp = xbps_pubkey2fp(pubkey);
-	if (hexfp == NULL) {
-		rv = EINVAL;
-		goto out;
-	}
-	/*
-	 * Check if the public key is already stored.
-	 */
-	rkeyfile = xbps_xasprintf("%s/keys/%s.plist", repo->xhp->metadir, hexfp);
-	repokeyd = xbps_plist_dictionary_from_file(rkeyfile);
-	if (xbps_object_type(repokeyd) == XBPS_TYPE_DICTIONARY) {
-		xbps_dbg_printf("[repo] `%s' public key already stored.\n", repo->uri);
-		goto out;
-	}
-	/*
-	 * Notify the client and take appropriate action to import
-	 * the repository public key. Pass back the public key openssh fingerprint
-	 * to the client.
-	 */
-	import = xbps_set_cb_state(repo->xhp, XBPS_STATE_REPO_KEY_IMPORT, 0,
-			hexfp, "`%s' repository has been RSA signed by \"%s\"",
-			repo->uri, signedby);
-	if (import <= 0) {
-		rv = EAGAIN;
-		goto out;
-	}
-
-	p = strdup(rkeyfile);
-	dbkeyd = dirname(p);
-	assert(dbkeyd);
-	if (access(dbkeyd, R_OK|W_OK) == -1) {
-		rv = errno;
-		if (rv == ENOENT)
-			rv = xbps_mkpath(dbkeyd, 0755);
-		if (rv != 0) {
-			rv = errno;
-			xbps_dbg_printf("[repo] `%s' cannot create %s: %s\n",
-			    repo->uri, dbkeyd, strerror(errno));
-			free(p);
-			goto out;
-		}
-	}
-	free(p);
-
-	repokeyd = xbps_dictionary_create();
-	xbps_dictionary_set(repokeyd, "public-key", pubkey);
-	xbps_dictionary_set_uint16(repokeyd, "public-key-size", pubkey_size);
-	xbps_dictionary_set_cstring_nocopy(repokeyd, "signature-by", signedby);
-
-	if (!xbps_dictionary_externalize_to_file(repokeyd, rkeyfile)) {
-		rv = errno;
-		xbps_dbg_printf("[repo] `%s' failed to externalize %s: %s\n",
-		    repo->uri, rkeyfile, strerror(rv));
-	}
-
-out:
-	if (hexfp)
-		free(hexfp);
-	if (repokeyd)
-		xbps_object_release(repokeyd);
-	if (rkeyfile)
-		free(rkeyfile);
-	return rv;
 }

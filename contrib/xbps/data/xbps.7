@@ -99,7 +99,27 @@ To list packages in this mode use
 An XBPS repository is a directory containing XBPS packages and an
 .Em <arch>-repodata
 repository index file.
-If the repository is remote (served via a web server), packages must be RSA-signed.
+If the repository is remote (a http, ftp or file URL), its index and its
+packages must be signed, in
+.Xr signify 1 Ns 's
+format; see
+.Xr xbps-rindex 1 .
+A path is a local repository, whose packages are only checked against its
+index.
+.Pp
+The first time a remote repository is used,
+.Nm xbps-install Fl S
+shows its public key and asks whether to trust it.
+Compare the key with one had from its owner another way.
+It is then trusted for that repository only, and another key for it is
+refused.
+A key put in
+.Pa /etc/xbps.d/keys
+or
+.Pa /usr/share/xbps.d/keys ,
+in a file named
+.Pa *.pub ,
+is trusted for every repository, without a question.
 
 In XBPS configuration and command-line flags, repositories are specified by a complete url or absolute path to the directory where the
 .Em <arch>-repodata

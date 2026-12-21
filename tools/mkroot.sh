@@ -494,7 +494,11 @@ done
 
 # xbps's pages and sample configuration, with Belka's paths (mk/xbps.mk)
 # for upstream's, and without https or Void's mirrors.
-mkdir -p "$src/usr/share/xbps.d" "$src/usr/share/man/man7"
+mkdir -p "$src/usr/share/xbps.d/keys" "$src/usr/share/man/man7"
+# The keys the base trusts for any repository: Belka's own.
+for key in usr/share/xbps.d/keys/*.pub; do
+        [ ! -f "$key" ] || cp "$key" "$src/usr/share/xbps.d/keys/"
+done
 for page in contrib/xbps/bin/*/*.1 contrib/xbps/data/xbps.7 \
     contrib/xbps/data/xbps.d.5 contrib/xbps/data/xbps.conf; do
         case $page in

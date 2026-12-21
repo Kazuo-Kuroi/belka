@@ -30,9 +30,15 @@ Changed since, each marked "Belka":
 - lib/fetch/http.c: https:// is refused by name (there is no TLS).
 - lib/fetch/common.h, lib/fetch/ftp.c: Belka's sockaddr has no length.
 - lib/portableproplib/prop_object.c: no posix_madvise.
+- lib/repo.c, lib/repo_sync.c, lib/transaction_fetch.c, lib/util.c,
+  include/xbps.h.in, include/xbps_api_impl.h: ed25519 for RSA; the index
+  of a remote repository is signed, and its packages must also match it;
+  file:// is remote. In lib/repo.c, the lock's own descriptor is closed.
+- bin/xbps-install, bin/xbps-query, bin/xbps-rindex: the same, in what
+  they ask, list and sign; and in their manual pages and xbps.7.
 
 Built by mk/xbps.mk, with SHA-256 from libsig for OpenSSL's
 (usr/lib/compat/xbps). In place of lib/verifysig.c, lib/pubkey2fp.c and
-bin/xbps-rindex/sign.c, RSA through OpenSSL, are nosig.c and nosign.c
-there. The manual pages and xbps.conf get Belka's paths as they are
+bin/xbps-rindex/sign.c, RSA through OpenSSL, are sig.c and sign.c
+there, ed25519 through libsig. The manual pages and xbps.conf get Belka's paths as they are
 installed (tools/mkroot.sh).

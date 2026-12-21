@@ -39,10 +39,20 @@ Show the help message.
 .It Fl V -version
 Show the version information.
 .It Sy --signedby Ar string
-This is required to sign a repository, a description of the person signing the repository, i.e name and email.
+A description of who signs the repository, i.e name and email.
+If unset, the one in the index is kept.
 .It Sy --privkey Ar key
-Path to the private RSA key to sign the repository. If unset, defaults to
-.Sy ~/.ssh/id_rsa .
+The secret key to sign with, made by
+.Xr signify 1 .
+It is required by the
+.Em sign
+and
+.Em sign-pkg
+modes; with
+.Em add
+and
+.Em clean
+it signs the index again after the change.
 .El
 .Sh MODE
 .Bl -tag -width x
@@ -64,18 +74,22 @@ Packages that are not currently registered in repository's index will
 be removed (out of date, invalid archives, etc).
 Absolute path to the local repository is expected.
 .It Sy -s, --sign Ar /path/to/repository
-Initializes a signed repository with your specified RSA key.
-Note this only adds some metadata to the repository archive to be able to sign packages.
-If the
-.Fl -privkey
-argument not set, it defaults to
-.Sy ~/.ssh/id_rsa .
+Signs the index with the key given by
+.Fl -privkey ,
+writing
+.Pa <arch>-repodata.sig ,
+and the public key beside it in
+.Pa <arch>-repodata.pub .
+A remote repository is not used unless its index is signed, so do this after
+every change to it.
+The index records when it was signed, and clients refuse one older than the
+one they have.
 .It Sy -S, --sign-pkg Ar /path/to/repository/binpkg.xbps ...
-Signs a binary package archive with your specified RSA key. If
-.Fl -privkey
-argument not set, it defaults to
-.Sy ~/.ssh/id_rsa .
-If there's an existing signature, it won't be overwritten; use the
+Signs binary package archives with the key given by
+.Fl -privkey ,
+writing
+.Pa <package>.xbps.sig .
+A good signature by the same key is kept; use the
 .Fl f
 option to force the creation.
 .El
@@ -93,7 +107,7 @@ in that it allows you to install packages partially, because
 configuration phase is skipped (the target binaries might not be compatible with
 the native architecture).
 .It Sy XBPS_PASSPHRASE
-If this is set, it will use this passphrase for the RSA private key when signing
+If this is set, it will use this passphrase for the secret key when signing
 a repository. Otherwise it will ask you to enter the passphrase on the terminal.
 .El
 .Sh SEE ALSO

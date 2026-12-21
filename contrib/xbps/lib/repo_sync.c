@@ -78,7 +78,7 @@ int HIDDEN
 xbps_repo_sync(struct xbps_handle *xhp, const char *uri)
 {
 	mode_t prev_umask;
-	const char *arch, *fetchstr = NULL;
+	const char *arch;
 	char *repodata, *lrepodir, *uri_fixedp;
 	int rv = 0;
 
@@ -135,17 +135,10 @@ xbps_repo_sync(struct xbps_handle *xhp, const char *uri)
 	/* reposync start cb */
 	xbps_set_cb_state(xhp, XBPS_STATE_REPOSYNC, 0, repodata, NULL);
 	/*
-	 * Download plist index file from repository.
+	 * Belka: download the index and its signature, and keep them only
+	 * if they are good.
 	 */
-	if ((rv = xbps_fetch_file(xhp, repodata, NULL)) == -1) {
-		/* reposync error cb */
-		fetchstr = xbps_fetch_error_string();
-		xbps_set_cb_state(xhp, XBPS_STATE_REPOSYNC_FAIL,
-		    fetchLastErrCode != 0 ? fetchLastErrCode : errno, NULL,
-		    "[reposync] failed to fetch file `%s': %s",
-		    repodata, fetchstr ? fetchstr : strerror(errno));
-	} else if (rv == 1)
-		rv = 0;
+	rv = xbps_repo_sync_signed(xhp, uri, arch);
 	umask(prev_umask);
 
 	free(repodata);

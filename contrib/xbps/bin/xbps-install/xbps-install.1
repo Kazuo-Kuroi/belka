@@ -160,6 +160,11 @@ Enables the use of staged packages from remote repositories.
 Specifies a full path for the target root directory.
 .It Fl S , Fl -sync
 Synchronize remote repository index files.
+An index is kept only if it is signed by a trusted key and is not older than
+the one kept before it.
+The key of a repository not used before is shown, and you are asked whether to
+trust it; see
+.Xr xbps 7 .
 .It Fl U , Fl -unpack-only
 If set, packages to be installed or upgraded in the transaction won't be configured,
 just unpacked.

@@ -5,8 +5,8 @@
 # xbps (contrib/xbps), the package manager for /opt, without its
 # configure script and without OpenSSL: hashes are libsig's (through
 # usr/lib/compat/xbps/openssl/sha.h), and libfetch has no TLS, so it
-# fetches by HTTP, FTP and from files. Signatures are to be ed25519;
-# until then nosig.c has every one of them bad.
+# fetches by HTTP, FTP and from files. Signatures are ed25519, libsig's
+# too (usr/lib/compat/xbps/sig.c and sign.c).
 #
 # libxbps is linked into each program, with libarchive.
 
@@ -24,7 +24,7 @@ XBPS_LIB_SRCS   := $(filter-out $(XBPS)/lib/verifysig.c, \
                    $(XBPS)/lib/compat/*.c $(XBPS)/lib/fetch/*.c \
                    $(XBPS)/lib/portableproplib/*.c))
 XBPS_LIB_OBJS   := $(patsubst $(XBPS)/%.c,$(XBPS_OBJ)/%.o,$(XBPS_LIB_SRCS)) \
-                   $(XBPS_OBJ)/compat/nosig.o
+                   $(XBPS_OBJ)/compat/sig.o
 
 # /opt's side of the file system hierarchy (doc/design/hierarchy.md).
 # xbps puts its root directory before each of these paths. Without
@@ -50,7 +50,7 @@ XBPS_GEN        := $(XBPS_OBJ)/include/xbps.h $(XBPS_OBJ)/fetch/ftperr.h \
                    $(XBPS_OBJ)/fetch/httperr.h
 XBPS_HDRS       := mk/xbps.mk $(XBPS_GEN) $(SIG_HDRS) \
                    $(shell find $(XBPS) -name '*.h') \
-                   $(wildcard $(XBPS_COMPAT)/openssl/*.h) \
+                   $(wildcard $(XBPS_COMPAT)/*.h $(XBPS_COMPAT)/openssl/*.h) \
                    $(LA)/libarchive/archive.h $(LA)/libarchive/archive_entry.h
 
 $(XBPS_OBJ)/include/xbps.h: $(XBPS)/include/xbps.h.in
@@ -71,8 +71,10 @@ $(XBPS_OBJ)/compat/%.o: $(XBPS_COMPAT)/%.c $(XBPS_HDRS) $(MLIBC) \
 	@mkdir -p $(dir $@)
 	$(LIBC_CC) $(XBPS_CFLAGS) -I$(XBPS)/bin/xbps-rindex -c -o $@ $<
 
+# Made anew each time: ar would keep the members of sources now gone.
 $(XBPS_LIB): $(XBPS_LIB_OBJS)
-	ar rcs $@ $^
+	ar rcs $@.new $^
+	mv $@.new $@
 
 # Each program's sources are its directory's, and what it takes of
 # xbps-install's.
@@ -80,7 +82,7 @@ XBPS_SHARED_fetch   := fetch_cb.c
 XBPS_SHARED_uhelper := fetch_cb.c
 XBPS_SHARED_query   := util.c
 XBPS_SHARED_remove  := question.c util.c transaction.c
-XBPS_EXTRA_rindex   := $(XBPS_OBJ)/compat/nosign.o
+XBPS_EXTRA_rindex   := $(XBPS_OBJ)/compat/sign.o
 XBPS_LIBS       := $(XBPS_LIB) $(LA_LIBS) $(SIG_LIB)
 
 xbps_objs       = $(patsubst $(XBPS)/%.c,$(XBPS_OBJ)/%.o, \

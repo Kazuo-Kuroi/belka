@@ -153,8 +153,10 @@ state_cb(const struct xbps_state_cb_data *xscd, void *cbdata UNUSED)
 		break;
 	case XBPS_STATE_REPO_KEY_IMPORT:
 		printf("%s\n", xscd->desc);
-		printf("Fingerprint: %s\n", xscd->arg);
-		rv = yesno("Do you want to import this public key?");
+		/* Belka: the key itself, and no unless told yes. */
+		printf("Public key: %s\n", xscd->arg);
+		fflush(stdout);
+		rv = noyes("Trust this key for this repository?");
 		break;
 	case XBPS_STATE_UNPACK_FILE_PRESERVED:
 		printf("%s\n", xscd->desc);
