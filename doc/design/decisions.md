@@ -9960,3 +9960,34 @@ first padding, so an `ld -r` object could have more entries written than
 there was room for. The kernel, libc and userland were linked with it by
 both compilers and pass every test, and Belka's own `ld`, built from it,
 builds lowdown.
+
+## The kernel runs `#!` scripts (2026-12-21)
+
+**Decided:** `execve` of a file that begins with `#!` runs the interpreter
+its first line names (`sys/kern/kern_exec.c`). Until now the kernel
+refused every script, and only the shells and `execvp` ran them, `execvp`
+with `/bin/sh` whatever the line said; the earlier sections that say so
+no longer hold.
+
+- **The line:** blanks may follow `#!`. The first word is the
+  interpreter's path; the rest of the line, less blanks at its ends, is
+  one argument, not split. The line is at most 1024 bytes with its
+  newline, which may be missing at the end of the file.
+- **What it gets:** its own path, that argument if there is one, the
+  script's path as `execve` was given it, and the caller's arguments
+  after the first.
+- **Set-user-ID and set-group-ID are ignored on a script.** The
+  interpreter opens the script by name, which by then can name another
+  file. The interpreter's own bits count, as for any program.
+- **The interpreter is not itself a script:** `ENOEXEC`. A line naming
+  none, too long, or with a zero byte in it is `ENOEXEC` as well. An
+  interpreter that is missing is `ENOENT`, as for the script itself.
+- **`ps` shows the script's name**, and the interpreter's arguments.
+- **A file with neither ELF's header nor `#!`** is still `ENOEXEC`, and
+  `execvp` still gives it to `/bin/sh`, as POSIX asks.
+
+A script for an interpreter Belka lacks (`#!/bin/bash`) now fails, with
+`ENOENT`. `execvp` used to run it with mksh, which might work or half
+work.
+
+dhcpcd's change for its hook, and xbps-src's naming of zsh, are undone.

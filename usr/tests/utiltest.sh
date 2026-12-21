@@ -909,6 +909,13 @@ status "linker reproducibility" 0 cmp ld.bootstrap ld.stage2
 status "mkdir existing dot and root" 0 mkdir -p . ./ /
 
 status "execvp scripts and PATH" 0 /usr/tests/exectest "$PWD"
+printf '#!/usr/tests/exectest -ids\n' > /tmp/idscript
+chmod 4755 /tmp/idscript
+check "set-user-ID script: ignored" "100 100" su test -c /tmp/idscript
+printf '#!/bin/sh\nsleep 3\n' > /tmp/namedscript
+chmod 755 /tmp/namedscript
+check "a script's name in ps" "namedscript" sh -c '/tmp/namedscript & sleep 1; set -- $(ps -p $! | tail -n 1) && echo $4; wait'
+rm -f /tmp/idscript /tmp/namedscript
 
 # The log: syslogd (rc.d/syslogd) on the log driver takes what logger,
 # syslog(3) and the kernel log, and files it as /etc/syslog.conf says.

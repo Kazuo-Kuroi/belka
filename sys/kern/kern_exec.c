@@ -35,6 +35,14 @@
  * (VFS_NOSUID; for a file reached through a loopback mount, that mount's
  * flag counts) the bits are ignored.
  *
+ * A file that begins with "#!" is a script: its first line names an
+ * interpreter, and perhaps one argument (the rest of the line, blanks
+ * within it and all). The interpreter is run instead, with its own name,
+ * that argument, the script's path as exec was given it, and then the
+ * caller's arguments after the first. It must not be a script itself.
+ * A script's S_ISUID and S_ISGID are ignored: the interpreter opens the
+ * script by name, and by then the name may be another file's.
+ *
  * Errors before the new address space replaces the old one are returned
  * to the caller; after that point there is nothing to return to, and
  * the process is killed, as in UnixWare. Once the program's headers are
@@ -75,6 +83,7 @@
 #define EXEC_MINSTACK   (1024 * 1024)   /* holds ARG_MAX, its pointers, auxv */
 #define EXEC_MAXPHDR    32
 #define NAUXV           10
+#define EXEC_MAXLINE    1024            /* a script's first line */
 
 struct execargs {
         char            *ea_buf;        /* argv strings, then env strings */
@@ -372,6 +381,96 @@ elf_zero_tails(const Elf64_Ehdr *eh, const Elf64_Phdr *ph, vaddr_t bias)
 }
 
 /*
+ * Make ea's arguments those of a script's interpreter: interp, then arg
+ * unless it is NULL, then path, for the first argument there was.
+ */
+static int
+execargs_script(struct execargs *ea, const char *interp, const char *arg,
+    const char *path)
+{
+        size_t ilen = strlen(interp) + 1;
+        size_t alen = arg != NULL ? strlen(arg) + 1 : 0;
+        size_t plen = strlen(path) + 1;
+        size_t new = ilen + alen + plen;
+        size_t old = ea->ea_argc > 0 ? strlen(ea->ea_buf) + 1 : 0;
+
+        if (new > ARG_MAX - (ea->ea_len - old))
+                return E2BIG;
+        memmove(ea->ea_buf + new, ea->ea_buf + old, ea->ea_len - old);
+        memcpy(ea->ea_buf, interp, ilen);
+        if (arg != NULL)
+                memcpy(ea->ea_buf + ilen, arg, alen);
+        memcpy(ea->ea_buf + ilen + alen, path, plen);
+        ea->ea_len += new - old;
+        ea->ea_argc += (arg != NULL ? 3 : 2) - (ea->ea_argc > 0 ? 1 : 0);
+        return 0;
+}
+
+/*
+ * If vp, the file at path, is a script, put its interpreter's path in
+ * line (EXEC_MAXLINE bytes) and change ea for it. If it is not, line is
+ * left an empty string.
+ */
+static int
+exec_script(struct vnode *vp, const char *path, struct execargs *ea,
+    char *line)
+{
+        char *c, *end, *interp, *arg = NULL;
+        size_t resid;
+        int error;
+
+        if ((error = vn_rdwr(UIO_READ, vp, line, EXEC_MAXLINE, 0, 0,
+            &resid)) != 0)
+                return error;
+        end = line + (EXEC_MAXLINE - resid);
+        if (end - line < 2 || line[0] != '#' || line[1] != '!') {
+                line[0] = '\0';
+                return 0;
+        }
+        for (c = line + 2; c < end && *c != '\n'; c++) {
+                if (*c == '\0')
+                        return ENOEXEC;
+        }
+        if (c == line + EXEC_MAXLINE)
+                return ENOEXEC;         /* too long, or never ends */
+        while (c > line + 2 && (c[-1] == ' ' || c[-1] == '\t'))
+                c--;
+        *c = '\0';
+        for (c = line + 2; *c == ' ' || *c == '\t'; c++)
+                ;
+        if (*c == '\0')
+                return ENOEXEC;
+        interp = c;
+        while (*c != '\0' && *c != ' ' && *c != '\t')
+                c++;
+        if (*c != '\0') {
+                *c++ = '\0';
+                while (*c == ' ' || *c == '\t')
+                        c++;
+                arg = c;
+        }
+        if ((error = execargs_script(ea, interp, arg, path)) != 0)
+                return error;
+        memmove(line, interp, strlen(interp) + 1);
+        return 0;
+}
+
+/* The regular file at path, which the caller may execute, held in *vpp. */
+static int
+exec_open(const char *path, struct vnode **vpp)
+{
+        int error;
+
+        if ((error = lookupname(path, FOLLOW, vpp)) != 0)
+                return error;
+        error = (*vpp)->v_type != VREG ? EACCES :
+            VOP_ACCESS(*vpp, VEXEC, CRED());
+        if (error != 0)
+                VN_RELE(*vpp);
+        return error;
+}
+
+/*
  * Lay out and copy the initial stack, with path (the program's, as exec
  * was given it) for AT_EXECFN. Returns the user %rsp, or 0.
  */
@@ -488,18 +587,23 @@ exec_common(const char *path, struct execargs *ea)
         vaddr_t brk, phdr, ibrk, iphdr, bias, ibias = 0, entry;
         struct vattr va;
         uint64_t sp;
-        const char *base = path;
+        const char *base = path, *file = path;
+        char *line = kmem_alloc(EXEC_MAXLINE, KM_SLEEP);
         int error, s;
         int secure;
 
-        if ((error = lookupname(path, FOLLOW, &vp)) != 0)
+        if ((error = exec_open(path, &vp)) != 0)
                 goto fail;
-        if (vp->v_type != VREG) {
-                error = EACCES;
+        if ((error = exec_script(vp, path, ea, line)) != 0)
                 goto fail_vp;
+        if (line[0] != '\0') {
+                /* From here on the interpreter is the program. */
+                VN_RELE(vp);
+                file = line;
+                if ((error = exec_open(file, &vp)) != 0)
+                        goto fail;
         }
-        if ((error = VOP_ACCESS(vp, VEXEC, CRED())) != 0 ||
-            (error = elf_read_headers(vp, &eh, ph, 0)) != 0 ||
+        if ((error = elf_read_headers(vp, &eh, ph, 0)) != 0 ||
             (error = elf_interp(vp, &eh, ph, &ivp, &ieh, iph)) != 0)
                 goto fail_vp;
         va.va_mask = AT_ALL;
@@ -520,6 +624,7 @@ exec_common(const char *path, struct execargs *ea)
                 if (ivp != NULL)
                         VN_RELE(ivp);
                 kmem_free(ph, 2 * EXEC_MAXPHDR * sizeof(*ph));
+                kmem_free(line, EXEC_MAXLINE);
                 execargs_free(ea);
                 lwp_exit();
         }
@@ -555,9 +660,10 @@ exec_common(const char *path, struct execargs *ea)
         secure = exec_setid(p, &va);
         if (elf_zero_tails(&eh, ph, bias) != 0 ||
             (ivp != NULL && elf_zero_tails(&ieh, iph, ibias) != 0) ||
-            (sp = exec_stack(ea, path, &eh, phdr, entry, ibias,
+            (sp = exec_stack(ea, file, &eh, phdr, entry, ibias,
             secure)) == 0) {
                 kmem_free(ph, 2 * EXEC_MAXPHDR * sizeof(*ph));
+                kmem_free(line, EXEC_MAXLINE);
                 execargs_free(ea);
                 proc_exit(CLD_KILLED, SIGKILL);
         }
@@ -590,6 +696,7 @@ exec_common(const char *path, struct execargs *ea)
         sig_exec(p);
         md_setregs(l, ivp != NULL ? ieh.e_entry + ibias : entry, sp);
         kmem_free(ph, 2 * EXEC_MAXPHDR * sizeof(*ph));
+        kmem_free(line, EXEC_MAXLINE);
         execargs_free(ea);
         return 0;
 
@@ -599,6 +706,7 @@ fail_vp:
                 VN_RELE(ivp);
 fail:
         kmem_free(ph, 2 * EXEC_MAXPHDR * sizeof(*ph));
+        kmem_free(line, EXEC_MAXLINE);
         execargs_free(ea);
         return error;
 }
