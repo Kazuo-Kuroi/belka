@@ -119,5 +119,54 @@ case $1 in
         ok "forgotten" sysinstall -c
         ok "but still kept" test -f /var/adm/previous/plan
         ;;
+7)      # A new root on the third disk, vd1: an empty XFS on vd1p2, and an
+        # ESP with nothing to boot on vd1p1.
+        rel=/var/tmp/release
+        sysinstall -i -r $rel -n /dev/vd1p1 world 2>/dev/null &&
+            fail "a root on FAT"
+        sysinstall -i -r $rel -n vd1 world 2>/dev/null && fail "a whole disk"
+        sysinstall -d -n vd1p2 world 2>/dev/null && fail "nothing to delete"
+        ok "nothing left mounted by a refusal" sh -c '! grep -q vd1 /etc/mnttab'
+        # The options after the filesets, as in an installer's words.
+        ok "installed" sysinstall -i kernel world -r $rel -n /dev/vd1p2
+        ok "nothing left mounted" sh -c '! grep -q vd1 /etc/mnttab'
+        ok "this system untouched" sysinstall -v
+        ok "theirs" test "$(sysinstall -l -n vd1p2 | wc -l)" -eq 2
+        ok "theirs clean" sysinstall -v -n vd1p2
+        ok "and one more" sysinstall -i -r $rel -n vd1p2 ukiyoe
+        sysinstall -d -n vd1p2 world 2>/dev/null && fail "their world deleted"
+        ok "their ukiyoe deleted" sysinstall -d -n vd1p2 ukiyoe
+        ok "and back" sysinstall -i -r $rel -n vd1p2 ukiyoe
+        ok "upgraded at once" sysinstall -u -r $rel -n vd1p2
+        mkdir -p /var/tmp/new /var/tmp/esp
+        ok "mount it" mount /dev/vd1p2 /var/tmp/new
+        ok "its root" grep -q "^/dev/vd1p2[[:space:]]*-[[:space:]]*/[[:space:]]*xfs" \
+            /var/tmp/new/etc/vfstab
+        ok "its ESP" grep -q "^/dev/vd1p1[[:space:]].*/stand/efi[[:space:]]*dosfs" \
+            /var/tmp/new/etc/vfstab
+        ok "nothing staged there" test ! -e /var/tmp/new/var/adm/staging
+        ok "mount its ESP" mount /dev/vd1p1 /var/tmp/esp
+        ok "the kernel" cmp /var/tmp/new/stand/belka /var/tmp/esp/boot/belka
+        ok "the loader" cmp /var/tmp/new/stand/BOOTX64.EFI \
+            /var/tmp/esp/EFI/BOOT/BOOTX64.EFI
+        conf=/var/tmp/esp/boot/limine/limine.conf
+        ok "the menu" grep -q "cmdline: root=vd1p2$" $conf
+        ok "what was there" test -f /var/tmp/esp/README
+        # So that its halt ends the test.
+        sed 's/root=vd1p2$/root=vd1p2 debugexit/' $conf > /var/tmp/conf
+        cp /var/tmp/conf $conf
+        umount /var/tmp/esp
+        umount /var/tmp/new
+        ;;
+8)      # The new root, booted by itself.
+        ok "on vd1p2" sh -c "awk '\$2 == \"/\" && \$1 ~ /vd1p2/' /etc/mnttab | grep -q ."
+        ok "clean" sysinstall -v
+        ok "three filesets" test "$(sysinstall -l | wc -l)" -eq 3
+        ok "all of the release" test \
+            "$(sysinstall -l | grep -c " $build ")" -eq 3
+        ok "its ESP" mount /stand/efi
+        ok "its menu" grep -q root=vd1p2 /stand/efi/boot/limine/limine.conf
+        umount /stand/efi
+        ;;
 esac
 [ $failed -eq 0 ] && echo "stage $1: ok"

@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "pksig_sha2.h"
@@ -328,4 +329,24 @@ next_word(char **linep)
                 *end++ = '\0';
         *linep = end;
         return word;
+}
+
+/* Run prog with one or two arguments; whether it succeeded. */
+int
+run_prog(const char *prog, const char *a, const char *b)
+{
+        int status;
+        pid_t pid;
+
+        fflush(NULL);
+        if ((pid = fork()) == -1)
+                die("fork: %s", strerror(errno));
+        if (pid == 0) {
+                execl(prog, prog, a, b, (char *)NULL);
+                _exit(127);
+        }
+        while (waitpid(pid, &status, 0) == -1)
+                if (errno != EINTR)
+                        die("wait: %s", strerror(errno));
+        return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }

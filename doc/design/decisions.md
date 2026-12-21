@@ -10109,8 +10109,39 @@ test-sysinstall` upgrades a whole system on a disk that boots by UEFI,
 XFS by default, with a new kernel, libc and linker: once with the old
 kernel booted, then with the new, then back, and forward again.
 
-**Not done:** milestones 2 and 3. A staged change needs room for the
+**Not done:** milestone 3. A staged change needs room for the
 files that differ, and the old ones keep theirs until the next upgrade.
 On ext2, which has no journal and no fsck here, a power cut while the
 change is made leaves the root read-only at the next boot, and the rest
 waits until it is repaired elsewhere; XFS recovers by itself.
+
+## sysinstall: a new root (2026-12-21)
+
+Milestone 2 of [the plan](#sysinstall-the-plan-decided-2026-12-21):
+`sysinstall -i kernel world -n /dev/vd1p2`, for an installer to build on.
+
+- **`-n partition` names the root** that `-i`, `-d`, `-u`, `-l` and `-v`
+  act on. It is mounted on a directory of its own under `/tmp`, which
+  becomes sysinstall's working directory: the base's paths
+  (`var/adm/sysinstall`, the staging, the files) are relative to it, and
+  `/` is that directory for the running system. The release, its keys
+  and `sysinstall.conf` are the running system's.
+- **Every change is made at once**, `-u` too: nothing runs there.
+- **The partition has a file system already**, XFS or ext2, which the
+  mount table names; making one is milestone 3.
+- **A new or changed kernel goes to the disk's EFI system partition**,
+  the first of its type in the disk's GUID partition table, as
+  `boot/belka`, with the loader as `EFI/BOOT/BOOTX64.EFI`; a menu that
+  starts it is written there if there is none. The ESP needs a FAT file
+  system. Without one, the kernel stays in `/stand`, with a warning.
+- **A new world's `/etc/vfstab`** names the partition as the root, with
+  its type, and the ESP at `/stand/efi`.
+- **Names are the running system's** (`vd1p2`): the menu's `root=` and
+  the vfstab. A disk that boots as another (alone, as `vd0`) needs them
+  changed; the kernel has no other way to name its root yet.
+- **Options may follow the filesets**, as in the plan's example.
+
+**Tests:** `make test-sysinstall` gives the running system a third disk,
+an empty ESP and an empty XFS, installs `kernel` and `world` there from
+the release, adds and removes `ukiyoe`, refuses a FAT root and a whole
+disk, then boots that disk by itself and verifies it.

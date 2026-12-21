@@ -138,7 +138,7 @@ plan_read(const char *path)
 
         memset(p, 0, sizeof(*p));
         if ((text = read_file(path, MANIFEST_MAX, &len)) == NULL)
-                die("%s: %s", path, strerror(errno));
+                die("/%s: %s", path, strerror(errno));
         for (line = text; line < text + len; line = next) {
                 if ((next = strchr(line, '\n')) == NULL)
                         goto bad;
@@ -168,7 +168,7 @@ plan_read(const char *path)
         free(text);
         return p;
 bad:
-        die("%s: not understood", path);
+        die("/%s: not understood", path);
 }
 
 /* The change being worked out. */
@@ -225,7 +225,7 @@ plan_entry(const struct manifest *m, size_t i, const struct sets *before,
     const struct manifest *old, char *want)
 {
         const struct entry *e = &m->entries[i], *o, *t;
-        char *live = path_of("", e->path), *tlive;
+        char *live = xstrdup(e->path), *tlive;
         struct stat st, tst;
         int there = lstat(live, &st) == 0;
 
@@ -233,11 +233,11 @@ plan_entry(const struct manifest *m, size_t i, const struct sets *before,
         if (o == NULL)
                 o = sets_entry(before, e->path, NULL);
         if (e->type != E_DIR && there && S_ISDIR(st.st_mode))
-                die("%s is a directory, where %s has a file", live, m->name);
+                die("/%s is a directory, where %s has a file", live, m->name);
         switch (e->type) {
         case E_DIR:
                 if (there && stat(live, &st) == 0 && !S_ISDIR(st.st_mode))
-                        die("%s is in the way of %s's directory", live,
+                        die("/%s is in the way of %s's directory", live,
                             m->name);
                 if (!there || (o != NULL && o->type == E_DIR &&
                     (o->mode != e->mode || o->uid != e->uid ||
@@ -284,14 +284,14 @@ plan_entry(const struct manifest *m, size_t i, const struct sets *before,
                     (!there || o->type != E_SYM || !same_link(o, &st, live)))
                         break;
                 if (there && o == NULL)
-                        die("%s is there already, and is no fileset's: "
+                        die("/%s is there already, and is no fileset's: "
                             "move it away first", live);
                 plan_add(&plan, 'p', e->path);
                 want[i] = 1;
                 break;
         case E_LINK:
                 t = manifest_find(m, e->target);
-                tlive = path_of("", e->target);
+                tlive = xstrdup(e->target);
                 if (!want[t - m->entries] && there &&
                     lstat(tlive, &tst) == 0 && tst.st_ino == st.st_ino &&
                     tst.st_dev == st.st_dev) {
@@ -300,7 +300,7 @@ plan_entry(const struct manifest *m, size_t i, const struct sets *before,
                 }
                 free(tlive);
                 if (there && o == NULL)
-                        die("%s is there already, and is no fileset's: "
+                        die("/%s is there already, and is no fileset's: "
                             "move it away first", live);
                 plan_add(&plan, 'p', e->path);
                 want[i] = 1;
@@ -325,7 +325,7 @@ plan_removals(const struct manifest *m, const struct sets *after, int dirs)
                 if ((e->type == E_DIR) != dirs || e->type == E_STATE ||
                     sets_entry(after, e->path, NULL) != NULL)
                         continue;
-                live = path_of("", e->path);
+                live = xstrdup(e->path);
                 if (lstat(live, &st) == -1) {
                         free(live);
                         continue;
@@ -334,7 +334,7 @@ plan_removals(const struct manifest *m, const struct sets *after, int dirs)
                         if (S_ISDIR(st.st_mode))
                                 plan_add(&plan, 'r', e->path);
                 } else if (S_ISDIR(st.st_mode))
-                        warn_("%s is a directory now, and stays", live);
+                        warn_("/%s is a directory now, and stays", live);
                 else if (e->type == E_CONF) {
                         plan_add(&plan, 'y', e->path);
                         memcpy(plan_last(&plan)->hash, e->hash, HASH_LEN);
@@ -390,7 +390,7 @@ unpack(struct release *r, const struct manifest *m, char *want)
                         make_parents(new);
                         if ((out = open(new, O_WRONLY | O_CREAT | O_EXCL |
                             O_CLOEXEC, 0600)) == -1)
-                                die("%s: %s", new, strerror(errno));
+                                die("/%s: %s", new, strerror(errno));
                         SHA256Init(&ctx);
                         size = 0;
                         while ((n = archive_read_data(a, buf,
@@ -401,7 +401,7 @@ unpack(struct release *r, const struct manifest *m, char *want)
                                 for (off = 0; off < n; off += w)
                                         if ((w = write(out, buf + off,
                                             (size_t)(n - off))) == -1)
-                                                die("%s: %s", new,
+                                                die("/%s: %s", new,
                                                     strerror(errno));
                         }
                         SHA256Final(hash, &ctx);
@@ -411,7 +411,7 @@ unpack(struct release *r, const struct manifest *m, char *want)
                                     e->path);
                         if (fchown(out, e->uid, e->gid) == -1 ||
                             fchmod(out, e->mode) == -1 || close(out) == -1)
-                                die("%s: %s", new, strerror(errno));
+                                die("/%s: %s", new, strerror(errno));
                         memset(tv, 0, sizeof(tv));
                         tv[0].tv_sec = tv[1].tv_sec = archive_entry_mtime(ae);
                         (void)utimes(new, tv);
@@ -438,13 +438,13 @@ unpack(struct release *r, const struct manifest *m, char *want)
                             m->entries);
 
                         /* The staged file, or the one it is to join. */
-                        target = path_of(want[t] ? STAGING "/files" : "",
-                            e->target);
+                        target = want[t] ? path_of(STAGING "/files", e->target) :
+                            xstrdup(e->target);
                         error = link(target, new);
                         free(target);
                 }
                 if (error == -1)
-                        die("%s: %s", new, strerror(errno));
+                        die("/%s: %s", new, strerror(errno));
                 free(new);
         }
 }
@@ -474,7 +474,7 @@ start_staging(void)
         atexit(unstage);
         if (mkdir(STAGING, 0700) == -1 ||
             mkdir(STAGING "/files", 0700) == -1)
-                die("%s: %s", STAGING, strerror(errno));
+                die("/%s: %s", STAGING, strerror(errno));
 }
 
 /* If the kernel is among what is staged, put it where it is booted. */
@@ -558,7 +558,7 @@ stage(enum kind kind, const struct sets *before, const struct sets *after,
                 plan_set(&plan, 0, m->name, m->hash);
                 if (old != NULL && memcmp(old->hash, m->hash, HASH_LEN) == 0)
                         continue;
-                path = path_of(&DB_DIR[1], m->name);
+                path = path_of(DB_DIR, m->name);
                 plan_add(&plan, 'p', path);
                 free(path);
         }
@@ -568,7 +568,7 @@ stage(enum kind kind, const struct sets *before, const struct sets *after,
                         continue;
                 plan_set(&plan, 1, m->name, m->hash);
                 plan_set(&plan, 0, m->name, NULL);
-                path = path_of(&DB_DIR[1], m->name);
+                path = path_of(DB_DIR, m->name);
                 plan_add(&plan, 'x', path);
                 free(path);
         }
@@ -578,23 +578,23 @@ stage(enum kind kind, const struct sets *before, const struct sets *after,
         start_staging();
         /* Files are put in place by renaming: one file system only. */
         if (stat(STAGING, &root) == -1)
-                die("%s: %s", STAGING, strerror(errno));
+                die("/%s: %s", STAGING, strerror(errno));
         for (n = 0; n < after->n; n++)
                 for (i = 0; want[n] != NULL && i < after->set[n]->nentries;
                     i++) {
                         if (after->set[n]->entries[i].type != E_DIR)
                                 continue;
-                        path = path_of("", after->set[n]->entries[i].path);
+                        path = xstrdup(after->set[n]->entries[i].path);
                         if (stat(path, &st) == 0 && st.st_dev != root.st_dev)
                                 for (j = i + 1; j < after->set[n]->nentries;
                                     j++) {
                                         const char *p =
                                             after->set[n]->entries[j].path;
-                                        size_t len = strlen(path + 1);
+                                        size_t len = strlen(path);
 
-                                        if (strncmp(p, path + 1, len) == 0 &&
+                                        if (strncmp(p, path, len) == 0 &&
                                             p[len] == '/' && want[n][j])
-                                                die("%s is another file "
+                                                die("/%s is another file "
                                                     "system: the base has to "
                                                     "be on one", path);
                                 }
@@ -609,14 +609,15 @@ stage(enum kind kind, const struct sets *before, const struct sets *after,
                         continue;
                 m = after->set[n];
                 unpack(r, m, want[n]);
-                path = path_of(STAGING "/files" DB_DIR, m->name);
+                path = path_of(STAGING "/files/" DB_DIR, m->name);
                 make_parents(path);
                 write_file(path, m->raw, m->rawlen);
                 free(path);
                 free(want[n]);
         }
         plan_write(&plan, STAGING "/plan");
-        if ((k = sets_find(after, "kernel")) != NULL)
+        /* In another root, newroot.c puts it where it is booted. */
+        if (!other_root && (k = sets_find(after, "kernel")) != NULL)
                 stage_kernel(k->build);
         set_state(STATE_READY);
         return 1;
@@ -636,12 +637,12 @@ cancel(void)
         p = plan_read(STAGING "/plan");
         boot_cancel();
         if (unlink(STAGING "/state") == -1)
-                die("%s/state: %s", STAGING, strerror(errno));
+                die("/%s/state: %s", STAGING, strerror(errno));
         sync();
         if (strcmp(p->kind, "back") == 0) {
                 (void)unlink(STAGING "/boot");
                 if (rename(STAGING, PREVIOUS) == -1)
-                        die("%s: %s", PREVIOUS, strerror(errno));
+                        die("/%s: %s", PREVIOUS, strerror(errno));
         } else
                 remove_tree(STAGING);
         sync();
@@ -707,10 +708,10 @@ rollback(void)
                         /* One that the change left as it was. */
                         if (errno == ENOENT && sets_find(&sets, name) != NULL)
                                 continue;
-                        die("%s: %s", path, strerror(errno));
+                        die("/%s: %s", path, strerror(errno));
                 }
                 if ((m = manifest_parse(text, len, name, &why)) == NULL)
-                        die("%s: %s", path, why);
+                        die("/%s: %s", path, why);
                 sets_add(&sets, m);
                 note("%s: back to %s (%ju)", m->name, m->release,
                     (uintmax_t)m->build);
@@ -720,7 +721,7 @@ rollback(void)
         remove_tree(STAGING);
         atexit(recover);
         if (rename(PREVIOUS, STAGING) == -1)
-                die("%s: %s", STAGING, strerror(errno));
+                die("/%s: %s", STAGING, strerror(errno));
         if ((kernel = sets_find(&sets, "kernel")) != NULL)
                 stage_kernel(kernel->build);
         set_state(STATE_READY);

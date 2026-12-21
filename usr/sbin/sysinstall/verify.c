@@ -23,14 +23,14 @@ static int bad;
 static void
 say(const char *path, const char *what)
 {
-        printf("%s: %s\n", path, what);
+        printf("/%s: %s\n", path, what);
         bad++;
 }
 
 static void
 check(const struct entry *e)
 {
-        char *live = path_of("", e->path), *target;
+        char *live = xstrdup(e->path), *target;
         uint8_t hash[HASH_LEN];
         struct stat st, tst;
 
@@ -53,7 +53,7 @@ check(const struct entry *e)
                         say(live, "not the link it was");
                 break;
         case E_LINK:
-                target = path_of("", e->target);
+                target = xstrdup(e->target);
                 if (lstat(target, &tst) == -1 || tst.st_ino != st.st_ino ||
                     tst.st_dev != st.st_dev)
                         say(live, "no longer a link to its file");

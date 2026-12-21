@@ -818,12 +818,13 @@ SYSINST_TEST_DIR := $(BUILD)/sysinstall-test
 
 test-sysinstall: $(ROOT_LIVE_IMG) $(KERNEL) $(LIMINE_DIR)/.stamp $(MKESP) \
           $(MKGPT) $(CONDRIVE) usr/tests/sysinstall.script \
+          usr/tests/sysinstall-new.script \
           usr/tests/sysinstall-boot.sh usr/tests/sysinstall-next.sh \
           tools/sysinstall-test.sh tools/console-test.sh
 	@mkdir -p $(SYSINST_TEST_DIR)
 	sh tools/sysinstall-test.sh $(SYSINST_TEST_DIR) $(ROOT_LIVE_IMG) \
 	    $(SYS_DIR) $(LIBC_SODIR) $(KERNEL) $(LIMINE_DIR) $(MKESP) $(MKGPT) \
-	    $(CONDRIVE) $(BUILD)/test-sysinstall-serial.log \
+	    $(CONDRIVE) $(XFS_MKFS_NATIVE) $(BUILD)/test-sysinstall-serial.log \
 	    $(QEMU) $(QEMU_BASE) -nic none -display none
 
 ISO9660_TEST_DIR := $(BUILD)/iso9660-test
@@ -869,6 +870,9 @@ $(XFS_MKFS_NATIVE): tools/mkfs-blkx.c sys/fs/xfs/xfs_logfmt.c $(XFS_FORMAT_HDR)
 	@mkdir -p $(dir $@)
 	$(HOSTCC) -std=c99 -O2 -Wall -Wextra -Werror -iquote sys \
 	    -o $@ $(filter %.c,$^)
+
+# Prerequisites are read where they are: this one is defined above.
+test-sysinstall: $(XFS_MKFS_NATIVE)
 
 .PHONY: xfs-native-tools
 xfs-native-tools: $(XFS_MKFS_NATIVE) $(XFS_LOGCHECK)

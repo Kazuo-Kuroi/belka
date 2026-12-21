@@ -50,4 +50,9 @@ send root\r
 expect #\x20 15000
 send mount -r /dev/vd0 /mnt; sh /mnt/sysinstall-boot.sh 6\r
 expect stage 6: ok 120000
+
+# A new root on the third disk, from the running system; it boots in
+# usr/tests/sysinstall-new.script.
+send sh /mnt/sysinstall-boot.sh 7\r
+expect stage 7: ok 300000
 send halt\r

@@ -17,12 +17,16 @@
  *   sysinstall -v [fileset ...]                verify
  *   sysinstall -a                              apply a staged change (init)
  *
+ * With -n partition, -i, -d, -u, -l and -v act on the root there and not
+ * on the running system's, and -u at once: see newroot.c. Options may
+ * come before or after the filesets.
+ *
  * It is static, in /sbin, so that it runs whatever state the shared
  * libraries are in. Software for /opt is not its business: see xbps.
  *
  * manifest.c has the filesets' manifests, release.c where new ones come
  * from, plan.c what is to change and its staging, apply.c the change,
- * and boot.c the boot partition.
+ * and boot.c the boot partition, newroot.c another root.
  */
 
 #define _DEFAULT_SOURCE
@@ -85,12 +89,12 @@ static void
 usage(void)
 {
         fprintf(stderr,
-            "usage: sysinstall -i [-r release] fileset ...\n"
-            "       sysinstall -d fileset ...\n"
-            "       sysinstall -u [-r release] [fileset ...]\n"
+            "usage: sysinstall -i [-r release] [-n partition] fileset ...\n"
+            "       sysinstall -d [-n partition] fileset ...\n"
+            "       sysinstall -u [-r release] [-n partition] [fileset ...]\n"
             "       sysinstall -b | -c | -a\n"
-            "       sysinstall -l [-r release]\n"
-            "       sysinstall -v [fileset ...]\n");
+            "       sysinstall -l [-r release] [-n partition]\n"
+            "       sysinstall -v [-n partition] [fileset ...]\n");
         exit(2);
 }
 
@@ -103,10 +107,13 @@ lock(void)
 
         if (geteuid() != 0)
                 die("must be the superuser");
-        if (mkdir(DB_DIR, 0755) == -1 && errno != EEXIST)
-                die("%s: %s", DB_DIR, strerror(errno));
+        /* A new root may have none of it yet. */
+        if ((mkdir("var", 0755) == -1 && errno != EEXIST) ||
+            (mkdir("var/adm", 0755) == -1 && errno != EEXIST) ||
+            (mkdir(DB_DIR, 0755) == -1 && errno != EEXIST))
+                die("/%s: %s", DB_DIR, strerror(errno));
         if ((fd = open(LOCK, O_RDWR | O_CREAT | O_CLOEXEC, 0600)) == -1)
-                die("%s: %s", LOCK, strerror(errno));
+                die("/%s: %s", LOCK, strerror(errno));
         memset(&fl, 0, sizeof(fl));
         fl.l_type = F_WRLCK;
         fl.l_whence = SEEK_SET;
@@ -213,10 +220,14 @@ change(int op, const char *source, char **names, int n)
                 note("nothing to change");
                 return;
         }
-        if (kind == K_UPGRADE)
+        if (kind == K_UPGRADE && !other_root) {
                 note("staged: it is made when the system next starts");
-        else if (apply(0) != 1)
+                return;
+        }
+        if (apply(0) != 1)
                 exit(1);
+        if (other_root)
+                newroot_boot(&before, &after);
 }
 
 static void
@@ -284,7 +295,7 @@ apply_at_boot(void)
 {
         int done = 0;
 
-        if (access("/", W_OK) == -1)
+        if (access(".", W_OK) == -1)
                 warn_("the staged change is not made: /: %s", strerror(errno));
         else {
                 note("sysinstall: a change is staged");
@@ -300,28 +311,57 @@ apply_at_boot(void)
         die("/bin/sh: %s", strerror(errno));
 }
 
+/* A release in a directory named from here, by its whole path. */
+static const char *
+whole_path(const char *source)
+{
+        char cwd[PATH_MAX], *path;
+
+        if (source == NULL || source[0] == '/' || strstr(source, "://") != NULL)
+                return source;
+        if (getcwd(cwd, sizeof(cwd)) == NULL)
+                die("getcwd: %s", strerror(errno));
+        path = path_of(cwd, source);
+        return path;
+}
+
 int
 main(int argc, char **argv)
 {
-        const char *source = NULL;
-        int c, op = 0;
+        const char *source = NULL, *dev = NULL;
+        int c, op = 0, n = 0;
+        char **names = xmalloc(sizeof(char *) * (size_t)argc);
 
-        while ((c = getopt(argc, argv, "abcdilr:uv")) != -1) {
-                if (c == '?' || (c != 'r' && op != 0))
-                        usage();
-                if (c == 'r')
-                        source = optarg;
-                else
-                        op = c;
+        /* The options, and the filesets among them, in any order. */
+        for (;;) {
+                while ((c = getopt(argc, argv, "abcdiln:r:uv")) != -1) {
+                        if (c == '?' || (strchr("nr", c) == NULL && op != 0))
+                                usage();
+                        if (c == 'r')
+                                source = optarg;
+                        else if (c == 'n')
+                                dev = optarg;
+                        else
+                                op = c;
+                }
+                if (optind >= argc)
+                        break;
+                names[n++] = argv[optind++];
         }
-        argc -= optind;
-        argv += optind;
+        argc = n;
+        argv = names;
         if (op == 0 || (source != NULL && strchr("ilu", op) == NULL) ||
+            (dev != NULL && strchr("abc", op) != NULL) ||
             (argc == 0 && (op == 'i' || op == 'd')) ||
             (argc > 0 && strchr("abcl", op) != NULL))
                 usage();
         umask(022);
         signal(SIGPIPE, SIG_IGN);
+        source = whole_path(source);
+        if (dev != NULL)
+                newroot_open(dev);
+        else if (chdir("/") == -1)
+                die("/: %s", strerror(errno));
         switch (op) {
         case 'l':
                 list(source);

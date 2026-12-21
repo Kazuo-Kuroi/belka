@@ -16,10 +16,15 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#define DB_DIR          "/var/adm/sysinstall"
-#define STAGING         "/var/adm/staging"
-#define PREVIOUS        "/var/adm/previous"
-#define UNDO            "/var/adm/previous.new"
+/*
+ * The base's own places, relative to the root it is on, which is the
+ * working directory: /, or the new root of -n (newroot.c). The keys and
+ * the configuration are always the running system's.
+ */
+#define DB_DIR          "var/adm/sysinstall"
+#define STAGING         "var/adm/staging"
+#define PREVIOUS        "var/adm/previous"
+#define UNDO            "var/adm/previous.new"
 #define KEY_DIR         "/usr/share/sysinstall/keys"
 #define CONF            "/etc/sysinstall.conf"
 
@@ -95,6 +100,7 @@ void write_file(const char *, const void *, size_t);
 int copy_file(const char *, const char *, mode_t);      /* -1, errno */
 void remove_tree(const char *);
 char *next_word(char **);
+int run_prog(const char *, const char *, const char *);
 
 /* manifest.c */
 struct manifest *manifest_parse(char *, size_t, const char *, const char **);
@@ -137,6 +143,11 @@ int boot_present(void);
 void boot_stage(const char *, const char *, uint64_t);
 void boot_cancel(void);
 int boot_running(uint64_t);
+
+/* newroot.c */
+extern int other_root;
+void newroot_open(const char *);
+void newroot_boot(const struct sets *, const struct sets *);
 
 /* verify.c */
 int verify(const struct manifest *);

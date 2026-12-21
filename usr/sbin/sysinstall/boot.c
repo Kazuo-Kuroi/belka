@@ -27,13 +27,12 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include "sysinstall.h"
 
-#define VFSTAB          "/etc/vfstab"
-#define EFI             "/stand/efi"
+#define VFSTAB          "etc/vfstab"
+#define EFI             "stand/efi"   /* relative, as in sysinstall.h */
 #define MENU            EFI "/boot/limine/limine.conf"
 #define SAVED           STAGING "/limine.conf"
 #define KERNELS         "boot():/boot/belka"
@@ -89,29 +88,10 @@ boot_present(void)
                 w = strtok(line, " \t");
                 for (i = 0; i < 2 && w != NULL; i++)
                         w = strtok(NULL, " \t");
-                found = w != NULL && strcmp(w, EFI) == 0;
+                found = w != NULL && strcmp(w, "/" EFI) == 0;
         }
         free(text);
         return found;
-}
-
-static int
-run(const char *prog, const char *arg)
-{
-        int status;
-        pid_t pid;
-
-        fflush(NULL);
-        if ((pid = fork()) == -1)
-                die("fork: %s", strerror(errno));
-        if (pid == 0) {
-                execl(prog, prog, arg, (char *)NULL);
-                _exit(127);
-        }
-        while (waitpid(pid, &status, 0) == -1)
-                if (errno != EINTR)
-                        die("wait: %s", strerror(errno));
-        return WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 
 static void
@@ -119,8 +99,8 @@ boot_umount(void)
 {
         if (mounted) {
                 mounted = 0;
-                if (!run("/sbin/umount", EFI))
-                        warn_("%s is still mounted", EFI);
+                if (!run_prog("/sbin/umount", "/" EFI, NULL))
+                        warn_("/%s is still mounted", EFI);
         }
 }
 
@@ -130,13 +110,13 @@ boot_mount(void)
         struct stat st, up;
 
         if (mkdir(EFI, 0755) == -1 && errno != EEXIST)
-                die("%s: %s", EFI, strerror(errno));
-        if (stat(EFI, &st) == -1 || stat("/stand", &up) == -1)
-                die("%s: %s", EFI, strerror(errno));
+                die("/%s: %s", EFI, strerror(errno));
+        if (stat(EFI, &st) == -1 || stat("stand", &up) == -1)
+                die("/%s: %s", EFI, strerror(errno));
         if (st.st_dev != up.st_dev)
                 return;                 /* mounted already */
-        if (!run("/sbin/mount", EFI))
-                die("%s: not mounted", EFI);
+        if (!run_prog("/sbin/mount", "/" EFI, NULL))
+                die("/%s: not mounted", EFI);
         mounted = 1;
         /* die() leaves by exit. */
         atexit(boot_umount);
@@ -165,7 +145,7 @@ sweep(const char *menu)
         DIR *d;
 
         if ((d = opendir(EFI "/boot")) == NULL)
-                die("%s/boot: %s", EFI, strerror(errno));
+                die("/%s/boot: %s", EFI, strerror(errno));
         while ((de = readdir(d)) != NULL)
                 if ((strncmp(de->d_name, "belka-", 6) == 0 ||
                     strcmp(de->d_name, "belka") == 0) &&
@@ -221,7 +201,7 @@ new_menu(const char *menu, uint64_t build)
 
         for (p = copy; p != NULL && *p != '\0'; n++) {
                 if (n == 4096)
-                        die("%s: too long", MENU);
+                        die("/%s: too long", MENU);
                 line[n] = p;
                 if ((p = strchr(p, '\n')) != NULL)
                         *p++ = '\0';
@@ -235,7 +215,7 @@ new_menu(const char *menu, uint64_t build)
                         ours = nentries;
         }
         if (ours == -1)
-                die("%s: no entry starts Belka (path: %s)", MENU, KERNELS);
+                die("/%s: no entry starts Belka (path: %s)", MENU, KERNELS);
         if ((f = open_memstream(&out, &len)) == NULL)
                 die("out of memory");
         for (i = 0; i < n; i = end) {
@@ -290,7 +270,7 @@ boot_stage(const char *kernel, const char *loader, uint64_t build)
 
         boot_mount();
         if ((menu = read_file(MENU, MENU_MAX, &len)) == NULL)
-                die("%s: %s", MENU, strerror(errno));
+                die("/%s: %s", MENU, strerror(errno));
         new = new_menu(menu, build);
         write_file(SAVED, menu, len);
         sweep(menu);
@@ -318,7 +298,7 @@ boot_cancel(void)
         if ((menu = read_file(SAVED, MENU_MAX, &len)) == NULL) {
                 if (errno == ENOENT)
                         return;
-                die("%s: %s", SAVED, strerror(errno));
+                die("/%s: %s", SAVED, strerror(errno));
         }
         boot_mount();
         write_file(MENU, menu, len);

@@ -232,16 +232,16 @@ sets_load(struct sets *s)
         if ((d = opendir(DB_DIR)) == NULL) {
                 if (errno == ENOENT)
                         return;
-                die("%s: %s", DB_DIR, strerror(errno));
+                die("/%s: %s", DB_DIR, strerror(errno));
         }
         while ((de = readdir(d)) != NULL) {
                 if (!name_ok(de->d_name))
                         continue;
                 path = path_of(DB_DIR, de->d_name);
                 if ((text = read_file(path, MANIFEST_MAX, &len)) == NULL)
-                        die("%s: %s", path, strerror(errno));
+                        die("/%s: %s", path, strerror(errno));
                 if ((m = manifest_parse(text, len, de->d_name, &why)) == NULL)
-                        die("%s: %s", path, why);
+                        die("/%s: %s", path, why);
                 sets_add(s, m);
                 free(path);
         }

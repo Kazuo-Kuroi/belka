@@ -76,7 +76,7 @@ exists(const char *path)
         if (lstat(path, &st) == 0)
                 return 1;
         if (errno != ENOENT && errno != ENOTDIR)
-                die("%s: %s", path, strerror(errno));
+                die("/%s: %s", path, strerror(errno));
         return 0;
 }
 
@@ -122,7 +122,7 @@ write_undo(const struct plan *p)
         /* Directories to make first, those above others before them. */
         for (i = p->nops; i-- > 0;) {
                 op = &p->ops[i];
-                live = path_of("", op->path);
+                live = xstrdup(op->path);
                 if (op->type == 'r' && lstat(live, &st) == 0) {
                         plan_add(u, 'm', op->path);
                         plan_last(u)->mode = st.st_mode & 07777;
@@ -133,7 +133,7 @@ write_undo(const struct plan *p)
         }
         for (i = 0; i < p->nops; i++) {
                 op = &p->ops[i];
-                live = path_of("", op->path);
+                live = xstrdup(op->path);
                 new = path_of(STAGING "/files", op->path);
                 switch (op->type) {
                 case 'm':
@@ -149,7 +149,7 @@ write_undo(const struct plan *p)
                         break;
                 case 'q':
                         if (hash_file(new, hash) == -1)
-                                die("%s: %s", new, strerror(errno));
+                                die("/%s: %s", new, strerror(errno));
                         if (!as_expected(op, live)) {
                                 to = xmalloc(strlen(op->path) + 5);
                                 sprintf(to, "%s.new", op->path);
@@ -178,7 +178,7 @@ write_undo(const struct plan *p)
         /* And those it makes, to remove, the deepest first. */
         for (i = p->nops; i-- > 0;) {
                 op = &p->ops[i];
-                live = path_of("", op->path);
+                live = xstrdup(op->path);
                 if (op->type == 'm' && !exists(live))
                         plan_add(u, 'r', op->path);
                 free(live);
@@ -186,7 +186,7 @@ write_undo(const struct plan *p)
         remove_tree(UNDO);
         for (k = 0; k < 2; k++)
                 if (mkdir(k == 0 ? UNDO : UNDO "/files", 0700) == -1)
-                        die("%s: %s", UNDO, strerror(errno));
+                        die("/%s: %s", UNDO, strerror(errno));
         plan_write(u, UNDO "/plan");
         free(u->ops);
         free(u);
@@ -205,12 +205,12 @@ save(const char *live, const char *path)
                 if (S_ISLNK(st.st_mode)) {
                         if ((n = readlink(live, target,
                             sizeof(target) - 1)) == -1)
-                                die("%s: %s", live, strerror(errno));
+                                die("/%s: %s", live, strerror(errno));
                         target[n] = '\0';
                         if (symlink(target, to) == -1)
-                                die("%s: %s", to, strerror(errno));
+                                die("/%s: %s", to, strerror(errno));
                 } else if (link(live, to) == -1)
-                        die("%s: %s", to, strerror(errno));
+                        die("/%s: %s", to, strerror(errno));
                 cut_here();
         }
         free(to);
@@ -222,33 +222,33 @@ put(const char *path, const char *live)
         char *new = path_of(STAGING "/files", path);
 
         if (rename(new, live) == -1)
-                die("%s: %s", live, strerror(errno));
+                die("/%s: %s", live, strerror(errno));
         cut_here();
         /* A rename to another name of the same file does nothing. */
         if (unlink(new) == -1 && errno != ENOENT)
-                die("%s: %s", new, strerror(errno));
+                die("/%s: %s", new, strerror(errno));
         free(new);
 }
 
 static void
 step(const struct op *op)
 {
-        char *live = path_of("", op->path), *side;
+        char *live = xstrdup(op->path), *side;
         char *new = path_of(STAGING "/files", op->path);
 
         switch (op->type) {
         case 'm':
                 if (mkdir(live, 0700) == -1 && errno != EEXIST)
-                        die("%s: %s", live, strerror(errno));
+                        die("/%s: %s", live, strerror(errno));
                 if (chown(live, op->uid, op->gid) == -1 ||
                     chmod(live, op->mode) == -1)
-                        die("%s: %s", live, strerror(errno));
+                        die("/%s: %s", live, strerror(errno));
                 break;
         case 'q':
                 if (exists(new) && !as_expected(op, live)) {
                         side = xmalloc(strlen(live) + 5);
                         sprintf(side, "%s.new", live);
-                        note("%s was changed here: the new one is %s", live,
+                        note("/%s was changed here: the new one is /%s", live,
                             side);
                         put(op->path, side);
                         free(side);
@@ -264,7 +264,7 @@ step(const struct op *op)
         case 'y':
                 if (!as_expected(op, live)) {
                         if (exists(live))
-                                note("%s was changed here, and stays", live);
+                                note("/%s was changed here, and stays", live);
                         break;
                 }
                 /* FALLTHROUGH */
@@ -272,13 +272,13 @@ step(const struct op *op)
                 if (exists(live)) {
                         save(live, op->path);
                         if (unlink(live) == -1)
-                                die("%s: %s", live, strerror(errno));
+                                die("/%s: %s", live, strerror(errno));
                 }
                 break;
         case 'r':
                 if (rmdir(live) == -1 && errno != ENOTEMPTY &&
                     errno != EEXIST && errno != ENOENT && errno != EBUSY)
-                        die("%s: %s", live, strerror(errno));
+                        die("/%s: %s", live, strerror(errno));
                 break;
         }
         free(live);
@@ -301,7 +301,7 @@ apply(int boot)
 
         if (!staged())
                 return 0;
-        if (access("/", W_OK) == -1) {
+        if (access(".", W_OK) == -1) {
                 warn_("the staged change is not made: /: %s",
                     strerror(errno));
                 return 0;
@@ -310,12 +310,12 @@ apply(int boot)
         keep = strcmp(p->kind, "upgrade") == 0 || strcmp(p->kind, "back") == 0;
         if (!state_is(STATE_APPLIED)) {
                 if (!state_is(STATE_READY))
-                        die("%s/state: not understood", STAGING);
+                        die("/%s/state: not understood", STAGING);
                 text = read_file(STAGING "/boot", 64, NULL);
                 if (boot && text != NULL && !exists(UNDO "/plan")) {
                         text[strcspn(text, "\n")] = '\0';
                         if (parse_num(text, 10, INT64_MAX, &build) != 0)
-                                die("%s/boot: not understood", STAGING);
+                                die("/%s/boot: not understood", STAGING);
                         if (!boot_running(build)) {
                                 warn_("the staged change waits for its own "
                                     "kernel to be booted (sysinstall -c "
@@ -339,7 +339,7 @@ apply(int boot)
                         remove_tree(PREVIOUS);
                         cut_here();
                         if (rename(UNDO, PREVIOUS) == -1)
-                                die("%s: %s", PREVIOUS, strerror(errno));
+                                die("/%s: %s", PREVIOUS, strerror(errno));
                         cut_here();
                 } else
                         remove_tree(UNDO);
@@ -349,7 +349,7 @@ apply(int boot)
         remove_tree(STAGING "/files");
         cut_here();
         if (unlink(STAGING "/state") == -1)
-                die("%s/state: %s", STAGING, strerror(errno));
+                die("/%s/state: %s", STAGING, strerror(errno));
         cut_here();
         remove_tree(STAGING);
         sync();
