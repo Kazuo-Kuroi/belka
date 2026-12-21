@@ -894,6 +894,13 @@ bootloader_reclaim(void)
             (uintmax_t)(ptob(pages) / 1024));
 }
 
+/* The whole command line, as the boot loader passed it. */
+const char *
+boot_args(void)
+{
+        return bootinfo.bi_cmdline;
+}
+
 int
 boot_option(const char *word)
 {

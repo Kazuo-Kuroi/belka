@@ -117,4 +117,7 @@ int boot_option(const char *);
 /* The value of a "name=value" word in the command line, if there is one. */
 int boot_option_value(const char *, char *, size_t);
 
+/* All of it. */
+const char *boot_args(void);
+
 #endif /* _MACHINE_BOOTINFO_H_ */

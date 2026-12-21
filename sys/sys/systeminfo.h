@@ -23,4 +23,7 @@
 #define SI_ARCHITECTURE         6
 #define SI_SET_HOSTNAME         258
 
+/* Belka's own: what the boot loader passed the kernel ("root=ud0p2"). */
+#define SI_BOOTARGS             0x10001
+
 #endif /* _SYS_SYSTEMINFO_H_ */
