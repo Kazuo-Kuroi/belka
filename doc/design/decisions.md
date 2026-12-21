@@ -9887,3 +9887,65 @@ connection, for one to be made, or for data is interrupted as before.
 `tcptest` has a server take connections under constant signals, with
 other traffic keeping TCP busy; without that traffic accept seldom has
 to wait, and the test shows nothing.
+
+## The base system's parts as packages, and building one (2026-12-20)
+
+**Decided** (phase 4 of the xbps work): xbps shows parts of the base
+system as packages nothing can change.
+
+- **Five parts:** `world`, `kernel`, `ukiyoe`, `compiler`, `bintools`,
+  each a property list in `/usr/share/xbps.d/base` (in the tree at
+  `usr/share/xbps.d/base`). `tools/mkroot.sh` installs those the image
+  has, with the release from `sys/sys/version.h`: `world-0.3_1`. The
+  parts say what packages need to know, their shared libraries and the
+  programs others look for by name (`make`, `pkgconf`, `zsh`, `gcc`),
+  not every file.
+- **Read, never written:** libxbps adds them to its package database in
+  memory each time it opens it, and leaves them out when it writes it. A
+  new release brings new files, and there is nothing to migrate.
+- **Unchangeable in the library**, not only in the programs: a
+  transaction that would update, replace, hold or remove one fails, with
+  or without force. A package wanting a newer base is refused (status
+  19), as with any dependency that cannot be met.
+- **A damaged part is ignored with a warning**, so one bad file does not
+  stop every package operation; what depended on it is then unmet.
+
+**Building** is Void's xbps-src, in a repository of its own (a fork,
+branch `belka`; its README.belka lists the changes).
+
+- **The build root has no base in it.** `chroot-style/belka.sh` shows the
+  running system's `/sbin` and each directory of `/usr` read-only, with
+  `/bin` a link, so a build uses exactly the base it is for and cannot
+  change it, and there is no base-chroot to make or keep up to date.
+  `/usr/people` is left out: a build does not see home directories, and
+  lofs cannot show a directory that the root itself is in. For that
+  reason the build directories are beside the package tree, too.
+- **zsh runs it**, with a prelude for what only bash has.
+- **Packages are confined to `/opt`, `/etc/opt` and `/var/opt`** by the
+  last check of a build. xbps itself does not check this.
+- **ld strips, strip(1) does not.** GNU strip moves the segments of what
+  illumos ld links, and the program no longer runs ("not executable");
+  packages are linked with `-Wl,-s`, and strip is for archives.
+- **Libraries that are empty:** `libm.so` and its like, in the compiler's
+  SDK, have nothing in them, but gcc itself is linked with `libm.so`. The
+  `compiler` part names them, so what needs one says so. Packages are
+  linked with `-z ignore`, which leaves them out.
+
+**lowdown 3.2.1 is the first package:** built as an ordinary user,
+installed, linked against by another package, and removed. It needs only
+`world`. The builds were run by hand in a test machine; the fork is not
+in this tree, so `utiltest` checks the parts and the build root alone.
+
+**Found on the way, in the base:**
+
+- mlibc's `mktemp` only panicked; it works now. `mkstemp`, `mkdtemp` and
+  `tmpfile` named their files 000000, 000001 and so on; the names are
+  random now.
+- mlibc's `fflush` asked for the position of a stream with nothing to
+  give back. If its descriptor had become a pipe (a shell's standard
+  output) the flush failed, and zsh reported a write error.
+- zsh was built to use `/dev/fd`, which Belka has not, for `<(...)`.
+
+**Not done:** the kernel still runs no `#!` scripts, so xbps-src names zsh
+wherever a script is started by another program; Belka's signing key; and
+checksums of base files, which the parts do not list.

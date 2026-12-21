@@ -9,8 +9,12 @@
 #
 #   belka.sh MASTERDIR DISTDIR HOSTDIR EXTRA_ARGS COMMAND [ARGUMENT ...]
 #
-# It runs COMMAND with MASTERDIR as its root through bindroot(8): the
-# package tree DISTDIR read-only at /void-packages, HOSTDIR (if given)
+# It runs COMMAND with MASTERDIR as its root through bindroot(8). The
+# base system in it is the one running: /sbin and what is in /usr are the
+# system's, read-only, and /bin is a link into /usr, so a build neither
+# installs nor changes any part of the base. /usr/people is left out: a
+# build sees nobody's home directory. Beside them are the package tree
+# DISTDIR, read-only at /void-packages, HOSTDIR (if given)
 # read-write at /host, the system's /dev and /proc read-only (their
 # devices and processes still work), and each -b FROM:TO of EXTRA_ARGS
 # read-write at TO. There is no /sys, and /tmp is MASTERDIR's own.
@@ -34,9 +38,17 @@ if [ ! -x "$BINDROOT" ]; then
 	exit 1
 fi
 
+base="-r /sbin:/sbin"
+basedirs=
+for d in /usr/*; do
+	[ -d "$d" ] && [ ! -h "$d" ] && [ "$d" != /usr/people ] || continue
+	base="$base -r $d:$d"
+	basedirs="$basedirs $d"
+done
+
 set -f		# EXTRA_ARGS is split on blanks, as xbps-src gives it
 binds=
-dirs="/void-packages /dev /proc"
+dirs="/sbin /void-packages /dev /proc"
 want=
 for word in $EXTRA_ARGS; do
 	case $want$word in
@@ -62,8 +74,10 @@ if [ -n "$HOSTDIR" ]; then
 	binds="-b $HOSTDIR:/host $binds"
 	dirs="$dirs /host"
 fi
-for d in $dirs; do
+for d in $basedirs $dirs; do
 	mkdir -p "$MASTERDIR$d" || exit 1
 done
-exec "$BINDROOT" -r "$DISTDIR:/void-packages" $binds \
+[ -h "$MASTERDIR/bin" ] || [ -d "$MASTERDIR/bin" ] ||
+    ln -s usr/bin "$MASTERDIR/bin" || exit 1
+exec "$BINDROOT" $base -r "$DISTDIR:/void-packages" $binds \
     -r /dev:/dev -r /proc:/proc "$MASTERDIR" "$CMD" "$@"

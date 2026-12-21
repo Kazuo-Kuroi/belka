@@ -249,7 +249,8 @@ status "bindroot -u: busy" 1 su test -c "/usr/sbin/bindroot -u $br/root"
 sleep 5
 status "bindroot -u" 0 su test -c "/usr/sbin/bindroot -u $br/root"
 check "bindroot -u: all gone" "" sh -c 'grep bindroot /etc/mnttab; ls /var/run/bindroot'
-check "xbps-src style" "source extra built devnull proc" su test -c "/usr/share/xbps-src/chroot-style/belka.sh $br/root $br/src $br/cache '-b /usr/bin:/usr/bin -b /usr/lib64:/usr/lib64 -b $br/xtra:/xtra' /bin/sh -c 'echo \$(cat /void-packages/f /xtra/e /host/out) \$(echo x > /dev/null && echo devnull) \$(test -f /proc/1 && echo proc)'"
+check "xbps-src style" "source extra built devnull proc" su test -c "/usr/share/xbps-src/chroot-style/belka.sh $br/root $br/src $br/cache '-b $br/xtra:/xtra' /bin/sh -c 'echo \$(cat /void-packages/f /xtra/e /host/out) \$(echo x > /dev/null && echo devnull) \$(test -f /proc/1 && echo proc)'"
+check "xbps-src style: the system's base, read-only" "/usr/sbin/bindroot refused no homes" su test -c "/usr/share/xbps-src/chroot-style/belka.sh $br/root $br/src '' '' /bin/sh -c 'exec 2>&-; echo \$(ls /usr/sbin/bindroot) \$({ echo x > /usr/bin/x; } || echo refused) \$(test -e /usr/people || echo no homes)'"
 check "xbps-src style: unmounted" "" sh -c 'grep bindroot /etc/mnttab; ls /var/run/bindroot'
 rm -rf $br
 check "chroot manual page" "" mandoc -Tlint -Wwarning /usr/share/man/man8/chroot.8 /usr/share/man/man8/mount.8 /usr/share/man/man8/bindroot.8
@@ -270,6 +271,8 @@ check "getopt manual page" "" mandoc -Tlint -Wwarning /usr/share/man/man1/getopt
 check "zsh version" "5.9" zsh -fc 'print -r -- $ZSH_VERSION'
 check "zsh substitution" "hi there" zsh -fc 'x=$(echo hi); y=`echo there`; print -r -- "$x $y"'
 check "zsh pipeline" "B" zsh -fc 'echo a | tr a-z A-Z | tr A b | tr b B'
+check "zsh process substitution" "a b" zsh -fc 'print -r -- $(cat <(echo a) <(echo b))'
+check "zsh echo into a pipe" "one two" sh -c "zsh -fc 'echo one > /dev/null; echo one two | { read -r a; print -r -- \$a; }' 2>&1"
 check "zsh arithmetic" "42 8" zsh -fc 'integer n=6; print $((n * 7)) $(( 2 ** 3 ))'
 check "zsh arrays" "c 3 a b" zsh -fc 'a=(a b c); print $a[-1] ${#a} ${a[1,2]}'
 check "zsh glob" "/usr/bin/zsh" zsh -fc 'print /usr/bin/zs[h]'
