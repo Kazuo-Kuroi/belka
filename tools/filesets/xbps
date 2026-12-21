@@ -1,0 +1,19 @@
+# Copyright (c) 2026 Setsuna Software L.C.
+# Created: 2026-12-21
+# SPDX-License-Identifier: MIT
+#
+# xbps, the package manager for /opt.
+# See tools/mkfilesets.sh.
+
+title Belka: the package manager for /opt
+license BSD-2-Clause
+requires world
+files
+usr/bin/xbps-*
+usr/share/licenses/xbps/*
+usr/share/man/man*/xbps*
+usr/share/xbps-src/**
+usr/share/xbps.d/base/xbps.plist
+usr/share/xbps.d/keys
+usr/share/xbps.d/keys/*
+usr/share/xbps.d/xbps.conf

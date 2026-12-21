@@ -9991,3 +9991,126 @@ A script for an interpreter Belka lacks (`#!/bin/bash`) now fails, with
 work.
 
 dhcpcd's change for its hook, and xbps-src's naming of zsh, are undone.
+
+## sysinstall: the plan (decided 2026-12-21)
+
+Settles what [sysinstall and
+packages](#sysinstall-and-packages-the-base-in-filesets-xbps-for-opt-decided-2026-12-17)
+left open, and changes two of its points.
+
+- **Filesets**, to begin with:
+  - `kernel`: the kernel and the boot loader, in `/stand`.
+  - `world`: libc, the shells, utilities and services, and the manual
+    pages, which are world's and not a set of their own.
+  - `compiler`: GCC, GNU binutils, the headers and static libraries,
+    and GNU make. It is marked GPL, and holds what GPL programs the
+    base has: `bintools` goes into it, and `make` comes with it.
+    `world` has `bmake`.
+  - `xbps`, and `ukiyoe`.
+
+  `kernel` and `world` are essential and cannot be deleted.
+  Personalities, an X server and optional libraries are later ones.
+- **`-i` and `-d` act at once** (changed: they were to be staged). An
+  optional fileset replaces nothing that the running world uses.
+- **`-u` is staged** and applied at the next boot, before services
+  start. A journal lets an apply cut short be finished. What it
+  replaced is kept, to go back to.
+- **A new kernel** is put on the boot partition when the upgrade is
+  staged, and the old one stays in the boot menu. The new kernel
+  applies the rest, then starts the system again. Booting the old
+  kernel applies nothing.
+- **Naming a fileset takes what it needs**: `-u world` takes `kernel`
+  too, since a world may need its kernel's calls. `-u` alone takes
+  every installed fileset.
+
+**Milestones:**
+
+1. **The running system:** `-i`, `-d`, `-u`, listing, verifying, going
+   back; and the images built from filesets, the build failing for a
+   file that no fileset, or more than one, claims.
+2. **A new root:** `sysinstall -i world kernel -n /dev/ud1p2`. The
+   partition has a file system already; the kernel goes to that disk's
+   EFI system partition, and the boot menu and `vfstab` are written.
+3. **For an installer:** a native `newfs` for XFS, from the image
+   builder's.
+
+## sysinstall: the running system (2026-12-21)
+
+Milestone 1 of [the plan](#sysinstall-the-plan-decided-2026-12-21).
+`usr/sbin/sysinstall`, static, in `/sbin`; `sysinstall(8)`.
+
+**Filesets:**
+
+- **`tools/filesets` lists each one's files**, and `tools/mkfilesets.sh`
+  divides every root image by them. The build fails for a file that is
+  in no fileset, or in two. World's programs and shared libraries are
+  named one by one; its manual pages, licences and the like by pattern.
+  Tests are listed as being in none.
+- **A manifest is text**, a line for each file: its kind, mode, owner,
+  size, SHA-256 and path. The installed ones are
+  `/var/adm/sysinstall/NAME`, written by the image build, so an image
+  knows what it has from its first boot.
+- **Two kinds of file are not simply replaced.** *Configuration* (`/etc`)
+  is, if it is as the last release had it; if it was changed here, the
+  new one is put beside it as `NAME.new`, and only if the release
+  changed it too; if it was removed, it stays so. *State* (`rc.conf`,
+  `vfstab`, the logs, the account history) is made if missing, and
+  never touched: it is this machine's from the start.
+- **`compiler` has the headers and static libraries**, all of
+  `/usr/include` and `/usr/src`, `make` and GNU binutils. The
+  `bintools` package entry is gone; `make` is `compiler`'s to provide.
+- **xbps sees what is installed**: each fileset brings its own entry in
+  `/usr/share/xbps.d/base`.
+
+**Releases** (`make release`): a directory with each fileset's manifest
+and archive (tar, zstd), and the file `release`, with the hashes of all
+of them. That file is what is signed, by signify, away from the build.
+sysinstall takes no unsigned release and has no option to. The keys are
+in `/usr/share/sysinstall/keys`; Belka's own is still to be made. An
+archive's hash is checked before it is unpacked, and each file's again
+after.
+
+**Changes:**
+
+- **All are one mechanism.** The filesets to be are compared with the
+  files that are, not with the manifests of before, so a damaged file
+  is put right on the way, and `-u` with the same release is a repair.
+  What differs is unpacked to `/var/adm/staging`, with a plan: a line
+  for each step. `-i` and `-d` carry it out at once, `-u` at boot.
+- **The apply** first writes the plan that undoes it, then does each
+  step. A file is put in place by one rename, after the old one gets a
+  second name under `/var/adm/previous`; so a path always names the old
+  file or the new, and a step already done is known by its staged file
+  being gone. Cut short, it is run again from the start.
+- **Going back (`-b`)** is that undoing plan, staged. It leaves another,
+  so `-b` again goes forward. It is refused if one of its filesets was
+  installed or deleted since.
+- **`init` runs it**, in place of `/etc/rc`, if there is a staged
+  change: `/etc/rc` is a file it may replace. Afterwards the system
+  starts again. If there is nothing it can do (a read-only root, or the
+  old kernel), it goes on to `/etc/rc`; if it fails part way, that is a
+  single-user shell.
+- **The base has to be on one file system**, which is checked.
+
+**The kernel:** the boot loader reads FAT only, so what is booted is a
+copy, on the EFI system partition that `/etc/vfstab` names at
+`/stand/efi`. A new kernel gets its own name there, `boot/belka-BUILD`,
+and only then is the menu replaced. The new entry has `upgrade=BUILD` in
+its arguments; that is how the apply knows it is running on the kernel
+the change came with. `sysinfo` gained `SI_BOOTARGS` to read them.
+Without such a line in `vfstab` (a system booted from an ISO), the
+kernel goes to `/stand` only, and nothing waits for it.
+
+**Tests:** `usr/tests/sysinstall.sh`, in utiltest, on small filesets:
+releases altered in each part, paths that climb out, files in the way,
+damage, configuration, and a change cut short at each place where that
+could matter (`SYSINSTALL_CUT`), then finished and undone. `make
+test-sysinstall` upgrades a whole system on a disk that boots by UEFI,
+XFS by default, with a new kernel, libc and linker: once with the old
+kernel booted, then with the new, then back, and forward again.
+
+**Not done:** milestones 2 and 3. A staged change needs room for the
+files that differ, and the old ones keep theirs until the next upgrade.
+On ext2, which has no journal and no fsck here, a power cut while the
+change is made leaves the root read-only at the next boot, and the rest
+waits until it is repaired elsewhere; XFS recovers by itself.

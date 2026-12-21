@@ -129,7 +129,7 @@ INIT_OBJS       := $(SYS_OBJ)/init.o
 $(SYS_OBJ)/init.o: $(NB)/sbin/init/init.c $(COMPAT_HDRS) $(MLIBC)
 	@mkdir -p $(dir $@)
 	$(LIBC_CC) $(IMPORT_CFLAGS) -DALTSHELL -DSECURE -DSUPPORT_UTMPX \
-	    -DBELKA_SHADOW -c -o $@ $<
+	    -DBELKA_SHADOW -DBELKA_SYSINSTALL -c -o $@ $<
 
 $(SYS_DIR)/init: $(INIT_OBJS) $(SYS_DEPS)
 	$(call SYS_LINK,$(INIT_OBJS))
@@ -917,6 +917,7 @@ include mk/zstd.mk
 include mk/libarchive.mk
 include mk/libsig.mk
 include mk/xbps.mk
+include mk/sysinstall.mk
 include mk/stage2-tools.mk
 include mk/stage3-tools.mk
 
@@ -1057,7 +1058,7 @@ TERM_PROGS      := $(addprefix $(SYS_DIR)/,tic infocmp tput ed) \
 
 SYS_PROGS       := $(addprefix $(SYS_DIR)/,init login getty reboot uadmin dmesg gpt mount chroot bindroot rcorder \
                    netcfg spfctl newfs_msdos fsck_msdos mksh tcsh zsh pkgconf bsdtar xz zstd accounts nologin syslogd swap \
-                   uvnetd rv100d skld disptest ukdm audiod audioplay audioctl signify) $(XBPS_PROGS)
+                   uvnetd rv100d skld disptest ukdm audiod audioplay audioctl signify sysinstall) $(XBPS_PROGS)
 
 sys-progs: $(SYS_PROGS) $(STAGE3_TOOLS)
 
@@ -1461,6 +1462,15 @@ ROOT_DEPS       := $(STAGE2_TOOLS) $(STAGE3_TOOLS) $(STAGE3_DOCS) \
                    $(wildcard etc/* etc/defaults/* etc/rc.d/* etc/routed/* etc/dnscache/* etc/dnscache/root/*/* \
                    contrib/netbsd/etc/rc.subr contrib/netbsd/etc/rc.d/*)
 
+# The filesets' lists, and what tools/mkroot.sh takes from the environment.
+ROOT_DEPS       += tools/mkfilesets.sh $(wildcard tools/filesets/*) \
+                   usr/sbin/sysinstall/sysinstall.8 $(KERNEL) \
+                   $(LIMINE_DIR)/.stamp \
+                   $(wildcard usr/share/sysinstall/keys/*.pub) \
+                   $(wildcard usr/share/xbps.d/base/*.plist)
+export BELKA_KERNEL := $(KERNEL)
+export BELKA_LOADER := $(LIMINE_DIR)
+
 ifeq ($(ROOT_FS),ext2fs)
 $(ROOT_IMG): $(ROOT_DEPS)
 	sh tools/mkroot.sh $@ $(SYS_DIR) $(LIBC_SODIR)
@@ -1501,6 +1511,16 @@ $(LIVE_IMG): $(ROOT_LIVE_IMG) $(KERNEL) $(LIMINE_DIR)/.stamp $(MKESP) \
 live-image: $(LIVE_IMG)
 
 .PHONY: root-image live-image
+
+# A release of the base system for sysinstall -u and -i, unsigned: the
+# key is not the build's to have (tools/mkfilesets.sh).
+RELEASE_DIR     := build/release-$(TOOLCHAIN)$(LDSUFFIX)
+
+.PHONY: release
+release: $(ROOT_DEPS)
+	sh tools/mkroot.sh -R $(RELEASE_DIR) $(RELEASE_DIR).img $(SYS_DIR) \
+	    $(LIBC_SODIR)
+	rm -f $(RELEASE_DIR).img
 
 # truss (usr/bin/truss), Belka's, over /proc; its table of call names
 # from mlibc's numbers for them.

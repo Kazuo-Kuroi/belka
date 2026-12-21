@@ -50,8 +50,8 @@ no BSD-style slices.
 | `/opt` | The prefix for software installed for the whole system, as `/usr/local` elsewhere: `/opt/bin`, `/opt/sbin`, `/opt/lib`, `/opt/include`, `/opt/share` and so on. One merged prefix, not a tree per package. The administrator's. |
 | `/opt/people/USER` | A user's own installation prefix, laid out as `/opt` is. |
 | `/proc` | Processes (procfs): Belka's own interface, after IRIX's, not Linux's. |
-| `/sbin` | Statically linked programs for starting and recovering the system: init, the shell, mount and umount, halt and reboot, netcfg, rcorder, dmesg, ed, newfs_msdos and fsck_msdos, and fsck for ext2 when there is one. They run when the shared C library, the runtime linker or `/usr` is damaged. |
-| `/stand` | Reserved for the kernel and its boot files, if the system is installed to a disk. |
+| `/sbin` | Statically linked programs for starting and recovering the system: init, the shell, mount and umount, halt and reboot, sysinstall, netcfg, rcorder, dmesg, ed, newfs_msdos and fsck_msdos, and fsck for ext2 when there is one. They run when the shared C library, the runtime linker or `/usr` is damaged. |
+| `/stand` | The kernel and the boot loader, as the `kernel` fileset has them. `/stand/efi` is where the EFI system partition, which holds the copies the machine boots, is mounted when they are changed. |
 | `/tmp` | Scratch space, a tmpfs: empty at every boot. |
 | `/usr/bin` | The base system's commands. |
 | `/usr/sbin` | The base system's administrative commands. Being here grants nothing: authorisation is the program's own to check. |
@@ -62,7 +62,7 @@ no BSD-style slices.
 | `/usr/people` | Home directories, `/usr/people/USER`, as on IRIX. |
 | `/usr/share` | The base system's architecture-independent files: manual pages, terminfo, licences. |
 | `/var` | Data that changes, kept across reboots unless said otherwise below. |
-| `/var/adm` | The base system's logs and administrative records (`utmpx`, `wtmpx`, `lastlogx`). |
+| `/var/adm` | The base system's logs and administrative records (`utmpx`, `wtmpx`, `lastlogx`); the installed filesets' manifests (`sysinstall`), a staged upgrade (`staging`) and what the last one replaced (`previous`). |
 | `/var/db` | The base system's persistent state (dhcpcd's leases and DUID). |
 | `/var/log` | A symbolic link to `opt/log`, for software that writes there. |
 | `/var/opt` | State of software installed for the whole system, `/var/opt/PACKAGE`; and its logs, `/var/opt/log`. |
@@ -141,10 +141,11 @@ A reset, when there is a tool for it, will:
 3. check the base system against its manifest, and put back what
    differs.
 
-The **manifest** is a list, shipped with each release, of every file of
-the base system with its owner, mode and checksum; a `verify` command
-reports what differs from it. The base system is updated by replacing
-it whole, in step with its manifest.
+The base system is divided into **filesets**, which `sysinstall`(8)
+installs, deletes and upgrades. Each has a **manifest**, a list of every
+file of it with its owner, mode and checksum, kept in
+`/var/adm/sysinstall`; `sysinstall -v` reports what differs from it, and
+`sysinstall -u` with the same release puts that back.
 
 ## 6. Accounts
 
@@ -201,10 +202,9 @@ and backups whose owners come from elsewhere.
 
 ## 8. Still open
 
-1. The reset and `verify` tools, and the manifest's format.
+1. The reset tool.
 2. The account history (section 6).
-3. Whether `/stand` is used, and what it holds.
-4. The package manager, and how it records what it installed.
+3. The package manager, and how it records what it installed.
 
 ## 9. Where the tree stands
 
@@ -238,5 +238,5 @@ Not yet done:
   compiler is next built.
 - **`/etc/defaults`** has only `rc.conf`; the other files shipped in
   `/etc` are to be copied there as they are.
-- The reset and `verify` tools, the manifest, and the account history
+- The reset tool and the account history
   (section 8).

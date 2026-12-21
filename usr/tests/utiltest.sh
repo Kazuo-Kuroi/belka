@@ -1136,6 +1136,7 @@ check "swap -l, none" "swap: no swap devices configured" swap -l
 
 . /usr/tests/signify.sh
 . /usr/tests/xbps.sh
+. /usr/tests/sysinstall.sh
 
 . /usr/tests/buildtools.sh
 

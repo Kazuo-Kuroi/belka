@@ -1,0 +1,13 @@
+# Copyright (c) 2026 Setsuna Software L.C.
+# Created: 2026-12-21
+# SPDX-License-Identifier: MIT
+#
+# What is in the images and in no fileset: the tests, and accounts of theirs.
+# See tools/mkfilesets.sh.
+
+files
+etc/myname
+etc/rc.local
+usr/people/test
+usr/tests/**
+var/adm/sysinstall/**

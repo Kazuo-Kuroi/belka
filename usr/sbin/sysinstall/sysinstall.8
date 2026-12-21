@@ -1,0 +1,141 @@
+.\" Copyright (c) 2026 Setsuna Software L.C.
+.\" Created: 2026-12-21
+.\" SPDX-License-Identifier: MIT
+.Dd December 21, 2026
+.Dt SYSINSTALL 8
+.Os Belka
+.Sh NAME
+.Nm sysinstall
+.Nd install, delete and upgrade the base system's filesets
+.Sh SYNOPSIS
+.Nm
+.Fl i
+.Op Fl r Ar release
+.Ar fileset ...
+.Nm
+.Fl d
+.Ar fileset ...
+.Nm
+.Fl u
+.Op Fl r Ar release
+.Op Ar fileset ...
+.Nm
+.Fl b | c | a
+.Nm
+.Fl l
+.Op Fl r Ar release
+.Nm
+.Fl v
+.Op Ar fileset ...
+.Sh DESCRIPTION
+The base system is made of filesets:
+.Cm kernel
+and
+.Cm world ,
+which every system has, and others that may be left out, such as
+.Cm compiler ,
+.Cm xbps
+and
+.Cm ukiyoe .
+.Nm
+manages them.
+Software for
+.Pa /opt
+is
+.Xr xbps-install 1 Ns 's .
+.Pp
+The options are:
+.Bl -tag -width Ds
+.It Fl i
+Install filesets, and those they need, now.
+.It Fl d
+Delete filesets, now.
+One that is essential, or that another needs, is not deleted.
+.It Fl u
+Upgrade the filesets named, and those they need, or every one installed.
+The new files are fetched, checked and staged; the system changes when
+it next starts, before its services do, and then starts once more.
+If the release is the one installed, files that were damaged are put
+right in the same way.
+.It Fl b
+Go back to what the last upgrade replaced, when the system next starts.
+Doing so again goes forward.
+It is refused if one of the filesets has been installed or deleted since.
+.It Fl c
+Forget a change that is staged.
+.It Fl a
+Make a staged change.
+.Xr init 8
+does this as the system starts.
+By hand it is for single-user mode, when that was cut short.
+.It Fl l
+List the installed filesets
+.Pq Sq i ;
+with a release, also those it has a later one of
+.Pq Sq u
+and those not installed
+.Pq Sq - .
+.It Fl v
+Check the installed files, and print those that are missing or not as
+they were installed.
+Configuration, which may be changed or removed, is not checked.
+The exit status is 1 if there is something to print.
+.It Fl r Ar release
+Where the release is: a directory, or a URL of http:// or ftp://.
+Without it,
+.Pa /etc/sysinstall.conf
+says.
+.El
+.Ss Configuration
+A file in
+.Pa /etc
+that was changed here is never overwritten.
+If the release has a new version of it, that is put beside it, with
+.Pa .new
+after its name.
+One that was removed stays removed.
+.Pa /etc/vfstab
+and
+.Pa /etc/rc.conf
+are never touched.
+.Ss The kernel
+If
+.Pa /etc/vfstab
+names the boot partition, at
+.Pa /stand/efi ,
+an upgrade puts the new kernel there when it is staged, and keeps the
+old one in the boot menu as
+.Dq Belka (previous kernel) .
+The new kernel is what makes the rest of the change: starting the old
+one leaves the system as it is, with the change still staged.
+.Ss Releases
+A release is signed, and is refused unless one of the keys in
+.Pa /usr/share/sysinstall/keys
+made the signature
+.Pq see Xr signify 1 .
+Everything in it is checked by that, so it may come from anywhere.
+.Sh FILES
+.Bl -tag -width "/usr/share/sysinstall/keys/*.pub" -compact
+.It Pa /etc/sysinstall.conf
+where releases are
+.It Pa /usr/share/sysinstall/keys/*.pub
+the keys they are signed with
+.It Pa /var/adm/sysinstall/
+the installed filesets' manifests
+.It Pa /var/adm/staging/
+a staged change
+.It Pa /var/adm/previous/
+what the last upgrade replaced
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr signify 1 ,
+.Xr xbps-install 1 ,
+.Xr init 8
+.Sh CAVEATS
+Files are put in place by renaming them, so the base system has to be on
+one file system.
+.Pp
+The way back holds the files an upgrade replaced, and takes their room
+on the disk until the next one.

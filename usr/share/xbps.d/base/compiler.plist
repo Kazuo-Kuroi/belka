@@ -12,12 +12,13 @@ with no version of its own has the base's.
 	<key>pkgver</key>
 	<string>compiler-@RELEASE@_1</string>
 	<key>short_desc</key>
-	<string>Belka: the C and C++ compilers and the assembler</string>
+	<string>Belka: the C and C++ compilers, GNU binutils and make, and headers</string>
 	<key>license</key>
 	<string>GPL-3.0-or-later</string>
 	<key>provides</key>
 	<array>
 		<string>gcc-14.2.0_1</string>
+		<string>make-4.4.1_1</string>
 	</array>
 	<!-- Empty: libc has what they are named for. gcc itself needs libm.so. -->
 	<key>shlib-provides</key>
