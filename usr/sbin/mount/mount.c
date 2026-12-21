@@ -205,6 +205,9 @@ probe(const char *special, unsigned int *xfs_version)
                         type = "xfs";
                         if (xfs_version != NULL)
                                 *xfs_version = b[101] & 15u;
+                } else if (memcmp(b, "BLKX", 4) == 0) {
+                        /* Belka's native XFS, as the root images have. */
+                        type = "xfs";
                 } else if (b[1080] == 0x53 && b[1081] == 0xef)
                         type = "ext2fs";
                 else if ((b[0] == 0xeb || b[0] == 0xe9) && b[510] == 0x55 &&
