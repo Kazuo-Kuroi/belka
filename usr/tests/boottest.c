@@ -1665,6 +1665,179 @@ test_lofs_map(void)
         CHECK(rmdir("/tmp/lofsmap") == 0);
 }
 
+/*
+ * open's flags for a last name that may have been planted, by a path
+ * and from a directory descriptor (openat), in dir: O_NOFOLLOW refuses
+ * a symbolic link with ELOOP, O_DIRECTORY anything but a directory with
+ * ENOTDIR, and O_CREAT | O_EXCL does not make a file through a link.
+ */
+static void
+open_flags(const char *dir)
+{
+        struct stat st, st2;
+        int dfd, fd, i;
+
+        CHECK(chdir(dir) == 0);
+        CHECK((dfd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)) >= 0);
+        CHECK((fd = open("file", O_RDWR | O_CREAT | O_EXCL, 0644)) >= 0 &&
+            write(fd, "abc", 3) == 3 && fstat(fd, &st) == 0);
+        if (fd >= 0)
+                close(fd);
+        CHECK(mkdir("sub", 0755) == 0);
+        CHECK(close(open("sub/in", O_WRONLY | O_CREAT, 0644)) == 0);
+        CHECK(mkfifo("fifo", 0644) == 0);
+        CHECK(symlink("file", "lfile") == 0);
+        CHECK(symlink("sub", "lsub") == 0);
+        CHECK(symlink("made", "ldangling") == 0);
+
+/* open() by path, then openat() from the descriptor. */
+#define OPEN(name, flags)                                               \
+        (i == 0 ? open(name, flags, 0644) : openat(dfd, name, flags, 0644))
+#define OPENS(name, flags)                                              \
+        CHECK((fd = OPEN(name, flags)) >= 0 && close(fd) == 0)
+#define FAILS(name, flags, err)                                         \
+        CHECK((fd = OPEN(name, flags)) == -1 && errno == (err))
+        for (i = 0; i < 2; i++) {
+                /* From the root, a relative open() would miss them. */
+                if (i == 1)
+                        CHECK(chdir("/") == 0);
+
+                FAILS("lfile", O_RDONLY | O_NOFOLLOW, ELOOP);
+                FAILS("lsub", O_RDONLY | O_NOFOLLOW, ELOOP);
+                FAILS("ldangling", O_RDONLY | O_NOFOLLOW, ELOOP);
+                FAILS("lfile", O_WRONLY | O_TRUNC | O_NOFOLLOW, ELOOP);
+                FAILS("lsub", O_RDONLY | O_DIRECTORY | O_NOFOLLOW, ELOOP);
+                OPENS("lfile", O_RDONLY);
+                OPENS("file", O_RDONLY | O_NOFOLLOW);
+                OPENS("sub", O_RDONLY | O_NOFOLLOW);
+                /* Only the last name: links before it are followed. */
+                OPENS("lsub/in", O_RDONLY | O_NOFOLLOW);
+                FAILS("none", O_RDONLY | O_NOFOLLOW, ENOENT);
+
+                OPENS("sub", O_RDONLY | O_DIRECTORY);
+                OPENS("sub", O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+                OPENS("lsub", O_RDONLY | O_DIRECTORY);
+                FAILS("file", O_RDONLY | O_DIRECTORY, ENOTDIR);
+                FAILS("lfile", O_RDONLY | O_DIRECTORY, ENOTDIR);
+                FAILS("file", O_WRONLY | O_TRUNC | O_DIRECTORY, ENOTDIR);
+                /* Refused before it is opened, which would wait. */
+                FAILS("fifo", O_RDONLY | O_DIRECTORY, ENOTDIR);
+                FAILS("sub", O_RDWR | O_DIRECTORY, EISDIR);
+                FAILS("none", O_RDONLY | O_DIRECTORY, ENOENT);
+
+                /* Creation, which no link may lead elsewhere. */
+                FAILS("lfile", O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW,
+                    ELOOP);
+                FAILS("ldangling", O_WRONLY | O_CREAT | O_NOFOLLOW, ELOOP);
+                FAILS("ldangling", O_WRONLY | O_CREAT | O_EXCL, EEXIST);
+                FAILS("ldangling", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW,
+                    EEXIST);
+                FAILS("lfile", O_WRONLY | O_CREAT | O_EXCL, EEXIST);
+                CHECK(fstatat(dfd, "made", &st2, 0) == -1 &&
+                    errno == ENOENT);
+                OPENS("file", O_WRONLY | O_CREAT | O_NOFOLLOW);
+                OPENS("new", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW);
+                CHECK(unlinkat(dfd, "new", 0) == 0);
+                /* Without O_EXCL or O_NOFOLLOW, through the link. */
+                OPENS("ldangling", O_WRONLY | O_CREAT);
+                CHECK(unlinkat(dfd, "made", 0) == 0);
+                FAILS("none", O_RDONLY | O_CREAT | O_DIRECTORY, EINVAL);
+                CHECK(fstatat(dfd, "none", &st2, 0) == -1 &&
+                    errno == ENOENT);
+        }
+#undef FAILS
+#undef OPENS
+#undef OPEN
+        /* Nothing refused was emptied on the way. */
+        CHECK(fstatat(dfd, "file", &st2, 0) == 0 && st2.st_size == 3 &&
+            st2.st_ino == st.st_ino);
+
+        CHECK(unlinkat(dfd, "sub/in", 0) == 0);
+        CHECK(unlinkat(dfd, "sub", AT_REMOVEDIR) == 0);
+        CHECK(unlinkat(dfd, "file", 0) == 0);
+        CHECK(unlinkat(dfd, "fifo", 0) == 0);
+        CHECK(unlinkat(dfd, "lfile", 0) == 0);
+        CHECK(unlinkat(dfd, "lsub", 0) == 0);
+        CHECK(unlinkat(dfd, "ldangling", 0) == 0);
+        close(dfd);
+}
+
+/*
+ * O_NOFOLLOW against a name another process keeps changing between a
+ * file and a link to a secret: whatever is opened, it is never the
+ * secret, and both the file and the link were met.
+ */
+static void
+open_race(const char *dir)
+{
+        struct stat secret, st;
+        int fd, opened = 0, refused = 0, wrong = 0;
+        long end;
+        pid_t pid;
+
+        CHECK(chdir(dir) == 0);
+        CHECK((fd = open("secret", O_WRONLY | O_CREAT | O_EXCL, 0600)) >= 0 &&
+            fstat(fd, &secret) == 0 && close(fd) == 0);
+        CHECK(close(open("name", O_WRONLY | O_CREAT, 0644)) == 0);
+        if ((pid = fork()) == 0) {
+                for (;;) {
+                        if (symlink("secret", "next") != 0 ||
+                            rename("next", "name") != 0 ||
+                            (fd = open("next", O_WRONLY | O_CREAT | O_EXCL,
+                            0644)) < 0 || close(fd) != 0 ||
+                            rename("next", "name") != 0)
+                                _exit(1);
+                }
+        }
+        CHECK(pid > 0);
+        end = now_ms() + 1000;
+        while (pid > 0 && now_ms() < end) {
+                if ((fd = open("name", O_RDONLY | O_NOFOLLOW)) >= 0) {
+                        opened++;
+                        if (fstat(fd, &st) != 0 ||
+                            st.st_ino == secret.st_ino)
+                                wrong++;
+                        close(fd);
+                } else if (errno == ELOOP) {
+                        refused++;
+                } else {
+                        wrong++;
+                }
+        }
+        if (pid > 0) {
+                int status = 0;
+
+                (void)kill(pid, SIGKILL);
+                CHECK(waitpid(pid, &status, 0) == pid &&
+                    WIFSIGNALED(status));
+        }
+        CHECK(opened > 0);
+        CHECK(refused > 0);
+        CHECK(wrong == 0);
+        (void)unlink("next");
+        CHECK(unlink("name") == 0);
+        CHECK(unlink("secret") == 0);
+        CHECK(chdir("/") == 0);
+}
+
+/* The above on the root file system, and through a loopback mount. */
+static void
+test_open_flags(void)
+{
+        CHECK(mkdir("/tmp/oflags", 0755) == 0);
+        CHECK(mkdir("/tmp/oflags/real", 0755) == 0);
+        CHECK(mkdir("/tmp/oflags/view", 0755) == 0);
+        open_flags("/tmp/oflags/real");
+        open_race("/tmp/oflags/real");
+        CHECK(mount("/tmp/oflags/real", "/tmp/oflags/view", MS_DATA,
+            "lofs", NULL, 0) == 0);
+        open_flags("/tmp/oflags/view");
+        CHECK(umount("/tmp/oflags/view") == 0);
+        CHECK(rmdir("/tmp/oflags/real") == 0);
+        CHECK(rmdir("/tmp/oflags/view") == 0);
+        CHECK(rmdir("/tmp/oflags") == 0);
+}
+
 /* sh -c script, with arguments a and b, in env: its output, status 0. */
 static int
 run_shc(char *const env[], const char *script, const char *a, const char *b,
@@ -1863,6 +2036,7 @@ main(int argc, char **argv)
         test_dns_forward();
         test_chroot();
         test_lofs_map();
+        test_open_flags();
         test_login(argv[1], argv[2], argv[3], argv[4]);
         test_utmpx(argv[1]);
         test_ageing(argv[2]);

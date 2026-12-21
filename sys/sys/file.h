@@ -32,6 +32,8 @@
 #define FTRUNC          0x0200
 #define FEXCL           0x0400
 #define FNOCTTY         0x0800
+#define FNOFOLLOW       0x20000
+#define FDIRECTORY      0x1000000
 
 /* What fcntl(F_SETFL) may change. */
 #define FMASK_SETFL     (FNDELAY | FAPPEND | FSYNC | FNONBLOCK)

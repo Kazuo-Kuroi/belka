@@ -148,6 +148,14 @@ vn_newattr(struct vnode *dvp, struct vattr *va, struct cred *cr)
 /*
  * Open path with FREAD/FWRITE/FCREAT/FEXCL/FTRUNC/FAPPEND flags,
  * creating it with mode if asked. The vnode is returned held.
+ *
+ * With FNOFOLLOW a last symbolic link is ELOOP, and with FDIRECTORY
+ * anything but a directory is ENOTDIR. Both are asked of the vnode the
+ * lookup gave, which is the one opened, so the name cannot be changed
+ * between the check and the open; and before VOP_OPEN, so a FIFO or a
+ * device refused is never opened. An exclusive creation does not follow
+ * a last link either (POSIX): the link exists, and that is EEXIST.
+ * FCREAT makes regular files only, so with FDIRECTORY it is EINVAL.
  */
 int
 vn_openat(struct vnode *sdir, const char *path, int flags, mode_t mode,
@@ -156,12 +164,17 @@ vn_openat(struct vnode *sdir, const char *path, int flags, mode_t mode,
         struct cred *cr = CRED();
         char name[MAXNAMELEN];
         struct vnode *dvp, *vp;
-        int created = 0, error;
+        int follow = FOLLOW, created = 0, error;
 
+        if ((flags & (FCREAT | FDIRECTORY)) == (FCREAT | FDIRECTORY))
+                return EINVAL;
+        if ((flags & FNOFOLLOW) != 0 ||
+            (flags & (FCREAT | FEXCL)) == (FCREAT | FEXCL))
+                follow = NO_FOLLOW;
         if ((flags & FCREAT) != 0) {
 again:
                 if ((error = vn_parent(sdir, path, &dvp, name, &vp,
-                    FOLLOW)) != 0)
+                    follow)) != 0)
                         return error;
                 if (vp == NULL) {
                         struct vattr va;
@@ -191,11 +204,19 @@ again:
                                 return EEXIST;
                         }
                 }
-        } else if ((error = lookuppn(path, FOLLOW, sdir, NULL, NULL,
+        } else if ((error = lookuppn(path, follow, sdir, NULL, NULL,
             &vp)) != 0) {
                 return error;
         }
 
+        if (vp->v_type == VLNK) {
+                VN_RELE(vp);
+                return ELOOP;
+        }
+        if (vp->v_type != VDIR && (flags & FDIRECTORY) != 0) {
+                VN_RELE(vp);
+                return ENOTDIR;
+        }
         if (vp->v_type == VDIR && (flags & FWRITE) != 0) {
                 VN_RELE(vp);
                 return EISDIR;

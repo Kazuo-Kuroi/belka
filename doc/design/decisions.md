@@ -9729,3 +9729,41 @@ of a signature's scalar; keys cut short or added to. Then signify and
 libsig on each other's keys and signatures, with and without a
 passphrase, and on a key, a message and a signature made on OpenBSD,
 whose signature both reproduce exactly.
+
+## O_NOFOLLOW and O_DIRECTORY in the kernel (2026-12-20)
+
+`open` and `openat` take both flags. Until now mlibc carried them out,
+with an `fstatat` before the open and an `fstat` after it, so a name
+could be made a symbolic link between the check and the open. xbps
+unpacks packages as root through libarchive, which relies on
+O_NOFOLLOW not to write through a planted link.
+
+- **The check is on the vnode opened.** `vn_openat` looks the path up
+  without following a last link, and asks the type of the vnode the
+  lookup gave, which is the one it goes on to open. The name is not
+  read twice.
+- **Errors.** O_NOFOLLOW on a last symbolic link is `ELOOP`, also with
+  O_DIRECTORY; O_DIRECTORY on anything else that is not a directory is
+  `ENOTDIR`. Both come before the permission check, truncation and
+  `VOP_OPEN`: a FIFO or a device refused is never opened, where the
+  library's check came after the open and its effects.
+- **Only the last name.** Links earlier in a path are followed. Trailing
+  slashes are ignored, as in every lookup, so `link/` is the link.
+- **O_CREAT | O_EXCL does not follow a last link** either, as POSIX
+  asks: it is `EEXIST`, dangling or not. It used to follow one, and
+  make the file a dangling link pointed at. O_CREAT alone still does,
+  unless O_NOFOLLOW is given.
+- **O_CREAT | O_DIRECTORY is `EINVAL`**, whatever the name is. POSIX
+  leaves it unspecified; `open` makes regular files only, and the
+  library's version made one and then failed.
+- **Values** are the ones mlibc had, from later System V: 0x20000 and
+  0x1000000. The flags are not kept in the open file, so `F_GETFL` does
+  not show them.
+- **O_CLOEXEC is still the library's**, set with `fcntl` after the open:
+  another LWP's fork and exec between the two inherits the descriptor.
+
+**Tests** (`test_open_flags` in `usr/tests/boottest.c`): both flags by
+path and from a directory descriptor, with creation and O_EXCL, on the
+root file system and through a loopback mount; and a process that keeps
+changing a name between a file and a link while another opens it with
+O_NOFOLLOW, which must never get the link's target.

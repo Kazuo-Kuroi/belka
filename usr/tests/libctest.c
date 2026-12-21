@@ -232,7 +232,7 @@ test_files(void)
         CHECK(fopen(path("/no/such/file"), "r") == NULL && errno == ENOENT);
         CHECK(strerror(ENOENT) != NULL && strlen(strerror(ENOENT)) > 0);
 
-        /* open() flags the library carries out itself. */
+        /* open() flags; O_CLOEXEC the library carries out itself. */
         fd = open(path("/bin"), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         CHECK(fd >= 0 && (fcntl(fd, F_GETFD) & FD_CLOEXEC) != 0);
         if (fd >= 0)

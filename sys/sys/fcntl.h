@@ -25,7 +25,15 @@
 #define O_TRUNC         0x0200
 #define O_EXCL          0x0400
 #define O_NOCTTY        0x0800
+
+/*
+ * Not in UnixWare 2; the values are the ones later System V releases
+ * gave them. open() takes O_NOFOLLOW and O_DIRECTORY; O_CLOEXEC it
+ * leaves to the C library.
+ */
+#define O_NOFOLLOW      0x20000         /* a last symbolic link is ELOOP */
 #define O_CLOEXEC       0x800000
+#define O_DIRECTORY     0x1000000       /* anything else is ENOTDIR */
 
 #define F_DUPFD         0
 #define F_GETFD         1
