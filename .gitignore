@@ -1,7 +1,7 @@
 # Prerequisites
 *.d
+# ... but not the directories of start-up scripts, or xbps's
 !/usr/share/xbps.d/
-# ... but not the directories of start-up scripts
 !**/rc.d/
 
 # Object files

@@ -9949,3 +9949,14 @@ in this tree, so `utiltest` checks the parts and the build root alone.
 **Not done:** the kernel still runs no `#!` scripts, so xbps-src names zsh
 wherever a script is started by another program; Belka's signing key; and
 checksums of base files, which the parts do not list.
+
+## The link-editor's changes for glibc (2026-12-21)
+
+`contrib/illumos-ld` moves on by four commits. Three let it link against
+glibc: indirect functions in shared objects, unwind entries after padding,
+and `-z noosabi`. Belka uses none of them. The fourth corrects the second:
+the unwind search table was sized by a count that still stopped at the
+first padding, so an `ld -r` object could have more entries written than
+there was room for. The kernel, libc and userland were linked with it by
+both compilers and pass every test, and Belka's own `ld`, built from it,
+builds lowdown.
