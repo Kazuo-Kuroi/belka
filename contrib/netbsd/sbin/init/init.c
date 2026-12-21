@@ -863,6 +863,16 @@ runetcrc(int trychroot)
 			}
 #endif /* CHROOT */
 
+#ifdef BELKA_SYSINSTALL
+		/*
+		 * A staged upgrade is applied before anything starts, by
+		 * sysinstall, which then starts the system again, or runs
+		 * /etc/rc itself if there was nothing it could do.
+		 */
+		if (runcom_mode == AUTOBOOT && access(_PATH_STAGING, F_OK) == 0)
+			(void)execl(_PATH_SYSINSTALL, "sysinstall", "-a", NULL);
+#endif
+
 		(void)execv(INIT_BSHELL, __UNCONST(argv));
 		stall("can't exec `%s' for `%s': %m", INIT_BSHELL, _PATH_RUNCOM);
 		_exit(5);	/* force single user mode */
