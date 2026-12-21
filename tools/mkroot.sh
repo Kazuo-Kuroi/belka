@@ -583,6 +583,7 @@ mkdir -p "$src/etc/dnscache/root/servers"
 if [ $test -eq 1 ]; then
         install_prog boottest usr/tests/boottest
         install_prog exectest usr/tests/exectest
+        install_prog tmpfsrace usr/tests/tmpfsrace
         install_prog swaptest usr/tests/swaptest
         install_prog waittest usr/tests/waittest
         install_prog proctest usr/tests/proctest

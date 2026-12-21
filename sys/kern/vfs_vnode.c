@@ -426,6 +426,7 @@ vn_rele_inactive(struct vnode *vp, int (*inact)(struct vnode *))
         }
         if ((vp->v_flag & VSHARE) == 0) {
                 vp->v_flag |= VINACT;
+                vp->v_ninact++;
                 spin_unlock(&vp->v_lock, s);
                 if (inact != NULL)
                         (void)inact(vp);
@@ -483,8 +484,29 @@ vn_inactive_done(struct vnode *vp)
 {
         int s = spin_lock(&vp->v_lock);
 
-        vp->v_flag &= ~(uint32_t)VINACT;
+        if (vp->v_ninact == 0)
+                panic("vn_inactive_done: vnode %p is not being inactivated",
+                    (void *)vp);
+        if (--vp->v_ninact == 0)
+                vp->v_flag &= ~(uint32_t)VINACT;
         spin_unlock(&vp->v_lock, s);
+}
+
+/*
+ * Whether a private vnode has no references, and no VOP_INACTIVE under
+ * way but the caller's own (mine: 1 from VOP_INACTIVE, else 0). Another
+ * one dropped its reference but has yet to take the file system's lock,
+ * and will use the vnode then. The caller holds the lock under which
+ * its file system finds the vnode.
+ */
+int
+vn_unused(struct vnode *vp, uint32_t mine)
+{
+        int s = spin_lock(&vp->v_lock);
+        int r = vp->v_count == 0 && vp->v_ninact == mine;
+
+        spin_unlock(&vp->v_lock, s);
+        return r;
 }
 
 /*

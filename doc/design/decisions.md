@@ -9991,3 +9991,18 @@ A script for an interpreter Belka lacks (`#!/bin/bash`) now fails, with
 work.
 
 dhcpcd's change for its hook, and xbps-src's naming of zsh, are undone.
+
+## Private vnodes: releases under way are counted (2026-12-21)
+
+**The fault:** a thread dropped a tmpfs file's last reference and, before
+it had `tm_lock` in `VOP_INACTIVE`, another looked the file up, removed or
+replaced its name, dropped the reference in turn and freed the node. The
+first then used freed memory, and the kernel panicked. A boot test met it
+once; `usr/tests/tmpfsrace.c` brings it about in a minute or less.
+
+**Chosen:** `v_ninact` counts the `VOP_INACTIVE`s under way on a private
+vnode. tmpfs frees a node only if `vn_unused()` finds no reference and no
+such call but its own; the last of them frees it. The name cache is purged
+before that is asked, as it is the only other source of references.
+A pty's slave had a narrower fault of the kind: it let go of `pty_lock`
+before it was done with the vnode.

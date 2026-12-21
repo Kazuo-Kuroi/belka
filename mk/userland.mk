@@ -1770,6 +1770,13 @@ $(SYS_OBJ)/swaptest.o: usr/tests/swaptest.c $(MLIBC)
 $(SYS_DIR)/swaptest: $(SYS_OBJ)/swaptest.o $(SYS_DYNDEPS)
 	$(call SYS_DYNLINK,$<)
 
+$(SYS_OBJ)/tmpfsrace.o: usr/tests/tmpfsrace.c $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+
+$(SYS_DIR)/tmpfsrace: $(SYS_OBJ)/tmpfsrace.o $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$<)
+
 $(SYS_OBJ)/exectest.o: usr/tests/exectest.c $(MLIBC)
 	@mkdir -p $(dir $@)
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
