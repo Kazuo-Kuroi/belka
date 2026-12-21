@@ -1,0 +1,26 @@
+xbps for Belka
+==============
+
+Source: https://github.com/void-linux/xbps, commit
+b8345365a4614c0d343089a37c03b3249723a6f8 (2026-11-03, 43 commits after
+0.60.7).
+
+Licence: two-clause BSD (LICENSE), and the like for the parts from
+others (3RDPARTY, LICENSE.3RDPARTY): libfetch, proplib and small files
+from NetBSD, uthash.
+
+Imported unchanged: lib/ (with libfetch in lib/fetch and proplib in
+lib/portableproplib), include/, the programs in bin/ and their manual
+pages, xbps.7, xbps.d.5 and the sample configuration from data/, and
+the notices, NEWS and README.md.
+
+Left out:
+- lib/pubkey2fp.c, the fingerprint of an RSA key: its notice reserves
+  all rights and grants no licence.
+- xbps-uchroot and xbps-uunshare, over Linux's namespaces: bindroot(8)
+  takes their place for building.
+- configure, the makefiles, lib/compat but for humanize_number.c (libc
+  has the rest), and lib/pkgdb_conversion.c, which upstream does not
+  build.
+- Void's repositories and its key, the shell completions, doc/ and
+  tests/ (which need Kyua and ATF).
