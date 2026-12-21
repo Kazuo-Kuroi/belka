@@ -138,7 +138,7 @@ unmappedaddr(struct sockaddr_in6 *sin6, socklen_t *len)
 	sin4->sin_port = port;
 	sin4->sin_family = AF_INET;
 	*len = sizeof(struct sockaddr_in);
-#ifndef __linux__
+#ifdef HAVE_SA_LEN /* Belka: as common.h has it */
 	sin4->sin_len = sizeof(struct sockaddr_in);
 #endif
 }

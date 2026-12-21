@@ -1125,6 +1125,7 @@ check "swap -s, none" "total: 0k bytes allocated + 0k reserved = 0k used, 0k ava
 check "swap -l, none" "swap: no swap devices configured" swap -l
 
 . /usr/tests/signify.sh
+. /usr/tests/xbps.sh
 
 . /usr/tests/buildtools.sh
 

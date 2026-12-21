@@ -147,6 +147,10 @@ install_prog chsh usr/bin/chsh
 install_prog getopt usr/bin/getopt
 install_prog nproc usr/bin/nproc
 install_prog signify usr/bin/signify
+for name in alternatives checkvers create dgraph digest fbulk fetch install \
+    pkgdb query reconfigure remove rindex uhelper; do
+        install_prog xbps-$name usr/bin/xbps-$name
+done
 install_prog pkgconf usr/bin/pkgconf
 ln "$src/usr/bin/pkgconf" "$src/usr/bin/pkg-config"
 install_prog bsdtar usr/bin/bsdtar
@@ -272,6 +276,9 @@ cp contrib/monocypher/LICENCE.md contrib/monocypher/AUTHORS.md \
     contrib/monocypher/README.belka "$src/usr/share/licenses/monocypher/"
 cp contrib/openbsd/NOTICE contrib/openbsd/README.belka \
     "$src/usr/share/licenses/signify/"
+mkdir -p "$src/usr/share/licenses/xbps"
+cp contrib/xbps/LICENSE contrib/xbps/LICENSE.3RDPARTY contrib/xbps/3RDPARTY \
+    contrib/xbps/README.belka "$src/usr/share/licenses/xbps/"
 ln "$src/usr/bin/mksh" "$src/usr/bin/sh"
 # /sbin's own static copies, apart from /usr's, for recovery.
 install_prog mksh sbin/sh
@@ -485,6 +492,24 @@ for name in gunzip gzcat zcat; do
         ln "$src/usr/share/man/man1/gzip.1" "$src/usr/share/man/man1/$name.1"
 done
 
+# xbps's pages and sample configuration, with Belka's paths (mk/xbps.mk)
+# for upstream's, and without https or Void's mirrors.
+mkdir -p "$src/usr/share/xbps.d" "$src/usr/share/man/man7"
+for page in contrib/xbps/bin/*/*.1 contrib/xbps/data/xbps.7 \
+    contrib/xbps/data/xbps.d.5 contrib/xbps/data/xbps.conf; do
+        case $page in
+        *.conf) dest=usr/share/xbps.d ;;
+        *)      dest=usr/share/man/man${page##*.} ;;
+        esac
+        sed -e 's,/etc/xbps\.d,/etc/opt/xbps.d,g' \
+            -e 's,var/db/xbps,var/opt/xbps,g' \
+            -e 's,var/cache/xbps,var/opt/xbps/cache,g' \
+            -e 's/ftp, http or https/ftp or http/' \
+            -e '/^#.*repository=https:/d' \
+            -e 's|https://repo-default.voidlinux.org/current|http://repo.example.org/current|' \
+            -e '/REPOSITORY MIRRORS/,/xmirror/d' \
+            "$page" > "$src/$dest/${page##*/}"
+done
 for name in less mandoc pax zlib diff patch; do
         mkdir -p "$src/usr/share/licenses/$name"
 done
@@ -577,6 +602,7 @@ if [ $test -eq 1 ]; then
         cp usr/tests/exectest.c "$src/usr/tests/"
         cp usr/tests/utiltest.sh usr/tests/compiler.sh usr/tests/buildtools.sh \
             usr/tests/fattest.sh usr/tests/partest.sh usr/tests/signify.sh \
+            usr/tests/xbps.sh \
             "$src/usr/tests/"
         install_prog pksigtest usr/tests/pksigtest
         mkdir -p "$src/usr/tests/signify"

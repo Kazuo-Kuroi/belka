@@ -963,7 +963,9 @@ _prop_object_internalize_map_file(const char *fname)
 		_PROP_FREE(mf, M_TEMP);
 		return (NULL);
 	}
+#ifndef __belka__ /* Belka: libc has no call under it yet */
 	(void)posix_madvise(mf->poimf_xml, mf->poimf_mapsize, POSIX_MADV_SEQUENTIAL);
+#endif
 
 	if (need_guard) {
 		if (mmap(mf->poimf_xml + mf->poimf_mapsize,
@@ -989,7 +991,9 @@ _prop_object_internalize_unmap_file(
     struct _prop_object_internalize_mapped_file *mf)
 {
 
+#ifndef __belka__ /* Belka: libc has no call under it yet */
 	(void)posix_madvise(mf->poimf_xml, mf->poimf_mapsize, POSIX_MADV_DONTNEED);
+#endif
 	(void)munmap(mf->poimf_xml, mf->poimf_mapsize);
 	_PROP_FREE(mf, M_TEMP);
 }

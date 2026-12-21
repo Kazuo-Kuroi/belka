@@ -90,7 +90,9 @@
  * @def XBPS_CACHE_PATH
  * Default cache PATH to store downloaded binpkgs.
  */
+#ifndef XBPS_CACHE_PATH /* Belka: set as the others are */
 #define XBPS_CACHE_PATH		"var/cache/xbps"
+#endif
 
 /**
  * @def XBPS_PKGDB

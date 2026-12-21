@@ -9767,3 +9767,43 @@ path and from a directory descriptor, with creation and O_EXCL, on the
 root file system and through a loopback mount; and a process that keeps
 changing a name between a file and a link while another opens it with
 O_NOFOLLOW, which must never get the link's target.
+
+## xbps built, without OpenSSL (2026-12-20)
+
+xbps (`contrib/xbps`, two-clause BSD) is imported and built by
+`mk/xbps.mk`, without its configure script: libxbps and libarchive are
+linked into each of its fourteen programs.
+
+- **Its paths are /opt's**: the package database is in `/var/opt/xbps`,
+  downloaded packages in `/var/opt/xbps/cache`, the administrator's
+  configuration in `/etc/opt/xbps.d`. The base's defaults are in
+  `/usr/share/xbps.d`, which holds only a commented sample: no
+  repository is set. The base does not make the directories under
+  `/etc/opt` and `/var/opt`, so clearing those trees still leaves the
+  base as it was. The manual pages get these paths as the image is made.
+- **Nothing yet keeps a package under /opt.** xbps unpacks whatever
+  paths a package has.
+- **Hashes are libsig's.** A small header stands in for OpenSSL's
+  `sha.h`, so xbps's own sources did not change for it.
+- **There is no TLS.** libfetch does HTTP, FTP and files. An https URL
+  is refused by name before any connection is made, a redirect to one
+  included.
+- **No signature is good until the ed25519 ones** (phase 3). The RSA
+  code is not built; its stand-ins find every signature bad, import no
+  key and refuse to sign. xbps installs from a remote repository only
+  on a good signature, so it refuses to. From a local repository, a
+  path, it checks the SHA-256 in the index, as upstream does, and that
+  works in full. The index of a remote repository is still fetched and
+  read unsigned, for searching.
+- **One upstream file is left out for its licence**: `pubkey2fp.c`
+  reserves all rights and grants nothing. ed25519 keys do not need it.
+- **libc exports `fdatasync` and `posix_madvise` with no system call
+  under them**, and each complains when called. xbps uses `fsync` for
+  the first and goes without the second, which is only advice.
+
+**Tests** (`usr/tests/xbps.sh`, in utiltest): packages made, indexed
+and searched; installed under /opt with a dependency; a changed file
+found and put back; an update that keeps a changed configuration file
+and removes a file the new version lacks; a package that is not the one
+indexed refused; removal; fetching by HTTP and from a file; https, and
+a remote package with no signature or a forged one, refused.

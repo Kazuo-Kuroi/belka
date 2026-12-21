@@ -726,6 +726,18 @@ http_connect(struct url *URL, struct url *purl, const char *flags, int *cached)
 	int val;
 #endif
 
+#ifndef WITH_SSL
+	/* Belka: refused by name, before any connection is made. */
+	static struct fetcherr nossl_errlist[] = {
+		{ -1,	FETCH_URL,	"https is not supported, use http" }
+	};
+
+	if (strcasecmp(URL->scheme, SCHEME_HTTPS) == 0) {
+		fetch_seterr(nossl_errlist, 0);
+		return (NULL);
+	}
+#endif
+
 #ifdef INET6
 	af = AF_UNSPEC;
 #else

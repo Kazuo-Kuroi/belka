@@ -9,7 +9,7 @@ Licence: two-clause BSD (LICENSE), and the like for the parts from
 others (3RDPARTY, LICENSE.3RDPARTY): libfetch, proplib and small files
 from NetBSD, uthash.
 
-Imported unchanged: lib/ (with libfetch in lib/fetch and proplib in
+Imported: lib/ (with libfetch in lib/fetch and proplib in
 lib/portableproplib), include/, the programs in bin/ and their manual
 pages, xbps.7, xbps.d.5 and the sample configuration from data/, and
 the notices, NEWS and README.md.
@@ -24,3 +24,15 @@ Left out:
   build.
 - Void's repositories and its key, the shell completions, doc/ and
   tests/ (which need Kyua and ATF).
+
+Changed since, each marked "Belka":
+- include/xbps.h.in: XBPS_CACHE_PATH can be set, as the other paths can.
+- lib/fetch/http.c: https:// is refused by name (there is no TLS).
+- lib/fetch/common.h, lib/fetch/ftp.c: Belka's sockaddr has no length.
+- lib/portableproplib/prop_object.c: no posix_madvise.
+
+Built by mk/xbps.mk, with SHA-256 from libsig for OpenSSL's
+(usr/lib/compat/xbps). In place of lib/verifysig.c, lib/pubkey2fp.c and
+bin/xbps-rindex/sign.c, RSA through OpenSSL, are nosig.c and nosign.c
+there. The manual pages and xbps.conf get Belka's paths as they are
+installed (tools/mkroot.sh).
