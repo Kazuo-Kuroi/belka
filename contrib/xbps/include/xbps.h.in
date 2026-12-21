@@ -583,6 +583,8 @@ struct xbps_handle {
 	xbps_dictionary_t pkgdb_revdeps;
 	xbps_dictionary_t vpkgd;
 	xbps_dictionary_t vpkgd_conf;
+	/* Belka: the base's parts, by name: in pkgdb, never on disk. */
+	xbps_dictionary_t based;
 	/**
 	 * @var pkgdb
 	 *
@@ -2008,6 +2010,12 @@ int xbps_pkg_is_installed(struct xbps_handle *xhp, const char *pkg);
  * @return True if the package is ignored, false otherwise.
  */
 bool xbps_pkg_is_ignored(struct xbps_handle *xhp, const char *pkg);
+
+/**
+ * Belka: returns true if the package, by name, is a part of the base
+ * system: shown as installed, and never changed.
+ */
+bool xbps_pkg_is_base(struct xbps_handle *xhp, const char *pkgname);
 
 /**
  * Returns true if binary package exists in cachedir or in a local repository,

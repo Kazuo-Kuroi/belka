@@ -115,6 +115,11 @@ xbps_configure_pkg(struct xbps_handle *xhp,
 		return ENOENT;
 	}
 
+	/* Belka: a part of the base has nothing to configure. */
+	if (xbps_dictionary_get_cstring_nocopy(pkgd, "pkgname", &p) &&
+	    xbps_pkg_is_base(xhp, p))
+		return 0;
+
 	rv = xbps_pkg_state_dictionary(pkgd, &state);
 	xbps_dbg_printf("%s: state %d rv %d\n", pkgver, state, rv);
 	if (rv != 0) {

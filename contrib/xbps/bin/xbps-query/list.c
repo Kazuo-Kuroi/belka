@@ -91,15 +91,19 @@ list_pkgs_in_dict(struct xbps_handle *xhp UNUSED,
 }
 
 int
-list_manual_pkgs(struct xbps_handle *xhp UNUSED,
+list_manual_pkgs(struct xbps_handle *xhp,
 		 xbps_object_t obj,
 		 const char *key UNUSED,
 		 void *arg UNUSED,
 		 bool *loop_done UNUSED)
 {
-	const char *pkgver = NULL;
+	const char *pkgver = NULL, *pkgname;
 	bool automatic = false;
 
+	/* Belka: nobody asked for the base. */
+	if (xbps_dictionary_get_cstring_nocopy(obj, "pkgname", &pkgname) &&
+	    xbps_pkg_is_base(xhp, pkgname))
+		return 0;
 	xbps_dictionary_get_bool(obj, "automatic-install", &automatic);
 	if (automatic == false) {
 		xbps_dictionary_get_cstring_nocopy(obj, "pkgver", &pkgver);

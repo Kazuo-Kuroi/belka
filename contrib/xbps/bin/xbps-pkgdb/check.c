@@ -96,6 +96,10 @@ check_pkg(struct xbps_handle *xhp,
 			return 0;
 		}
 	}
+	/* Belka: the base's files are not xbps's to check. */
+	if (xbps_dictionary_get_cstring_nocopy(opkgd, "pkgname", &sha256) &&
+	    xbps_pkg_is_base(xhp, sha256))
+		return 0;
 	/*
 	 * Check pkg files metadata signature.
 	 */

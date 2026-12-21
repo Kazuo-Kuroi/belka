@@ -147,6 +147,10 @@ remove_pkg(struct xbps_handle *xhp, const char *pkgname, bool recursive)
 	} else if (rv == ENOENT) {
 		printf("Package `%s' is not currently installed.\n", pkgname);
 		return rv;
+	} else if (rv == EPERM) {
+		xbps_error_printf("`%s' is a part of the base system: "
+		    "not removed.\n", pkgname);
+		return rv;
 	} else if (rv != 0) {
 		xbps_error_printf("Failed to queue `%s' for removing: %s\n",
 		    pkgname, strerror(rv));

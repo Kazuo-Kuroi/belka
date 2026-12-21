@@ -347,6 +347,8 @@ install_new_pkg(struct xbps_handle *xhp, const char *pkg, bool force)
 		xbps_error_printf("Package `%s' already installed.\n", pkg);
 	else if (rv == ENOENT)
 		xbps_error_printf("Package '%s' not found in repository pool.\n", pkg);
+	else if (rv == EPERM)	/* Belka */
+		xbps_error_printf("`%s' is a part of the base system: not changed.\n", pkg);
 	else if (rv == ENOTSUP)
 		xbps_error_printf("No repositories currently registered!\n");
 	else if (rv == ENXIO)
@@ -370,6 +372,8 @@ update_pkg(struct xbps_handle *xhp, const char *pkg, bool force)
 		fprintf(stderr, "Package '%s' is up to date.\n", pkg);
 	else if (rv == ENOENT)
 		xbps_error_printf("Package '%s' not found in repository pool.\n", pkg);
+	else if (rv == EPERM)	/* Belka */
+		xbps_error_printf("`%s' is a part of the base system: not changed.\n", pkg);
 	else if (rv == ENODEV)
 		xbps_error_printf("Package '%s' not installed.\n", pkg);
 	else if (rv == ENOTSUP)

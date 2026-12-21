@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+Copyright (c) 2026 Setsuna Software L.C.
+Created: 2026-12-20
+SPDX-License-Identifier: MIT
+
+A part of the base system as xbps shows it, always installed. A program
+with no version of its own has the base's.
+-->
+<plist version="1.0">
+<dict>
+	<key>pkgver</key>
+	<string>compiler-@RELEASE@_1</string>
+	<key>short_desc</key>
+	<string>Belka: the C and C++ compilers and the assembler</string>
+	<key>license</key>
+	<string>GPL-3.0-or-later</string>
+	<key>provides</key>
+	<array>
+		<string>gcc-14.2.0_1</string>
+	</array>
+	<!-- Empty: libc has what they are named for. gcc itself needs libm.so. -->
+	<key>shlib-provides</key>
+	<array>
+		<string>libdl.so</string>
+		<string>libm.so</string>
+		<string>libpthread.so</string>
+		<string>libresolv.so</string>
+		<string>librt.so</string>
+		<string>libssp.so</string>
+		<string>libssp_nonshared.so</string>
+		<string>libutil.so</string>
+	</array>
+</dict>
+</plist>

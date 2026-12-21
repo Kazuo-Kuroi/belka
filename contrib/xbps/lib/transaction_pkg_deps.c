@@ -215,6 +215,25 @@ repo_deps(struct xbps_handle *xhp,
 				foundvpkg = true;
 			}
 		}
+		/*
+		 * Belka: a part of the base satisfies the dependency as it
+		 * is, or not at all: no package takes its place.
+		 */
+		if (curpkgd != NULL &&
+		    xbps_dictionary_get_cstring_nocopy(curpkgd, "pkgname", &pkgver_q) &&
+		    xbps_pkg_is_base(xhp, pkgver_q)) {
+			xbps_dictionary_get_cstring_nocopy(curpkgd, "pkgver", &pkgver_q);
+			if (foundvpkg ? xbps_match_virtual_pkg_in_dict(curpkgd, reqpkg) :
+			    xbps_pkgpattern_match(pkgver_q, reqpkg) == 1) {
+				xbps_dbg_printf_append("[base] satisfied by `%s'.\n", pkgver_q);
+				continue;
+			}
+			rv = add_missing_reqdep(xhp, reqpkg);
+			if (rv != 0 && rv != EEXIST)
+				break;
+			rv = 0;
+			continue;
+		}
 		if (xhp->flags & XBPS_FLAG_DOWNLOAD_ONLY) {
 			/*
 			 * if XBPS_FLAG_DOWNLOAD_ONLY always assume

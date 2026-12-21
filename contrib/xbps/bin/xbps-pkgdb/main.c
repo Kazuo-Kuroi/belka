@@ -59,10 +59,15 @@ static int
 change_pkg_mode(struct xbps_handle *xhp, const char *pkgname, const char *mode)
 {
 	xbps_dictionary_t pkgd;
+	const char *name;
 
 	pkgd = xbps_pkgdb_get_pkg(xhp, pkgname);
 	if (pkgd == NULL)
 		return errno;
+	/* Belka: a part of the base has no mode to change. */
+	if (xbps_dictionary_get_cstring_nocopy(pkgd, "pkgname", &name) &&
+	    xbps_pkg_is_base(xhp, name))
+		return EPERM;
 
 	if (strcmp(mode, "auto") == 0)
 		xbps_dictionary_set_bool(pkgd, "automatic-install", true);

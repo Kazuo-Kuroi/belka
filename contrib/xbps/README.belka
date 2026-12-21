@@ -36,6 +36,11 @@ Changed since, each marked "Belka":
   file:// is remote. In lib/repo.c, the lock's own descriptor is closed.
 - bin/xbps-install, bin/xbps-query, bin/xbps-rindex: the same, in what
   they ask, list and sign; and in their manual pages and xbps.7.
+- lib/pkgdb.c, the transaction code, bin/xbps-install, bin/xbps-pkgdb,
+  bin/xbps-query, bin/xbps-remove: the parts of the base system, read
+  from /usr/share/xbps.d/base, are packages always installed that nothing
+  updates, replaces, holds or removes, and are never written to the
+  package database.
 
 Built by mk/xbps.mk, with SHA-256 from libsig for OpenSSL's
 (usr/lib/compat/xbps). In place of lib/verifysig.c, lib/pubkey2fp.c and

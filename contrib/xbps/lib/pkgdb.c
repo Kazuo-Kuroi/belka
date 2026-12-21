@@ -27,6 +27,7 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -113,6 +114,153 @@ xbps_pkgdb_unlock(struct xbps_handle *xhp)
 		return;
 	close(xhp->lock_fd);
 	xhp->lock_fd = -1;
+}
+
+/*
+ * Belka: the parts of the base system, one to a file, base/NAME.plist in
+ * the system's configuration directory, as the base installs them. Each
+ * is put in the package database as it is read, as an installed package,
+ * and taken out before it is written, so what is known of the base is
+ * always what is there now. A file says what a package can depend on and
+ * no more: only these properties are taken.
+ */
+static xbps_dictionary_t
+base_read(const char *path, const char *name)
+{
+	static const char *const props[] = {
+		"pkgver", "short_desc", "architecture", "homepage",
+		"license", "provides", "shlib-provides",
+	};
+	xbps_dictionary_t filed, pkgd;
+	const char *pkgver, *desc;
+	char pkgname[XBPS_NAME_SIZE];
+
+	if ((filed = xbps_dictionary_internalize_from_file(path)) == NULL)
+		return NULL;
+	if ((pkgd = xbps_dictionary_create()) == NULL)
+		goto out;
+	for (size_t i = 0; i < sizeof(props) / sizeof(props[0]); i++) {
+		xbps_object_t obj = xbps_dictionary_get(filed, props[i]);
+
+		if (obj != NULL && !xbps_dictionary_set(pkgd, props[i], obj))
+			goto bad;
+	}
+	if (!xbps_dictionary_get_cstring_nocopy(pkgd, "pkgver", &pkgver) ||
+	    !xbps_dictionary_get_cstring_nocopy(pkgd, "short_desc", &desc) ||
+	    !xbps_pkg_name(pkgname, sizeof(pkgname), pkgver) ||
+	    strcmp(pkgname, name) != 0 ||
+	    !xbps_dictionary_set_cstring(pkgd, "pkgname", pkgname) ||
+	    !xbps_dictionary_set_bool(pkgd, "base", true) ||
+	    xbps_set_pkg_state_dictionary(pkgd, XBPS_PKG_STATE_INSTALLED) != 0)
+		goto bad;
+out:
+	xbps_object_release(filed);
+	return pkgd;
+bad:
+	xbps_object_release(pkgd);
+	pkgd = NULL;
+	goto out;
+}
+
+static int
+base_load(struct xbps_handle *xhp)
+{
+	char dir[PATH_MAX], path[PATH_MAX], name[XBPS_NAME_SIZE];
+	struct dirent *dp;
+	DIR *dirp;
+
+	if (xhp->based != NULL)
+		return 0;
+	if ((xhp->based = xbps_dictionary_create()) == NULL)
+		return xbps_error_oom();
+	if (xbps_path_join(dir, sizeof(dir), xhp->sysconfdir, "base",
+	    (char *)NULL) == -1)
+		return -ENAMETOOLONG;
+	if ((dirp = opendir(dir)) == NULL) {
+		if (errno == ENOENT)
+			return 0;
+		return xbps_error_errno(errno, "failed to open %s: %s\n",
+		    dir, strerror(errno));
+	}
+	while ((dp = readdir(dirp)) != NULL) {
+		size_t len = strlen(dp->d_name);
+		xbps_dictionary_t pkgd;
+
+		if (len <= 6 || len - 6 >= sizeof(name) ||
+		    strcmp(dp->d_name + len - 6, ".plist") != 0)
+			continue;
+		memcpy(name, dp->d_name, len - 6);
+		name[len - 6] = '\0';
+		if (xbps_path_join(path, sizeof(path), dir, dp->d_name,
+		    (char *)NULL) == -1 ||
+		    (pkgd = base_read(path, name)) == NULL) {
+			xbps_warn_printf("%s/%s: not a part of the base, "
+			    "ignored\n", dir, dp->d_name);
+			continue;
+		}
+		if (!xbps_dictionary_set(xhp->based, name, pkgd)) {
+			xbps_object_release(pkgd);
+			closedir(dirp);
+			return xbps_error_oom();
+		}
+		xbps_object_release(pkgd);
+	}
+	closedir(dirp);
+	return 0;
+}
+
+/*
+ * The base's parts into the database, or out of it. A package that was
+ * installed before the base had a part of its name is left as it is, and
+ * the part is not shown: its record would be lost otherwise.
+ */
+static int
+base_merge(struct xbps_handle *xhp)
+{
+	xbps_array_t names;
+	int rv;
+
+	if ((rv = base_load(xhp)) != 0)
+		return -rv;
+	names = xbps_dictionary_all_keys(xhp->based);
+	for (unsigned int i = 0; i < xbps_array_count(names); i++) {
+		const char *name = xbps_dictionary_keysym_cstring_nocopy(
+		    xbps_array_get(names, i));
+
+		if (xbps_dictionary_get(xhp->pkgdb, name) != NULL) {
+			xbps_warn_printf("%s: an installed package has the "
+			    "name of a part of the base system\n", name);
+			xbps_dictionary_remove(xhp->based, name);
+		} else if (!xbps_dictionary_set(xhp->pkgdb, name,
+		    xbps_dictionary_get(xhp->based, name))) {
+			xbps_object_release(names);
+			return ENOMEM;
+		}
+	}
+	if (names)
+		xbps_object_release(names);
+	return 0;
+}
+
+static void
+base_strip(struct xbps_handle *xhp)
+{
+	xbps_array_t names = xbps_dictionary_all_keys(xhp->based);
+
+	for (unsigned int i = 0; i < xbps_array_count(names); i++)
+		xbps_dictionary_remove(xhp->pkgdb,
+		    xbps_dictionary_keysym_cstring_nocopy(
+		    xbps_array_get(names, i)));
+	if (names)
+		xbps_object_release(names);
+}
+
+bool
+xbps_pkg_is_base(struct xbps_handle *xhp, const char *pkgname)
+{
+	if (xbps_pkgdb_init(xhp) != 0 || xhp->based == NULL)
+		return false;
+	return xbps_dictionary_get(xhp->based, pkgname) != NULL;
 }
 
 static int
@@ -296,6 +444,7 @@ xbps_pkgdb_update(struct xbps_handle *xhp, bool flush, bool update)
 		return cached_rv;
 
 	if (xhp->pkgdb && flush) {
+		base_strip(xhp);
 		pkgdb_storage = xbps_dictionary_internalize_from_file(xhp->pkgdb_plist);
 		if (pkgdb_storage == NULL ||
 		    !xbps_dictionary_equals(xhp->pkgdb, pkgdb_storage)) {
@@ -330,6 +479,15 @@ xbps_pkgdb_update(struct xbps_handle *xhp, bool flush, bool update)
 
 		cached_rv = rv = errno;
 	}
+	/* Belka: no database yet, but there is the base. */
+	if (xhp->pkgdb != NULL) {
+		int r = base_merge(xhp);
+
+		if (r != 0)
+			cached_rv = rv = r;
+		else if (rv == ENOENT && xbps_dictionary_count(xhp->pkgdb) > 0)
+			cached_rv = rv = 0;
+	}
 
 	return rv;
 }
@@ -342,6 +500,8 @@ xbps_pkgdb_release(struct xbps_handle *xhp)
 	xbps_pkgdb_unlock(xhp);
 	if (xhp->pkgdb)
 		xbps_object_release(xhp->pkgdb);
+	if (xhp->based)
+		xbps_object_release(xhp->based);
 	xbps_dbg_printf("[pkgdb] released ok.\n");
 }
 

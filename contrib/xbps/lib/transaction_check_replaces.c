@@ -100,6 +100,9 @@ xbps_transaction_check_replaces(struct xbps_handle *xhp, xbps_array_t pkgs)
 				xbps_object_iterator_release(iter);
 				return false;
 			}
+			/* Belka: nothing replaces a part of the base. */
+			if (xbps_pkg_is_base(xhp, curpkgname))
+				continue;
 			/*
 			 * Check that we are not replacing the same package,
 			 * due to virtual packages.

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+Copyright (c) 2026 Setsuna Software L.C.
+Created: 2026-12-20
+SPDX-License-Identifier: MIT
+
+A part of the base system as xbps shows it, always installed. A program
+with no version of its own has the base's.
+-->
+<plist version="1.0">
+<dict>
+	<key>pkgver</key>
+	<string>ukiyoe-@RELEASE@_1</string>
+	<key>short_desc</key>
+	<string>Belka: the Ukiyo-e display server and desktop</string>
+	<key>license</key>
+	<string>MIT</string>
+</dict>
+</plist>

@@ -129,6 +129,32 @@ To synchronize configured remote repositories locally, use
 
 Repositories are created and managed with
 .Xr xbps-rindex 1 .
+.Sh THE BASE SYSTEM
+Belka's base system is not made of packages, but
+.Nm xbps
+shows its parts as packages that are always installed:
+.Sy world ,
+.Sy kernel ,
+.Sy ukiyoe ,
+.Sy compiler
+and
+.Sy bintools ,
+those that this system has.
+Their version is the system's release.
+A package can depend on a part
+.Pq Ql world>=0.3 ,
+on something a part provides
+.Pq Ql make>=4 ,
+or on a shared library in one.
+.Pp
+No package operation changes a part: it is not updated, replaced, held,
+reinstalled or removed, by force or otherwise, and a package that needs a
+newer one is not installed.
+The base system is updated as a whole, by other means.
+.Pp
+A part is described by a property list in
+.Pa /usr/share/xbps.d/base ,
+which comes with the system and is not to be edited.
 .Sh FILES
 .Bl -tag -width /var/db/xbps/.<pkgname>-files.plist
 .It Ar /etc/xbps.d

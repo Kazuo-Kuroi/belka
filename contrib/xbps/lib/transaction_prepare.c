@@ -341,6 +341,23 @@ xbps_transaction_prepare(struct xbps_handle *xhp)
 	xbps_object_release(edges);
 
 	/*
+	 * Belka: whatever way a part of the base got into the transaction,
+	 * it goes no further.
+	 */
+	for (i = 0; i < xbps_array_count(pkgs); i++) {
+		const char *pkgname;
+
+		if (!xbps_dictionary_get_cstring_nocopy(xbps_array_get(pkgs, i),
+		    "pkgname", &pkgname))
+			return EINVAL;
+		if (xbps_pkg_is_base(xhp, pkgname)) {
+			xbps_error_printf("`%s' is a part of the base system\n",
+			    pkgname);
+			return EPERM;
+		}
+	}
+
+	/*
 	 * Do not perform any checks if XBPS_FLAG_DOWNLOAD_ONLY
 	 * is set. We just need to download the archives (dependencies).
 	 */

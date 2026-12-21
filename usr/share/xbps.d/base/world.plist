@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+Copyright (c) 2026 Setsuna Software L.C.
+Created: 2026-12-20
+SPDX-License-Identifier: MIT
+
+A part of the base system as xbps shows it, always installed. A program
+with no version of its own has the base's.
+-->
+<plist version="1.0">
+<dict>
+	<key>pkgver</key>
+	<string>world-@RELEASE@_1</string>
+	<key>short_desc</key>
+	<string>Belka: libc, shells, utilities and services</string>
+	<key>license</key>
+	<string>custom:various</string>
+	<key>provides</key>
+	<array>
+		<string>make-4.4.1_1</string>
+		<string>bmake-@RELEASE@_1</string>
+		<string>m4-@RELEASE@_1</string>
+		<string>flex-2.6.4_1</string>
+		<string>byacc-20210109_1</string>
+		<string>pkgconf-2.5.1_1</string>
+		<string>pkg-config-2.5.1_1</string>
+		<string>bsdtar-3.8.11_1</string>
+		<string>xz-5.8.5_1</string>
+		<string>zstd-1.6.0_1</string>
+		<string>zsh-5.9_1</string>
+		<string>mksh-59_1</string>
+		<string>tcsh-6.24.16_1</string>
+		<string>file-5.46_1</string>
+		<string>mandoc-1.14.6_1</string>
+		<string>samurai-1.3_1</string>
+		<string>muon-0.7.1_1</string>
+		<string>tzdata-2026f_1</string>
+	</array>
+	<key>shlib-provides</key>
+	<array>
+		<string>libc.so.1</string>
+		<string>libmagic.so.1</string>
+	</array>
+</dict>
+</plist>

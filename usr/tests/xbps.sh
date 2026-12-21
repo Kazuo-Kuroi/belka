@@ -50,7 +50,7 @@ check "xbps: the package's program" "hello, one" /opt/bin/xbhello
 check "xbps: its dependency's" "the library" /opt/bin/xblib
 check "xbps: its INSTALL script ran" "xbhello 1.0_1" cat /var/opt/xbhello.ran
 check "xbps: installed packages" "ii xbhello-1.0_1 A test, hello, one
-ii xblib-1.0_1   A test, the library" sh -c "xbps-query -l | sed 's/ *\$//'"
+ii xblib-1.0_1 A test, the library" sh -c "xbps-query -l | grep 'A test' | sed 's/  */ /g; s/ *\$//'"
 check "xbps: the one asked for" "xbhello-1.0_1" xbps-query -m
 check "xbps: a file's package" "xbhello-1.0_1: /opt/bin/xbhello (regular file)" xbps-query -o /opt/bin/xbhello
 check "xbps: dependencies" "xblib>=1.0_1" xbps-query -x xbhello
@@ -81,7 +81,68 @@ status "xbps-remove -R" 0 xbps-remove -R -y xbhello
 status "xbps: another package's file refused" 0 sh -c "! xbps-install -i -R '$repo' -y xblib && ! test -e /opt/bin/xblib"
 cp kept.xbps "$repo"/xblib-1.0_1.noarch.xbps
 status "xbps: both removed" 1 sh -c "test -e /opt/bin/xbhello || test -e /opt/bin/xblib"
-check "xbps: nothing installed" "" xbps-query -l
+
+# The base's parts are packages that are always installed as they are:
+# they satisfy what a package needs, and nothing changes them. base_same
+# checks that after what came before, none is in the database's file.
+rel=$(uname -r)
+mainrepo=$repo
+repo=$xd/baserepo
+mkdir "$repo"
+world=world-${rel}_1
+base_same() {
+        check "xbps: the base after $1" "$world" xbps-query -p pkgver world
+        status "xbps: not in the file after $1" 1 grep -q '<key>world</key>' /var/opt/xbps/pkgdb-0.38.plist
+}
+check "xbps: the base is shown" "ii $world Belka: libc, shells, utilities and services" \
+    sh -c "xbps-query -l | grep ' world-' | sed 's/  */ /g; s/ *\$//'"
+check "xbps: its libraries are all named" "$(cd /usr/lib64 && ls -d *.so.[0-9] | grep -v '^ld\.so')" \
+    sh -c "xbps-query -p shlib-provides world | tr ' ' '\n' | sort"
+[ ! -e /usr/share/xbps.d/base/compiler.plist ] ||
+    check "xbps: the compiler's libraries are all named" \
+    "$(cd /usr/lib64 && ls *.so | grep -v '^libc\.so' | grep -v '^libmagic\.so')" \
+    sh -c "xbps-query -p shlib-provides compiler | tr ' ' '\n' | sort"
+check "xbps: the base is nobody's request" "" sh -c "xbps-query -m | sed -n '/world/p'"
+status "xbps-create, needing the base" 0 mkpkg xbbase-1.0_1 "on the base" \
+    -D "world>=$rel pkg-config>=2 make>=4" --shlib-requires "libc.so.1 libmagic.so.1"
+status "xbps-create, needing a newer base" 0 mkpkg xbnewer-1.0_1 "too new" -D "world>=999"
+status "xbps-create, needing a newer tool" 0 mkpkg xbtool-1.0_1 "too new" -D "make>=999"
+status "xbps-create, needing an unknown library" 0 mkpkg xbshlib-1.0_1 "no library" \
+    --shlib-requires "libnone.so.1"
+status "xbps-create, named as the base" 0 mkpkg world-999_1 "not the base"
+status "xbps-create, in place of the base" 0 mkpkg xbtake-1.0_1 "takes the base" \
+    --replaces "world>=0" --provides "world-999_1"
+status "xbps-rindex, for the base" 0 xbps-rindex -a "$repo"/xbbase-1.0_1.noarch.xbps \
+    "$repo"/xbnewer-1.0_1.noarch.xbps "$repo"/xbtool-1.0_1.noarch.xbps \
+    "$repo"/xbshlib-1.0_1.noarch.xbps "$repo"/world-999_1.noarch.xbps "$repo"/xbtake-1.0_1.noarch.xbps
+status "xbps: the base satisfies a package" 0 xbps-install -i -R "$repo" -y xbbase
+check "xbps: a package on the base" "on the base" /opt/bin/xbbase
+base_same install
+status "xbps: a newer base is not to be had" 19 xbps-install -i -R "$repo" -y xbnewer
+status "xbps: nor a newer tool" 19 xbps-install -i -R "$repo" -y xbtool
+status "xbps: nor an unknown library" 0 sh -c "! xbps-install -i -R '$repo' -y xbshlib && ! test -e /opt/bin/xbshlib"
+status "xbps: the base is not updated" 0 xbps-install -i -R "$repo" -u -y
+status "xbps: nor by its name" 0 xbps-install -i -R "$repo" -u -y world
+base_same "an update"
+status "xbps: nor by force" 1 xbps-install -i -R "$repo" -f -y world
+status "xbps: the base is not removed" 1 xbps-remove -y world
+status "xbps: nor with what needs it" 1 xbps-remove -R -y world
+status "xbps: nor by force" 1 xbps-remove -F -y world
+status "xbps: nor held" 1 xbps-pkgdb -m hold world
+status "xbps: nor replaced" 0 sh -c "xbps-install -i -R '$repo' -y xbtake; ! test -e /opt/bin/world"
+base_same "a replacement"
+status "xbps: orphans" 0 xbps-remove -o -y
+status "xbps: all is well" 0 xbps-pkgdb -a
+status "xbps: what the base satisfied goes" 0 xbps-remove -y xbbase
+[ ! -e /opt/bin/xbtake ] || xbps-remove -y xbtake > /dev/null
+base_same remove
+repo=$mainrepo
+# A file that is not a part is passed over, and nothing else.
+echo rubbish > /usr/share/xbps.d/base/xbbad.plist
+sed 's/world-/other-/' /usr/share/xbps.d/base/world.plist > /usr/share/xbps.d/base/xbname.plist
+check "xbps: bad parts reported" "2" sh -c "xbps-query -l 2>&1 >/dev/null | grep -c 'not a part of the base'"
+rm -f /usr/share/xbps.d/base/xbbad.plist /usr/share/xbps.d/base/xbname.plist
+check "xbps: nothing installed" "" sh -c "xbps-query -l | sed '/ Belka: /d'"
 status "xbps: /opt itself stays" 0 test -d /opt/people
 
 # HTTP, from the repository's directory, one request a connection.

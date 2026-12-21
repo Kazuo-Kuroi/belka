@@ -681,6 +681,21 @@ if [ -f build/native-gcc-source-sdk/gcc-source.stamp ]; then
         image_size=8G
         image_inodes=262144
 fi
+
+# The base's parts, which xbps shows as installed packages: those that
+# are in this image.
+belka_release=$(sed -n 's/^#define BELKA_RELEASE *"\(.*\)"$/\1/p' \
+    sys/sys/version.h)
+mkdir -p "$src/usr/share/xbps.d/base"
+base_parts="world kernel ukiyoe"
+[ ! -f build/native-compiler-sdk/compiler.stamp ] ||
+    base_parts="$base_parts compiler"
+[ ! -f build/native-object-sdk/objects.stamp ] ||
+    base_parts="$base_parts bintools"
+for part in $base_parts; do
+        sed "s/@RELEASE@/$belka_release/" usr/share/xbps.d/base/$part.plist \
+            > "$src/usr/share/xbps.d/base/$part.plist"
+done
 image_size=${ROOT_SIZE:-$image_size}
 if [ "$xfs_seed" -eq 1 ]; then
         install -m 0755 tools/xfs-root-install.sh "$src/usr/tests/xfs-root-install"

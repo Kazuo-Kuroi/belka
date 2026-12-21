@@ -79,6 +79,15 @@ trans_find_pkg(struct xbps_handle *xhp, const char *pkg, bool force)
 			vpkg_pkgdb = xbps_pkgdb_get_virtualpkg(xhp, pkg);
 	}
 
+	/* Belka: a part of the base is there already, and stays as it is. */
+	if (pkg_pkgdb || vpkg_pkgdb) {
+		if (!xbps_dictionary_get_cstring_nocopy(pkg_pkgdb ? pkg_pkgdb :
+		    vpkg_pkgdb, "pkgname", &pkgname))
+			return EINVAL;
+		if (xbps_pkg_is_base(xhp, pkgname))
+			return force ? EPERM : EEXIST;
+	}
+
 	if (xhp->flags & XBPS_FLAG_DOWNLOAD_ONLY) {
 		pkg_pkgdb = NULL;
 		ttype = XBPS_TRANS_DOWNLOAD;
@@ -465,6 +474,7 @@ xbps_transaction_remove_pkg(struct xbps_handle *xhp,
 	xbps_dictionary_t pkgd;
 	xbps_array_t pkgs, orphans, orphans_pkg;
 	xbps_object_t obj;
+	const char *name;
 	int rv = 0;
 
 	assert(xhp);
@@ -474,6 +484,10 @@ xbps_transaction_remove_pkg(struct xbps_handle *xhp,
 		/* pkg not installed */
 		return ENOENT;
 	}
+	if (!xbps_dictionary_get_cstring_nocopy(pkgd, "pkgname", &name))
+		return EINVAL;
+	if (xbps_pkg_is_base(xhp, name))
+		return EPERM;	/* Belka */
 	/*
 	 * Prepare transaction dictionary and missing deps array.
 	 */
