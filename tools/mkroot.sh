@@ -145,6 +145,7 @@ install_prog getty usr/libexec/getty
 install_prog login usr/bin/login
 install_prog chsh usr/bin/chsh
 install_prog getopt usr/bin/getopt
+install_prog nproc usr/bin/nproc
 install_prog pkgconf usr/bin/pkgconf
 ln "$src/usr/bin/pkgconf" "$src/usr/bin/pkg-config"
 install_prog bsdtar usr/bin/bsdtar
@@ -469,7 +470,7 @@ ln "$src/usr/share/man/man1/dig.1" "$src/usr/share/man/man1/drill.1"
 for name in usermod userdel groupadd groupmod groupdel acctrecover; do
         ln "$src/usr/share/man/man8/useradd.8" "$src/usr/share/man/man8/$name.8"
 done
-cp usr/bin/chsh/chsh.1 usr/bin/getopt/getopt.1 contrib/netbsd/usr.bin/gzip/gzip.1 \
+cp usr/bin/chsh/chsh.1 usr/bin/getopt/getopt.1 usr/bin/nproc/nproc.1 contrib/netbsd/usr.bin/gzip/gzip.1 \
     usr/bin/audioplay/audioplay.1 usr/bin/audioctl/audioctl.1 \
     contrib/netbsd/usr.bin/diff/diff.1 contrib/netbsd/usr.bin/patch/patch.1 \
     "$src/usr/share/man/man1/"

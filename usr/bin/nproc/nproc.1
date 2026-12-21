@@ -1,0 +1,60 @@
+.\" Copyright (c) 2026 Setsuna Software L.C.
+.\" Created: 2026-12-20
+.\" SPDX-License-Identifier: MIT
+.Dd December 20, 2026
+.Dt NPROC 1
+.Os Belka
+.Sh NAME
+.Nm nproc
+.Nd print the number of processors available
+.Sh SYNOPSIS
+.Nm
+.Op Fl -all
+.Op Fl -ignore Ns = Ns Ar n
+.Sh DESCRIPTION
+.Nm
+writes the number of processors a program may use, for a script to
+size its parallel work, as in
+.Ql make -j$(nproc) .
+That is the number running, as
+.Xr sysconf 3
+gives it for
+.Dv _SC_NPROCESSORS_ONLN .
+The number written is never less than 1.
+.Pp
+The options are:
+.Bl -tag -width Ds
+.It Fl -all
+Write the number of processors the system has, running or not
+.Pq Dv _SC_NPROCESSORS_CONF ,
+and ignore the environment variables below.
+.It Fl -ignore Ns = Ns Ar n
+Take
+.Ar n
+away from the number, leaving at least 1.
+.El
+.Pp
+Long options may be abbreviated, and an option's argument may be the
+next word.
+.Sh ENVIRONMENT
+.Bl -tag -width OMP_THREAD_LIMIT
+.It Ev OMP_NUM_THREADS
+If its first entry, before a comma, is a positive number,
+.Nm
+writes that instead of the processors running.
+.It Ev OMP_THREAD_LIMIT
+If a positive number, the most
+.Nm
+writes.
+.El
+.Sh EXIT STATUS
+0 on success, 1 if the number could not be written, and 2 for a bad
+option or argument.
+.Sh SEE ALSO
+.Xr getconf 1 ,
+.Xr sysconf 3
+.Sh HISTORY
+.Nm
+first appeared in GNU coreutils.
+Belka's is its own, written for xbps-src, which takes its default
+number of jobs from it.

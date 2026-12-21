@@ -399,6 +399,16 @@ status "sysconf: available pages" 0 sh -c 'a=$(getconf AVPHYS_PAGES) && [ "$a" -
 check "xz: memory and threads" "$((pages * 4096)) ${cpus% *}" sh -c 'xz --robot --info-memory | awk -F "\t" "{ print \$1, \$6 }"'
 check "zstd -T0: one worker each" "${cpus% *}" sh -c "zstd -T0 -vvvv -c $work/cz/data 2>&1 >/dev/null | sed -n 's/^Compressing with \([0-9]*\) worker threads *$/\1/p'"
 check "xz -T0 round trip" "$sum" sh -c "xz -T0 -c $work/cz/data | xz -T0 -dc | cksum"
+check "nproc" "${cpus% *}" sh -c 'unset OMP_NUM_THREADS OMP_THREAD_LIMIT; nproc'
+check "nproc --all" "${cpus#* }" env OMP_NUM_THREADS=1 nproc --all
+check "nproc --ignore" "$(( ${cpus% *} > 1 ? ${cpus% *} - 1 : 1 ))" nproc --ign 1
+check "nproc never below 1" "1" nproc --ignore 1000
+check "nproc OMP_NUM_THREADS" "7" env OMP_NUM_THREADS=7,2 nproc
+check "nproc OMP_THREAD_LIMIT" "3" env OMP_NUM_THREADS=7 OMP_THREAD_LIMIT=3 nproc
+check "nproc bad OMP_NUM_THREADS" "${cpus% *}" env OMP_NUM_THREADS=x nproc
+status "nproc bad --ignore" 2 nproc --ignore=-1
+status "nproc operand" 2 nproc 4
+status "nproc manual page" 0 sh -c 'MANPAGER=cat man nproc | grep "number of processors available" > /dev/null'
 
 # su: root becomes anyone without a password.
 check "su as root" "test" su test -c 'id -un'

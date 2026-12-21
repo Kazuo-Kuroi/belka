@@ -9626,3 +9626,15 @@ thread and xz assumed 128 MiB.
   undefined, `__unix__` and `__belka__` defined), and zstd's
   `programs/util.c` takes its POSIX `sysconf` branch on Belka (a
   marked one-line change).
+
+## nproc(1) (2026-12-20)
+
+xbps-src takes its default make jobs from `nproc` and falls back to
+one without it. Belka's `usr/bin/nproc` is its own, MIT, written to
+the command's documented behaviour: the processors running
+(`_SC_NPROCESSORS_ONLN`, from sysconfig); `--all` for those found
+(`_SC_NPROCESSORS_CONF`); `--ignore=n` to take some away; never below
+1. `OMP_NUM_THREADS` (its first entry) replaces the count and
+`OMP_THREAD_LIMIT` caps it, as scripts tuned for OpenMP expect; `--all`
+ignores both. Belka has no processor sets or affinity masks, so
+nothing narrows the running count. No `--help` or `--version`.
