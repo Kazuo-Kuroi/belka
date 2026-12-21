@@ -1,0 +1,30 @@
+Files from OpenBSD
+==================
+
+These files are from the OpenBSD source tree, commit
+738b24c02cb6821d7efa03982b826b11224a49fe, taken from
+https://github.com/openbsd/src. Each keeps its own copyright notice and
+licence (ISC, or three-clause BSD for Blowfish and sha2.h). The paths are
+OpenBSD's.
+All are unchanged. NOTICE gathers the notices, to go with the programs.
+
+    usr.bin/signify/            signify(1): signify.c, zsig.c (its gzip
+                                archives), signify.h, crypto_api.h and
+                                the manual page
+    lib/libc/hash/sha256.c, sha512.c, helper.c, include/sha2.h
+                                SHA-2, in C; helper.c is the template of
+                                each hash's File, Data and End functions
+    lib/libutil/bcrypt_pbkdf.c  the key derivation behind a passphrase
+    lib/libc/crypt/blowfish.c, include/blf.h      Blowfish, for it
+    lib/libutil/ohash.c, ohash.h                  signify -C's table
+    lib/libc/gen/readpassphrase.c, include/readpassphrase.h
+    regress/usr.bin/signify/    a key pair, messages and signatures made
+                                on OpenBSD, for Belka's tests
+
+Left out: signify's own Ed25519 (crypto_hashblocks and mod_ed25519 and
+their kin; libsig's Monocypher takes their place), the amd64 assembly
+for SHA-2, and the regression script, which needs sha256(1).
+
+Built by mk/libsig.mk: the hashes, bcrypt_pbkdf and Blowfish into libsig
+(usr/lib/libsig), the rest into /usr/bin/signify. What they expect of
+OpenBSD is in usr/lib/compat/openbsd.
