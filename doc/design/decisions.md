@@ -9763,10 +9763,11 @@ O_NOFOLLOW not to write through a planted link.
   another LWP's fork and exec between the two inherits the descriptor.
 
 **Tests** (`test_open_flags` in `usr/tests/boottest.c`): both flags by
-path and from a directory descriptor, with creation and O_EXCL, on the
-root file system and through a loopback mount; and a process that keeps
-changing a name between a file and a link while another opens it with
-O_NOFOLLOW, which must never get the link's target.
+path and from a directory descriptor, with creation and O_EXCL; and a
+process that keeps changing a name between a file and a link while
+another opens it with O_NOFOLLOW, which must never get the link's
+target. Both on ext2 (the root) and on tmpfs, whose types the test
+checks; the flags also through a loopback mount of each.
 
 ## xbps built, without OpenSSL (2026-12-20)
 

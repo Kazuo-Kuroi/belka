@@ -56,6 +56,7 @@
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -1820,22 +1821,38 @@ open_race(const char *dir)
         CHECK(chdir("/") == 0);
 }
 
-/* The above on the root file system, and through a loopback mount. */
+/*
+ * The above in a new directory, dir, which must be on a file system of
+ * type fstype; then the flags again through a loopback mount of it.
+ */
+static void
+open_flags_on(const char *dir, const char *fstype)
+{
+        char real[64], view[64];
+        struct statvfs sv;
+
+        snprintf(real, sizeof(real), "%s/real", dir);
+        snprintf(view, sizeof(view), "%s/view", dir);
+        CHECK(mkdir(dir, 0755) == 0);
+        CHECK(mkdir(real, 0755) == 0);
+        CHECK(mkdir(view, 0755) == 0);
+        CHECK(statvfs(real, &sv) == 0 && strcmp(sv.f_basetype, fstype) == 0);
+        open_flags(real);
+        open_race(real);
+        CHECK(mount(real, view, MS_DATA, "lofs", NULL, 0) == 0);
+        open_flags(view);
+        CHECK(umount(view) == 0);
+        CHECK(rmdir(real) == 0);
+        CHECK(rmdir(view) == 0);
+        CHECK(rmdir(dir) == 0);
+}
+
+/* On the root file system, where packages are unpacked, and on /tmp. */
 static void
 test_open_flags(void)
 {
-        CHECK(mkdir("/tmp/oflags", 0755) == 0);
-        CHECK(mkdir("/tmp/oflags/real", 0755) == 0);
-        CHECK(mkdir("/tmp/oflags/view", 0755) == 0);
-        open_flags("/tmp/oflags/real");
-        open_race("/tmp/oflags/real");
-        CHECK(mount("/tmp/oflags/real", "/tmp/oflags/view", MS_DATA,
-            "lofs", NULL, 0) == 0);
-        open_flags("/tmp/oflags/view");
-        CHECK(umount("/tmp/oflags/view") == 0);
-        CHECK(rmdir("/tmp/oflags/real") == 0);
-        CHECK(rmdir("/tmp/oflags/view") == 0);
-        CHECK(rmdir("/tmp/oflags") == 0);
+        open_flags_on("/var/oflags", "ext2fs");
+        open_flags_on("/tmp/oflags", "tmpfs");
 }
 
 /* sh -c script, with arguments a and b, in env: its output, status 0. */
