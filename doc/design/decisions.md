@@ -9037,8 +9037,8 @@ IPS.
     `/var/db/xbps` and `/var/cache/xbps`: `/var/db` is the base's.
   - Its configuration goes to `/etc/opt/xbps.d`.
   - Its repository signatures move from RSA through OpenSSL to
-    ed25519, the same verifier as sysinstall's; other choices are open
-    if that proves hard.
+    ed25519, the same verifier as sysinstall's
+    ([the plan](#xbps-signed-with-ed25519-the-plan-decided-2026-12-20)).
   - Installed filesets are made known to it as virtual packages,
     naming the shared libraries each provides, so packages can depend
     on libc or on Ukiyo-e's libraries, and xbps neither thinks them
@@ -9638,3 +9638,94 @@ the command's documented behaviour: the processors running
 `OMP_THREAD_LIMIT` caps it, as scripts tuned for OpenMP expect; `--all`
 ignores both. Belka has no processor sets or affinity masks, so
 nothing narrows the running count. No `--help` or `--version`.
+
+## xbps signed with ed25519: the plan (decided 2026-12-20)
+
+**Direction**, for the xbps part of [sysinstall and
+packages](#sysinstall-and-packages-the-base-in-filesets-xbps-for-opt-decided-2026-12-17):
+xbps without an SSL library. OpenSSL did three things in it. Signatures
+become ed25519 in signify's formats, hashes come from a small library
+of the base, and TLS goes.
+
+- **Ed25519 is Monocypher's** (BSD or CC0, one file and a small one
+  for SHA-512), not code of our own.
+- **Keys and signatures are signify's files**, so a key pair is made,
+  and anything xbps or sysinstall checks can be checked by hand, with
+  one small known program.
+- **The repository's index is signed**, which upstream does not do:
+  there, an index is trusted as fetched, and only packages are signed.
+  An altered index can hide an update or offer an old, properly signed
+  package.
+- **Transport is HTTP** (or FTP, or a file): trust is in the
+  signatures. `https://` is refused with a message that says so. What
+  a network can still see is which packages are fetched.
+
+**Phases:**
+
+1. **libsig and signify** (the next section).
+2. **xbps built**: `contrib/xbps` without its configure script and
+   without OpenSSL; hashes through libsig, libfetch without TLS;
+   `/opt`, `/var/opt/xbps` and `/etc/opt/xbps.d`.
+3. **ed25519 in xbps:**
+   - `PKG.xbps.sig`, over the whole package. `.sig2` stays the name of
+     upstream's RSA signatures, so neither is taken for the other.
+   - `ARCH-repodata.sig` over the index, which gains the time it was
+     made. A client keeps the newest time it has seen for each
+     repository and refuses an index that is older, or not signed.
+   - `xbps-rindex --sign` and `--sign-pkg` take a signify secret key.
+   - Belka's repository key comes with the base. Another repository's
+     is trusted on first use, after a question.
+   - **The question shows the public key itself**, its line of base64,
+     not the key's number: the number is random and chosen by the
+     key's maker, so anyone can make a second key with the same one.
+     The number only names the file a trusted key is kept in, and the
+     key in that file must be the same key.
+   - Tested on a repository over `file://` and HTTP: a changed
+     package, a changed index, an old index put back, and an unknown
+     key, each refused.
+4. **Filesets as virtual packages**, naming their shared libraries, and
+   one package built with xbps-src under bindroot and installed.
+
+## libsig and signify (2026-12-20)
+
+`usr/lib/libsig` is a static library for programs that install
+software: sysinstall, which is static itself, and xbps.
+
+- **Whole files are signed**, plain Ed25519 over the message as signify
+  does, not over a digest of it. A verifier reads the message once, in
+  pieces, feeding SHA-512, and gives the result to Monocypher's check
+  of the equation (`crypto_eddsa_check_equation`), so the size of a
+  package costs no memory. The caller may use nothing it read until
+  the verdict, and then must use the same descriptor, not the name.
+- **Signing reads the file twice**, since the nonce comes from a hash
+  of the message. If the file changed between the two, one nonce would
+  serve two messages, and two such signatures give the secret key
+  away. The second reading computes the nonce's hash again, and
+  nothing is given out unless it agrees.
+- **The text of a key or signature is read strictly**: the first
+  line's words, one spelling of the base64 (its spare bits clear), and
+  nothing after it. Key derivation rounds are capped, so that a hostile
+  key file cannot take hours.
+- **Randomness** for keys, key numbers and salts is `getentropy`; if it
+  fails the program ends. The compat library's `arc4random` is a small
+  generator seeded from the clock, good for temporary names only, so
+  the OpenBSD sources' `arc4random_buf` is pointed at libsig's.
+- **SHA-2 is OpenBSD's** (ISC), not NetBSD's as first meant: signify
+  uses its interface, including SHA-512/256 for signed gzip archives,
+  which NetBSD's lacks. It comes with bcrypt_pbkdf and Blowfish, for
+  keys behind a passphrase, in `contrib/openbsd`. The C versions are
+  built; OpenBSD's amd64 assembly is not imported.
+- **signify(1)** is OpenBSD's, unchanged, over a small set of
+  stand-ins (`usr/lib/compat/openbsd`). It keeps its own reading of the
+  formats and does not use libsig's, so the two check each other. It
+  reads a message whole into memory, up to 1 GB; libsig does not.
+  `pledge` is nothing on Belka.
+
+**Tests** (`usr/tests/pksigtest.c`, `usr/tests/signify.sh`, in
+utiltest): RFC 8032's vectors, in memory, from a file and a byte at a
+time; FIPS 180's for SHA-2 and OpenBSD's for bcrypt_pbkdf; one bit
+changed in the message, the signature or the key; the second spelling
+of a signature's scalar; keys cut short or added to. Then signify and
+libsig on each other's keys and signatures, with and without a
+passphrase, and on a key, a message and a signature made on OpenBSD,
+whose signature both reproduce exactly.

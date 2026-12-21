@@ -1124,6 +1124,8 @@ status "swap -d" 0 swap -d /dev/vd3
 check "swap -s, none" "total: 0k bytes allocated + 0k reserved = 0k used, 0k available" swap -s
 check "swap -l, none" "swap: no swap devices configured" swap -l
 
+. /usr/tests/signify.sh
+
 . /usr/tests/buildtools.sh
 
 if command -v gcc >/dev/null 2>&1; then

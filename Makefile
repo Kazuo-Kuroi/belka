@@ -753,6 +753,8 @@ test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
                 usr/tests/utiltest.sh \
                 usr/tests/fattest.sh \
                 usr/tests/compiler.sh usr/tests/buildtools.sh \
+                $(SYS_DIR)/pksigtest usr/tests/signify.sh \
+                $(wildcard contrib/openbsd/regress/usr.bin/signify/*) \
                 contrib/ksenon-utils/tests/run.sh
 	$(MKROOT_TEST)
 	$(MKDATA_TEST)

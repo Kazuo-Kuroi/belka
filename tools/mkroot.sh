@@ -146,6 +146,7 @@ install_prog login usr/bin/login
 install_prog chsh usr/bin/chsh
 install_prog getopt usr/bin/getopt
 install_prog nproc usr/bin/nproc
+install_prog signify usr/bin/signify
 install_prog pkgconf usr/bin/pkgconf
 ln "$src/usr/bin/pkgconf" "$src/usr/bin/pkg-config"
 install_prog bsdtar usr/bin/bsdtar
@@ -266,6 +267,11 @@ mkdir -p "$src/usr/share/licenses/xz" "$src/usr/share/licenses/zstd"
 cp contrib/xz/COPYING contrib/xz/COPYING.0BSD contrib/xz/README.belka \
     "$src/usr/share/licenses/xz/"
 cp contrib/zstd/LICENSE contrib/zstd/README.belka "$src/usr/share/licenses/zstd/"
+mkdir -p "$src/usr/share/licenses/monocypher" "$src/usr/share/licenses/signify"
+cp contrib/monocypher/LICENCE.md contrib/monocypher/AUTHORS.md \
+    contrib/monocypher/README.belka "$src/usr/share/licenses/monocypher/"
+cp contrib/openbsd/NOTICE contrib/openbsd/README.belka \
+    "$src/usr/share/licenses/signify/"
 ln "$src/usr/bin/mksh" "$src/usr/bin/sh"
 # /sbin's own static copies, apart from /usr's, for recovery.
 install_prog mksh sbin/sh
@@ -471,6 +477,7 @@ for name in usermod userdel groupadd groupmod groupdel acctrecover; do
         ln "$src/usr/share/man/man8/useradd.8" "$src/usr/share/man/man8/$name.8"
 done
 cp usr/bin/chsh/chsh.1 usr/bin/getopt/getopt.1 usr/bin/nproc/nproc.1 contrib/netbsd/usr.bin/gzip/gzip.1 \
+    contrib/openbsd/usr.bin/signify/signify.1 \
     usr/bin/audioplay/audioplay.1 usr/bin/audioctl/audioctl.1 \
     contrib/netbsd/usr.bin/diff/diff.1 contrib/netbsd/usr.bin/patch/patch.1 \
     "$src/usr/share/man/man1/"
@@ -569,7 +576,11 @@ if [ $test -eq 1 ]; then
         install_prog parfix usr/tests/parfix
         cp usr/tests/exectest.c "$src/usr/tests/"
         cp usr/tests/utiltest.sh usr/tests/compiler.sh usr/tests/buildtools.sh \
-            usr/tests/fattest.sh usr/tests/partest.sh "$src/usr/tests/"
+            usr/tests/fattest.sh usr/tests/partest.sh usr/tests/signify.sh \
+            "$src/usr/tests/"
+        install_prog pksigtest usr/tests/pksigtest
+        mkdir -p "$src/usr/tests/signify"
+        cp contrib/openbsd/regress/usr.bin/signify/* "$src/usr/tests/signify/"
         # ksenon-utils' own suite, over a directory of just its 50
         # utilities and their links, as its tests/run.sh expects (../cmd).
         mkdir -p "$src/usr/tests/xn/cmd" "$src/usr/tests/xn/tests"

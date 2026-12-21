@@ -915,6 +915,7 @@ $(ZLIB_LIB): $(ZLIB_OBJS)
 include mk/xz.mk
 include mk/zstd.mk
 include mk/libarchive.mk
+include mk/libsig.mk
 include mk/stage2-tools.mk
 include mk/stage3-tools.mk
 
@@ -1055,7 +1056,7 @@ TERM_PROGS      := $(addprefix $(SYS_DIR)/,tic infocmp tput ed) \
 
 SYS_PROGS       := $(addprefix $(SYS_DIR)/,init login getty reboot uadmin dmesg gpt mount chroot bindroot rcorder \
                    netcfg spfctl newfs_msdos fsck_msdos mksh tcsh zsh pkgconf bsdtar xz zstd accounts nologin syslogd swap \
-                   uvnetd rv100d skld disptest ukdm audiod audioplay audioctl)
+                   uvnetd rv100d skld disptest ukdm audiod audioplay audioctl signify)
 
 sys-progs: $(SYS_PROGS) $(STAGE3_TOOLS)
 
@@ -1419,6 +1420,10 @@ ROOT_DEPS       := $(STAGE2_TOOLS) $(STAGE3_TOOLS) $(STAGE3_DOCS) \
                    contrib/xz/COPYING contrib/xz/COPYING.0BSD contrib/xz/README.belka \
                    contrib/xz/src/xz/xz.1 contrib/zstd/LICENSE contrib/zstd/README.belka \
                    contrib/zstd/programs/zstd.1 \
+                   contrib/monocypher/LICENCE.md contrib/monocypher/AUTHORS.md \
+                   contrib/monocypher/README.belka contrib/openbsd/NOTICE \
+                   contrib/openbsd/README.belka \
+                   contrib/openbsd/usr.bin/signify/signify.1 \
                    $(wildcard contrib/libarchive/libarchive/*.5) \
                    contrib/netbsd/bin/stty/NOTICE tools/mkroot.sh \
                    $(wildcard contrib/mandoc/*.[1578] contrib/mandoc/NOTICE \
