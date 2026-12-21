@@ -857,7 +857,9 @@ str_waitread(struct stdata *sd, int ioflag)
                                 return 0;
                 }
         }
-        if ((r = sv_wait_mutex_sig(&sd->sd_readsv, &sd->sd_lock)) != 0)
+        if ((ioflag & IO_NOSIG) != 0)
+                sv_wait_mutex(&sd->sd_readsv, &sd->sd_lock);
+        else if ((r = sv_wait_mutex_sig(&sd->sd_readsv, &sd->sd_lock)) != 0)
                 return sig_error();
         mutex_lock(&sd->sd_lock);
         return 0;

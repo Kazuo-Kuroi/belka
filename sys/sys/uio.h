@@ -43,6 +43,7 @@ struct uio {
 #define IO_SYNC         0x0002
 #define IO_NONBLOCK     0x0004  /* O_NONBLOCK: EAGAIN rather than wait */
 #define IO_NDELAY       0x0008  /* O_NDELAY: return 0 rather than wait */
+#define IO_NOSIG        0x0010  /* streams: wait, whatever signals come */
 
 /*
  * Move up to n bytes between the kernel buffer cp and the area uio

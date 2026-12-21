@@ -47,7 +47,7 @@
 #include <netinet/ip.h>
 #include <sys/ipconf.h>
 
-#define TPI_REQSZ       64      /* request blocks, big enough for replies */
+#define TPI_REQSZ       96      /* request blocks, big enough for replies */
 #define TPI_MAXDGRAM    (65535 - 20 - 8)
 #define TPI_MAXDGRAM6   (65535 - 8)
 #define TPI_CHUNK       16384   /* a stream's writes, a message apiece */
@@ -165,6 +165,12 @@ tpi_errno(const struct T_error_ack *ea)
 /*
  * ts_lock held: send req (freed), and wait for its acknowledgement:
  * want, in *ackp, or T_ERROR_ACK's error.
+ *
+ * No signal ends the wait: the provider has acted on the request by then,
+ * and giving up would leave the socket not knowing it (accept would lose
+ * a connection, or reset it). The answer comes at once, in the request's
+ * own block, so there is always one; only options need a new block, which
+ * there may be no memory for, and doing those twice does no harm.
  */
 static int
 tpi_request(struct tpisock *ts, mblk_t *req, t_scalar_t want, mblk_t **ackp)
@@ -180,7 +186,8 @@ tpi_request(struct tpisock *ts, mblk_t *req, t_scalar_t want, mblk_t **ackp)
                 freemsg(mp);
         if ((error = str_kputmsg(sd, req, 0)) != 0)
                 return error;
-        if ((error = str_kgetmsg(sd, 1, 0, 0, &mp)) != 0)
+        if ((error = str_kgetmsg(sd, 1, want == T_OPTMGMT_ACK ? 0 :
+            IO_NOSIG, 0, &mp)) != 0)
                 return error;
         if (mp == NULL)
                 return ENXIO;           /* hung up */

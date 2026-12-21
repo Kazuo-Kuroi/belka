@@ -12,8 +12,8 @@
  * control and the windows), orderly release and EPIPE, a refused
  * connection, and a reset for data closed on unread; then the options
  * (by TPI and by getsockopt and setsockopt), SO_REUSEADDR, SO_RCVBUF,
- * keep-alives, an abortive close, connecting without waiting, and
- * poll. Exits with the number of failed checks.
+ * keep-alives, an abortive close, connecting without waiting, poll, and
+ * accept under a rain of signals. Exits with the number of failed checks.
  */
 
 #define _DEFAULT_SOURCE
@@ -23,11 +23,13 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <stropts.h>
 #include <sys/ipconf.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/tihdr.h>
 #include <sys/wait.h>
@@ -577,6 +579,120 @@ test_waitall(int s)
         close(c);
 }
 
+static volatile unsigned *handled;      /* shared: the signals taken */
+
+static void
+on_usr1(int sig)
+{
+        (void)sig;
+        (*handled)++;
+}
+
+/*
+ * Signals while accept works: it may be EINTR, but a connection is
+ * never lost or reset by one. A child connects SIGCONNS times, its
+ * every byte to be answered; another sends signals all the while,
+ * and a third keeps TCP busy, so that accept has to wait for TCP too.
+ */
+#define SIGCONNS        100
+
+static void
+test_signals(void)
+{
+        int l = tcp_socket(), l2 = tcp_socket(), status, served = 0;
+        struct sigaction sa, old;
+        pid_t caller, pest, busy, me = getpid();
+        time_t end;
+
+        handled = mmap(NULL, sizeof(*handled), PROT_READ | PROT_WRITE,
+            MAP_SHARED | MAP_ANON, -1, 0);
+        CHECK(handled != MAP_FAILED);
+        CHECK(bind_to(l, LOOPBACK, PORT + 20) == 0 && listen(l, 4) == 0);
+        CHECK(bind_to(l2, LOOPBACK, PORT + 21) == 0 && listen(l2, 1) == 0);
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = on_usr1;        /* and no SA_RESTART */
+        sigaction(SIGUSR1, &sa, &old);
+        if ((caller = fork()) == 0) {
+                for (int i = 0; i < SIGCONNS; i++) {
+                        int c = tcp_socket();
+                        char b = 'q';
+
+                        if (connect_to(c, LOOPBACK, PORT + 20) != 0 ||
+                            write(c, &b, 1) != 1 || !readable(c, 5000) ||
+                            read(c, &b, 1) != 1 || b != 'a')
+                                _exit(1);
+                        close(c);
+                }
+                _exit(0);
+        }
+        if ((pest = fork()) == 0) {
+                /* Each a little after the last is taken, or accept starves. */
+                for (unsigned i = 1;; i = i * 5 + 3) {
+                        unsigned was = *handled;
+
+                        if (kill(me, SIGUSR1) != 0)
+                                break;
+                        while (*handled == was)
+                                continue;
+                        for (volatile unsigned n = i % 4001; n > 0; n--)
+                                continue;
+                }
+                _exit(0);
+        }
+        if ((busy = fork()) == 0) {
+                int bc, ba;
+
+                pair_on(l2, PORT + 21, &bc, &ba);
+                for (;;) {
+                        (void)send(bc, bulk, 64, MSG_DONTWAIT);
+                        (void)recv(ba, got, 4096, MSG_DONTWAIT);
+                }
+        }
+        CHECK(caller > 0 && pest > 0 && busy > 0);
+        end = time(NULL) + 60;
+        while (served < SIGCONNS && time(NULL) < end) {
+                int a = accept(l, NULL, NULL);
+                ssize_t r;
+                char b;
+
+                if (a < 0) {
+                        if (errno == EINTR &&
+                            waitpid(caller, &status, WNOHANG) == 0)
+                                continue;
+                        break;
+                }
+                while ((r = read(a, &b, 1)) == -1 && errno == EINTR)
+                        continue;
+                b = 'a';
+                while (r == 1 && write(a, &b, 1) == -1 && errno == EINTR)
+                        continue;
+                close(a);
+                served++;
+        }
+        kill(busy, SIGKILL);
+        kill(pest, SIGKILL);
+        while (waitpid(pest, NULL, 0) == -1 && errno == EINTR)
+                continue;
+        while (waitpid(busy, NULL, 0) == -1 && errno == EINTR)
+                continue;
+        if (served < SIGCONNS)
+                printf("tcptest: %d of %d served in %ds, %u signals\n",
+                    served, SIGCONNS, (int)(time(NULL) - (end - 60)),
+                    *handled);
+        CHECK(served == SIGCONNS);
+        if (served == SIGCONNS)
+                CHECK(waitpid(caller, &status, 0) == caller &&
+                    WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        else if (waitpid(caller, NULL, WNOHANG) == 0) {
+                kill(caller, SIGKILL);
+                waitpid(caller, NULL, 0);
+        }
+        sigaction(SIGUSR1, &old, NULL);
+        munmap((void *)handled, sizeof(*handled));
+        close(l);
+        close(l2);
+}
+
 /* What poll says of stream sockets in their states. */
 static void
 test_poll(int s)
@@ -830,6 +946,7 @@ main(void)
         test_nonblock(s);
         test_waitall(s);
         test_poll(s);
+        test_signals();
 
         close(s);
         CHECK(ioctl(ctl, I_PUNLINK, MUXID_ALL) == 0);

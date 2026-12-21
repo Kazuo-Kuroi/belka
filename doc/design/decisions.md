@@ -9865,3 +9865,25 @@ one; an index changed, replaced by an old one, signed by another key,
 for another architecture, or changed after it was kept; the
 administrator's key; a locked secret key; `-M` and `file://`; and
 signify on what xbps-rindex signs.
+
+## Signals and a socket's requests (2026-12-20)
+
+A socket's request to its transport (bind, connect, taking a connection)
+is no longer given up for a signal while its acknowledgement is awaited
+(`tpi_request`, with `IO_NOSIG`). The transport has acted by then, and
+the socket would not know it. `accept` was where it showed: a signal in
+its first wait lost the connection, whose client then waited for ever,
+and one in its second closed the connection just taken, a reset.
+tcpserver met both, by the SIGCHLD of the child before; the tests of
+xbps found it.
+
+The wait is short: the answer is made in the request's own block
+(`TPI_REQSZ`, now big enough for IPv6's addresses) while the request is
+handled, and at most waits its turn behind other work in the transport.
+Options are the exception and can still be interrupted: their answer
+needs a new block, which there may be no memory for. Waiting for a
+connection, for one to be made, or for data is interrupted as before.
+
+`tcptest` has a server take connections under constant signals, with
+other traffic keeping TCP busy; without that traffic accept seldom has
+to wait, and the test shows nothing.
