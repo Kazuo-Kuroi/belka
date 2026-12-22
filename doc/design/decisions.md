@@ -10332,3 +10332,40 @@ forgotten, so a second attempt fails the same way, and `RTLD_NOLOAD`
 finds nothing. Nothing is linked or entered in a scope before every
 dependency is found, so there is no more to undo. compilertest checks
 both cases.
+
+## Ports, phase 3: curses programs (2026-12-22)
+
+**Built:** libevent, Vim (for the terminal), nano, mg, ncdu 1.22, nnn
+and cscope, with musl-fts for nnn. Each was built on Belka, installed in
+a test machine and run there on a pseudo-terminal: Vim, nano and mg each
+edited and saved a file, and ncdu, nnn and cscope drew their screens and
+quit. libevent uses epoll.
+
+**tmux is not a port yet.** It builds, but it will not start without a
+UTF-8 locale, and Belka has none: mlibc knows C and POSIX, both ASCII,
+unless locale data in glibc's format is installed. Its template stays in
+the fork, out of the list, until Belka has a UTF-8 locale.
+
+**All of them use the base's curses**, NetBSD's, which has the wide
+character functions; none needed ncurses. A program that calls terminfo
+itself (`tgetstr`, `setupterm`) links `-lterminfo` as well as
+`-lcurses`: ld does not let a program take symbols from a library it
+only reaches through another. ncdu insists on `<ncurses.h>`, and is
+given `<curses.h>`.
+
+**What the ports lacked, and got in the fork:**
+
+- **Vim** turns on its feature macros on Linux, Cygwin and Hurd alone;
+  a patch adds Belka. It is one build: no X11, GTK, interpreters, ACL or
+  translations, and its terminal library is terminfo. Its `ex` and
+  `view` are `vim-ex` and `vim-view`, so the base's `vi` and `ex` stay.
+- **mg** wants libbsd on systems it does not know. Its makefile has a
+  branch for Belka, and it brings `<sys/tree.h>` (the BSDs' red-black
+  trees, as Void has them for musl), NetBSD's `fparseln`, read through
+  `getline`, and the `_SAFE` list loops that glibc's `<sys/queue.h>`,
+  which is libc's, lacks.
+- **nnn** needs `fts`, which libc has not: musl-fts, Void's for musl.
+- **libevent** is built without OpenSSL until there is a TLS library.
+
+**In libc:** `sysconf` gives `_SC_SIGSTKSZ` and `_SC_MINSIGSTKSZ`, the
+constants of `<signal.h>`; Vim sizes its signal stack so.

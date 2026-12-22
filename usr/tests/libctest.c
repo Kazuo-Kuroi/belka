@@ -681,6 +681,9 @@ test_clocks(void)
         errno = 0;
         CHECK(sysconf(_SC_ASYNCHRONOUS_IO) == -1 && errno == 0);
         CHECK(sysconf(_SC_REALTIME_SIGNALS) >= 200112L && errno == 0);
+        /* Vim sizes its signal stack so. */
+        CHECK(sysconf(_SC_SIGSTKSZ) == SIGSTKSZ && errno == 0);
+        CHECK(sysconf(_SC_MINSIGSTKSZ) == MINSIGSTKSZ && errno == 0);
 
         pid = fork();
         if (pid == 0) {
