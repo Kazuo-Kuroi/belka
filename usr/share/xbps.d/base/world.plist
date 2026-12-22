@@ -38,7 +38,9 @@ with no version of its own has the base's.
 	<key>shlib-provides</key>
 	<array>
 		<string>libc.so.1</string>
+		<string>libcurses.so.1</string>
 		<string>libmagic.so.1</string>
+		<string>libterminfo.so.1</string>
 	</array>
 </dict>
 </plist>

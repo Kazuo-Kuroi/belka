@@ -1,0 +1,6 @@
+Name: curses
+Description: curses, NetBSD's
+Version: @RELEASE@
+Requires: terminfo
+Libs: -lcurses
+Cflags:

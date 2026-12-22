@@ -339,8 +339,8 @@ tmpfs_remove(struct vnode *dvp, const char *nm, struct cred *cr __unused)
         tdir_unlink(dir, link);
         tn->tn_nlink--;
         tn_touch(tn, TOUCH_C);
-        if (tn->tn_nlink == 0 && TNTOV(tn)->v_count == 0)
-                tmpnode_free(tm, tn);
+        if (tn->tn_nlink == 0)
+                (void)tmpnode_unnamed(tm, tn, 0);
         mutex_unlock(&tm->tm_lock);
         return 0;
 }
@@ -446,8 +446,8 @@ tmpfs_rename(struct vnode *sdvp, const char *snm, struct vnode *tdvp,
                 tdir->tn_nlink++;
         }
         tn_touch(src, TOUCH_C);
-        if (dst != NULL && dst->tn_nlink == 0 && TNTOV(dst)->v_count == 0)
-                tmpnode_free(tm, dst);
+        if (dst != NULL && dst->tn_nlink == 0)
+                (void)tmpnode_unnamed(tm, dst, 0);
 out:
         mutex_unlock(&tm->tm_lock);
         return error;
@@ -508,8 +508,7 @@ tmpfs_rmdir(struct vnode *dvp, const char *nm, struct cred *cr __unused)
                 dir->tn_nlink--;
                 tn->tn_nlink = 0;
                 tn_touch(tn, TOUCH_C);
-                if (TNTOV(tn)->v_count == 0)
-                        tmpnode_free(tm, tn);
+                (void)tmpnode_unnamed(tm, tn, 0);
         }
         mutex_unlock(&tm->tm_lock);
         return error;
@@ -742,9 +741,7 @@ tmpfs_inactive(struct vnode *vp, struct cred *cr __unused)
         struct tmount *tm = tn->tn_mount;
 
         mutex_lock(&tm->tm_lock);
-        if (vp->v_count == 0 && tn->tn_nlink == 0)
-                tmpnode_free(tm, tn);
-        else
+        if (tn->tn_nlink != 0 || !tmpnode_unnamed(tm, tn, 1))
                 vn_inactive_done(vp);
         mutex_unlock(&tm->tm_lock);
         return VN_INACTIVE_NOCACHE;     /* ignored: the vnode is private */

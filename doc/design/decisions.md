@@ -10145,3 +10145,94 @@ Milestone 2 of [the plan](#sysinstall-the-plan-decided-2026-12-21):
 an empty ESP and an empty XFS, installs `kernel` and `world` there from
 the release, adds and removes `ukiyoe`, refuses a FAT root and a whole
 disk, then boots that disk by itself and verifies it.
+
+## Ports: the plan (2026-12-21)
+
+**Decided:** a small set of packages for Belka, built with xbps-src from
+the fork (github.com/Kazuo-Kuroi/xbps-src, branch `belka`): build tools,
+scripting languages and curses programs, about twenty. No games, no
+Python, and nothing that needs CUPS, Avahi, D-Bus or systemd.
+
+- **In the base already, so not ports:** make, bmake, m4, flex, byacc,
+  pkgconf, samurai (ninja), muon (for meson, which is Python), less, vi,
+  ctags, file, mandoc.
+- **Phase 1, groundwork:** `iconv`, `getrandom`, `arc4random` and
+  `strtonum` in libc; curses and terminfo as shared libraries of the
+  base, with headers; config.sub and libtool knowing Belka; one command
+  that builds every port into a signed repository. First ports: Lua 5.4,
+  expat, bzip2, pcre2.
+- **Phase 2, languages and build tools:** Perl (its own Configure, not
+  perl-cross; no gdbm or db), GNU m4 (autoconf needs it), autoconf,
+  automake, libtool, CMake (no Qt, no Sphinx), Tcl, SQLite.
+- **Phase 3, curses:** libevent, tmux, Vim (terminal only), nano, mg,
+  ncdu, nnn, cscope. Not htop (it needs a back end for each system) or
+  mc (glib).
+- **Phase 4, network:** a TLS library, CA certificates, curl, git
+  without Rust, Tk or glib. xbps itself stays without TLS.
+- **Curses is the base's**, NetBSD's. ncurses is a port only if a program
+  cannot use it.
+- **GPL programs may be ports.** They are optional and under `/opt`. GPL
+  shells still may not, here or anywhere.
+- **No translations:** libc has no gettext, and ports are built without.
+- **posix_spawn stays unapproved:** ports use fork and exec.
+- **Only ported templates are in Belka's repository.** The fork keeps
+  Void's others as they are.
+
+## Ports, phase 1: the groundwork and seven ports (2026-12-21)
+
+**Built:** what the plan above lists for phase 1. The ports are bzip2,
+expat, libedit, lowdown, Lua 5.4, pcre2 and zlib; zlib and libedit were
+added because others need them. All were built on Belka by `belka-ports`,
+a script in the fork that builds the ports in its list and can sign the
+repository, then installed and tried in a test machine.
+
+**In libc:**
+
+- **iconv** converts through code points: UTF-8, UTF-16, UTF-32, UCS-2,
+  `WCHAR_T`, ASCII, ISO 8859, KOI8 and the common PC and Windows code
+  pages, with `//TRANSLIT` (a question mark) and `//IGNORE`. No East Asian
+  sets. An unmarked UTF-16 or UTF-32 is big-endian, and one written gets
+  a mark.
+- **arc4random** asks the kernel each time, so there is no state for a
+  fork to copy. It replaces the compat library's, a small generator
+  seeded from the clock. `passwd` made its salts with that one, and cron
+  and mandoc used it too.
+- **getrandom** never blocks, and **strtonum** is OpenBSD's in behaviour.
+- **`__STDC_ISO_10646__` is defined** by libc's headers, as Belka's gcc
+  does not include `<stdc-predef.h>` by itself.
+
+**curses and terminfo** are `libcurses.so.1` and `libterminfo.so.1`, with
+headers and pkg-config files, part of `world`. What they use of the compat
+library is inside them and hidden. `vi` uses them. The installed headers
+have the few words they need of NetBSD's `<sys/cdefs.h>` written in, as
+libc has no such header.
+
+**In the fork:**
+
+- **libtool treats Belka as Solaris**, whose linker it has. A hook edits
+  libtool's part of each configure script, so that packages need not be
+  put through autoconf again. `-R` is handed to the linker.
+- **`NM` is `nm -p`:** Belka's nm prints System V's table, and scripts
+  read BSD's.
+- **readline is libedit**, BSD-licensed.
+
+**Found on the way, still open:** Belka's gcc passes `-z defs` even for a
+shared library, and ld takes the first such setting, so a module that uses
+symbols of the program loading it links only with
+`LD_OPTIONS="-z nodefs"`. The compiler's specification should ask that of
+programs alone; it is to be changed before Perl, whose modules need it.
+
+## Private vnodes: releases under way are counted (2026-12-21)
+
+**The fault:** a thread dropped a tmpfs file's last reference and, before
+it had `tm_lock` in `VOP_INACTIVE`, another looked the file up, removed or
+replaced its name, dropped the reference in turn and freed the node. The
+first then used freed memory, and the kernel panicked. A boot test met it
+once; `usr/tests/tmpfsrace.c` brings it about in a minute or less.
+
+**Chosen:** `v_ninact` counts the `VOP_INACTIVE`s under way on a private
+vnode. tmpfs frees a node only if `vn_unused()` finds no reference and no
+such call but its own; the last of them frees it. The name cache is purged
+before that is asked, as it is the only other source of references.
+A pty's slave had a narrower fault of the kind: it let go of `pty_lock`
+before it was done with the vnode.

@@ -1,0 +1,5 @@
+Name: terminfo
+Description: terminal descriptions
+Version: @RELEASE@
+Libs: -lterminfo
+Cflags:

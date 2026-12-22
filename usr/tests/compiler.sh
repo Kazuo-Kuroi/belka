@@ -72,6 +72,41 @@ int main(void)
 C
 status "c99 link with libmagic" 0 c99 -o c99-magic c99-magic.c -l magic
 status "libmagic default database" 0 ./c99-magic
+cat > compiler-curses.c <<'C'
+#include <curses.h>
+#include <term.h>
+#include <iconv.h>
+#include <stdio.h>
+#ifndef __STDC_ISO_10646__
+#error wchar_t is Unicode, and libc must say so
+#endif
+int main(void)
+{
+        SCREEN *s;
+        FILE *out = fopen("compiler-curses.out", "w");
+        int error;
+
+        if (out == NULL || setupterm("vt100", 1, &error) != 0)
+                return 1;
+        if (tigetnum("cols") != 80)
+                return 2;
+        if ((s = newterm((char *)"vt100", out, stdin)) == NULL)
+                return 3;
+        if (mvaddstr(2, 3, "belka") == ERR || refresh() == ERR)
+                return 4;
+        if ((mvinch(2, 3) & A_CHARTEXT) != 'b')
+                return 5;
+        endwin();
+        delscreen(s);
+        return 0;
+}
+C
+status "curses in C" 0 gcc -Wall -Werror compiler-curses.c \
+    $(pkg-config --cflags --libs curses) -o compiler-curses
+status "curses in C++" 0 g++ -x c++ -Wall -Werror compiler-curses.c \
+    -x none $(pkg-config --cflags --libs curses) -o compiler-cursesxx
+status "curses program" 0 ./compiler-curses
+status "curses drew the text" 0 grep -q belka compiler-curses.out
 status "native static C compile" 0 gcc -std=c99 -O2 -static compiler-c.c -o compiler-static
 check "native static C executable" 'C target 42' ./compiler-static
 status "native compiler pipes" 0 gcc -pipe -O2 compiler-c.c -o compiler-pipe

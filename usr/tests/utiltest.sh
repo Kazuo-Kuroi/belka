@@ -908,6 +908,10 @@ status "linker reproducibility" 0 cmp ld.bootstrap ld.stage2
 
 status "mkdir existing dot and root" 0 mkdir -p . ./ /
 
+mkdir /tmp/tmpfsrace
+status "tmpfs: last name and last reference together" 0 \
+    /usr/tests/tmpfsrace /tmp/tmpfsrace 5
+status "tmpfs: no name is left behind" 0 rmdir /tmp/tmpfsrace
 status "execvp scripts and PATH" 0 /usr/tests/exectest "$PWD"
 printf '#!/usr/tests/exectest -ids\n' > /tmp/idscript
 chmod 4755 /tmp/idscript

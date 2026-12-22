@@ -59,7 +59,6 @@
 
 /* The compat library's (usr/lib/compat). */
 char *crypt(const char *, const char *);
-uint32_t arc4random_uniform(uint32_t);
 
 /* What to change in the user's line; NULL or UNSET: as it is. */
 struct change {

@@ -454,8 +454,8 @@ pts_inactive(struct vnode *vp, struct cred *cr __unused)
                 mutex_unlock(&pty_lock);
                 return VN_INACTIVE_NOCACHE;
         }
+        vn_inactive_done(vp);   /* first: the master's end may free pt */
         mutex_unlock(&pty_lock);
-        vn_inactive_done(vp);
         return VN_INACTIVE_CACHE;
 }
 

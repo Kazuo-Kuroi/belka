@@ -29,6 +29,10 @@
  *   with vn_init() (tmpfs). The file system frees them with the node,
  *   calling vn_destroy() first; after VOP_INACTIVE the generic layer
  *   does not touch them. Their pages never go on the cache lists.
+ *   A private vnode that can be found again while it is inactivated may
+ *   have several VOP_INACTIVEs under way (v_ninact). Its file system
+ *   ends each that keeps the node with vn_inactive_done(), and frees the
+ *   node only when vn_unused() says that nobody else will touch it.
  *
  * A file system that finds a cached vnode through its own index takes a
  * reference with VN_HOLD while holding the lock that its VOP_INACTIVE
@@ -77,6 +81,7 @@ struct vnode {
         struct spinlock v_lock;
         volatile uint32_t v_count;
         uint32_t        v_flag;
+        uint32_t        v_ninact;       /* private: VOP_INACTIVEs under way */
         enum vtype      v_type;
         struct vfs      *v_vfsp;        /* file system holding it */
         struct vfs      *v_vfsmountedhere; /* file system mounted on it */
@@ -246,6 +251,7 @@ void vn_rele(struct vnode *);
 void vn_rele_inactive(struct vnode *, int (*)(struct vnode *));
 int vn_get(struct vnode *, uint64_t);
 void vn_inactive_done(struct vnode *);
+int vn_unused(struct vnode *, uint32_t);
 void vn_gone(struct vnode *);
 int vn_flush_vfs(struct vfs *);
 void vn_flush_aged(uint64_t);

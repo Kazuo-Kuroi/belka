@@ -14,8 +14,6 @@
  *              TIOCSCTTY still takes it over)
  *   logout, logwtmp
  *              do nothing: there is no utmp or wtmp
- *   arc4random a small generator seeded from the clock and process id,
- *              NOT for secrets: there is no kernel source of randomness
  */
 
 #include <errno.h>
@@ -88,72 +86,6 @@ logwtmp(const char *line, const char *name, const char *host)
         (void)line;
         (void)name;
         (void)host;
-}
-
-static uint64_t rng_state;
-
-uint32_t
-arc4random(void)
-{
-        uint64_t x;
-
-        if (rng_state == 0) {
-                struct timespec ts;
-
-                clock_gettime(CLOCK_MONOTONIC, &ts);
-                rng_state = ((uint64_t)ts.tv_sec << 32 ^ (uint64_t)ts.tv_nsec ^
-                    (uint64_t)getpid() << 16) | 1;
-        }
-        /* xorshift64* */
-        x = rng_state;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        rng_state = x;
-        return (uint32_t)((x * 0x2545f4914f6cdd1dULL) >> 32);
-}
-
-uint32_t
-arc4random_uniform(uint32_t bound)
-{
-        uint32_t r, min;
-
-        if (bound < 2)
-                return 0;
-        min = -bound % bound;   /* 2**32 mod bound: reject below it */
-        do
-                r = arc4random();
-        while (r < min);
-        return r % bound;
-}
-
-long long
-strtonum(const char *s, long long lo, long long hi, const char **errstrp)
-{
-        long long v = 0;
-        char *end;
-        const char *err = NULL;
-
-        if (lo > hi) {
-                err = "invalid";
-                errno = EINVAL;
-        } else {
-                errno = 0;
-                v = strtoll(s, &end, 10);
-                if (end == s || *end != '\0') {
-                        err = "invalid";
-                        errno = EINVAL;
-                } else if ((v == LLONG_MIN && errno == ERANGE) || v < lo) {
-                        err = "too small";
-                        errno = ERANGE;
-                } else if ((v == LLONG_MAX && errno == ERANGE) || v > hi) {
-                        err = "too large";
-                        errno = ERANGE;
-                }
-        }
-        if (errstrp != NULL)
-                *errstrp = err;
-        return err != NULL ? 0 : v;
 }
 
 /* memset that the compiler may not drop as a dead store. */

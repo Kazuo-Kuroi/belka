@@ -100,7 +100,7 @@ check "xbps: its libraries are all named" "$(cd /usr/lib64 && ls -d *.so.[0-9] |
     sh -c "xbps-query -p shlib-provides world | tr ' ' '\n' | sort"
 [ ! -e /usr/share/xbps.d/base/compiler.plist ] ||
     check "xbps: the compiler's libraries are all named" \
-    "$(cd /usr/lib64 && ls *.so | grep -v '^libc\.so' | grep -v '^libmagic\.so')" \
+    "$(cd /usr/lib64 && for l in *.so; do [ -e $l.1 ] || echo $l; done)" \
     sh -c "xbps-query -p shlib-provides compiler | tr ' ' '\n' | sort"
 check "xbps: the base is nobody's request" "" sh -c "xbps-query -m | sed -n '/world/p'"
 status "xbps-create, needing the base" 0 mkpkg xbbase-1.0_1 "on the base" \

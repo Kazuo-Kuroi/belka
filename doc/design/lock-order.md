@@ -14,7 +14,7 @@ object locks below.
 | Lock | Protects | Notes |
 |---|---|---|
 | `vfs_mutex` (`kern/vfs_mount.c`) | the mount list, `v_vfsmountedhere`, mount and unmount | Taken briefly by lookup to cross a mount point. Held across `VFS_MOUNT`, `VFS_UNMOUNT` and system-wide `VFS_SYNC`, so a file system's own locks rank below it. |
-| `tm_lock`, one per tmpfs mount (`fs/tmpfs`) | the name space, node attributes and link counts, the node list | Taken by `VOP_INACTIVE`; never held while taking `vfs_mutex`. |
+| `tm_lock`, one per tmpfs mount (`fs/tmpfs`) | the name space, node attributes and link counts, the node list | Taken by `VOP_INACTIVE`; never held while taking `vfs_mutex`. A node is freed under it only when `vn_unused()` says that no other `VOP_INACTIVE` waits for it. |
 | `tn_rwlock` (mrlock), one per tmpfs node | a file's pages and size | After `tm_lock`. Reads and writes take only this. |
 | `i_rwlock` (mrlock), one per ext2 inode (`fs/ext2fs`) | a file's data blocks and size | Taken before `em_lock`. Reads take it shared, writes and truncation exclusive. |
 | `em_lock`, one per ext2 mount (`fs/ext2fs`) | the name space, block and inode bitmaps, the superblock and group descriptors, the in-core inode table | After `i_rwlock`. Taken by `VOP_INACTIVE` and `VOP_RECLAIM`; held across buffer cache calls, disk I/O, and `vn_alloc()`, whose reclaims only try another mount's `em_lock` (`VRC_NOWAIT`) and reclaim under this one when it is the caller's. |

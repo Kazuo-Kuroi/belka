@@ -285,7 +285,8 @@ $(SYS_DIR)/boottest: $(SYS_OBJ)/boottest.o $(SYS_DEPS)
 # tools/terminfo-hash.awk, termcap_hash.c and compiled_terms.c (no
 # built-in descriptions: the database is compiled on Belka, by /etc/rc)
 # in usr/lib/compat/terminfo. tic, infocmp and tput are linked
-# dynamically; the library is static.
+# dynamically, with the static library; libterminfo.so.1 is for packages
+# and for libcurses.so.1.
 TI              := $(NB)/lib/libterminfo
 TI_OBJ          := $(SYS_OBJ)/terminfo
 TI_CFLAGS       := $(IMPORT_CFLAGS) -DTERMINFO_COMPILE -DTERMINFO_DB \
@@ -384,7 +385,8 @@ $(TI_LIB): $(patsubst %,$(TI_OBJ)/%.o,$(TI_SRCS) hash)
 	ar rcs $@ $^
 
 # curses: NetBSD's libcurses over libterminfo, with wide characters,
-# static. Its fileio.h, which NetBSD makes from shlib_version, and the
+# static, and shared for vi and packages. Its fileio.h, which NetBSD
+# makes from shlib_version, and the
 # instr and inchstr families, are Belka's (usr/lib/compat/curses).
 CU              := $(NB)/lib/libcurses
 CU_OBJ          := $(SYS_OBJ)/curses
@@ -417,6 +419,55 @@ $(CU_OBJ)/instr.o: usr/lib/compat/curses/instr.c $(CU_HDRS) $(MLIBC)
 $(CU_LIB): $(patsubst %,$(CU_OBJ)/%.o,$(CU_SRCS) instr)
 	rm -f $@
 	ar rcs $@ $^
+
+# Both as shared libraries, with what they need of the compat library
+# inside and hidden; and their headers as programs outside the base see
+# them, without NetBSD's <sys/cdefs.h>.
+PIC_FLAGS       := -fPIC
+PIC_OBJ         := $(SYS_OBJ)/pic
+TI_SO           := $(SYS_DIR)/libterminfo.so.1
+CU_SO           := $(SYS_DIR)/libcurses.so.1
+CDB_SRCS        := $(NB)/common/lib/libc/cdb/cdbr.c \
+                   $(NB)/common/lib/libc/stdlib/mi_vector_hash.c
+CURSES_HDRS     := $(addprefix $(SYS_DIR)/curses-include/,curses.h unctrl.h \
+                   term.h termcap.h)
+
+$(PIC_OBJ)/terminfo/hash.o: $(TI_OBJ)/hash.c $(TI_HDRS) $(COMPAT_HDRS) $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(TI_CFLAGS) $(PIC_FLAGS) -c -o $@ $<
+$(PIC_OBJ)/terminfo/%.o: $(TI)/%.c $(TI_HDRS) $(COMPAT_HDRS) $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(TI_CFLAGS) $(PIC_FLAGS) -c -o $@ $<
+$(PIC_OBJ)/hidden/%.o: %.c $(COMPAT_HDRS) $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(IMPORT_CFLAGS) $(PIC_FLAGS) -fvisibility=hidden -c -o $@ $<
+$(PIC_OBJ)/curses/instr.o: usr/lib/compat/curses/instr.c $(CU_HDRS) $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(CU_CFLAGS) $(PIC_FLAGS) -c -o $@ $<
+$(PIC_OBJ)/curses/%.o: $(CU)/%.c $(CU_HDRS) $(COMPAT_HDRS) $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(CU_CFLAGS) $(PIC_FLAGS) -c -o $@ $<
+
+TI_PIC          := $(patsubst %,$(PIC_OBJ)/terminfo/%.o,$(TI_SRCS) hash) \
+                   $(patsubst %.c,$(PIC_OBJ)/hidden/%.o,$(CDB_SRCS))
+CU_PIC          := $(patsubst %,$(PIC_OBJ)/curses/%.o,$(CU_SRCS) instr) \
+                   $(PIC_OBJ)/hidden/usr/lib/compat/curses/shared.o
+
+$(TI_SO): $(TI_PIC) $(MLIBC_SHARED) $(LD_DEPS)
+	$(call LINK_SHARED,libterminfo.so.1) $(TI_PIC) $(SYSLIB)/libc.so \
+	    $(LIBC_RTLIB)
+$(CU_SO): $(CU_PIC) $(TI_SO) $(MLIBC_SHARED) $(LD_DEPS)
+	$(call LINK_SHARED,libcurses.so.1) $(CU_PIC) $(TI_SO) $(SYSLIB)/libc.so \
+	    $(LIBC_RTLIB)
+
+$(SYS_DIR)/curses-include/%.h: $(CU)/%.h usr/lib/compat/curses/cdefs.h
+	@mkdir -p $(dir $@)
+	sed -e '/^#include <sys\/cdefs.h>/{' \
+	    -e 'r usr/lib/compat/curses/cdefs.h' -e 'd' -e '}' $< > $@
+$(SYS_DIR)/curses-include/%.h: $(TI)/%.h usr/lib/compat/curses/cdefs.h
+	@mkdir -p $(dir $@)
+	sed -e '/^#include <sys\/cdefs.h>/{' \
+	    -e 'r usr/lib/compat/curses/cdefs.h' -e 'd' -e '}' $< > $@
 
 # A dynamic program over the compat library and libc.so.1.
 SYS_DYNLINK     = $(call LINK_DYNAMIC,$(DYN_INTERP),) $(LIBC_CRT0) \
@@ -525,9 +576,9 @@ $(NVI_OBJ)/$(1).o: $(call nvi_src,$(1)) $(NVI_HDRS) $(MLIBC)
 endef
 $(foreach s,$(NVI_SRCS),$(eval $(call nvi_obj,$(s))))
 
-$(SYS_DIR)/vi: $(patsubst %,$(NVI_OBJ)/%.o,$(NVI_SRCS)) $(CU_LIB) $(TI_LIB) \
+$(SYS_DIR)/vi: $(patsubst %,$(NVI_OBJ)/%.o,$(NVI_SRCS)) $(CU_SO) $(TI_SO) \
                 $(SYS_DYNDEPS)
-	$(call SYS_DYNLINK,$(filter $(NVI_OBJ)/%.o,$^) $(CU_LIB) $(TI_LIB))
+	$(call SYS_DYNLINK,$(filter $(NVI_OBJ)/%.o,$^) $(CU_SO) $(TI_SO))
 
 # passwd: Belka's own (usr/bin/passwd), over the compat library's crypt.
 $(SYS_OBJ)/passwd.o: usr/bin/passwd/passwd.c usr/lib/compat/include/accounts.h $(MLIBC)
@@ -1056,6 +1107,7 @@ TEXT_PROGS      := $(addprefix $(SYS_DIR)/,sed grep awk vi $(FILE_TOOLS) \
 TERM_PROGS      := $(addprefix $(SYS_DIR)/,tic infocmp tput ed) \
                    $(SYS_DIR)/passwd $(SYS_DIR)/su $(TEXT_PROGS)
 
+CURSES_SHARED   := $(TI_SO) $(CU_SO) $(CURSES_HDRS)
 SYS_PROGS       := $(addprefix $(SYS_DIR)/,init login getty reboot uadmin dmesg gpt mount chroot bindroot rcorder \
                    netcfg spfctl newfs_msdos fsck_msdos mksh tcsh zsh pkgconf bsdtar xz zstd accounts nologin syslogd swap \
                    uvnetd rv100d skld disptest ukdm audiod audioplay audioctl signify sysinstall) $(XBPS_PROGS)
@@ -1385,7 +1437,7 @@ ROOT_TEST_IMG   := build/root-test-$(TOOLCHAIN)$(LDSUFFIX).img
 ROOT_DEPS       := $(STAGE2_TOOLS) $(STAGE3_TOOLS) $(STAGE3_DOCS) \
                    $(wildcard build/native-compiler-sdk/*.stamp \
                    build/native-libc-sdk/*.stamp build/native-object-sdk/*.stamp \
-                   build/native-gcc-source-sdk/*.stamp) $(SYS_PROGS) $(SYS_DIR)/ps $(DJB_PROGS) $(SYS_DIR)/dhcpcd \
+                   build/native-gcc-source-sdk/*.stamp) $(SYS_PROGS) $(CURSES_SHARED) $(SYS_DIR)/ps $(DJB_PROGS) $(SYS_DIR)/dhcpcd \
                    $(SYS_DIR)/ping $(SYS_DIR)/traceroute $(SYS_DIR)/whois \
                    $(SYS_DIR)/xdig $(addprefix $(SYS_DIR)/,$(SMALL_TOOLS) cron crontab truss par pstack zic ntpdate) \
                    $(ZONEINFO).stamp \
@@ -1788,6 +1840,13 @@ $(SYS_OBJ)/swaptest.o: usr/tests/swaptest.c $(MLIBC)
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
 
 $(SYS_DIR)/swaptest: $(SYS_OBJ)/swaptest.o $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$<)
+
+$(SYS_OBJ)/tmpfsrace.o: usr/tests/tmpfsrace.c $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+
+$(SYS_DIR)/tmpfsrace: $(SYS_OBJ)/tmpfsrace.o $(SYS_DYNDEPS)
 	$(call SYS_DYNLINK,$<)
 
 $(SYS_OBJ)/exectest.o: usr/tests/exectest.c $(MLIBC)

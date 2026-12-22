@@ -71,7 +71,10 @@ tmpnode_alloc(struct tmount *tm, enum vtype type, mode_t mode,
         return tn;
 }
 
-/* Free a node and everything it holds. tm_lock is held. */
+/*
+ * Free a node and everything it holds. tm_lock is held, and the name
+ * cache has forgotten the node.
+ */
 void
 tmpnode_free(struct tmount *tm, struct tmpnode *tn)
 {
@@ -79,8 +82,6 @@ tmpnode_free(struct tmount *tm, struct tmpnode *tn)
 
         if (n != 0)
                 atomic_add_64(&tm->tm_pages, -(int64_t)n);
-        /* The name cache must not keep a pointer to freed memory. */
-        dnlc_purge_vp(TNTOV(tn));
         vn_destroy(TNTOV(tn));
         while (tn->tn_dirents != NULL) {
                 struct tdirent *de = tn->tn_dirents;
@@ -100,6 +101,24 @@ tmpnode_free(struct tmount *tm, struct tmpnode *tn)
                 tn->tn_allnext->tn_allprev = tn->tn_allprev;
         tm->tm_nnodes--;
         kmem_free(tn, sizeof(*tn));
+}
+
+/*
+ * A node has no names left: free it, unless it is still in use, in which
+ * case the last VOP_INACTIVE does. mine is as for vn_unused(). Returns
+ * whether it went. tm_lock is held.
+ *
+ * The name cache goes first: it is the one way left to a new reference,
+ * and none may be taken once the node is seen to be unused.
+ */
+int
+tmpnode_unnamed(struct tmount *tm, struct tmpnode *tn, uint32_t mine)
+{
+        dnlc_purge_vp(TNTOV(tn));
+        if (!vn_unused(TNTOV(tn), mine))
+                return 0;
+        tmpnode_free(tm, tn);
+        return 1;
 }
 
 static int
@@ -151,8 +170,10 @@ tmpfs_unmount(struct vfs *vfsp, struct cred *cr __unused)
                         return EBUSY;
                 }
         }
-        while (tm->tm_all != NULL)
+        while (tm->tm_all != NULL) {
+                dnlc_purge_vp(TNTOV(tm->tm_all));
                 tmpnode_free(tm, tm->tm_all);
+        }
         mutex_unlock(&tm->tm_lock);
         kmem_free(tm, sizeof(*tm));
         return 0;
