@@ -195,6 +195,30 @@ if command -v objcopy >/dev/null 2>&1; then
         status "native stripped object relink" 0 gcc compiler-object.o -o compiler-stripped
         check "native stripped object executable" 'C target 42' ./compiler-stripped
 fi
+# The link-editor merges string sections into one it makes. Here the last
+# of them is a .gnu.linkonce one, as libstdc++'s are; the merged section
+# took its name and was dropped as that group's copy, strings and all.
+cat > merge-a.c <<'C'
+#include <stdio.h>
+const char *linkonce_str(void);
+int main(void)
+{
+        printf("%s %s %s\n", "merge one", linkonce_str(), "merge two");
+        return 0;
+}
+C
+cat > merge-b.s <<'A'
+        .section .gnu.linkonce.r.belka_merge.str1.1,"aMS",@progbits,1
+.Lstr:  .string "linkonce"
+        .text
+        .globl  linkonce_str
+linkonce_str:
+        movl    $.Lstr, %eax
+        ret
+A
+status "merged strings with a linkonce section last" 0 \
+    gcc -O2 merge-a.c merge-b.s -o merge-strings
+check "merged strings kept" 'merge one linkonce merge two' ./merge-strings
 echo "compilertest: C++ exceptions and threads"
 cat > compiler-cpp.cc <<'CPP'
 #include <cstdio>

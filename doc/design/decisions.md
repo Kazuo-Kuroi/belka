@@ -10246,14 +10246,19 @@ modules, compression, threads and Encode, and a module built with
 MakeMaker; Tcl and SQLite with a script each; autoconf, automake and
 libtool with a project that has a shared library, which runs.
 
-**CMake is not done.** It builds, without its curses and Qt front ends,
-but the `cmake` it makes goes wrong at once: it hands `fopen` a C++
-symbol's name as the mode and prints paths of garbage, so its install
-step fails. The bootstrap `cmake`, a smaller program from the same
-sources, works. Something in linking a large C++ program, by illumos ld
-or the runtime linker, is likely at fault; it is to be looked into on
-its own. The template and its patch stay in the fork, out of the list
-of ports.
+**CMake 4.5** came later in the phase. It builds, without its curses
+and Qt front ends, and configures, builds and installs a project with a
+shared library. Its first `cmake` went wrong at once: it handed `fopen`
+a C++ symbol's name as the mode. The fault was illumos ld's. It merges
+the strings of all `.rodata.str1.1` sections into one section it makes
+from a template, the last of them, and the made section took that one's
+name. In CMake's link the last was a `.gnu.linkonce.r.*` section of
+libstdc++, and a section of that name is one copy of a COMDAT group: the
+link-editor took the merged section for a second copy and dropped it,
+with all the strings. The merged section now has the name of its output
+section, `.rodata`. The bootstrap `cmake` had escaped only because its
+last string section was another. compilertest links a program whose last
+string section is such a one.
 
 **The compiler** asks `-z defs` of programs alone. A shared library may
 leave symbols for the program that loads it, as Perl's and Lua's modules
