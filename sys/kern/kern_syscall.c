@@ -172,6 +172,9 @@ sys_sysconfig(const uint64_t *args, uint64_t *rv)
         case _CONFIG_AVPHYS_PAGES:
                 rv[0] = page_freemem();
                 return 0;
+        case _CONFIG_ARG_MAX:
+                rv[0] = EXEC_ARGMAX;
+                return 0;
         default:
                 return EINVAL;
         }

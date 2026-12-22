@@ -29,11 +29,15 @@
 #define LIB_SPEC "-lc"
 #undef LIBGCC_SPEC
 #define LIBGCC_SPEC "-lgcc"
+/*
+ * Programs must define every symbol they use. A shared library need not:
+ * a module takes some from the program that loads it.
+ */
 #undef LINK_SPEC
 #define LINK_SPEC \
         "-64 %{shared:-G -dy} %{static:-dn} " \
         "%{!shared:%{!static:-dy -I /usr/lib64/ld.so.1}} " \
-        "%{pie:-z type=pie} -z defs"
+        "%{pie:-z type=pie} %{!shared:-z defs}"
 /* LINK_SPEC already translates PIE to the illumos option. */
 #undef LINK_PIE_SPEC
 #define LINK_PIE_SPEC ""

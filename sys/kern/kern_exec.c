@@ -79,8 +79,8 @@
 #include <vm/hat.h>
 #include <vm/seg_vn.h>
 
-#define ARG_MAX         (64 * 1024)     /* argument and environment bytes */
-#define EXEC_MINSTACK   (1024 * 1024)   /* holds ARG_MAX, its pointers, auxv */
+/* Holds EXEC_ARGMAX of one-byte strings, a pointer to each, and auxv. */
+#define EXEC_MINSTACK   (4 * 1024 * 1024)
 #define EXEC_MAXPHDR    32
 #define NAUXV           10
 #define EXEC_MAXLINE    1024            /* a script's first line */
@@ -97,14 +97,14 @@ execargs_alloc(void)
 {
         struct execargs *ea = kmem_zalloc(sizeof(*ea), KM_SLEEP);
 
-        ea->ea_buf = kmem_alloc(ARG_MAX, KM_SLEEP);
+        ea->ea_buf = kmem_alloc(EXEC_ARGMAX, KM_SLEEP);
         return ea;
 }
 
 void
 execargs_free(struct execargs *ea)
 {
-        kmem_free(ea->ea_buf, ARG_MAX);
+        kmem_free(ea->ea_buf, EXEC_ARGMAX);
         kmem_free(ea, sizeof(*ea));
 }
 
@@ -116,7 +116,7 @@ execargs_add(struct execargs *ea, const char *s, int isenv)
 
         if (!isenv && ea->ea_envc != 0)
                 panic("execargs_add: argument after the environment");
-        if (len > ARG_MAX - ea->ea_len)
+        if (len > EXEC_ARGMAX - ea->ea_len)
                 return E2BIG;
         memcpy(ea->ea_buf + ea->ea_len, s, len);
         ea->ea_len += len;
@@ -136,8 +136,8 @@ execargs_copyin(struct execargs *ea, const char *us, int isenv)
 
         if (!isenv && ea->ea_envc != 0)
                 panic("execargs_copyin: argument after the environment");
-        error = copyinstr(us, ea->ea_buf + ea->ea_len, ARG_MAX - ea->ea_len,
-            &done);
+        error = copyinstr(us, ea->ea_buf + ea->ea_len,
+            EXEC_ARGMAX - ea->ea_len, &done);
         if (error == ENAMETOOLONG)
                 return E2BIG;
         if (error != 0)
@@ -394,7 +394,7 @@ execargs_script(struct execargs *ea, const char *interp, const char *arg,
         size_t new = ilen + alen + plen;
         size_t old = ea->ea_argc > 0 ? strlen(ea->ea_buf) + 1 : 0;
 
-        if (new > ARG_MAX - (ea->ea_len - old))
+        if (new > EXEC_ARGMAX - (ea->ea_len - old))
                 return E2BIG;
         memmove(ea->ea_buf + new, ea->ea_buf + old, ea->ea_len - old);
         memcpy(ea->ea_buf, interp, ilen);

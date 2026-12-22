@@ -103,6 +103,16 @@ test_strings(void)
         CHECK(strstr("belka kernel", "kern") != NULL);
         CHECK(strncmp("abcdef", "abcxyz", 3) == 0);
         CHECK(sscanf("12 ab 3.5", "%d %2s %lf", &v[0], buf, &(double){0}) == 3);
+        {
+                /* A zero alone is a number; CMake compares numbers so. */
+                double d = 1, e = 1;
+
+                CHECK(sscanf("0", "%lg", &d) == 1 && d == 0);
+                CHECK(sscanf("-0 0e3", "%lg %lg", &d, &e) == 2 && d == 0 &&
+                    e == 0);
+                CHECK(sscanf("0.25", "%lf", &d) == 1 && d == 0.25);
+                CHECK(sscanf("0x1p4", "%la", &d) == 1 && d == 16);
+        }
         CHECK(v[0] == 12 && strcmp(buf, "ab") == 0);
 }
 
@@ -151,6 +161,9 @@ test_heap(void)
         CHECK(p != MAP_FAILED);
         if (p != MAP_FAILED) {
                 p[8191] = 7;
+                /* Advice is a hint: taken, but an unknown kind is not. */
+                CHECK(posix_madvise(p, 8192, POSIX_MADV_SEQUENTIAL) == 0);
+                CHECK(posix_madvise(p, 8192, 99) == EINVAL);
                 CHECK(munmap(p, 8192) == 0);
         }
 }
@@ -204,6 +217,42 @@ test_tempnames(void)
             read(p[0], buf, sizeof(buf)) == 3 && memcmp(buf, "two", 3) == 0);
         CHECK(fclose(fp) == 0 && close(p[0]) == 0 && close(p[1]) == 0);
         CHECK(unlink(f) == 0);
+}
+
+/*
+ * fflush() and fseek() give an input stream's read-ahead back to the file,
+ * less what ungetc() pushed back, as POSIX has it; gnulib checks this.
+ */
+static void
+test_unget_flush(void)
+{
+        char f[PATH_MAX], buf[10];
+        FILE *fp;
+        int fd, c;
+
+        strcpy(f, path("/ufXXXXXX"));
+        fd = mkstemp(f);
+        CHECK(fd >= 0);
+        if (fd < 0)
+                return;
+        CHECK(write(fd, "hello world\n", 12) == 12 && close(fd) == 0);
+        fp = fopen(f, "r");
+        CHECK(fp != NULL);
+        if (fp == NULL)
+                return;
+        fd = fileno(fp);
+        CHECK(fread(buf, 1, 5, fp) == 5 && lseek(fd, 0, SEEK_CUR) == 12);
+        CHECK(fflush(fp) == 0 && fseek(fp, 0, SEEK_CUR) == 0 &&
+            lseek(fd, 0, SEEK_CUR) == 5);
+        c = fgetc(fp);
+        CHECK(c == ' ' && ungetc(c, fp) == c && fflush(fp) == 0 &&
+            lseek(fd, 0, SEEK_CUR) == 5 && fgetc(fp) == c);
+        c = fgetc(fp);
+        CHECK(c == 'w' && ungetc('@', fp) == '@' && ftell(fp) == 6 &&
+            fflush(fp) == 0 && fgetc(fp) == c);
+        CHECK(ungetc('#', fp) == '#' && fseek(fp, 1, SEEK_CUR) == 0 &&
+            fgetc(fp) == 'o');
+        CHECK(fclose(fp) == 0 && unlink(f) == 0);
 }
 
 /* stdio on a real file, stat, errno, and directory reading. */
@@ -2705,6 +2754,7 @@ main(int argc, char **argv)
         test_random_numbers();
         test_heap();
         test_files();
+        test_unget_flush();
         test_procs();
         test_signals();
         test_misc();

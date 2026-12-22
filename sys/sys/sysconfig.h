@@ -20,5 +20,6 @@
 #define _CONFIG_NPROC_ONLN      2       /* processors running */
 #define _CONFIG_PHYS_PAGES      3       /* pages under the page allocator */
 #define _CONFIG_AVPHYS_PAGES    4       /* of those, free or cached */
+#define _CONFIG_ARG_MAX         5       /* bytes of exec arguments and environment */
 
 #endif /* !_SYS_SYSCONFIG_H_ */

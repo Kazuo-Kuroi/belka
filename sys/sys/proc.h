@@ -331,6 +331,13 @@ void itimer_exit(struct proc *);
 /* kern_exec.c */
 struct execargs;
 int exec_common(const char *, struct execargs *);
+/*
+ * Bytes of arguments and environment that exec takes, strings and their
+ * NULs (ARG_MAX, which sysconf() reports). The stack must hold them with
+ * a pointer to each: EXEC_MINSTACK in kern_exec.c.
+ */
+#define EXEC_ARGMAX     (256 * 1024)
+
 struct execargs *execargs_alloc(void);
 void execargs_free(struct execargs *);
 int execargs_add(struct execargs *, const char *, int);

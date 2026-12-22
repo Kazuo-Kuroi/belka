@@ -10082,3 +10082,77 @@ such call but its own; the last of them frees it. The name cache is purged
 before that is asked, as it is the only other source of references.
 A pty's slave had a narrower fault of the kind: it let go of `pty_lock`
 before it was done with the vnode.
+
+## Ports, phase 2: the build tools (2026-12-21)
+
+**Built:** GNU m4, Perl 5.42, autoconf, automake, libtool, Tcl 8.6 and
+SQLite 3.55, as the plan lists them for phase 2. Each was built on
+Belka, installed into a test machine and tried there: Perl's own XS
+modules, compression, threads and Encode, and a module built with
+MakeMaker; Tcl and SQLite with a script each; autoconf, automake and
+libtool with a project that has a shared library, which runs.
+
+**CMake is not done.** It builds, without its curses and Qt front ends,
+but the `cmake` it makes goes wrong at once: it hands `fopen` a C++
+symbol's name as the mode and prints paths of garbage, so its install
+step fails. The bootstrap `cmake`, a smaller program from the same
+sources, works. Something in linking a large C++ program, by illumos ld
+or the runtime linker, is likely at fault; it is to be looked into on
+its own. The template and its patch stay in the fork, out of the list
+of ports.
+
+**The compiler** asks `-z defs` of programs alone. A shared library may
+leave symbols for the program that loads it, as Perl's and Lua's modules
+do; Belka's own libraries still ask for the check themselves. This
+closes what phase 1 left open.
+
+**exec's limit is 256 KB** (NetBSD's), up from 64 KB, and libc reports
+the kernel's figure through `sysconfig`. mlibc said 2 MB, Linux's, so
+`xargs` made command lines that exec refused; xbps-src met it while
+packaging Perl. The initial stack is at least 4 MB, enough for that much
+of one-byte arguments and a pointer to each.
+
+**In libc:**
+
+- **`fflush` and `fseek` count what `ungetc` pushed back** on an input
+  stream, as POSIX says, so the file offset is where the program has
+  read to. gnulib's check for this kept GNU m4 from building.
+- **`mkdtemp` is declared for POSIX 2008**, where it came in, not only
+  for 2024.
+- **`fopen` takes `t`**, a common extension meaning text, without
+  complaint.
+- **`scanf` takes a lone zero as a number.** A leading `0` was set
+  aside to look for `0x` and not counted, so `sscanf("0", "%lg", ...)`
+  matched nothing. CMake compares numbers so: to it 1 was not greater
+  than 0, and its saved check settings were never restored.
+- **`<sys/ioctl.h>` gives `struct winsize`**, as glibc and the BSDs do
+  beside `TIOCGWINSZ`.
+- **`posix_madvise` takes advice**, a hint POSIX lets the system ignore,
+  and refuses only an unknown kind. It said nothing was there, and
+  `patch` printed libc's complaint each time it ran.
+
+**In the fork:**
+
+- **GNU m4 is `gm4`**, as the base has BSD's `m4`. GNU programs that
+  share a name with one of the base's take a `g`.
+- **Perl** uses its own Configure with hints for Belka, threads, and the
+  system's zlib and bzip2. It installs to /opt like the rest.
+- **libtool, Tcl, SQLite and CMake** each have a small patch so that
+  their build systems know Belka: libtool and CMake treat it as Solaris
+  for linking, and CMake's libuv uses its portable poll and statvfs code.
+- **config.guess knows Belka**, and SQLite's configure is given that
+  copy in place of its own.
+- **GNU info pages** are installed, but no directory of them is kept:
+  the base has no `install-info`.
+
+**Found on the way, still open:**
+
+- Belka's libc shows BSD and GNU extensions only to programs that ask
+  for them with `_DEFAULT_SOURCE` or the like, where glibc and the BSDs
+  show them unless a program asks for strict POSIX. Ports that assume
+  the latter need a flag: CMake's libuv, curl, libarchive and expat
+  did, and ask on Belka as they do on Linux.
+- frigg's `printf` stops the program on a `#` flag with `%s`, which C
+  leaves undefined and other libcs ignore. SQLite's own `jimsh` uses it,
+  so SQLite's configure runs under Tcl's `tclsh` instead. frigg is
+  fetched by mlibc's build, and Belka has no way yet to patch it.

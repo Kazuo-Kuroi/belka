@@ -398,6 +398,14 @@ pages=$(dmesg | awk '/^pages: [0-9]+ managed/ { p = $2 } /^reclaimed [0-9]+ KB o
 check "sysconf: processors running" "${cpus% *}" getconf _NPROCESSORS_ONLN
 check "sysconf: processors found" "${cpus#* }" getconf NPROCESSORS_CONF
 check "sysconf: physical pages" "$pages" getconf _PHYS_PAGES
+check "sysconf: exec's argument space" 262144 getconf ARG_MAX
+# xargs fills command lines to ARG_MAX: what libc says must be what exec
+# takes, environment and all.
+mkdir /tmp/argmax
+status "xargs: many names" 0 sh -c 'cd /tmp/argmax && i=0 &&
+    while [ $i -lt 4000 ]; do : > a-name-of-some-length-for-xargs-$i; i=$((i+1)); done &&
+    ls | xargs touch && ls | xargs rm'
+status "xargs: every name went" 0 rmdir /tmp/argmax
 status "sysconf: available pages" 0 sh -c 'a=$(getconf AVPHYS_PAGES) && [ "$a" -gt 0 ] && [ "$a" -le $(getconf PHYS_PAGES) ]'
 check "xz: memory and threads" "$((pages * 4096)) ${cpus% *}" sh -c 'xz --robot --info-memory | awk -F "\t" "{ print \$1, \$6 }"'
 check "zstd -T0: one worker each" "${cpus% *}" sh -c "zstd -T0 -vvvv -c $work/cz/data 2>&1 >/dev/null | sed -n 's/^Compressing with \([0-9]*\) worker threads *$/\1/p'"
