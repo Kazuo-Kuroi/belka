@@ -822,8 +822,12 @@ fs_lookup(const struct manpaths *paths, size_t ipath,
 	return globres;
 
 found:
-	warnx("outdated mandoc.db lacks %s(%s) entry, run %s %s",
-	    name, sec, BINM_MAKEWHATIS, paths->paths[ipath]);
+	/* Belka: only where there is a database: /opt's may have none. */
+	mandoc_asprintf(&cp, "%s/mandoc.db", paths->paths[ipath]);
+	if (stat(cp, &sb) != -1)
+		warnx("outdated mandoc.db lacks %s(%s) entry, run %s %s",
+		    name, sec, BINM_MAKEWHATIS, paths->paths[ipath]);
+	free(cp);
 	if (res == NULL)
 		free(file);
 	else if (file == NULL)

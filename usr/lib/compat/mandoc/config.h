@@ -13,7 +13,7 @@ wint_t mandoc_putwchar(wchar_t);
 #define putwchar mandoc_putwchar
 #define MAN_CONF_FILE "/etc/man.conf"
 #define MANPATH_BASE "/usr/share/man"
-#define MANPATH_DEFAULT "/usr/share/man:/usr/local/share/man"
+#define MANPATH_DEFAULT "/usr/share/man:/opt/share/man"	/* Belka: ports are in /opt */
 #define OSENUM MANDOC_OS_OTHER
 #define OSNAME "Belka"
 #define UTF8_LOCALE "C.UTF-8"

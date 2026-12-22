@@ -838,6 +838,13 @@ status "mandoc output" 0 grep -q LESS formatted
 status "mandoc mdoc macro" 0 sh -c 'mandoc -Tascii /usr/share/man/man1/stty.1 > formatted'
 status "man lookup" 0 sh -c 'MANPAGER=cat man stty > formatted'
 status "man content" 0 grep -q STTY formatted
+# Ports' pages, in /opt/share/man, are on man's default path.
+if [ ! -e /opt/share/man/man1/belkaport.1 ]; then
+        mkdir -p /opt/share/man/man1
+        printf '.Dd December 22, 2026\n.Dt BELKAPORT 1\n.Os\n.Sh NAME\n.Nm belkaport\n.Nd a port of the test\n' > /opt/share/man/man1/belkaport.1
+        check "man in /opt" "/opt/share/man/man1/belkaport.1" man -w belkaport
+        rm -f /opt/share/man/man1/belkaport.1
+fi
 mkdir -p manual-fixture/man1
 cp /usr/share/man/man1/stty.1 manual-fixture/man1/
 status "man fallback lookup" 0 sh -c 'MANPAGER=cat man -M "$PWD/manual-fixture" stty > formatted'

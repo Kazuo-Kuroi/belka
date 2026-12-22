@@ -10443,3 +10443,54 @@ UTF-8's character types (collation, dates and messages stay C's).
 `ex -s` with its output in a pipe complains that standard error is not
 a terminal, in either locale, though the edit is made; that is nvi's,
 not the locale's.
+
+## Ports, phase 4: TLS, certificates, curl and git (2026-12-22)
+
+**Built:** LibreSSL 4.4.1, ca-certificates (NSS 3.134), curl 8.24.0 and
+git 2.56.1, on Belka by `belka-ports`, then installed and tried in a
+test machine. xbps itself stays without TLS, as the plan has it.
+
+- **LibreSSL is the TLS library**, not Void's OpenSSL: OpenBSD's, under
+  ISC and OpenSSL's old licence, with libtls beside libssl and
+  libcrypto. Void dropped it in 2021; its last template was the start.
+  It installs to `/opt`, with its configuration in `/etc/opt/ssl`.
+  Its configure does not know Belka and builds as for an unknown system,
+  which takes `getentropy` and `arc4random` from libc; a patch has
+  `getprogname` give `program_invocation_short_name`, not `?`. The
+  sonames (`libcrypto.so.57`, `libssl.so.60`, `libtls.so.33`) are
+  mapped to libressl in the fork's `common/shlibs`.
+- **ca-certificates** is Mozilla's roots from NSS's `certdata.txt`, made
+  into one bundle, `/etc/opt/ssl/cert.pem`, where LibreSSL looks by
+  default, by Void's ISC-licensed `certdata2pem.c`. None of Debian's
+  package: no `update-ca-certificates`, `run-parts` or hash links.
+  LibreSSL's own `cert.pem` is left out, so the bundle has one owner.
+- **curl** is over LibreSSL and zlib, with that bundle. No HTTP/2,
+  brotli, zstd, libpsl, libidn2, libssh2, GSSAPI, LDAP or HTTP/3: none
+  is ported.
+- **git** is one package, without Rust, Tk (gitk, git-gui), Python,
+  gettext, libsecret or the CVS and Subversion bridges. Its manual
+  pages are its own prebuilt ones (asciidoc is Python). It uses its own
+  regex, as libc's lacks `REG_STARTEND`, and libc's `arc4random`.
+
+**Checked in a VM:** the bundle's 113 certificates parse; `openssl
+s_client` reaches `s_server` over TLS 1.3 and verifies it. curl and git
+reach a small HTTPS server (tcpserver, the xbps tests' shell server,
+and a libtls front written for the test): curl fetches over TLS by
+address and by name and refuses without the CA; git clones over https
+and refuses without it, commits, clones locally, and `git grep -P`
+counts characters in UTF-8 and bytes in C.
+
+**In the base: man finds the ports' pages.** mandoc's default path was
+`/usr/share/man:/usr/local/share/man`; Belka has no `/usr/local`, so
+the pages ports put in `/opt/share/man` (Vim's, curl's, git's) were not
+found. The path is `/usr/share/man:/opt/share/man` now. mandoc also
+warned, on each page found outside its database, that the database was
+outdated, even in a directory that has none; nothing indexes
+`/opt/share/man`, so it now warns only where a `mandoc.db` exists
+(marked "Belka" in `main.c`). utiltest checks that a page in `/opt` is
+found.
+
+**Not done:** HTTP/2 for curl (nghttp2), git's netrc credential
+helpers, and `makewhatis` for `/opt/share/man`, so `apropos` does not
+see the ports' pages yet.
+
