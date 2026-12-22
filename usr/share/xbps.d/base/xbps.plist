@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
 Copyright (c) 2026 Setsuna Software L.C.
-Created: 2026-12-20
+Created: 2026-12-21
 SPDX-License-Identifier: MIT
 
 A part of the base system as xbps shows it, always installed. A program
@@ -10,10 +10,10 @@ with no version of its own has the base's.
 <plist version="1.0">
 <dict>
 	<key>pkgver</key>
-	<string>bintools-@RELEASE@_1</string>
+	<string>xbps-@RELEASE@_1</string>
 	<key>short_desc</key>
-	<string>Belka: objcopy, objdump, readelf, size, strings and strip</string>
+	<string>Belka: the package manager for /opt</string>
 	<key>license</key>
-	<string>GPL-3.0-or-later</string>
+	<string>BSD-2-Clause</string>
 </dict>
 </plist>

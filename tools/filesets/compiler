@@ -1,0 +1,61 @@
+# Copyright (c) 2026 Setsuna Software L.C.
+# Created: 2026-12-21
+# SPDX-License-Identifier: MIT
+#
+# The compilers and what goes with them: all of the base that is GPL.
+# See tools/mkfilesets.sh.
+
+title Belka: the C and C++ compilers, GNU binutils and make, and headers
+license GPL-3.0-or-later
+requires world
+files
+usr/bin/as
+usr/bin/c++
+usr/bin/c99
+usr/bin/cc
+usr/bin/cpp
+usr/bin/g++
+usr/bin/gcc
+usr/bin/gcc-*
+usr/bin/gcov
+usr/bin/gcov-*
+usr/bin/gmake
+usr/bin/make
+usr/bin/objcopy
+usr/bin/objdump
+usr/bin/readelf
+usr/bin/size
+usr/bin/strings
+usr/bin/strip
+usr/bin/x86_64-unknown-belka-*
+usr/include/**
+usr/lib/gcc/**
+usr/lib64/*.a
+usr/lib64/*.o
+usr/lib64/*.so
+usr/lib64/illumos-ld/**
+usr/lib64/pkgconfig/*
+usr/libexec/gcc/**
+usr/libexec/sgsmsg
+usr/share/info
+usr/share/info/**
+usr/share/licenses/binutils*/**
+usr/share/licenses/gcc-*/**
+usr/share/licenses/gmake/*
+usr/share/licenses/gmp-*/**
+usr/share/licenses/mpc-*/**
+usr/share/licenses/mpfr-*/**
+usr/share/xbps.d/base/compiler.plist
+usr/src/**
+usr/share/man/man1/c99.1
+usr/share/man/man1/cpp.1
+usr/share/man/man1/g++.1
+usr/share/man/man1/gcc.1
+usr/share/man/man1/gcov.1
+usr/share/man/man1/gcov-dump.1
+usr/share/man/man1/gcov-tool.1
+usr/share/man/man1/gmake.1
+usr/share/man/man1/make.1
+usr/share/man/man7/fsf-funding.7
+usr/share/man/man7/gfdl.7
+usr/share/man/man7/gpl.7

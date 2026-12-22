@@ -1,0 +1,13 @@
+# Copyright (c) 2026 Setsuna Software L.C.
+# Created: 2026-12-21
+# SPDX-License-Identifier: MIT
+#
+# make test-sysinstall, last: the root that sysinstall -n made on the
+# third disk boots by itself. usr/tests/sysinstall-boot.sh checks it.
+
+expect login:\x20 120000
+send root\r
+expect #\x20 15000
+send mount -r /dev/vd0 /mnt && sh /mnt/sysinstall-boot.sh 8\r
+expect stage 8: ok 120000
+send halt\r

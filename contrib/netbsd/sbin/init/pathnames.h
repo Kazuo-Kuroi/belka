@@ -38,3 +38,5 @@
 
 #define	_PATH_SLOGGER	"/sbin/session_logger"
 #define	_PATH_RUNCOM	"/etc/rc"
+#define	_PATH_SYSINSTALL "/sbin/sysinstall"
+#define	_PATH_STAGING	"/var/adm/staging/state"

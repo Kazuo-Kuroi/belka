@@ -50,7 +50,14 @@
 # With -I, build a read-only ext2 seed for the XFS image builder. Its
 # installed vfstab describes the destination root.
 #
-# usage: mkroot.sh [-t] [-I] [-r dev] image sysdir libdir
+# The tree is divided into filesets (tools/mkfilesets.sh). With -R, they
+# are also written, as a release, to releasedir; with -e, the tree is
+# first changed by a script, given its path, for tests. BELKA_KERNEL and
+# BELKA_LOADER name the kernel and the boot loader, for /stand, and
+# BELKA_BUILD the build's number, if not the time.
+#
+# usage: mkroot.sh [-t] [-I] [-r dev] [-R releasedir] [-e script] image
+#     sysdir libdir
 #
 
 set -eu
@@ -60,16 +67,21 @@ umask 022
 test=0
 xfs_seed=0
 rootdev=
+releasedir=
+edit=
 while [ $# -gt 0 ]; do
         case $1 in
         -t)     test=1; shift ;;
         -I)     xfs_seed=1; shift ;;
         -r)     rootdev=$2; shift 2 ;;
+        -R)     releasedir=$2; shift 2 ;;
+        -e)     edit=$2; shift 2 ;;
         *)      break ;;
         esac
 done
 if [ $# -ne 3 ]; then
-        echo "usage: $0 [-t] [-I] [-r dev] image sysdir libdir" >&2
+        echo "usage: $0 [-t] [-I] [-r dev] [-R releasedir] [-e script]" \
+            "image sysdir libdir" >&2
         exit 1
 fi
 img=$1
@@ -132,6 +144,7 @@ install_prog disptest usr/tests/disptest
 install_prog gpt sbin/gpt
 ln "$src/sbin/reboot" "$src/sbin/halt"
 ln "$src/sbin/reboot" "$src/sbin/poweroff"
+install_prog sysinstall sbin/sysinstall
 install_prog mount sbin/mount
 install_prog chroot usr/sbin/chroot
 install_prog bindroot usr/sbin/bindroot
@@ -618,7 +631,7 @@ if [ $test -eq 1 ]; then
         cp usr/tests/exectest.c "$src/usr/tests/"
         cp usr/tests/utiltest.sh usr/tests/compiler.sh usr/tests/buildtools.sh \
             usr/tests/fattest.sh usr/tests/partest.sh usr/tests/signify.sh \
-            usr/tests/xbps.sh \
+            usr/tests/xbps.sh usr/tests/sysinstall.sh \
             "$src/usr/tests/"
         install_prog pksigtest usr/tests/pksigtest
         mkdir -p "$src/usr/tests/signify"
@@ -697,15 +710,18 @@ fi
 # The base's parts, which xbps shows as installed packages: those that
 # are in this image.
 mkdir -p "$src/usr/share/xbps.d/base"
-base_parts="world kernel ukiyoe"
-[ ! -f build/native-compiler-sdk/compiler.stamp ] ||
-    base_parts="$base_parts compiler"
-[ ! -f build/native-object-sdk/objects.stamp ] ||
-    base_parts="$base_parts bintools"
+base_parts="world kernel ukiyoe compiler xbps"
 for part in $base_parts; do
         sed "s/@RELEASE@/$belka_release/" usr/share/xbps.d/base/$part.plist \
             > "$src/usr/share/xbps.d/base/$part.plist"
 done
+# Without GCC, the compiler fileset is the headers, make and the rest.
+if [ ! -f build/native-compiler-sdk/compiler.stamp ]; then
+        sed "/<string>gcc-/d; /<string>lib/d" \
+            usr/share/xbps.d/base/compiler.plist |
+            sed "s/@RELEASE@/$belka_release/" \
+            > "$src/usr/share/xbps.d/base/compiler.plist"
+fi
 image_size=${ROOT_SIZE:-$image_size}
 if [ "$xfs_seed" -eq 1 ]; then
         install -m 0755 tools/xfs-root-install.sh "$src/usr/tests/xfs-root-install"
@@ -719,6 +735,12 @@ if [ -n "$rootdev" ]; then
         sed "s,^/dev/vd0$tab,/dev/$rootdev$tab," "$src/etc/vfstab" \
             > "$src/etc/vfstab.new"
         mv "$src/etc/vfstab.new" "$src/etc/vfstab"
+        # The stick's first partition is its EFI system partition
+        # (tools/mklive.sh), which sysinstall mounts to change the kernel.
+        case $rootdev in
+        *p2)    printf '%s\t-\t/stand/efi\tdosfs\t-\tno\t-\n' \
+                    "/dev/${rootdev%2}1" >> "$src/etc/vfstab" ;;
+        esac
         # A live stick goes on real machines: their Intel LAN too.
         cat >> "$src/etc/rc.conf" <<'EOF'
 
@@ -733,6 +755,22 @@ awk -F: 'NF == 7 { print $3 }' "$src/etc/passwd" |
     sort -nu > "$src/etc/uid.history"
 awk -F: 'NF == 4 { print $3 }' "$src/etc/group" |
     sort -nu > "$src/etc/gid.history"
+# What sysinstall brings a release by: its keys, and the kernel.
+mkdir -p "$src/usr/share/sysinstall/keys" "$src/stand/efi" \
+    "$src/usr/share/man/man8"
+for key in usr/share/sysinstall/keys/*.pub; do
+        [ ! -f "$key" ] || cp "$key" "$src/usr/share/sysinstall/keys/"
+done
+cp usr/sbin/sysinstall/sysinstall.8 "$src/usr/share/man/man8/"
+cp etc/sysinstall.conf "$src/etc/sysinstall.conf"
+if [ -n "${BELKA_KERNEL:-}" ]; then
+        $STRIP --strip-debug -o "$src/stand/belka" "$BELKA_KERNEL"
+        cp "$BELKA_LOADER/BOOTX64.EFI" "$src/stand/"
+        mkdir -p "$src/usr/share/licenses/limine"
+        cp "$BELKA_LOADER/LICENSE" "$src/usr/share/licenses/limine/"
+fi
+[ -z "$edit" ] || sh "$edit" "$src"
+
 rm -f "$img"
 $FAKEROOT sh -c '
         set -e
@@ -756,5 +794,10 @@ $FAKEROOT sh -c '
         if [ -d "$src/usr/people/test" ]; then
                 chown 100:100 "$src/usr/people/test"
         fi
+        chmod 0644 "$src"/stand/[bB]* 2>/dev/null || true
+        [ -z "$9" ] || cp -R "$src/." "$9/"
+        sh tools/mkfilesets.sh ${6:+-R "$6"} tools/filesets "$src" "$7" "$8"
         "$2" -q -F -t ext2 -b 4096 -N "$5" -L belkaroot -d "$src" "$3" "$4"
-' sh "$src" "$MKE2FS" "$img" "$image_size" "$image_inodes"
+' sh "$src" "$MKE2FS" "$img" "$image_size" "$image_inodes" \
+    "$releasedir" "$belka_release" \
+    "${BELKA_BUILD:-$(date -u +%Y%m%d%H%M%S)}" "${KEEP_TREE:-}"

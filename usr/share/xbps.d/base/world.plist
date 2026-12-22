@@ -17,7 +17,6 @@ with no version of its own has the base's.
 	<string>custom:various</string>
 	<key>provides</key>
 	<array>
-		<string>make-4.4.1_1</string>
 		<string>bmake-@RELEASE@_1</string>
 		<string>m4-@RELEASE@_1</string>
 		<string>flex-2.6.4_1</string>

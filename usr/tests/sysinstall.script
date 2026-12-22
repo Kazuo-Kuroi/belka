@@ -1,0 +1,58 @@
+# Copyright (c) 2026 Setsuna Software L.C.
+# Created: 2026-12-21
+# SPDX-License-Identifier: MIT
+#
+# make test-sysinstall: the console of a system that upgrades itself,
+# from tools/condrive. usr/tests/sysinstall-boot.sh does the work and
+# the checking; here are the restarts.
+
+expect login:\x20 120000
+send root\r
+expect #\x20 15000
+send mount -r /dev/vd0 /mnt && sh /mnt/sysinstall-boot.sh 1\r
+expect stage 1: ok 120000
+send sh /mnt/sysinstall-boot.sh 2\r
+expect stage 2: ok 300000
+
+# The old kernel, which stage 2 chose in the menu.
+send reboot\r
+expect waits for its own kernel 120000
+expect login:\x20 120000
+send root\r
+expect #\x20 15000
+send mount -r /dev/vd0 /mnt; sh /mnt/sysinstall-boot.sh 3\r
+expect stage 3: ok 120000
+
+# The new one: it makes the change, and starts again by itself.
+send reboot\r
+expect sysinstall: a change is staged 120000
+expect sysinstall: done; starting again 120000
+expect login:\x20 120000
+send root\r
+expect #\x20 15000
+send mount -r /dev/vd0 /mnt; sh /mnt/sysinstall-boot.sh 4\r
+expect stage 4: ok 120000
+
+# Back,
+send reboot\r
+expect sysinstall: done; starting again 180000
+expect login:\x20 120000
+send root\r
+expect #\x20 15000
+send mount -r /dev/vd0 /mnt; sh /mnt/sysinstall-boot.sh 5\r
+expect stage 5: ok 120000
+
+# and forward.
+send reboot\r
+expect sysinstall: done; starting again 180000
+expect login:\x20 120000
+send root\r
+expect #\x20 15000
+send mount -r /dev/vd0 /mnt; sh /mnt/sysinstall-boot.sh 6\r
+expect stage 6: ok 120000
+
+# A new root on the third disk, from the running system; it boots in
+# usr/tests/sysinstall-new.script.
+send sh /mnt/sysinstall-boot.sh 7\r
+expect stage 7: ok 300000
+send halt\r

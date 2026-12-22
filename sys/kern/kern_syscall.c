@@ -37,6 +37,7 @@
 #include <sys/version.h>
 #include <sys/vfs.h>
 
+#include <machine/bootinfo.h>
 #include <machine/md_var.h>
 
 #include <vm/page.h>
@@ -98,12 +99,28 @@ sys_uname(const uint64_t *args, uint64_t *rv __unused)
         return copyout(&u, (void *)(uintptr_t)args[0], sizeof(u));
 }
 
+/* A string, cut short to sysinfo's count, and the size it needs. */
+static int
+sysinfo_copyout(const char *str, const uint64_t *args, uint64_t *rv)
+{
+        size_t count = (size_t)args[2], len = strlen(str) + 1;
+        size_t n = len < count ? len : count;
+        int error;
+
+        if (n > 0 && ((error = copyout(str, (void *)(uintptr_t)args[1],
+            n - 1)) != 0 || (error = copyout("", (void *)(uintptr_t)(args[1] +
+            n - 1), 1)) != 0))
+                return error;
+        rv[0] = len;
+        return 0;
+}
+
 /* sysinfo(command, buf, count): see <sys/systeminfo.h>. */
 static int
 sys_systeminfo(const uint64_t *args, uint64_t *rv)
 {
         int cmd = (int)args[0];
-        size_t count = (size_t)args[2], len;
+        size_t len;
         char name[SYS_NMLN];
         int s, error;
 
@@ -119,6 +136,8 @@ sys_systeminfo(const uint64_t *args, uint64_t *rv)
                 rv[0] = len;
                 return 0;
         }
+        if (cmd == SI_BOOTARGS)
+                return sysinfo_copyout(boot_args(), args, rv);
         s = spin_lock(&uts_lock);
         switch (cmd) {
         case SI_SYSNAME:
@@ -142,17 +161,7 @@ sys_systeminfo(const uint64_t *args, uint64_t *rv)
                 return EINVAL;
         }
         spin_unlock(&uts_lock, s);
-        len = strlen(name) + 1;
-        if (count > 0) {
-                size_t n = len < count ? len : count;
-
-                name[n - 1] = '\0';
-                if ((error = copyout(name, (void *)(uintptr_t)args[1],
-                    n)) != 0)
-                        return error;
-        }
-        rv[0] = len;
-        return 0;
+        return sysinfo_copyout(name, args, rv);
 }
 
 /* sysconfig(name): see <sys/sysconfig.h>. */

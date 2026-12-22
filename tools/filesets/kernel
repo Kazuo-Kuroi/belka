@@ -1,0 +1,16 @@
+# Copyright (c) 2026 Setsuna Software L.C.
+# Created: 2026-12-21
+# SPDX-License-Identifier: MIT
+#
+# The kernel and the boot loader.
+# See tools/mkfilesets.sh.
+
+title Belka: the kernel and the boot loader
+license MIT AND BSD-2-Clause
+essential
+files
+stand/belka
+stand/BOOTX64.EFI
+stand/efi
+usr/share/licenses/limine/*
+usr/share/xbps.d/base/kernel.plist

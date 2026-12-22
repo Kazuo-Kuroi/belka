@@ -149,7 +149,7 @@ KERNEL_END      := $(BUILD)/$(basename $(KERNEL_END_SRC)).o
 KERNEL_OBJS     := $(KERNEL_BEGIN) $(OBJS) $(KERNEL_END)
 
 .PHONY: FORCE mlibc mlibc-shared ext2-images user-progs all iso run test test-fault test-apfault test-stack test-uaf \
-	test-reboot test-boot test-console test-gpupanic test-audio test-all limine clean distclean
+	test-reboot test-boot test-console test-sysinstall test-gpupanic test-audio test-all limine clean distclean
 
 all: $(KERNEL)
 
@@ -754,6 +754,7 @@ test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
                 usr/tests/fattest.sh \
                 usr/tests/compiler.sh usr/tests/buildtools.sh \
                 $(SYS_DIR)/pksigtest usr/tests/signify.sh usr/tests/xbps.sh \
+                usr/tests/sysinstall.sh \
                 $(wildcard contrib/openbsd/regress/usr.bin/signify/*) \
                 contrib/ksenon-utils/tests/run.sh
 	$(MKROOT_TEST)
@@ -811,6 +812,21 @@ test-console: $(BOOT_ISO) $(ROOT_DEPS) $(CONDRIVE) usr/tests/console.script \
 	    $(QEMU) $(call QEMU_ROOT_FLAGS,$(ROOT_CON_IMG)) -cdrom $(BOOT_ISO)
 	$(E2FSCK) -fn $(ROOT_CON_IMG)
 
+# An upgrade with sysinstall, there and back, on a disk that boots itself
+# (tools/sysinstall-test.sh). QEMU restarts when the system does.
+SYSINST_TEST_DIR := $(BUILD)/sysinstall-test
+
+test-sysinstall: $(ROOT_LIVE_IMG) $(KERNEL) $(LIMINE_DIR)/.stamp $(MKESP) \
+          $(MKGPT) $(CONDRIVE) usr/tests/sysinstall.script \
+          usr/tests/sysinstall-new.script \
+          usr/tests/sysinstall-boot.sh usr/tests/sysinstall-next.sh \
+          tools/sysinstall-test.sh tools/console-test.sh
+	@mkdir -p $(SYSINST_TEST_DIR)
+	sh tools/sysinstall-test.sh $(SYSINST_TEST_DIR) $(ROOT_LIVE_IMG) \
+	    $(SYS_DIR) $(LIBC_SODIR) $(KERNEL) $(LIMINE_DIR) $(MKESP) $(MKGPT) \
+	    $(CONDRIVE) $(XFS_MKFS_NATIVE) $(BUILD)/test-sysinstall-serial.log \
+	    $(QEMU) $(QEMU_BASE) -nic none -display none
+
 ISO9660_TEST_DIR := $(BUILD)/iso9660-test
 
 $(ISO9660_TEST_DIR)/boot.iso: $(KERNEL) $(LIMINE_DIR)/.stamp tools/mkiso.sh
@@ -854,6 +870,9 @@ $(XFS_MKFS_NATIVE): tools/mkfs-blkx.c sys/fs/xfs/xfs_logfmt.c $(XFS_FORMAT_HDR)
 	@mkdir -p $(dir $@)
 	$(HOSTCC) -std=c99 -O2 -Wall -Wextra -Werror -iquote sys \
 	    -o $@ $(filter %.c,$^)
+
+# Prerequisites are read where they are: this one is defined above.
+test-sysinstall: $(XFS_MKFS_NATIVE)
 
 .PHONY: xfs-native-tools
 xfs-native-tools: $(XFS_MKFS_NATIVE) $(XFS_LOGCHECK)
@@ -1058,7 +1077,7 @@ test-audio: $(AUDIO_ISO) $(AUDIOCHECK)
 	$(AUDIOCHECK) $(BUILD)/test-ac97.wav $(BUILD)/test-hda.wav \
 	    $(BUILD)/test-usbaudio.wav
 
-test-all: test test-fault test-apfault test-stack test-uaf test-reboot test-boot test-console \
+test-all: test test-fault test-apfault test-stack test-uaf test-reboot test-boot test-console test-sysinstall \
           test-gpupanic test-audio
 
 clean:
