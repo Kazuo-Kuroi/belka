@@ -10344,7 +10344,8 @@ quit. libevent uses epoll.
 **tmux is not a port yet.** It builds, but it will not start without a
 UTF-8 locale, and Belka has none: mlibc knows C and POSIX, both ASCII,
 unless locale data in glibc's format is installed. Its template stays in
-the fork, out of the list, until Belka has a UTF-8 locale.
+the fork, out of the list, until Belka has a UTF-8 locale. (It has one
+now, and tmux is a port: see "UTF-8 locales", below.)
 
 **All of them use the base's curses**, NetBSD's, which has the wide
 character functions; none needed ncurses. A program that calls terminfo
@@ -10369,3 +10370,76 @@ given `<curses.h>`.
 
 **In libc:** `sysconf` gives `_SC_SIGSTKSZ` and `_SC_MINSIGSTKSZ`, the
 constants of `<signal.h>`; Vim sizes its signal stack so.
+
+## UTF-8 locales (2026-12-22)
+
+mlibc knew C and POSIX, both ASCII, and any other locale only from data
+in glibc's format, which Belka does not ship. tmux will not start
+without a UTF-8 locale, and programs that care about characters (grep,
+sed, ls, wc, Vim, nano) treated every byte as one.
+
+**A UTF-8 locale built into libc, with no data files.** A locale name
+whose codeset is UTF-8 (`C.UTF-8`, `en_US.UTF-8`, `de_DE.utf8`), for
+which no locale data is found, now loads as C with a UTF-8 LC_CTYPE:
+`nl_langinfo(CODESET)` is `UTF-8`, `MB_CUR_MAX` is 4, the multibyte
+functions encode and decode UTF-8, and the wide classes and case maps
+are Unicode's. Its other categories (numbers, dates, money, collation,
+messages) are C's; the name is kept as asked, so `setlocale(LC_ALL,
+NULL)` gives it back. musl's C.UTF-8 is the model. Any other codeset
+still needs data, and fails without it.
+
+- **The tables** are glibc's three-level format, which mlibc's
+  classification code already reads, so nothing there changed. They
+  are generated from Unicode 18.0.0's `UnicodeData.txt` by
+  `contrib/mlibc/scripts/gen-utf8-ctype.py` into
+  `options/internal/generic/utf8-ctype-tables.cpp` (about 100 KB in
+  libc). The classes are the usual ones: `alpha` is the letters, `Nl`,
+  and decimal digits but 0-9 (POSIX keeps `digit` to those); `space`
+  and `blank` leave out the no-break spaces; U+2028 and U+2029 are
+  `space` and `cntrl`, not `print`. ASCII is classified exactly as in
+  C, which the generator checks. Case maps are the simple ones.
+- **Bytes stay C's:** `isalpha(0xE9)` is false and `toupper(0xE9)` is
+  0xE9 in UTF-8, since a byte above 0x7F is part of a character, not one.
+- **Unicode's data is under the Unicode License v3**, which asks for its
+  notice with copies: `contrib/mlibc/LICENSE.unicode`, installed beside
+  mlibc's licence in `/usr/share/licenses/mlibc`.
+- `wcwidth` was already Unicode's and locale-free, and is unchanged.
+
+**NetBSD's regex is built with NLS**, as the 2026-12-20 entry left for
+this day: in a UTF-8 locale a dot, a bracket, a class and `REG_ICASE`
+see characters, not bytes; in C, where `MB_CUR_MAX` is 1, it keeps to
+its byte matcher. Two things had to change for it:
+
+- **`NONCHAR` assumed a signed `wint_t`.** The matcher marks "no
+  character" with values below `CHAR_MIN` and tests `c <= OUT`.
+  NetBSD's `wint_t` is `int`; GCC's and Clang's on x86-64, which mlibc
+  uses, is `unsigned int`, so every character was "no character" and a
+  dot matched nothing. It compares as `int` now (marked "Belka" in
+  `engine.c`). The byte-only build had its own `short wint_t` and never
+  showed it.
+- **grep's fast matcher took a dot for any byte.** It is no longer used
+  for a pattern with a dot when `MB_CUR_MAX` is above 1; such patterns
+  go to regex.
+- The regex objects now depend on regex's private headers and on
+  `engine.c`, which `regexec.c` includes; editing them rebuilt nothing.
+
+A byte that is no character of UTF-8 (0xA0 alone, say) is matched by no
+dot, as in glibc and FreeBSD, and still crashes nothing.
+
+**Checked:** libctest (the locale's names, `nl_langinfo`, `MB_CUR_MAX`,
+`mbrtowc` and `wcrtomb` with a character of two and of three bytes, an
+incomplete and an invalid sequence, classes and case maps, `newlocale`,
+`LANG` through `setlocale(LC_ALL, "")`); utiltest (grep, its fast
+matcher, sed and `wc -m` in UTF-8 and in C). In a VM: tmux builds,
+starts, shows `café` in a pane and detaches; `ls -q` shows a UTF-8 file
+name in UTF-8 and `??` in C; awk, expr, cut and nvi's own regex count
+characters in UTF-8.
+
+**tmux is a port**, back in `belka-ports.list`. It needs no `LANG`: it
+tries `C.UTF-8` itself.
+
+**Not done:** a `locale` command, and locale data for anything but
+UTF-8's character types (collation, dates and messages stay C's).
+`ex -s` with its output in a pipe complains that standard error is not
+a terminal, in either locale, though the edit is made; that is nvi's,
+not the locale's.

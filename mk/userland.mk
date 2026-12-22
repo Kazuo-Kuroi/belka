@@ -105,6 +105,13 @@ $(SYS_OBJ)/$(NB)/lib/libc/stdio/fparseln.o \
 $(SYS_OBJ)/$(NB)/lib/libc/gen/fts.o: COMPAT_XFLAGS := -DHAVE_NBTOOL_CONFIG_H=1
 $(patsubst %.c,$(SYS_OBJ)/%.o,$(DB_SRCS)): COMPAT_XFLAGS := \
                 -D__DBINTERFACE_PRIVATE
+# regex with NLS: multibyte characters in a UTF-8 locale. In C, where
+# MB_CUR_MAX is 1, it keeps to its byte matcher.
+$(addprefix $(SYS_OBJ)/$(NB)/lib/libc/regex/,regcomp.o regexec.o \
+                regerror.o regfree.o regsub.o): COMPAT_XFLAGS := -DNLS
+$(addprefix $(SYS_OBJ)/$(NB)/lib/libc/regex/,regcomp.o regexec.o \
+                regerror.o regfree.o regsub.o): $(wildcard $(NB)/lib/libc/regex/*.h)
+$(SYS_OBJ)/$(NB)/lib/libc/regex/regexec.o: $(NB)/lib/libc/regex/engine.c
 
 $(SYS_OBJ)/%.o: %.c $(COMPAT_HDRS) $(MLIBC)
 	@mkdir -p $(dir $@)
@@ -1447,7 +1454,7 @@ ROOT_DEPS       := $(STAGE2_TOOLS) $(STAGE3_TOOLS) $(STAGE3_DOCS) \
                    contrib/bc/README.belka contrib/bc/manuals/bc.1 \
                    usr/bin/time/time.1 usr/bin/c99/c99.1 \
 	           $(SYS_DIR)/sdk.stamp usr/share/mk/sys.mk usr/bin/ranlib/ranlib.sh \
-                   contrib/mlibc/LICENSE \
+                   contrib/mlibc/LICENSE contrib/mlibc/LICENSE.unicode \
                    $(wildcard contrib/compiler-runtime-licenses/*/*) \
                    $(wildcard contrib/netbsd/usr.bin/make/NOTICE \
                    contrib/netbsd/usr.bin/make/*.1 contrib/netbsd/usr.bin/m4/NOTICE \

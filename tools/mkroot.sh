@@ -578,7 +578,7 @@ cp "$libdir/ld.so.1" "$libdir/libc.so.1" "$src/usr/lib64/"
 cp -R "$sys/sdk/." "$src/"
 cp "$sys/obj/file/magic.h" "$src/usr/include/"
 mkdir -p "$src/usr/share/licenses/mlibc" "$src/usr/share/licenses/compiler-runtime"
-cp contrib/mlibc/LICENSE "$src/usr/share/licenses/mlibc/"
+cp contrib/mlibc/LICENSE contrib/mlibc/LICENSE.unicode "$src/usr/share/licenses/mlibc/"
 cp -R contrib/compiler-runtime-licenses/. "$src/usr/share/licenses/compiler-runtime/"
 
 for f in rc rc.conf ttys passwd shadow group shells profile vfstab \

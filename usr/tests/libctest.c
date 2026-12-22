@@ -22,11 +22,14 @@
 #define _POSIX_C_SOURCE 202405L /* mlibc wants it named: renameat, ppoll */
 
 #include <aio.h>
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <iconv.h>
 #include <fcntl.h>
+#include <langinfo.h>
 #include <limits.h>
+#include <locale.h>
 #include <poll.h>
 #include <sched.h>
 #include <setjmp.h>
@@ -52,6 +55,8 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <wchar.h>
+#include <wctype.h>
 
 static int failures;
 static const char *dir;
@@ -217,6 +222,65 @@ test_tempnames(void)
             read(p[0], buf, sizeof(buf)) == 3 && memcmp(buf, "two", 3) == 0);
         CHECK(fclose(fp) == 0 && close(p[0]) == 0 && close(p[1]) == 0);
         CHECK(unlink(f) == 0);
+}
+
+/*
+ * The built-in UTF-8 locale: C.UTF-8, and any other UTF-8 name there is
+ * no locale data for, encodes in UTF-8 and classifies by Unicode; its
+ * bytes and its other categories are C's.
+ */
+static void
+test_utf8_locale(void)
+{
+        static const char e_acute[] = "\xc3\xa9", han[] = "\xe4\xb8\xad";
+        char buf[MB_LEN_MAX];
+        mbstate_t st;
+        wchar_t wc;
+        locale_t l;
+
+        CHECK(MB_CUR_MAX == 1 && strcmp(nl_langinfo(CODESET), "UTF-8") != 0);
+        CHECK(setlocale(LC_ALL, "C.UTF-8") != NULL);
+        CHECK(strcmp(setlocale(LC_ALL, NULL), "C.UTF-8") == 0);
+        CHECK(strcmp(nl_langinfo(CODESET), "UTF-8") == 0 && MB_CUR_MAX == 4);
+        memset(&st, 0, sizeof(st));
+        CHECK(mbrtowc(&wc, e_acute, 2, &st) == 2 && wc == 0xe9);
+        CHECK(mbrtowc(&wc, han, 3, &st) == 3 && wc == 0x4e2d);
+        CHECK(mbrtowc(&wc, "\xe4\xb8", 2, &st) == (size_t)-2);
+        memset(&st, 0, sizeof(st));
+        CHECK(mbrtowc(&wc, "\xff", 1, &st) == (size_t)-1 && errno == EILSEQ);
+        memset(&st, 0, sizeof(st));
+        CHECK(wcrtomb(buf, 0x4e2d, &st) == 3 && memcmp(buf, han, 3) == 0);
+        CHECK(iswalpha(0xe9) && iswlower(0xe9) && iswupper(0xc9));
+        CHECK(towupper(0xe9) == 0xc9 && towlower(0x391) == 0x3b1);
+        CHECK(towlower(0x130) == 'i' && towupper('a') == 'A');
+        CHECK(iswalpha(0x4e2d) && iswalpha(0x416) && !iswdigit(0x661));
+        CHECK(iswspace(0x3000) && !iswspace(0xa0) && iswprint(0xa0));
+        CHECK(iswprint(0x1f600) && !iswprint(0x378) && iswcntrl(0x85));
+        CHECK(iswpunct(0xa7) && !iswgraph(' ') && iswprint(' '));
+        CHECK(iswctype(0x4e2d, wctype("alpha")) && !iswctype('1', wctype("alpha")));
+        /* A byte of a multibyte character is no character of its own. */
+        CHECK(!isalpha(0xe9) && toupper(0xe9) == 0xe9 && isalpha('e'));
+        /* Its other categories are C's. */
+        CHECK(strcmp(nl_langinfo(RADIXCHAR), ".") == 0);
+
+        CHECK(setlocale(LC_ALL, "C") != NULL && MB_CUR_MAX == 1);
+        CHECK(strcmp(nl_langinfo(CODESET), "UTF-8") != 0);
+        CHECK(setlocale(LC_CTYPE, "en_US.UTF-8") != NULL && MB_CUR_MAX == 4);
+        CHECK(strcmp(setlocale(LC_CTYPE, NULL), "en_US.UTF-8") == 0);
+        CHECK(setlocale(LC_CTYPE, "de_DE.utf8") != NULL && iswupper(0xc4));
+        CHECK(setlocale(LC_ALL, "en_US.ISO-8859-1") == NULL);
+        CHECK(setlocale(LC_ALL, "C") != NULL);
+
+        l = newlocale(LC_CTYPE_MASK, "C.UTF-8", (locale_t)0);
+        CHECK(l != (locale_t)0 && iswalpha_l(0xe9, l) && towupper_l(0xe9, l) == 0xc9);
+        CHECK(!iswalpha(0xe9) || MB_CUR_MAX == 1);
+        if (l != (locale_t)0)
+                freelocale(l);
+
+        CHECK(setenv("LANG", "C.UTF-8", 1) == 0 && unsetenv("LC_ALL") == 0 &&
+            unsetenv("LC_CTYPE") == 0);
+        CHECK(setlocale(LC_ALL, "") != NULL && MB_CUR_MAX == 4);
+        CHECK(setlocale(LC_ALL, "C") != NULL && unsetenv("LANG") == 0);
 }
 
 /*
@@ -2754,6 +2818,7 @@ main(int argc, char **argv)
         test_tempnames();
         test_strings();
         test_iconv();
+        test_utf8_locale();
         test_random_numbers();
         test_heap();
         test_files();

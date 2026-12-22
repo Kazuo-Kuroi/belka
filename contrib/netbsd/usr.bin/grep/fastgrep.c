@@ -128,7 +128,8 @@ fastcomp(fastgrep_t *fg, const char *pat)
 	/* Look for ways to cheat...er...avoid the full regex engine. */
 	for (i = 0; i < fg->len; i++) {
 		/* Can still cheat? */
-		if (fg->pattern[i] == '.') {
+		/* Belka: not on a dot where a character may be many bytes */
+		if (fg->pattern[i] == '.' && MB_CUR_MAX == 1) {
 			hasDot = i;
 			if (i < fg->len / 2) {
 				if (firstHalfDot < 0)

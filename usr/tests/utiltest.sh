@@ -334,6 +334,21 @@ check "grep 0xA0 in a bracket" "1" sh -c "printf 'a\240b\n' | grep -c '[$(printf
 status "man -i through grep" 0 sh -c 'MANPAGER=cat man pkg-config | grep -i "UTILITY exits 0 on success" > /dev/null'
 check "man in ASCII" "0" sh -c 'MANPAGER=cat man pkg-config | LC_ALL=C tr -d "\000-\177" | wc -c | tr -d " "'
 
+# The built-in UTF-8 locale, through NetBSD's regex built with NLS: a
+# character of several bytes is one to a dot, a class and -i, in grep,
+# its fast matcher and sed; in C it is still its bytes. A byte that is
+# no character of UTF-8 is matched by no dot, and breaks nothing.
+check "grep dot, UTF-8" "1" sh -c "printf '\303\251\n' | LC_ALL=C.UTF-8 grep -c '^.\$'"
+check "grep dot, C" "1" sh -c "printf '\303\251\n' | LC_ALL=C grep -c '^..\$'"
+check "grep dots, UTF-8" "1" sh -c "printf 'a\344\270\255b\n' | LC_ALL=en_US.UTF-8 grep -c 'a.b'"
+check "grep -i, UTF-8" "1" sh -c "printf '\303\251\n' | LC_ALL=C.UTF-8 grep -ci \"\$(printf '\303\211')\""
+check "grep class, UTF-8" "1" sh -c "printf '\303\251\n' | LC_ALL=C.UTF-8 grep -c '^[[:lower:]]\$'"
+check "grep -o, UTF-8" "$(printf '\344\270\255')" sh -c "printf 'a\344\270\255b\n' | LC_ALL=C.UTF-8 grep -o '[^ab]'"
+status "grep stray byte, UTF-8" 1 sh -c "printf 'a\240b\n' | LC_ALL=C.UTF-8 grep -ci 'a.b'"
+check "sed dot, UTF-8" "X" sh -c "printf '\303\251\n' | LC_ALL=C.UTF-8 sed 's/./X/'"
+check "sed dot, C" "X$(printf '\251')" sh -c "printf '\303\251\n' | LC_ALL=C sed 's/./X/'"
+check "wc -m, UTF-8" "2" sh -c "printf '\303\251\n' | LC_ALL=C.UTF-8 wc -m | tr -d ' '"
+
 # bsdtar (libarchive): archives in its formats, gzip through zlib, links
 # and modes kept, what Belka's own tar (pax) made, regex substitution.
 mkdir -p $work/la/src/sub $work/la/out
