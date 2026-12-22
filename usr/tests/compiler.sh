@@ -219,6 +219,52 @@ A
 status "merged strings with a linkonce section last" 0 \
     gcc -O2 merge-a.c merge-b.s -o merge-strings
 check "merged strings kept" 'merge one linkonce merge two' ./merge-strings
+# A library gone: the program interpreter names it and exits with 127,
+# and dlopen() of a library that needs it fails and loads nothing.
+echo 'int gone(void) { return 7; }' > gone.c
+echo 'int gone(void); int need(void) { return gone() * 6; }' > need.c
+cat > need-main.c <<'C'
+int need(void);
+int main(void) { return need() == 42 ? 0 : 1; }
+C
+cat > need-dl.c <<'C'
+#include <dlfcn.h>
+#include <stdio.h>
+#include <string.h>
+int main(int argc, char **argv)
+{
+        const char *e;
+        int i;
+        for (i = 0; i < 2; i++) {
+                if (dlopen(argv[1], RTLD_NOW) != NULL)
+                        return 1;
+                e = dlerror();
+                if (e == NULL || strstr(e, "libgone.so.1") == NULL)
+                        return 2;
+        }
+        if (dlopen(argv[1], RTLD_NOW | RTLD_NOLOAD) != NULL)
+                return 3;
+        void *h = dlopen(argv[2], RTLD_NOW);
+        if (h == NULL || dlsym(h, "next_value") == NULL)
+                return 4;
+        puts("dlopen failed cleanly");
+        return 0;
+}
+C
+status "missing library: libraries" 0 sh -c \
+    'gcc -fPIC -shared gone.c -Wl,-h,libgone.so.1 -o libgone.so.1 &&
+     gcc -fPIC -shared need.c libgone.so.1 -Wl,-R,"$PWD" -o libneed.so'
+status "missing library: programs" 0 sh -c \
+    'gcc need-main.c -L. -lneed libgone.so.1 -Wl,-R,"$PWD" -o need-main &&
+     gcc need-dl.c -o need-dl'
+status "missing library: present" 0 ./need-main
+rm -f libgone.so.1
+status "missing library: exit status" 127 ./need-main
+check "missing library: message" \
+    "ld.so.1: ./need-main: libgone.so.1: not found (needed by ./need-main)" \
+    sh -c './need-main 2>&1; :'
+check "missing library: dlopen" 'dlopen failed cleanly' \
+    ./need-dl "$PWD/libneed.so" "$PWD/libcompiler-test.so"
 echo "compilertest: C++ exceptions and threads"
 cat > compiler-cpp.cc <<'CPP'
 #include <cstdio>

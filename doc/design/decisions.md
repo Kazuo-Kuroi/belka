@@ -10315,3 +10315,20 @@ of one-byte arguments and a pointer to each.
   leaves undefined and other libcs ignore. SQLite's own `jimsh` uses it,
   so SQLite's configure runs under Tcl's `tclsh` instead. frigg is
   fetched by mlibc's build, and Belka has no way yet to patch it.
+
+## The runtime linker and a missing library (2026-12-22)
+
+A program whose library could not be found died at its start of
+SIGABRT, with a core and only "mlibc: panic" after the library's name.
+mlibc's runtime linker took a missing DT_NEEDED library for an internal
+fault. It now prints the program, the library and what needed it, as
+`ld.so.1: prog: libfoo.so.1: not found (needed by prog)`, and exits
+with 127, the status of a program that could not be started.
+
+`dlopen()` went through the same code, so a library with a missing
+dependency took the whole program down. It now fails: `dlerror()` names
+the missing library, and the objects that call loaded are unmapped and
+forgotten, so a second attempt fails the same way, and `RTLD_NOLOAD`
+finds nothing. Nothing is linked or entered in a scope before every
+dependency is found, so there is no more to undo. compilertest checks
+both cases.
