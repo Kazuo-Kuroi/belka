@@ -30,6 +30,25 @@
 #define E1000_DEV_I219_V2       0x15b8
 #define E1000_DEV_I219_LM3      0x15d7
 #define E1000_DEV_I219_V3       0x15d8
+/* The 82575 and its successors (igb): queues of their own. */
+#define E1000_DEV_82575EB       0x10a7
+#define E1000_DEV_82575EB_FIBER 0x10a9
+#define E1000_DEV_82575GB_QUAD  0x10d6
+#define E1000_DEV_82576         0x10c9          /* QEMU's "igb" */
+#define E1000_DEV_82576_FIBER   0x10e6
+#define E1000_DEV_82576_SERDES  0x10e7
+#define E1000_DEV_82576_QUAD    0x10e8
+#define E1000_DEV_82576_NS      0x150a
+#define E1000_DEV_82576_ET2     0x1526
+#define E1000_DEV_I350          0x1521
+#define E1000_DEV_I350_FIBER    0x1522
+#define E1000_DEV_I350_SERDES   0x1523
+#define E1000_DEV_I350_SGMII    0x1524
+#define E1000_DEV_I210          0x1533
+#define E1000_DEV_I210_FIBER    0x1536
+#define E1000_DEV_I210_SERDES   0x1537
+#define E1000_DEV_I210_SGMII    0x1538
+#define E1000_DEV_I211          0x1539
 
 /* General. */
 #define E1000_CTRL              0x0000
@@ -191,6 +210,13 @@
 #define E1000_RDTR              0x2820          /* receive delay, 1.024 us */
 #define E1000_RADV              0x282c          /* absolute delay */
 #define E1000_RXDCTL            0x2828
+#define  E1000_XDCTL_ENABLE     (1u << 25)      /* igb: the queue runs */
+#define E1000_SRRCTL            0x280c          /* igb: queue 0's buffers */
+#define E1000_IGB_RXQ0          0xc000          /* igb: receive queue 0 */
+#define E1000_IGB_TXQ0          0xe000          /* igb: transmit queue 0 */
+#define E1000_IGB_PHYADDR       1               /* igb: the internal PHY */
+#define  E1000_SRRCTL_BSIZEPKT(kb) ((uint32_t)(kb) & 0x7f) /* in KB */
+#define  E1000_SRRCTL_ADV1BUF   (1u << 25)      /* advanced, one buffer */
 
 /* Transmit. */
 #define E1000_TCTL              0x0400
@@ -264,5 +290,22 @@ struct e1000_txdesc {
 #define E1000_TXC_IFCS          0x02            /* insert the CRC */
 #define E1000_TXC_RS            0x08            /* report status */
 #define E1000_TXS_DD            0x01
+
+/*
+ * igb: the advanced receive descriptor, one buffer. Given to the device
+ * as the buffer's address and a zero header address; written back with
+ * the status and errors in its third word and the length in its fourth,
+ * over the address, which is given again before the descriptor goes back.
+ */
+struct e1000_adv_rxdesc {
+        uint64_t        ar_addr;        /* read: the buffer */
+        uint32_t        ar_hdr;         /* read: no header buffer (0) */
+        uint32_t        ar_hdrhi;
+};
+#define E1000_ADV_STATERR(d)    (((volatile uint32_t *)(d))[2])
+#define E1000_ADV_LEN(d)        ((((volatile uint32_t *)(d))[3]) & 0xffff)
+#define  E1000_ADV_DD           (1u << 0)
+#define  E1000_ADV_EOP          (1u << 1)
+#define  E1000_ADV_RXE          (1u << 29)      /* a frame error */
 
 #endif /* _DEV_PCI_E1000REG_H_ */

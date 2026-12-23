@@ -64,6 +64,7 @@ MI_SRCS         := sys/kern/init_main.c \
                    sys/kern/kern_loadavg.c \
                    sys/kern/tty.c \
                    sys/kern/tty_pty.c \
+                   sys/kern/tty_dev.c \
                    sys/kern/strhead.c \
                    sys/kern/str_conf.c \
                    sys/kern/str_log.c \
@@ -165,6 +166,9 @@ MI_SRCS         := sys/kern/init_main.c \
                    sys/dev/virtio/virtio_pci.c \
                    sys/dev/virtio/vioblk.c \
                    sys/dev/virtio/vionet.c \
+                   sys/dev/virtio/viocon.c \
+                   sys/dev/virtio/vioinput.c \
+                   sys/dev/virtio/viorng.c \
                    sys/net/dlether.c \
                    sys/net/uether.c \
                    sys/netinet/arp.c \

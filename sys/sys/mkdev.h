@@ -44,5 +44,6 @@
 #define DEV_IP6_MAJOR           20      /* IPv6 (/dev/ip6) clone */
 #define DEV_INPUT_MAJOR         23      /* /dev/input/eventN; minor: N */
 #define DEV_AUDIO_MAJOR         24      /* /dev/audio/N; minor: N */
+#define DEV_TTYDEV_MAJOR        25      /* drivers' terminals; minor: unit */
 
 #endif /* _SYS_MKDEV_H_ */

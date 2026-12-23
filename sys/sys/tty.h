@@ -87,4 +87,10 @@ int     tty_write(struct tty *, struct uio *, int);
 int     tty_ioctl(struct tty *, unsigned long, uint64_t, int, struct cred *);
 int     tty_poll(struct tty *, short, short *, struct pollhead **);
 
+/* Device drivers' terminals, named at /dev (kern/tty_dev.c). */
+#define TTYDEV_MAX      8
+#define TTYDEV_NAMELEN  16
+int     ttydev_register(struct tty *, const char *);
+struct tty *ttydev_unit(unsigned int, char *);
+
 #endif /* _SYS_TTY_H_ */

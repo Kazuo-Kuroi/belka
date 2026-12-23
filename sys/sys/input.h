@@ -71,6 +71,7 @@ struct input_absinfo {
 };
 
 #define BUS_USB                 0x03
+#define BUS_VIRTUAL             0x06
 #define BUS_I8042               0x11
 
 /* The BSDs' ioctl encoding: direction, length, group, number. */

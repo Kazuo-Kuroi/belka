@@ -79,6 +79,11 @@ static struct vnode dv_invn[EVDEV_MAX];
 static struct specattr dv_auattr[AUDIO_MAX];
 static struct vnode dv_auvn[AUDIO_MAX];
 
+/* Drivers' terminals, at the root by their names (kern/tty_dev.c). */
+static struct specattr dv_ttyattr[TTYDEV_MAX];
+static struct vnode dv_ttyvn[TTYDEV_MAX];
+static const struct vnodeops devfs_ttyops;
+
 static struct specattr dv_attr[DV_N];
 static struct vnode dv_vn[DV_N];
 /* The disks' nodes, made when devfs is mounted, after the disks are found. */
@@ -220,6 +225,13 @@ devfs_mount(struct vfs *vfsp, const void *data __unused,
                 vn_init(&dv_auvn[i], vfsp, VCHR, &devfs_auops,
                     &dv_auattr[i]);
                 VN_HOLD(&dv_auvn[i]);           /* never released */
+        }
+        for (unsigned int i = 0; i < TTYDEV_MAX; i++) {
+                specattr_init(&dv_ttyattr[i], 0600, 0, 0,
+                    makedev(DEV_TTYDEV_MAJOR, i));
+                vn_init(&dv_ttyvn[i], vfsp, VCHR, &devfs_ttyops,
+                    &dv_ttyattr[i]);
+                VN_HOLD(&dv_ttyvn[i]);          /* never released */
         }
         dv_vn[DV_ROOT].v_flag |= VROOT;
         pty_setvfs(vfsp);
@@ -394,6 +406,18 @@ devfs_lookup(struct vnode *dvp, const char *nm, struct vnode **vpp,
                         return 0;
                 }
         }
+        if (dvp == &dv_vn[DV_ROOT]) {
+                for (unsigned int i = 0; i < TTYDEV_MAX; i++) {
+                        char name[TTYDEV_NAMELEN];
+
+                        if (ttydev_unit(i, name) != NULL &&
+                            strcmp(nm, name) == 0) {
+                                *vpp = &dv_ttyvn[i];
+                                VN_HOLD(*vpp);
+                                return 0;
+                        }
+                }
+        }
         return ENOENT;
 }
 
@@ -445,11 +469,23 @@ devfs_readdir(struct vnode *vp, struct uio *uio, int *eofp,
                 } else if (vp == &dv_vn[DV_ROOT]) {
                         size_t k = (size_t)(idx - 2);
 
-                        if (k >= NNAMES + (size_t)dv_nblk + (size_t)dv_nstr) {
+                        const size_t ttys = NNAMES + (size_t)dv_nblk +
+                            (size_t)dv_nstr;
+
+                        if (k >= ttys + TTYDEV_MAX) {
                                 *eofp = 1;
                                 break;
                         }
-                        if (k >= NNAMES + (size_t)dv_nblk) {
+                        if (k >= ttys) {
+                                char tname[TTYDEV_NAMELEN];
+
+                                k -= ttys;
+                                if (ttydev_unit((unsigned int)k, tname) ==
+                                    NULL)
+                                        continue;       /* a free unit */
+                                snprintf(name, sizeof(name), "%s", tname);
+                                ino = dv_ttyattr[k].sa_ino;
+                        } else if (k >= NNAMES + (size_t)dv_nblk) {
                                 k -= NNAMES + (size_t)dv_nblk;
                                 if (strdevsw[k].d_gone)
                                         continue;       /* unregistered */
@@ -1026,6 +1062,90 @@ static const struct vnodeops devfs_inclops = {
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, incl_inactive,
         spec_putpage, spec_reclaim, spec_getpage, incl_poll, incl_ioctl,
+        NULL
+};
+
+/*
+ * --- Drivers' terminals (kern/tty_dev.c). ---
+ *
+ * The node is the terminal's own, as a pty slave's is: opens, reads,
+ * writes and ioctls go to the line discipline. The first open makes it
+ * the terminal's vnode, for /dev/tty.
+ */
+
+static struct tty *
+ttyn_tty(struct vnode *vp)
+{
+        return ttydev_unit((unsigned int)(vp - dv_ttyvn), NULL);
+}
+
+static int
+ttyn_open(struct vnode **vpp, int flags, struct cred *cr __unused)
+{
+        struct tty *tp = ttyn_tty(*vpp);
+
+        if (tp == NULL)
+                return ENXIO;
+        mutex_lock(&tp->t_lock);
+        if (tp->t_vnode == NULL)
+                tp->t_vnode = *vpp;
+        tp->t_hungup = 0;
+        mutex_unlock(&tp->t_lock);
+        tty_open(tp, flags);
+        return 0;
+}
+
+static int
+ttyn_close(struct vnode *vp __unused, int flags __unused,
+    struct cred *cr __unused)
+{
+        return 0;
+}
+
+static int
+ttyn_read(struct vnode *vp, struct uio *uio, int ioflag,
+    struct cred *cr __unused)
+{
+        struct tty *tp = ttyn_tty(vp);
+
+        return tp == NULL ? ENXIO : tty_read(tp, uio, ioflag);
+}
+
+static int
+ttyn_write(struct vnode *vp, struct uio *uio, int ioflag,
+    struct cred *cr __unused)
+{
+        struct tty *tp = ttyn_tty(vp);
+
+        return tp == NULL ? ENXIO : tty_write(tp, uio, ioflag);
+}
+
+static int
+ttyn_ioctl(struct vnode *vp, unsigned long cmd, uint64_t arg, int flag,
+    struct cred *cr, int64_t *rvalp __unused)
+{
+        struct tty *tp = ttyn_tty(vp);
+
+        return tp == NULL ? ENXIO : tty_ioctl(tp, cmd, arg, flag, cr);
+}
+
+static int
+ttyn_poll(struct vnode *vp, short events, short *reventsp,
+    struct pollhead **phpp, struct cred *cr __unused)
+{
+        struct tty *tp = ttyn_tty(vp);
+
+        if (tp == NULL)
+                return ENXIO;
+        return tty_poll(tp, events, reventsp, phpp);
+}
+
+static const struct vnodeops devfs_ttyops = {
+        ttyn_open, ttyn_close, ttyn_read, ttyn_write, spec_getattr,
+        spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
+        spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
+        spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
+        spec_putpage, spec_reclaim, spec_getpage, ttyn_poll, ttyn_ioctl,
         NULL
 };
 

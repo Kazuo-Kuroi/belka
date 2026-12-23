@@ -30,6 +30,8 @@
 #define VIRTIO_ID_NET                   1
 #define VIRTIO_ID_BLOCK                 2
 #define VIRTIO_ID_CONSOLE               3
+#define VIRTIO_ID_RNG                   4
+#define VIRTIO_ID_INPUT                 18
 
 /* PCI vendor capability types (cfg_type at capability offset 3). */
 #define VIRTIO_PCI_CAP_COMMON_CFG       1

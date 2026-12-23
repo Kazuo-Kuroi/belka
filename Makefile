@@ -271,6 +271,7 @@ TEST_MAC2       := 52:54:00:12:34:58
 TEST_MAC3       := 52:54:00:12:34:59
 TEST_MAC4       := 52:54:00:12:34:5a
 TEST_MAC5       := 52:54:00:12:34:5b
+TEST_MAC6       := 52:54:00:12:34:5c
 QEMU_FLAGS      := $(QEMU_BASE) \
                    -drive file=$(DISK),if=none,id=vd0,format=raw \
                    -device virtio-blk-pci,drive=vd0,disable-legacy=on \
@@ -319,6 +320,13 @@ QEMU_FLAGS      := $(QEMU_BASE) \
                    -device e1000,netdev=h4,mac=$(TEST_MAC4) \
                    -netdev hubport,id=h5,hubid=1 \
                    -device rtl8139,netdev=h5,mac=$(TEST_MAC5) \
+                   -device virtio-keyboard-pci,disable-legacy=on \
+                   -device virtio-tablet-pci,disable-legacy=on \
+                   -device virtio-serial-pci -chardev null,id=vcon0 \
+                   -device virtconsole,chardev=vcon0 \
+                   -netdev hubport,id=h6,hubid=1 \
+                   -device pcie-root-port,id=rpigb,chassis=9,slot=9 \
+                   -device igb,bus=rpigb,netdev=h6,mac=$(TEST_MAC6) \
                    -device edu \
                    -display none -no-reboot
 # A normal boot: the root image (tools/mkroot.sh) as vd0, and the

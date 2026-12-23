@@ -10958,3 +10958,65 @@ utiltest's `pwd` as another user under an unreadable directory.
 
 Not yet: `SIGEV_THREAD` for aio and lio_listio; `aio_cancel` of a
 running request; `mincore` reporting cached pages not mapped here.
+
+## Virtio rng, console and input; PS/2 mouse; igb (2026-12-23)
+
+- **virtio-rng** (`dev/virtio/viorng.c`) feeds the entropy pool
+  (`rnd_add`) from a kernel thread: 64 bytes at a time, every half
+  second for the first eight buffers, then once a minute. It can be
+  detached, so that `pcitest` can still claim the function from user
+  mode; the claim's end attaches it again.
+- **virtio-input** (`dev/virtio/vioinput.c`) is an evdev device
+  (`/dev/input/eventN`) built from what the device's configuration
+  says: its name, IDs (bus `BUS_VIRTUAL` when it gives none), event
+  types, keys, axes and properties. Events are passed to evdev in the
+  queue's completion, a `SYN_REPORT` ending each report. The status
+  queue (LEDs) is not used. A virtio keyboard does not type on the
+  console: like a USB keyboard on a framebuffer, it is for programs
+  that read `/dev/input`.
+- **virtio-console** (`dev/virtio/viocon.c`) is a terminal, the first
+  that is neither the console nor a pseudo-terminal: `/dev/vcon0`, one
+  port, no multiport feature. Its window size comes from the device
+  when it offers one. Such terminals are named in a small registry
+  (`kern/tty_dev.c`, `ttydev_register`), which devfs lists at its
+  root, under major 25; a driver of another serial device can use
+  the same.
+- **The PS/2 mouse** (`dev/ic/pckbd.c`) is the keyboard controller's
+  auxiliary port, on IRQ 12, which pckbd used to turn off. It is reset,
+  asked for the wheel (the 200, 100, 80 rate sequence; ID 3 then) and
+  set to 100 reports a second, then is an evdev device: buttons, X and
+  Y (Y turned to grow downwards), and the wheel. A report with an
+  overflow bit set gives its buttons but no motion; a byte out of step
+  (bit 3 of a report's first byte clear) starts the report again.
+  Both IRQs run the same handler under one lock, since the two share
+  the controller's output buffer. pckbd's self-test feeds the packet
+  decoder reports by hand.
+- **igb** parts (the 82575, 82576, I350, I210 and I211) are driven by
+  e1000g: their queue 0 has the older parts' ring registers at the
+  same offsets, from 0xc000 and 0xe000 rather than 0x2800 and 0x3800
+  (the 82575 answers at both; QEMU's 82576 only at the new ones), and
+  the receive and transmit delay timers are not written. Frames are
+  received into advanced one-buffer descriptors (`SRRCTL`): the
+  status and length are written back where the buffer's address was,
+  so the address is given again with each descriptor returned. QEMU's
+  82576 writes that format back even when asked for legacy ones.
+  Frames are sent from legacy descriptors. Each queue is started by
+  its enable bit in `RXDCTL` and `TXDCTL`, and interrupts are MSI or
+  INTx with the legacy causes rather than the parts' own MSI-X. The internal
+  PHY is told to negotiate again at attach: QEMU's 82576 comes out of
+  reset with negotiation unfinished, and its link never came up. Written from
+  Intel's 82576 datasheet. Tested on QEMU's `igb` (an 82576); the
+  I210, I211 and I350 are listed by their IDs, untested.
+- The test boot gains an `igb` NIC on the Ethernet hub (`ethertest`
+  covers it as `e1000g2`), a virtio keyboard and tablet, and a virtio
+  console. `inputtest` accepts PS/2 and virtio devices as well as USB.
+- **MSI destinations.** A vector not pinned to a CPU now goes to the
+  CPU with fewest MSI vectors, round robin only breaking ties. Plain
+  round robin left lasting gaps where devices detached and attached
+  again (the self-test reattaches PCI functions), and with the new
+  devices the self-test's evenness check (a spread of one at most)
+  saw two.
+- QEMU (11.0) aborts when `input-send-event` names a device under
+  `-display none` with its default text consoles; testing by hand with
+  injected events needs `-nodefaults`, a VGA device, and the virtio
+  input devices bound to it (`display=`).

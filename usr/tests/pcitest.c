@@ -186,7 +186,7 @@ free_dword(int fd)
         return 0;
 }
 
-/* MSI-X on a virtio function no driver has (virtio-rng): vectors given. */
+/* MSI-X on the virtio-rng function, taken from viorng: vectors given. */
 static void
 msix_test(void)
 {

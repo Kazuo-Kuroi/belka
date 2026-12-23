@@ -95,6 +95,7 @@ void virtio_ready(struct virtio_softc *);
 void virtio_fail(struct virtio_softc *);
 uint32_t virtio_cfg_read(struct virtio_softc *, int, int);
 uint64_t virtio_cfg_read64(struct virtio_softc *, int);
+void virtio_cfg_write(struct virtio_softc *, int, int, uint32_t);
 
 /* Virtqueues (virtio.c). */
 int vq_init(struct virtqueue *, int);
@@ -115,5 +116,9 @@ void vq_teardown(struct virtqueue *, void (*)(void *));
 int vioblk_attach(struct virtio_softc *);
 int vionet_attach(struct virtio_softc *);
 int vionet_detach(struct virtio_softc *);
+int viocon_attach(struct virtio_softc *);
+int viorng_attach(struct virtio_softc *);
+int viorng_detach(struct virtio_softc *);
+int vioinput_attach(struct virtio_softc *);
 
 #endif /* _DEV_VIRTIO_VIRTIOVAR_H_ */

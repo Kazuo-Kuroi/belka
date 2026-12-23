@@ -6,7 +6,7 @@
 
 /*
  * inputtest: the input event devices (<sys/input.h>) as a program sees
- * them. The test boot has a USB keyboard, mouse and tablet; each is a
+ * them. The test boot has USB, virtio and PS/2 input devices; each is a
  * /dev/input/eventN, which this finds, asks what it is (EVIOCGVERSION,
  * EVIOCGID, EVIOCGNAME, EVIOCGBIT, EVIOCGPROP, EVIOCGKEY, EVIOCGABS),
  * and reads without blocking (nothing is typed or moved, so EAGAIN,
@@ -67,8 +67,9 @@ device(const char *path)
         }
         check(ioctl(fd, EVIOCGVERSION, &v) == 0 && v == EV_VERSION,
             "EVIOCGVERSION", path);
-        check(ioctl(fd, EVIOCGID, &id) == 0 && id.bustype == BUS_USB,
-            "EVIOCGID: a USB device", path);
+        check(ioctl(fd, EVIOCGID, &id) == 0 && (id.bustype == BUS_USB ||
+            id.bustype == BUS_I8042 || id.bustype == BUS_VIRTUAL),
+            "EVIOCGID: a USB, PS/2 or virtio device", path);
         memset(name, 0, sizeof(name));
         check(ioctl(fd, EVIOCGNAME(sizeof(name)), name) == 0 &&
             name[0] != '\0', "EVIOCGNAME", path);

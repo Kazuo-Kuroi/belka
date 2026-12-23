@@ -9,7 +9,15 @@
  * (dev/pci/e1000reg.h): the PCI 82540EM (QEMU's "e1000") and 82545EM
  * (VMware's), the PCIe 82574 (QEMU's "e1000e"), and the I219, the LAN in
  * Intel's 100 and 200 series chipsets, whose PHY is a chip of its own on
- * MDIO shared with the chipset's management firmware (pch_reset).
+ * MDIO shared with the chipset's management firmware (pch_reset); and
+ * the 82575, 82576 (QEMU's "igb"), I350, I210 and I211, which have
+ * queues of their own, of which queue 0 is used (e1k_qreg moves its
+ * registers to where these parts have them), receiving into advanced
+ * one-buffer descriptors (SRRCTL; e1k_rxdrain reads them) and sending
+ * from legacy ones, each
+ * queue started by its enable bit (RXDCTL, TXDCTL), on MSI or INTx with
+ * the legacy causes; their internal PHY (at MDIO address 1) is told
+ * to negotiate the link again, which it may not have finished.
  * Each device is /dev/e1000gN, whose streams are the shared Ethernet
  * DLPI provider's (net/dlether.c). Written from Intel's datasheets.
  *
@@ -79,6 +87,7 @@ struct e1k_chip {
 };
 #define E1K_82574       0x1             /* MSI-X, IVAR, TXDCTL bit 22 */
 #define E1K_PCH         0x2             /* I219: MDIO ownership, MSI */
+#define E1K_IGB         0x4             /* 82575 on: queue enables, MSI */
 
 static const struct e1k_chip e1k_chips[] = {
         { E1000_DEV_82540EM, "82540EM", 0 },
@@ -92,6 +101,24 @@ static const struct e1k_chip e1k_chips[] = {
         { E1000_DEV_I219_V2, "I219-V", E1K_PCH },
         { E1000_DEV_I219_LM3, "I219-LM", E1K_PCH },
         { E1000_DEV_I219_V3, "I219-V", E1K_PCH },
+        { E1000_DEV_82575EB, "82575EB", E1K_IGB },
+        { E1000_DEV_82575EB_FIBER, "82575EB", E1K_IGB },
+        { E1000_DEV_82575GB_QUAD, "82575GB", E1K_IGB },
+        { E1000_DEV_82576, "82576", E1K_IGB },
+        { E1000_DEV_82576_FIBER, "82576", E1K_IGB },
+        { E1000_DEV_82576_SERDES, "82576", E1K_IGB },
+        { E1000_DEV_82576_QUAD, "82576", E1K_IGB },
+        { E1000_DEV_82576_NS, "82576NS", E1K_IGB },
+        { E1000_DEV_82576_ET2, "82576", E1K_IGB },
+        { E1000_DEV_I350, "I350", E1K_IGB },
+        { E1000_DEV_I350_FIBER, "I350", E1K_IGB },
+        { E1000_DEV_I350_SERDES, "I350", E1K_IGB },
+        { E1000_DEV_I350_SGMII, "I350", E1K_IGB },
+        { E1000_DEV_I210, "I210", E1K_IGB },
+        { E1000_DEV_I210_FIBER, "I210", E1K_IGB },
+        { E1000_DEV_I210_SERDES, "I210", E1K_IGB },
+        { E1000_DEV_I210_SGMII, "I210", E1K_IGB },
+        { E1000_DEV_I211, "I211", E1K_IGB },
 };
 
 struct e1000g_softc {
@@ -134,6 +161,9 @@ struct e1000g_softc {
 };
 
 #define E1K_REPORTS     6
+
+/* igb's advanced receive descriptors take a legacy one's place. */
+CTASSERT(sizeof(struct e1000_adv_rxdesc) == sizeof(struct e1000_rxdesc));
 #define E1K_REPORT_TICKS (15 * HZ)
 
 /* The units, by number: a unit's number is free again once it detaches. */
@@ -143,15 +173,34 @@ static void e1k_report_due(void *);
 static void pch_k1(struct e1000g_softc *, int, uint32_t);
 static void pch_report(struct e1000g_softc *);
 
+/*
+ * The igb parts' queue 0 is at 0xc000 (receive) and 0xe000 (transmit),
+ * its registers at the offsets the older parts' are at from 0x2800 and
+ * 0x3800; the older addresses are not answered by every one of them.
+ */
+static uint32_t
+e1k_qreg(const struct e1000g_softc *sc, uint32_t reg)
+{
+        if ((sc->e1k_chip->ec_flags & E1K_IGB) == 0)
+                return reg;
+        if (reg >= E1000_RDBAL && reg < E1000_RDBAL + 0x100)
+                return reg - E1000_RDBAL + E1000_IGB_RXQ0;
+        if (reg >= E1000_TDBAL && reg < E1000_TDBAL + 0x100)
+                return reg - E1000_TDBAL + E1000_IGB_TXQ0;
+        return reg;
+}
+
 static uint32_t
 e1k_read(struct e1000g_softc *sc, uint32_t reg)
 {
+        reg = e1k_qreg(sc, reg);
         return *(volatile uint32_t *)(volatile void *)(sc->e1k_regs + reg);
 }
 
 static void
 e1k_write(struct e1000g_softc *sc, uint32_t reg, uint32_t v)
 {
+        reg = e1k_qreg(sc, reg);
         *(volatile uint32_t *)(volatile void *)(sc->e1k_regs + reg) = v;
 }
 
@@ -347,22 +396,45 @@ e1k_rxdrain(struct e1000g_softc *sc)
         for (;;) {
                 unsigned int i = sc->e1k_rxnext;
                 volatile struct e1000_rxdesc *rd = &sc->e1k_rxd[i];
-                uint8_t status = rd->rd_status;
+                unsigned int len;
+                int good;
 
-                if ((status & E1000_RXD_DD) == 0)
-                        break;
-                /* The status before the rest the device wrote. */
-                membar_consumer();
-                if ((status & E1000_RXD_EOP) != 0 &&
-                    (rd->rd_errors & E1000_RXE_MASK) == 0 &&
-                    rd->rd_len <= E1000_BUFSZ) {
-                        e1k_trace(sc, 1, sc->e1k_rxbuf[i], rd->rd_len);
-                        dlether_input(&sc->e1k_dl, sc->e1k_rxbuf[i],
-                            rd->rd_len);
+                if ((sc->e1k_chip->ec_flags & E1K_IGB) != 0) {
+                        uint32_t se = E1000_ADV_STATERR(rd);
+
+                        if ((se & E1000_ADV_DD) == 0)
+                                break;
+                        membar_consumer();
+                        len = E1000_ADV_LEN(rd);
+                        good = (se & E1000_ADV_EOP) != 0 &&
+                            (se & E1000_ADV_RXE) == 0;
+                } else {
+                        uint8_t status = rd->rd_status;
+
+                        if ((status & E1000_RXD_DD) == 0)
+                                break;
+                        /* The status before the rest the device wrote. */
+                        membar_consumer();
+                        len = rd->rd_len;
+                        good = (status & E1000_RXD_EOP) != 0 &&
+                            (rd->rd_errors & E1000_RXE_MASK) == 0;
+                }
+                if (good && len <= E1000_BUFSZ) {
+                        e1k_trace(sc, 1, sc->e1k_rxbuf[i], len);
+                        dlether_input(&sc->e1k_dl, sc->e1k_rxbuf[i], len);
                 } else
                         atomic_inc_64_nv(&sc->e1k_dl.de_drops);
-                rd->rd_status = 0;
-                rd->rd_errors = 0;
+                if ((sc->e1k_chip->ec_flags & E1K_IGB) != 0) {
+                        volatile struct e1000_adv_rxdesc *ar =
+                            (volatile struct e1000_adv_rxdesc *)rd;
+
+                        ar->ar_addr = kva_to_phys(sc->e1k_rxbuf[i]);
+                        ar->ar_hdr = 0;
+                        ar->ar_hdrhi = 0;
+                } else {
+                        rd->rd_status = 0;
+                        rd->rd_errors = 0;
+                }
                 last = i;
                 sc->e1k_rxnext = (i + 1) % E1000_NDESC;
         }
@@ -1055,6 +1127,44 @@ pch_reset(struct e1000g_softc *sc)
         return 0;
 }
 
+/*
+ * igb: have the internal PHY negotiate the link again, powered up and
+ * not isolated. Out of reset it may not have finished doing so, and the
+ * link then stays down.
+ */
+static void
+e1k_igb_phy(struct e1000g_softc *sc)
+{
+        e1k_write(sc, E1000_MDIC, E1000_MDIC_REG(MII_BMCR) |
+            E1000_MDIC_PHY(E1000_IGB_PHYADDR) | E1000_MDIC_OP_WRITE |
+            E1000_MDIC_DATA(MII_BMCR_ANENABLE | MII_BMCR_ANRESTART));
+        for (int i = 0; i < 100; i++) {
+                uint32_t v = e1k_read(sc, E1000_MDIC);
+
+                if ((v & E1000_MDIC_READY) != 0) {
+                        if ((v & E1000_MDIC_ERROR) != 0)
+                                break;
+                        return;
+                }
+                e1k_spin(100);
+        }
+        printf("%s: its PHY does not answer\n", sc->e1k_dl.de_name);
+}
+
+/* igb: start a queue (RXDCTL or TXDCTL), and wait until it says so. */
+static void
+e1k_qenable(struct e1000g_softc *sc, uint32_t reg)
+{
+        e1k_write(sc, reg, e1k_read(sc, reg) | E1000_XDCTL_ENABLE);
+        for (int i = 0; i < 100; i++) {
+                if ((e1k_read(sc, reg) & E1000_XDCTL_ENABLE) != 0)
+                        return;
+                e1k_spin(100);
+        }
+        printf("%s: queue %s would not start\n", sc->e1k_dl.de_name,
+            reg == E1000_RXDCTL ? "rx" : "tx");
+}
+
 static void
 e1k_rxinit(struct e1000g_softc *sc)
 {
@@ -1069,10 +1179,18 @@ e1k_rxinit(struct e1000g_softc *sc)
         e1k_write(sc, E1000_RDLEN,
             E1000_NDESC * sizeof(struct e1000_rxdesc));
         e1k_write(sc, E1000_RDH, 0);
+        if ((sc->e1k_chip->ec_flags & E1K_IGB) != 0) {
+                /* 2 KB buffers, advanced descriptors; the queue started. */
+                e1k_write(sc, E1000_SRRCTL, E1000_SRRCTL_BSIZEPKT(2) |
+                    E1000_SRRCTL_ADV1BUF);
+                e1k_qenable(sc, E1000_RXDCTL);
+        }
         /* Every descriptor but one: head == tail would mean none. */
         e1k_write(sc, E1000_RDT, E1000_NDESC - 1);
-        e1k_write(sc, E1000_RDTR, 0);
-        e1k_write(sc, E1000_RADV, 0);
+        if ((sc->e1k_chip->ec_flags & E1K_IGB) == 0) {
+                e1k_write(sc, E1000_RDTR, 0);
+                e1k_write(sc, E1000_RADV, 0);
+        }
         /* Group frames only as streams ask for them (e1k_multi). */
         e1k_write(sc, E1000_RCTL, sc->e1k_rxall | E1000_RCTL_EN |
             E1000_RCTL_BAM | E1000_RCTL_BSIZE_2048 | E1000_RCTL_SECRC);
@@ -1093,8 +1211,12 @@ e1k_txinit(struct e1000g_softc *sc)
             E1000_NDESC * sizeof(struct e1000_txdesc));
         e1k_write(sc, E1000_TDH, 0);
         e1k_write(sc, E1000_TDT, 0);
-        e1k_write(sc, E1000_TIDV, 0);
-        if ((sc->e1k_chip->ec_flags & (E1K_82574 | E1K_PCH)) != 0) {
+        if ((sc->e1k_chip->ec_flags & E1K_IGB) == 0)
+                e1k_write(sc, E1000_TIDV, 0);
+        if ((sc->e1k_chip->ec_flags & E1K_IGB) != 0) {
+                e1k_write(sc, E1000_TIPG, E1000_TIPG_DEFAULT);
+                e1k_qenable(sc, E1000_TXDCTL);
+        } else if ((sc->e1k_chip->ec_flags & (E1K_82574 | E1K_PCH)) != 0) {
                 e1k_write(sc, E1000_TXDCTL,
                     e1k_read(sc, E1000_TXDCTL) | E1000_TXDCTL_COUNT);
                 e1k_write(sc, E1000_TIPG, E1000_TIPG_DEFAULT);
@@ -1229,13 +1351,15 @@ e1000g_attach(struct pci_dev *pd)
         sv_init(&sc->e1k_sv, "e1000g");
         sema_init(&sc->e1k_exited, 0, "e1000gexit");
         /*
-         * The 82574 by MSI-X, every cause on vector 0; the I219 by MSI;
-         * the 8254x, or either without, by INTx.
+         * The 82574 by MSI-X, every cause on vector 0; the I219 and the
+         * igb parts by MSI (their MSI-X has registers of its own); the
+         * 8254x, or any without, by INTx.
          */
-        if (pci_msix_count(pd) > 0) {
+        if ((sc->e1k_chip->ec_flags & E1K_IGB) == 0 &&
+            pci_msix_count(pd) > 0) {
                 sc->e1k_msix = 1;
                 ih = pci_msix_establish(pd, 0, 0, e1k_intr, sc, name);
-        } else if ((sc->e1k_chip->ec_flags & E1K_PCH) != 0 &&
+        } else if ((sc->e1k_chip->ec_flags & (E1K_PCH | E1K_IGB)) != 0 &&
             (ih = pci_msi_establish(pd, 0, e1k_intr, sc, name)) != NULL) {
                 sc->e1k_msi = 1;
         } else {
@@ -1263,6 +1387,8 @@ e1000g_attach(struct pci_dev *pd)
         e1k_write(sc, E1000_CTRL, (e1k_read(sc, E1000_CTRL) |
             E1000_CTRL_SLU | E1000_CTRL_ASDE) &
             ~(E1000_CTRL_FRCSPD | E1000_CTRL_FRCDPLX));
+        if ((sc->e1k_chip->ec_flags & E1K_IGB) != 0)
+                e1k_igb_phy(sc);
 
         if (dlether_register(&sc->e1k_dl, DEV_E1000G_MAJOR,
             sc->e1k_unit) != 0)

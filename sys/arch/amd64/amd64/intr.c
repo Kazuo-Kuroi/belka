@@ -331,7 +331,7 @@ intr_msi_cpu(unsigned int id)
 
 /*
  * Each message has its own vector with fixed, edge-triggered delivery.
- * Choose a destination in round-robin order under intr_mutex.
+ * Its destination is chosen under intr_mutex (intr_msi_least).
  */
 void *
 intr_establish_msi(int flags, int (*fn)(void *), void *arg,
@@ -341,8 +341,40 @@ intr_establish_msi(int flags, int (*fn)(void *), void *arg,
 }
 
 /*
+ * Under intr_mutex: the CPU taking messages that has fewest vectors for
+ * them now, the first after the last one chosen when several have as few.
+ * By counting rather than by round robin alone, vectors let go (a device
+ * detached) leave no lasting gap.
+ */
+static struct cpu_info *
+intr_msi_least(unsigned int n)
+{
+        unsigned int count[MAXCPUS] = { 0 };
+        struct cpu_info *best = NULL;
+        unsigned int bestn = NIDT;
+
+        for (int v = DEVICE_VECTOR_FIRST; v < intr_next_vector; v++) {
+                const struct intrsource *src = intr_sources[v];
+
+                if (src != NULL && src->is_gsi == INTR_NOGSI &&
+                    src->is_handlers != NULL && src->is_cpu < MAXCPUS)
+                        count[src->is_cpu]++;
+        }
+        for (unsigned int i = 0; i < n; i++) {
+                unsigned int c = (intr_msi_next_cpu + i) % n;
+                struct cpu_info *ci = intr_msi_cpu(c);
+
+                if (ci != NULL && count[c] < bestn) {
+                        best = ci;
+                        bestn = count[c];
+                }
+        }
+        return best;
+}
+
+/*
  * The same, on CPU cpu if it can take messages (a device's queue for that
- * CPU), else by round robin.
+ * CPU), else on the one with fewest (intr_msi_least).
  */
 void *
 intr_establish_msi_on(int flags, int cpu, int (*fn)(void *), void *arg,
@@ -360,8 +392,8 @@ intr_establish_msi_on(int flags, int cpu, int (*fn)(void *), void *arg,
         }
         if (cpu >= 0 && (unsigned int)cpu < n)
                 target = intr_msi_cpu((unsigned int)cpu);
-        for (unsigned int i = 0; i < n && target == NULL; i++)
-                target = intr_msi_cpu((intr_msi_next_cpu + i) % n);
+        if (target == NULL)
+                target = intr_msi_least(n);
         if (target == NULL) {
                 mutex_unlock(&intr_mutex);
                 return NULL;

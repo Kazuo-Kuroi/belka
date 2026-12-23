@@ -181,6 +181,18 @@ virtio_pci_attach(struct pci_dev *pd)
                 if (vionet_attach(sc) == 0)
                         return 0;
                 break;
+        case VIRTIO_ID_CONSOLE:
+                if (viocon_attach(sc) == 0)
+                        return 0;
+                break;
+        case VIRTIO_ID_RNG:
+                if (viorng_attach(sc) == 0)
+                        return 0;
+                break;
+        case VIRTIO_ID_INPUT:
+                if (vioinput_attach(sc) == 0)
+                        return 0;
+                break;
         default:
                 printf("virtio %u:%02u.%u: device type %d has no driver\n",
                     pd->pd_bus, pd->pd_dev, pd->pd_fn, type);
@@ -299,7 +311,7 @@ virtio_reset(struct virtio_softc *sc)
 
 /*
  * Let the function go, for a user claim: its device driver detaches
- * (only virtio-net's can), then its registers are unmapped. The device
+ * (virtio-net's and virtio-rng's can), then its registers are unmapped. The device
  * is left reset.
  */
 static int
@@ -313,6 +325,10 @@ virtio_pci_detach(struct pci_dev *pd)
         switch (sc->vs_type) {
         case VIRTIO_ID_NET:
                 if ((error = vionet_detach(sc)) != 0)
+                        return error;
+                break;
+        case VIRTIO_ID_RNG:
+                if ((error = viorng_detach(sc)) != 0)
                         return error;
                 break;
         default:
@@ -357,6 +373,22 @@ virtio_cfg_read(struct virtio_softc *sc, int off, int width)
         if (width == 2)
                 return *(volatile uint16_t *)(volatile void *)p;
         return *(volatile uint32_t *)(volatile void *)p;
+}
+
+/* Write width bytes (1, 2, or 4) of device configuration at off. */
+void
+virtio_cfg_write(struct virtio_softc *sc, int off, int width, uint32_t v)
+{
+        volatile uint8_t *p = sc->vs_devcfg + off;
+
+        if (sc->vs_devcfg == NULL)
+                return;
+        if (width == 1)
+                *p = (uint8_t)v;
+        else if (width == 2)
+                *(volatile uint16_t *)(volatile void *)p = (uint16_t)v;
+        else
+                *(volatile uint32_t *)(volatile void *)p = v;
 }
 
 /* A 64-bit field, read until the configuration generation is stable. */

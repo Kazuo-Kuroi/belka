@@ -311,7 +311,8 @@ out:
  * Then the mouse is unplugged, with a reader open: make test's
  * tools/qemu-test.sh sees the line asking and sends QEMU's monitor
  * device_del. The reader learns at once (a hang-up), and the mouse's
- * unit is free; its evdev is freed when the reader closes.
+ * unit is free; its evdev is freed when the reader closes. Only USB's
+ * devices are counted: the boot has virtio and PS/2 ones too.
  */
 static void
 test_usb(void)
@@ -337,13 +338,15 @@ test_usb(void)
                         mice++;
                         mouse = ev;
                         mu = i;
-                } else if ((ev->ev_keys[KEY_A / 8] >> (KEY_A % 8) & 1) != 0)
+                } else if ((ev->ev_keys[KEY_A / 8] >> (KEY_A % 8) & 1) != 0 &&
+                    ev->ev_id.bustype == BUS_USB)
                         kbds++;
         }
         CHECK(mice == 1);
         CHECK(kbds == 3);
         for (unsigned int i = 0; i < EVDEV_MAX; i++)
                 if ((ev = evdev_unit(i)) != NULL &&
+                    ev->ev_id.bustype == BUS_USB &&
                     (ev->ev_abss[ABS_X / 8] >> (ABS_X % 8) & 1) != 0 &&
                     ev->ev_abs[ABS_X].maximum > 0)
                         mice++;
