@@ -61,6 +61,8 @@ rlimit_init(struct proc *p)
         p->p_rlimit[RLIMIT_NOFILE].rlim_max = NOFILE_MAX;
         p->p_rlimit[RLIMIT_NPROC].rlim_cur = NPROC_DEFAULT;
         p->p_rlimit[RLIMIT_NPROC].rlim_max = NPROC_DEFAULT;
+        p->p_rlimit[RLIMIT_MEMLOCK].rlim_cur = MEMLOCK_DEFAULT;
+        p->p_rlimit[RLIMIT_MEMLOCK].rlim_max = MEMLOCK_DEFAULT;
         p->p_cpucheck = 0;
 }
 

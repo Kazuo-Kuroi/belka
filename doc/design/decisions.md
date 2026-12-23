@@ -10844,3 +10844,58 @@ ntptest (adjtime's errors and permission, a slew forward and back
 measured against `CLOCK_MONOTONIC`, what is left, cancelled by a zero
 delta and by a step; ntpdate slewing, `-B` and `-b`), and utiltest's
 check of `stty iutf8` and `stty sane`.
+
+## waitid, fdatasync and memory locking (2026-12-23)
+
+**waitid** is the kernel's `waitsys` (107), which already reported
+through a `siginfo_t`; libc puts mlibc's id types into the kernel's
+numbering. It waits by process, process group or for any child, as
+POSIX has it; the other id types are refused (`EINVAL`). With `WNOHANG`
+and nothing to report, `si_pid` and `si_signo` are 0.
+
+**fdatasync** is `fsync`: the kernel writes a file's data and its inode
+together, and POSIX allows the one to be the other.
+
+**Memory locking.** mlock, munlock, mlockall and munlockall go through
+System V's `memcntl` (131): `MC_LOCK` and `MC_UNLOCK` for a range,
+`MC_LOCKAS` (with `MCL_CURRENT` and `MCL_FUTURE`) and `MC_UNLOCKAS` for
+the address space; libc has `memcntl` itself too. `MC_SYNC` and
+`MC_ADVISE`, and `attr` and `mask`, which select segments by type in
+System V, are not done (`EINVAL`).
+
+- A segment is locked as a whole (`so_lock`, a new segment operation):
+  `as_lock` splits segments at a range's ends, as `mprotect` does. The
+  vnode driver marks it (`SVD_LOCKED`), maps its pages again, and faults
+  every one in (as the segment's access allows; a segment with none has
+  nothing faulted, and a page past a file's end is left out). Device
+  segments have nothing to lock.
+- Every translation of a locked segment carries `HAT_LOCK`, a software
+  bit of the page table entry (`PTE_LOCKED`, bit 9). `hat_pageunload`
+  will not take one: the pager passes the page by, and a file system
+  writing a page back finds it still mapped, writes it, and leaves it
+  dirty to be written again (XFS's writeback did that already for
+  mappings it could not take), so a write through the mapping is never
+  lost.
+- `mprotect` of a locked segment maps its pages again at once. A
+  locked heap's growth is locked too, or `brk` fails.
+- `MCL_FUTURE` locks each new mapping (`as_newseg`, in `as_map` and its
+  kin); one that would pass the limit is refused with `EAGAIN`.
+- fork's copy is not locked; exec's new address space is not.
+
+Locking is the superuser's, or within the caller's new
+`RLIMIT_MEMLOCK` (8), 64 KB by default, soft and hard, counted over the
+address space's locked segments: past it `ENOMEM`, at a limit of 0
+`EPERM`. mksh's `ulimit -l`, zsh's (its configuration now says it has
+it) and tcsh's `limit memorylocked` show it.
+
+Tested by `mlocktest` (waitid's cases and errors; fdatasync; locking
+as the superuser and another user, its limit, fork, MCL_FUTURE, and a
+locked shared mapping written back by msync twice, once by hand on an
+XFS disk, where the root of the test image cannot map files shared and
+writable), and utiltest's `ulimit -l`. That the pager passes a locked
+page by under memory pressure is not measured: nothing outside the
+kernel says which pages are resident (no `mincore`, `pr_rssize` 0).
+
+Not yet: a locked segment made inaccessible (`PROT_NONE`) has no
+translations, so its anonymous pages can be paged out until access is
+given back; `MC_SYNC` and `MC_ADVISE`; `mincore`.

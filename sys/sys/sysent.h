@@ -67,6 +67,7 @@ sy_call_t sys_msgsys, sys_shmsys, sys_semsys;
 sy_call_t sys_clock_gettime, sys_clock_getres, sys_times, sys_yield;
 sy_call_t sys_clock_settime;
 sy_call_t sys_adjtime;
+sy_call_t sys_memcntl;
 sy_call_t sys_timer_create;
 sy_call_t sys_timer_settime;
 sy_call_t sys_timer_gettime;

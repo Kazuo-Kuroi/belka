@@ -48,7 +48,17 @@ struct seg_ops {
         int     (*so_setprot)(struct seg *, unsigned int);
         /* Split seg at addr; the new segment covers addr to the end. */
         int     (*so_split)(struct seg *, vaddr_t);
+        /*
+         * Lock all of seg's pages in memory, faulting them in (SEGLK_ON;
+         * EAGAIN if memory ran short), let them go (SEGLK_OFF), or say
+         * whether they are locked (SEGLK_QUERY: 1 or 0).
+         */
+        int     (*so_lock)(struct seg *, int);
 };
+
+#define SEGLK_OFF       0
+#define SEGLK_ON        1
+#define SEGLK_QUERY     2
 
 struct seg {
         vaddr_t         s_base;

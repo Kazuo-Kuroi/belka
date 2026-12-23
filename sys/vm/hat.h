@@ -40,6 +40,7 @@ struct page;
 #define HAT_EXEC        0x02
 #define HAT_NOCACHE     0x04    /* uncached, for device registers */
 #define HAT_WCOMBINE    0x08    /* write-combining, for frame buffers */
+#define HAT_LOCK        0x10    /* locked in memory: the pager passes it by */
 
 /* Build the kernel page tables and switch the bootstrap processor. */
 void hat_init(void);

@@ -20,6 +20,7 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/proc.h>
+#include <sys/resource.h>
 #include <sys/sysent.h>
 #include <sys/systm.h>
 #include <sys/vfs.h>
@@ -264,4 +265,53 @@ sys_mprotect(const uint64_t *args, uint64_t *rv __unused)
                 return EINVAL;
         return as_setprot(curproc->p_as, addr, pround((size_t)args[1]),
             (unsigned int)args[2]);
+}
+
+/*
+ * memcntl(addr, len, cmd, arg, attr, mask), System V's 131: lock a range
+ * (MC_LOCK) or unlock it (MC_UNLOCK), page-aligned and mapped throughout;
+ * lock the whole address space (MC_LOCKAS, with arg MCL_CURRENT and or
+ * MCL_FUTURE) or unlock it (MC_UNLOCKAS), with addr and len 0. attr and
+ * mask, which select segments by type in System V, must be 0. Locking
+ * is the superuser's, or within the caller's RLIMIT_MEMLOCK in all.
+ */
+int
+sys_memcntl(const uint64_t *args, uint64_t *rv __unused)
+{
+        struct as *as = curproc->p_as;
+        vaddr_t addr = (vaddr_t)args[0];
+        size_t len = (size_t)args[1], limit;
+        int cmd = (int)args[2], arg = (int)args[3];
+        rlim_t lim;
+
+        if (args[4] != 0 || args[5] != 0)
+                return EINVAL;
+        lim = rlimit_cur(curproc, RLIMIT_MEMLOCK);
+        limit = CRED_ISROOT(CRED()) || lim >= SIZE_MAX ? SIZE_MAX :
+            (size_t)lim;
+        switch (cmd) {
+        case MC_LOCK:
+        case MC_UNLOCK:
+                if ((addr & PAGEOFFSET) != 0 || arg != 0)
+                        return EINVAL;
+                if (len == 0)
+                        return 0;
+                if (len > SIZE_MAX - PAGEOFFSET)
+                        return ENOMEM;
+                return as_lock(as, addr, pround(len), cmd == MC_LOCK, limit);
+        case MC_LOCKAS:
+                if (addr != 0 || len != 0 || arg == 0 ||
+                    (arg & ~(MCL_CURRENT | MCL_FUTURE)) != 0)
+                        return EINVAL;
+                return as_lockall(as, ((arg & MCL_CURRENT) != 0 ?
+                    AS_LKCURRENT : 0) | ((arg & MCL_FUTURE) != 0 ?
+                    AS_LKFUTURE : 0), limit);
+        case MC_UNLOCKAS:
+                if (addr != 0 || len != 0 || arg != 0)
+                        return EINVAL;
+                as_unlockall(as);
+                return 0;
+        default:
+                return EINVAL;
+        }
 }

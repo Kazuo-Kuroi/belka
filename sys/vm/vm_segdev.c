@@ -38,11 +38,19 @@ static void segdev_free(struct seg *);
 static int segdev_fault(struct seg *, vaddr_t, enum seg_rw);
 static int segdev_setprot(struct seg *, unsigned int);
 static int segdev_split(struct seg *, vaddr_t);
+static int segdev_lock(struct seg *, int);
 
 static const struct seg_ops segdev_ops = {
         segdev_dup, segdev_unmap, segdev_free, segdev_fault, segdev_setprot,
-        segdev_split
+        segdev_split, segdev_lock
 };
+
+/* A device's memory is never paged: there is nothing to lock. */
+static int
+segdev_lock(struct seg *seg __unused, int op __unused)
+{
+        return 0;
+}
 
 struct devmap *
 devmap_alloc(void)

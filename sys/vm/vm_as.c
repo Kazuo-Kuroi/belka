@@ -89,6 +89,8 @@ as_alloc(void)
         as->a_segs = NULL;
         as->a_hat = hat_alloc();
         as->a_nsegs = 0;
+        as->a_flags = 0;
+        as->a_locklimit = 0;
         as->a_ref = 1;
         return as;
 }
@@ -192,6 +194,41 @@ as_overlaps(struct as *as, vaddr_t base, size_t len)
         return 0;
 }
 
+/* The bytes of as's locked segments. a_lock is held. */
+static size_t
+as_locked(struct as *as)
+{
+        size_t n = 0;
+
+        for (struct seg *s = as->a_segs; s != NULL; s = s->s_next)
+                if (s->s_ops->so_lock(s, SEGLK_QUERY))
+                        n += s->s_size;
+        return n;
+}
+
+/*
+ * A segment just made: locked too if as locks its new mappings, unless
+ * that would pass a_locklimit (EAGAIN) or memory runs short (EAGAIN),
+ * when it is torn down again. a_lock is held for update.
+ */
+static int
+as_newseg(struct as *as, struct seg *seg)
+{
+        int error;
+
+        if ((as->a_flags & AS_LOCKFUTURE) == 0)
+                return 0;
+        if (as_locked(as) + seg->s_size > as->a_locklimit)
+                error = EAGAIN;
+        else
+                error = seg->s_ops->so_lock(seg, SEGLK_ON);
+        if (error != 0) {
+                seg->s_ops->so_free(seg);
+                seg_free(seg);
+        }
+        return error;
+}
+
 /*
  * Map [base, base + len), which must be free, with a segment created by
  * crfn(seg, args).
@@ -213,6 +250,8 @@ as_map(struct as *as, vaddr_t base, size_t len,
         seg = seg_alloc(as, base, len);
         if ((error = crfn(seg, args)) != 0)
                 seg_free(seg);
+        else
+                error = as_newseg(as, seg);
         mrunlock(&as->a_lock);
         return error;
 }
@@ -310,6 +349,110 @@ as_setprot(struct as *as, vaddr_t base, size_t len, unsigned int prot)
         return error;
 }
 
+/*
+ * Lock (on 1) or unlock [base, base + len), which must be mapped
+ * throughout (ENOMEM), splitting segments at its ends. Locking more
+ * than limit bytes in all is refused (ENOMEM; EPERM with a limit of 0);
+ * EAGAIN if memory ran short, when some of the range may be locked.
+ */
+int
+as_lock(struct as *as, vaddr_t base, size_t len, int on, size_t limit)
+{
+        vaddr_t end = base + len, va;
+        size_t more = 0;
+        int error = 0;
+
+        if (!range_ok(base, len))
+                return EINVAL;
+        if (on && limit == 0)
+                return EPERM;
+        mrupdate(&as->a_lock);
+        /* Mapped throughout, and how much more would be locked. */
+        for (va = base; va < end;) {
+                struct seg *seg = as_findseg(as, va);
+                vaddr_t e;
+
+                if (seg == NULL) {
+                        mrunlock(&as->a_lock);
+                        return ENOMEM;
+                }
+                e = seg->s_base + seg->s_size < end ? seg->s_base +
+                    seg->s_size : end;
+                if (!seg->s_ops->so_lock(seg, SEGLK_QUERY))
+                        more += e - va;
+                va = e;
+        }
+        if (on && (more > limit || as_locked(as) > limit - more)) {
+                mrunlock(&as->a_lock);
+                return ENOMEM;
+        }
+        if (on)
+                as->a_locklimit = limit;
+        for (va = base; va < end && error == 0;) {
+                struct seg *seg = as_findseg(as, va);
+
+                if (seg->s_base < va) {
+                        if ((error = seg->s_ops->so_split(seg, va)) != 0)
+                                break;
+                        continue;
+                }
+                if (seg->s_base + seg->s_size > end &&
+                    (error = seg->s_ops->so_split(seg, end)) != 0)
+                        break;
+                error = seg->s_ops->so_lock(seg, on ? SEGLK_ON : SEGLK_OFF);
+                va = seg->s_base + seg->s_size;
+        }
+        mrunlock(&as->a_lock);
+        return error;
+}
+
+/*
+ * mlockall: lock every segment (AS_LKCURRENT), and from now on each new
+ * one (AS_LKFUTURE), within limit bytes in all (ENOMEM; EPERM with a
+ * limit of 0). EAGAIN if memory ran short.
+ */
+int
+as_lockall(struct as *as, int flags, size_t limit)
+{
+        int error = 0;
+
+        if (limit == 0)
+                return EPERM;
+        mrupdate(&as->a_lock);
+        if ((flags & AS_LKCURRENT) != 0) {
+                size_t total = 0;
+
+                for (struct seg *s = as->a_segs; s != NULL; s = s->s_next)
+                        total += s->s_size;
+                if (total > limit) {
+                        mrunlock(&as->a_lock);
+                        return ENOMEM;
+                }
+        }
+        as->a_locklimit = limit;
+        if ((flags & AS_LKFUTURE) != 0)
+                as->a_flags |= AS_LOCKFUTURE;
+        else
+                as->a_flags &= ~(unsigned int)AS_LOCKFUTURE;
+        if ((flags & AS_LKCURRENT) != 0)
+                for (struct seg *s = as->a_segs; s != NULL && error == 0;
+                    s = s->s_next)
+                        error = s->s_ops->so_lock(s, SEGLK_ON);
+        mrunlock(&as->a_lock);
+        return error;
+}
+
+/* munlockall: unlock every segment, and lock no new ones. */
+void
+as_unlockall(struct as *as)
+{
+        mrupdate(&as->a_lock);
+        as->a_flags &= ~(unsigned int)AS_LOCKFUTURE;
+        for (struct seg *s = as->a_segs; s != NULL; s = s->s_next)
+                (void)s->s_ops->so_lock(s, SEGLK_OFF);
+        mrunlock(&as->a_lock);
+}
+
 /* Resolve a fault at va. Returns an FC_* code. */
 int
 as_fault(struct as *as, vaddr_t va, enum seg_rw rw)
@@ -359,6 +502,9 @@ as_brk(struct as *as, vaddr_t base, size_t oldsize, size_t newsize)
         if (seg == NULL || seg->s_base + seg->s_size != base + oldsize ||
             as_overlaps(as, base + oldsize, newsize - oldsize))
                 error = ENOMEM;
+        else if (seg->s_ops->so_lock(seg, SEGLK_QUERY) &&
+            as_locked(as) + (newsize - oldsize) > as->a_locklimit)
+                error = EAGAIN;
         else
                 error = segvn_extend(seg, newsize - oldsize);
         mrunlock(&as->a_lock);
@@ -384,7 +530,7 @@ as_map_anywhere(struct as *as, size_t len, vaddr_t hint,
                 seg = seg_alloc(as, base, len);
                 if ((error = crfn(seg, args)) != 0)
                         seg_free(seg);
-                else
+                else if ((error = as_newseg(as, seg)) == 0)
                         *basep = base;
         }
         mrunlock(&as->a_lock);
@@ -423,7 +569,7 @@ as_map_topdown(struct as *as, size_t len, vaddr_t ceiling,
                 error = crfn(seg, args);
                 if (error != 0)
                         seg_free(seg);
-                else
+                else if ((error = as_newseg(as, seg)) == 0)
                         *basep = base;
         }
         mrunlock(&as->a_lock);

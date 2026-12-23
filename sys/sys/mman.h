@@ -30,6 +30,17 @@
 #define MS_INVALIDATE   0x2
 #define MS_SYNC         0x4
 
+/* memcntl() commands, System V's; MC_LOCKAS takes mlockall's flags. */
+#define MC_SYNC         1               /* not done: msync */
+#define MC_LOCK         2               /* lock a range (mlock) */
+#define MC_UNLOCK       3               /* unlock it (munlock) */
+#define MC_ADVISE       4               /* not done: madvise */
+#define MC_LOCKAS       5               /* lock the address space */
+#define MC_UNLOCKAS     6               /* unlock it */
+
+#define MCL_CURRENT     0x1             /* what is mapped now */
+#define MCL_FUTURE      0x2             /* and what is mapped later */
+
 #define MAP_FAILED      ((void *)-1)
 
 #endif /* _SYS_MMAN_H_ */

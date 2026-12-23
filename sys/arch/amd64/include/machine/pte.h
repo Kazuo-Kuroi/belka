@@ -29,6 +29,7 @@ typedef uint64_t        pt_entry_t;
 #define PTE_PS          UINT64_C(0x0000000000000080)    /* large page */
 #define PTE_PAT4K       UINT64_C(0x0000000000000080)    /* PAT, level 1 */
 #define PTE_G           UINT64_C(0x0000000000000100)    /* global */
+#define PTE_LOCKED      UINT64_C(0x0000000000000200)    /* software: mlock */
 #define PTE_PATLG       UINT64_C(0x0000000000001000)    /* PAT, large page */
 #define PTE_NX          UINT64_C(0x8000000000000000)    /* no execute */
 

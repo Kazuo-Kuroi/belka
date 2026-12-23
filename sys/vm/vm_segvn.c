@@ -66,10 +66,12 @@ static void segvn_free(struct seg *);
 static int segvn_fault(struct seg *, vaddr_t, enum seg_rw);
 static int segvn_setprot(struct seg *, unsigned int);
 static int segvn_split(struct seg *, vaddr_t);
+static int segvn_lock(struct seg *, int);
+static int segvn_populate(struct seg *, vaddr_t, size_t);
 
 static const struct seg_ops segvn_ops = {
         segvn_dup, segvn_unmap, segvn_free, segvn_fault, segvn_setprot,
-        segvn_split
+        segvn_split, segvn_lock
 };
 
 static struct kmem_zone *segvn_zone;
@@ -193,6 +195,12 @@ segvn_extend(struct seg *seg, size_t len)
         (void)amap_grow(amp, need);
         mutex_unlock(&amp->am_lock);
         seg->s_size += len;
+        /* A locked heap's new pages are locked too, or it does not grow. */
+        if ((svd->svd_flags & SVD_LOCKED) != 0 &&
+            segvn_populate(seg, seg->s_base + seg->s_size - len, len) != 0) {
+                (void)segvn_unmap(seg, seg->s_base + seg->s_size - len, len);
+                return EAGAIN;
+        }
         return 0;
 }
 
@@ -224,6 +232,14 @@ prot_attr(unsigned int prot)
             ((prot & PROT_EXEC) != 0 ? HAT_EXEC : 0);
 }
 
+/* The attributes of svd's translations with access prot. */
+static unsigned int
+seg_attr(const struct segvn_data *svd, unsigned int prot)
+{
+        return prot_attr(prot) |
+            ((svd->svd_flags & SVD_LOCKED) != 0 ? HAT_LOCK : 0);
+}
+
 static int
 segvn_dup(struct seg *seg, struct seg *nseg)
 {
@@ -231,6 +247,7 @@ segvn_dup(struct seg *seg, struct seg *nseg)
         struct segvn_data *nsvd = segvn_data_alloc();
 
         *nsvd = *svd;
+        nsvd->svd_flags &= ~(unsigned int)SVD_LOCKED;   /* not inherited */
         if (svd->svd_amp != NULL) {
                 if (svd->svd_type == MAP_PRIVATE) {
                         /*
@@ -244,7 +261,8 @@ segvn_dup(struct seg *seg, struct seg *nseg)
                         if ((svd->svd_prot & PROT_WRITE) != 0)
                                 hat_chgprot(seg->s_as->a_hat, seg->s_base,
                                     btop(seg->s_size),
-                                    prot_attr(svd->svd_prot & ~PROT_WRITE));
+                                    seg_attr(svd, svd->svd_prot &
+                                    ~PROT_WRITE));
                 } else {
                         amap_hold(svd->svd_amp);
                 }
@@ -352,6 +370,9 @@ segvn_setprot(struct seg *seg, unsigned int prot)
         svd->svd_prot = prot;
         /* Faults map the pages again with the new protection. */
         segvn_unload(seg, seg->s_base, btop(seg->s_size));
+        /* A locked segment's pages are mapped again now, to stay locked. */
+        if ((svd->svd_flags & SVD_LOCKED) != 0)
+                (void)segvn_populate(seg, seg->s_base, seg->s_size);
         return 0;
 }
 
@@ -395,7 +416,7 @@ segvn_fault1(struct seg *seg, vaddr_t va, enum seg_rw rw)
         struct segvn_data *svd = seg->s_data;
         struct anon_map *amp = svd->svd_amp;
         size_t idx = btop(va - seg->s_base);
-        unsigned int attr = prot_attr(svd->svd_prot);
+        unsigned int attr = seg_attr(svd, svd->svd_prot);
         int private = svd->svd_type == MAP_PRIVATE;
         struct anon **slot = NULL;
         struct anon *ap;
@@ -532,6 +553,60 @@ segvn_fault(struct seg *seg, vaddr_t va, enum seg_rw rw)
                     page_wait() != 0)
                         return fc;
         }
+}
+
+/*
+ * Fault in len bytes of seg from va, as the segment's access allows, so
+ * that a locked segment has every page it can: EAGAIN if memory ran
+ * short. A page the backing file does not have (past its end) is left
+ * out, and a segment with no access has nothing faulted in. a_lock is
+ * held for update.
+ */
+static int
+segvn_populate(struct seg *seg, vaddr_t va, size_t len)
+{
+        struct segvn_data *svd = seg->s_data;
+        enum seg_rw rw;
+
+        if ((svd->svd_prot & PROT_READ) != 0)
+                rw = S_READ;
+        else if ((svd->svd_prot & PROT_EXEC) != 0)
+                rw = S_EXEC;
+        else if ((svd->svd_prot & PROT_WRITE) != 0)
+                rw = S_WRITE;
+        else
+                return 0;
+        for (vaddr_t end = va + len; va < end; va += PAGESIZE)
+                if (segvn_fault(seg, va, rw) == FC_NOMEM)
+                        return EAGAIN;
+        return 0;
+}
+
+/*
+ * Lock seg in memory, let it go, or say whether it is locked (so_lock).
+ * Its translations are made again either way, so that each has HAT_LOCK
+ * as the segment now does; locking faults every page in.
+ */
+static int
+segvn_lock(struct seg *seg, int op)
+{
+        struct segvn_data *svd = seg->s_data;
+        int locked = (svd->svd_flags & SVD_LOCKED) != 0;
+
+        if (op == SEGLK_QUERY)
+                return locked;
+        if (op == SEGLK_OFF) {
+                if (locked) {
+                        svd->svd_flags &= ~(unsigned int)SVD_LOCKED;
+                        segvn_unload(seg, seg->s_base, btop(seg->s_size));
+                }
+                return 0;
+        }
+        if (!locked) {
+                svd->svd_flags |= SVD_LOCKED;
+                segvn_unload(seg, seg->s_base, btop(seg->s_size));
+        }
+        return segvn_populate(seg, seg->s_base, seg->s_size);
 }
 
 /*

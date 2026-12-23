@@ -100,6 +100,7 @@
 #define SYS_setrlimit   128
 #define SYS_getrlimit   129
 #define SYS_lchown      130
+#define SYS_memcntl     131     /* lock memory (System V's) */
 #define SYS_rename      134
 #define SYS_uname       135
 #define SYS_setegid     136

@@ -620,6 +620,7 @@ if [ $test -eq 1 ]; then
         install_prog ipctest usr/tests/ipctest
         install_prog timertest usr/tests/timertest
         install_prog priotest usr/tests/priotest
+        install_prog mlocktest usr/tests/mlocktest
         install_prog pcitest usr/tests/pcitest
         install_prog inputtest usr/tests/inputtest
         install_prog shmtest usr/tests/shmtest

@@ -51,7 +51,15 @@ struct segvn_data {
         size_t          svd_anon_index; /* slot of the first page */
         void            *svd_shm;       /* a System V segment, or NULL */
         vaddr_t         svd_shmbase;    /* where it was attached */
+        unsigned int    svd_flags;      /* SVD_* */
 };
+
+/*
+ * svd_flags. A locked segment (mlock) has all its pages faulted in and
+ * maps each with HAT_LOCK, which keeps the pager off it; fork's copy is
+ * not locked.
+ */
+#define SVD_LOCKED      0x0001
 
 /* segvn_create_shm's arguments: a shared memory segment's attach. */
 struct segvn_shmargs {

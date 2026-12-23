@@ -24,7 +24,8 @@
 #define RLIMIT_VMEM     6       /* mapped address space, bytes */
 #define RLIMIT_AS       RLIMIT_VMEM
 #define RLIMIT_NPROC    7       /* processes of the real user id */
-#define RLIM_NLIMITS    8
+#define RLIMIT_MEMLOCK  8       /* memory locked (mlock), bytes */
+#define RLIM_NLIMITS    9
 
 typedef uint64_t        rlim_t;
 
@@ -82,6 +83,8 @@ int nproc_check(struct proc *);
 #define UID_NONE        ((uint32_t)-1)
 /* The default limit on a user's processes, the superuser exempt. */
 #define NPROC_DEFAULT   4096
+/* The default limit on locked memory, the superuser exempt: 64 KB. */
+#define MEMLOCK_DEFAULT (64 * 1024)
 
 #endif /* _KERNEL */
 

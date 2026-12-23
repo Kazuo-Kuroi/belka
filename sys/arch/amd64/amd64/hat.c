@@ -595,6 +595,8 @@ hat_user_bits(unsigned int attr)
                 bits |= PTE_W;
         if ((attr & HAT_EXEC) == 0)
                 bits |= pte_nx;
+        if ((attr & HAT_LOCK) != 0)
+                bits |= PTE_LOCKED;
         return bits;
 }
 
@@ -798,8 +800,8 @@ hat_chgprot(struct hat *hat, vaddr_t va, size_t npages, unsigned int attr)
                                 continue;
                         }
                         if ((*pte & PTE_P) != 0 &&
-                            (*pte & (PTE_W | PTE_NX | PTE_U | PTE_P)) !=
-                            bits) {
+                            (*pte & (PTE_W | PTE_NX | PTE_U | PTE_P |
+                            PTE_LOCKED)) != bits) {
                                 *pte = (*pte & PTE_FRAME) | bits;
                                 vas[n++] = va;
                         }
@@ -829,7 +831,8 @@ hat_probe(struct hat *hat, vaddr_t va, paddr_t *pap, unsigned int *attrp)
                 *pap = e & PTE_FRAME;
         if (attrp != NULL)
                 *attrp = ((e & PTE_W) != 0 ? HAT_WRITE : 0) |
-                    ((e & PTE_NX) == 0 ? HAT_EXEC : 0);
+                    ((e & PTE_NX) == 0 ? HAT_EXEC : 0) |
+                    ((e & PTE_LOCKED) != 0 ? HAT_LOCK : 0);
         return 1;
 }
 
@@ -881,8 +884,10 @@ hat_pagesync(struct page *pp)
 
 /*
  * Take away every translation of pp: 0 when it has none left, -1 if
- * one belongs to a soft-locked hat or one's hat is busy (the page is
- * then left with some, and the pager tries it again later). Each hat
+ * one belongs to a soft-locked hat, is locked in memory (HAT_LOCK,
+ * mlock), or one's hat is busy (the page is then left with some, and
+ * the pager tries it again later; a file system writing the page back
+ * writes it again later). Each hat
  * is held while its translation is flushed, since its process may be
  * ending meanwhile. unloaded, if not NULL, is called with arg for each
  * translation taken, after its flush and with no locks held, as
@@ -915,8 +920,13 @@ hat_pageunload(struct page *pp, void (*unloaded)(void *, vaddr_t, paddr_t),
                                 result = -1;
                                 break;
                         }
-                        if ((pte = hat_pte(hat->h_pml4, pv->pv_va, 0)) !=
-                            NULL)
+                        pte = hat_pte(hat->h_pml4, pv->pv_va, 0);
+                        if (pte != NULL && (*pte & PTE_LOCKED) != 0) {
+                                spin_unlock(&hat->h_lock, hs);
+                                result = -1;
+                                break;
+                        }
+                        if (pte != NULL)
                                 (void)atomic_swap_64(pte, 0);
                         pp->p_pv = pv->pv_next;
                         hat_hold(hat);
