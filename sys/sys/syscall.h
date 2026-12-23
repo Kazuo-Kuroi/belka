@@ -58,6 +58,9 @@
 #define SYS_setgid      46
 #define SYS_getgid      47
 #define SYS_signal      48
+#define SYS_msgsys      49              /* System V message queues */
+#define SYS_shmsys      52              /* System V shared memory */
+#define SYS_semsys      53              /* System V semaphores */
 #define SYS_ioctl       54
 #define SYS_uadmin      55
 #define SYS_fsync       58

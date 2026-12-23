@@ -1,0 +1,68 @@
+.\" Copyright (c) 2026 Setsuna Software L.C.
+.\" Created: 2026-12-23
+.\" SPDX-License-Identifier: MIT
+.Dd December 23, 2026
+.Dt IPCS 1
+.Os Belka
+.Sh NAME
+.Nm ipcs
+.Nd report System V interprocess communication facilities
+.Sh SYNOPSIS
+.Nm
+.Op Fl abcmopqst
+.Sh DESCRIPTION
+.Nm
+lists the message queues, shared memory segments and semaphore sets
+there are, those the caller may read: for each, its type
+.Pq Sy q , Sy m No or Sy s ,
+its id, its key, its mode, and its owner and group.
+The mode gives two characters of state, then read and write permission
+for the owner, the group and others; a semaphore set's write permission
+is shown as
+.Sy a ,
+for alter.
+.Pp
+With none of
+.Fl q , Fl m
+and
+.Fl s ,
+all three kinds are listed.
+The options are:
+.Bl -tag -width Ds
+.It Fl q
+Message queues.
+.It Fl m
+Shared memory segments.
+.It Fl s
+Semaphore sets.
+.It Fl a
+All of
+.Fl b , Fl c , Fl o , Fl p
+and
+.Fl t .
+.It Fl b
+The sizes: the most bytes a queue may hold, a segment's size, a set's
+number of semaphores.
+.It Fl c
+The creator's login and group.
+.It Fl o
+The use: the bytes and messages in a queue, a segment's attaches.
+.It Fl p
+The processes: the last to send to and receive from a queue; a
+segment's creator and the last to attach or detach it.
+.It Fl t
+The times of the last send, receive, attach, detach and semaphore
+operation, and of the last change of the object's status.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr ipcrm 1 ,
+.Xr msgget 2 ,
+.Xr semget 2 ,
+.Xr shmget 2
+.Sh STANDARDS
+.Nm
+follows
+.St -p1003.1-2008 ,
+which leaves the header's form to the system.

@@ -28,6 +28,10 @@
 #include <sys/epoll.h>
 #include <sys/pidfd.h>
 #include <mqueue.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
+#include <sys/sem.h>
+#include <sys/msg.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/mount.h>

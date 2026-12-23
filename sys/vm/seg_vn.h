@@ -49,12 +49,24 @@ struct segvn_data {
         unsigned int    svd_maxprot;
         struct anon_map *svd_amp;
         size_t          svd_anon_index; /* slot of the first page */
+        void            *svd_shm;       /* a System V segment, or NULL */
+        vaddr_t         svd_shmbase;    /* where it was attached */
+};
+
+/* segvn_create_shm's arguments: a shared memory segment's attach. */
+struct segvn_shmargs {
+        struct anon_map *amp;           /* the segment's pages */
+        void            *shm;           /* held for this attach already */
+        unsigned int    prot;
+        unsigned int    maxprot;
 };
 
 int segvn_create(struct seg *, void *);
 int segvn_extend(struct seg *, size_t);
 struct vnode *segvn_shared_vnode(struct seg *);
 int segvn_shared_key(struct seg *, vaddr_t, const void **, uint64_t *);
+int segvn_create_shm(struct seg *, void *);
+int segvn_shm_info(struct seg *, void **, vaddr_t *);
 int segvn_map_info(struct seg *, unsigned int *, int *, struct vnode **,
     off_t *);
 int segvn_core_info(struct seg *, unsigned int *, int *);

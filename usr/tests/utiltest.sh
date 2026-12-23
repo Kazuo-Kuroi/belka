@@ -997,6 +997,19 @@ status "a killed child's status" 0 /usr/tests/waittest
 # arguments and results, errors, the command's status, children (-f),
 # and a running process taken and let go (-p).
 check "proctest" "proctest: 0 failures" /usr/tests/proctest
+
+# System V IPC (ipctest), and ipcs and ipcrm over what it leaves: one
+# segment, set and queue with the keys 0x1c1-0x1c3, removed by key and
+# by id.
+check "ipctest" "ipctest: 0 failures" /usr/tests/ipctest
+status "ipctest make" 0 /usr/tests/ipctest make
+check "ipcs: one of each" "m 0x000001c1 --rw-r----- 8192
+q 0x000001c3 --rw-r--r-- 65536
+s 0x000001c2 --ra------- 4" sh -c 'ipcs -bo | awk "\$3 ~ /^0x000001c/ { print \$1, \$3, \$4, \$(NF) }" | sort'
+status "ipcrm: by key" 0 ipcrm -M 0x1c1 -Q 0x1c3
+check "ipcrm: by id" "" sh -c 'ipcrm -s $(ipcs -s | awk "\$3 == \"0x000001c2\" { print \$2 }") && ! ipcs | grep 0x000001c'
+check "ipcrm: gone" "ipcrm: key 0x1c1: No such file or directory (ENOENT)
+1" sh -c 'ipcrm -M 0x1c1; echo $?'
 status "truss: a write" 0 sh -c 'truss -o tr1 /bin/echo hi >/dev/null && grep -q "^write(1, " tr1'
 status "truss: an error" 0 sh -c 'truss -o tr2 /bin/ls /nonexistent 2>/dev/null; grep -q " Err#2 " tr2'
 check "truss: the status" "3" sh -c 'truss -o /dev/null /bin/sh -c "exit 3"; echo $?'

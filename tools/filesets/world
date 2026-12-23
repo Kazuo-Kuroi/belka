@@ -128,6 +128,8 @@ usr/bin/hostname
 usr/bin/id
 usr/bin/infocmp
 usr/bin/install
+usr/bin/ipcrm
+usr/bin/ipcs
 usr/bin/join
 usr/bin/kill
 usr/bin/ld

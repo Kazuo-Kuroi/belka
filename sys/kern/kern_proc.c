@@ -23,6 +23,7 @@
 #include <sys/cons.h>
 #include <sys/cred.h>
 #include <sys/epoll.h>
+#include <sys/ipc.h>
 #include <sys/mqueue.h>
 #include <sys/errno.h>
 #include <sys/file.h>
@@ -32,6 +33,7 @@
 #include <sys/proc.h>
 #include <sys/prtrace.h>
 #include <sys/schedclass.h>
+#include <sys/sem.h>
 #include <sys/signal.h>
 #include <sys/socket.h>
 #include <sys/synch.h>
@@ -87,6 +89,7 @@ proc_init(void)
         sock_init();
         epoll_init();
         mqueue_init();
+        ipc_init();
         mutex_init(&proc0.p_lock, "proc");
         fd_init_table(&proc0);
         sv_init(&proc0.p_waitsv, "wait");
@@ -451,6 +454,7 @@ proc_exit(int code, int data)
                 tr_exit(p, code == CLD_EXITED ? (data & 0xff) << 8 :
                     code == CLD_DUMPED ? (data & 0x7f) | 0x80 : data & 0x7f);
         itimer_exit(p);
+        sem_exit(p);
         sproc_notify_exit(p);
         sproc_unblock_on_exec(p);
         fd_close_all(p);

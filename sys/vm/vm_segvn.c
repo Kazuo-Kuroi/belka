@@ -40,6 +40,7 @@
 
 #include <sys/cred.h>
 #include <sys/errno.h>
+#include <sys/ipc.h>
 #include <sys/kmem.h>
 #include <sys/mman.h>
 #include <sys/synch.h>
@@ -76,10 +77,14 @@ static struct kmem_zone *segvn_zone;
 static struct segvn_data *
 segvn_data_alloc(void)
 {
+        struct segvn_data *svd;
+
         if (segvn_zone == NULL)
                 segvn_zone = kmem_zone_init(sizeof(struct segvn_data),
                     "segvn");
-        return kmem_zone_alloc(segvn_zone, KM_SLEEP);
+        svd = kmem_zone_alloc(segvn_zone, KM_SLEEP);
+        memset(svd, 0, sizeof(*svd));
+        return svd;
 }
 
 static void
@@ -123,6 +128,50 @@ segvn_create(struct seg *seg, void *argsp)
         seg->s_ops = &segvn_ops;
         seg->s_data = svd;
         return 0;
+}
+
+/*
+ * A System V shared memory attach (sys/kern/sys_shm.c): a shared
+ * anonymous segment over the segment's own pages, whose index 0 is the
+ * attach's first page. The attach is held already; each piece made of
+ * this segment later (fork, a split) holds it again, and each piece
+ * freed lets it go, so the segment counts its attaches.
+ */
+int
+segvn_create_shm(struct seg *seg, void *argsp)
+{
+        const struct segvn_shmargs *a = argsp;
+        struct segvn_data *svd;
+
+        if ((a->prot & ~a->maxprot) != 0)
+                return EACCES;
+        svd = segvn_data_alloc();
+        svd->svd_vp = NULL;
+        svd->svd_offset = 0;
+        svd->svd_type = MAP_SHARED;
+        svd->svd_prot = a->prot;
+        svd->svd_maxprot = a->maxprot;
+        svd->svd_anon_index = 0;
+        amap_hold(a->amp);
+        svd->svd_amp = a->amp;
+        svd->svd_shm = a->shm;
+        svd->svd_shmbase = seg->s_base;
+        seg->s_ops = &segvn_ops;
+        seg->s_data = svd;
+        return 0;
+}
+
+/* The System V segment seg is a piece of, and where it was attached. */
+int
+segvn_shm_info(struct seg *seg, void **shmp, vaddr_t *basep)
+{
+        struct segvn_data *svd = seg->s_data;
+
+        if (seg->s_ops != &segvn_ops || svd->svd_shm == NULL)
+                return 0;
+        *shmp = svd->svd_shm;
+        *basep = svd->svd_shmbase;
+        return 1;
 }
 
 /*
@@ -201,6 +250,8 @@ segvn_dup(struct seg *seg, struct seg *nseg)
                 }
         }
         segvn_vnode_hold(svd->svd_vp);
+        if (svd->svd_shm != NULL)
+                shm_attach_hold(svd->svd_shm);
         nseg->s_ops = &segvn_ops;
         nseg->s_data = nsvd;
         return 0;
@@ -241,6 +292,8 @@ segvn_split(struct seg *seg, vaddr_t addr)
         if (nsvd->svd_amp != NULL)
                 amap_hold(nsvd->svd_amp);
         segvn_vnode_hold(svd->svd_vp);
+        if (svd->svd_shm != NULL)
+                shm_attach_hold(svd->svd_shm);
         nseg->s_ops = &segvn_ops;
         nseg->s_data = nsvd;
         seg->s_size = off;
@@ -284,6 +337,8 @@ segvn_free(struct seg *seg)
                 amap_rele(svd->svd_amp);
         }
         segvn_vnode_rele(svd->svd_vp);
+        if (svd->svd_shm != NULL)
+                shm_attach_rele(svd->svd_shm);
         kmem_zone_free(segvn_zone, svd);
 }
 

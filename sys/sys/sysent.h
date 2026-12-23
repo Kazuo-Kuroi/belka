@@ -62,6 +62,7 @@ sy_call_t sys_nice;
 sy_call_t sys_uadmin;
 /* kern_itimer.c */
 sy_call_t sys_alarm, sys_setitimer, sys_getitimer;
+sy_call_t sys_msgsys, sys_shmsys, sys_semsys;
 /* kern_time.c */
 sy_call_t sys_clock_gettime, sys_clock_getres, sys_times, sys_yield;
 sy_call_t sys_clock_settime;

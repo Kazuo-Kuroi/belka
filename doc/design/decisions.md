@@ -10625,3 +10625,52 @@ already let them go with SIGKILL pending.
   ld do (addresses, start-up frames, uninitialized locals), except
   `__thread` variables, which dbx finds through glibc's thread control
   block, not yet mlibc's.
+
+## System V IPC (2026-12-23)
+
+Shared memory, semaphores and message queues, as System V had them:
+`shmsys` (52), `semsys` (53) and `msgsys` (49), each with the operation
+first, at SVR4's call numbers. The headers (`<sys/ipc.h>`, `<sys/shm.h>`,
+`<sys/sem.h>`, `<sys/msg.h>`) use System V's values (`IPC_RMID` 10,
+`IPC_SET` 11, `IPC_STAT` 12), and mlibc's Belka ABI headers now match
+them instead of being Linux's; abicheck compares the two.
+
+**Ids.** Each kind has 256 slots; an id is the slot plus the slot's use
+count times 256, so a removed object's id is not soon reused. A key is
+`key_t`, 32 bits. Permissions are the mode's read and write bits for
+owner, group and others; only the owner, the creator or root may
+change or remove an object.
+
+**Shared memory.** A segment is an anonymous map (amap) that each
+attach maps through segvn with the segment noted in its data, so
+`fork` and a partial `munmap` keep the attach count right: an attach
+counts as long as any piece of it is mapped. `shmdt` removes every
+piece of the attach at that address. A removed segment's key is free
+at once; its pages go with its last attach. One segment may be at most
+a quarter of memory and all of them half.
+
+**Semaphores.** `semop` applies all its operations or none, and waits
+(counted in `GETNCNT` and `GETZCNT`) for the first that cannot. Belka
+adds `semtimedop`, with a relative timeout, as Solaris and Linux have
+it; mlibc's `semop` had been an unimplemented stub, and both now go
+through a new `Semop` sysdep. `SEM_UNDO` adjustments are kept per
+process and applied, clamped to 0..32767, when it exits.
+
+**Message queues.** `msgrcv` picks by type (0 the oldest, more than 0
+that type, less than 0 the lowest up to its size), gives `E2BIG`
+unless `MSG_NOERROR`, and a sender waits for room in bytes and in
+messages. A queue holds at most 64 KB unless root raises it.
+
+**Listing.** System V's `ipcs` read kernel memory; Belka's has a fourth
+operation in each call (`SHMIDS`, `SEMIDS`, `MSGIDS`) that copies out
+the ids there are, which libc gives as `shmids`, `semids` and
+`msgids`. `ipcs` then asks each for `IPC_STAT` and leaves out what the
+caller may not read. `ipcs` and `ipcrm` are Belka's own, written from
+POSIX's description, in `usr/bin`.
+
+**Tests:** `usr/tests/ipctest` (with forked children for the waits,
+inheritance, `SEM_UNDO`, signals, removal under a waiter, and a user
+without permission), and utiltest checks of `ipcs` and `ipcrm`.
+
+**Not yet:** `SHM_LOCK`, `IPC_INFO` and the other Linux extras; limits
+settable at boot.

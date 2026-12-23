@@ -55,6 +55,10 @@ MI_SRCS         := sys/kern/init_main.c \
                    sys/kern/sys_epoll.c \
                    sys/kern/sys_pidfd.c \
                    sys/kern/sys_mqueue.c \
+                   sys/kern/sys_ipc.c \
+                   sys/kern/sys_shm.c \
+                   sys/kern/sys_sem.c \
+                   sys/kern/sys_msg.c \
                    sys/kern/tty.c \
                    sys/kern/tty_pty.c \
                    sys/kern/strhead.c \

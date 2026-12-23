@@ -1055,6 +1055,18 @@ $(SYS_OBJ)/nproc.o: usr/bin/nproc/nproc.c $(MLIBC)
 $(SYS_DIR)/nproc: $(SYS_OBJ)/nproc.o $(SYS_DEPS)
 	$(call SYS_LINK,$(SYS_OBJ)/nproc.o)
 
+# ipcs and ipcrm: System V IPC's commands, Belka's (usr/bin/ipcs, ipcrm).
+$(SYS_OBJ)/ipcs.o: usr/bin/ipcs/ipcs.c $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/ipcs: $(SYS_OBJ)/ipcs.o $(SYS_DEPS)
+	$(call SYS_LINK,$(SYS_OBJ)/ipcs.o)
+$(SYS_OBJ)/ipcrm.o: usr/bin/ipcrm/ipcrm.c $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/ipcrm: $(SYS_OBJ)/ipcrm.o $(SYS_DEPS)
+	$(call SYS_LINK,$(SYS_OBJ)/ipcrm.o)
+
 # stty: NetBSD's terminal settings utility.
 STTY_SRCS       := cchar gfmt key modes print stty
 STTY_OBJS       := $(addprefix $(SYS_OBJ)/stty/,$(addsuffix .o,$(STTY_SRCS))) \
@@ -1108,7 +1120,7 @@ $(SYS_OBJ)/stat/stat.o: TOOL_XFLAGS := -DHAVE_NBTOOL_CONFIG_H=1
 $(SYS_OBJ)/find/function.o: TOOL_XFLAGS := -DBELKA_ALL_LOCAL
 
 TEXT_PROGS      := $(addprefix $(SYS_DIR)/,sed grep awk vi $(FILE_TOOLS) \
-                   hostname stty chsh getopt nproc less mandoc pax gzip diff patch \
+                   hostname stty chsh getopt nproc ipcs ipcrm less mandoc pax gzip diff patch \
                    bmake tsort yacc lex m4 gmake ld ar nm samu muon)
 
 TERM_PROGS      := $(addprefix $(SYS_DIR)/,tic infocmp tput ed) \
@@ -1505,7 +1517,7 @@ ROOT_DEPS       := $(STAGE2_TOOLS) $(STAGE3_TOOLS) $(STAGE3_DOCS) \
                    contrib/netbsd/usr.bin/whois/whois.1 usr/bin/traceroute/traceroute.1 \
                    usr/bin/xdig/xdig.1 usr/bin/dnstools/host.1 usr/bin/dnstools/dig.1 \
                    usr/bin/dnstools/host.sh usr/bin/dnstools/dig.sh \
-                   contrib/zlib/README usr/bin/chsh/chsh.1 usr/bin/getopt/getopt.1 usr/bin/nproc/nproc.1 usr/sbin/accounts/accounts.8 \
+                   contrib/zlib/README usr/bin/chsh/chsh.1 usr/bin/getopt/getopt.1 usr/bin/nproc/nproc.1 usr/bin/ipcs/ipcs.1 usr/bin/ipcrm/ipcrm.1 usr/sbin/accounts/accounts.8 \
                    usr/sbin/netcfg/netcfg.8 usr/sbin/spfctl/spfctl.8 \
                    usr/sbin/uvnetd/uvnetd.8 \
                    usr/sbin/rv100d/rv100d.8 usr/sbin/skld/skld.8 \
@@ -1723,6 +1735,12 @@ $(SYS_OBJ)/aporttest.o: usr/tests/aporttest.c usr/lib/libaport/aport.h \
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
 $(SYS_DIR)/aporttest: $(SYS_OBJ)/aporttest.o $(APORT_LIB) $(SYS_DYNDEPS)
 	$(call SYS_DYNLINK,$< $(APORT_LIB))
+
+$(SYS_OBJ)/ipctest.o: usr/tests/ipctest.c $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/ipctest: $(SYS_OBJ)/ipctest.o $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$<)
 
 $(SYS_OBJ)/shmtest.o: usr/tests/shmtest.c $(MLIBC)
 	@mkdir -p $(dir $@)

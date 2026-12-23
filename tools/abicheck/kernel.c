@@ -16,6 +16,10 @@
 #include <sys/epoll.h>
 #include <sys/pidfd.h>
 #include <sys/mqueue.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
+#include <sys/sem.h>
+#include <sys/msg.h>
 #include <sys/errno.h>
 #include <sys/fcntl.h>
 #include <sys/flock.h>

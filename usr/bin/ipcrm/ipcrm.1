@@ -1,0 +1,58 @@
+.\" Copyright (c) 2026 Setsuna Software L.C.
+.\" Created: 2026-12-23
+.\" SPDX-License-Identifier: MIT
+.Dd December 23, 2026
+.Dt IPCRM 1
+.Os Belka
+.Sh NAME
+.Nm ipcrm
+.Nd remove System V interprocess communication facilities
+.Sh SYNOPSIS
+.Nm
+.Op Fl q Ar msqid
+.Op Fl m Ar shmid
+.Op Fl s Ar semid
+.Op Fl Q Ar msgkey
+.Op Fl M Ar shmkey
+.Op Fl S Ar semkey
+.Ar ...
+.Sh DESCRIPTION
+.Nm
+removes each message queue, shared memory segment or semaphore set
+named, in turn.
+Only its owner, its creator or the superuser may remove one.
+A shared memory segment goes when its last attach does; its key is free
+at once.
+.Pp
+The options name the objects, any number of times:
+.Bl -tag -width Ds
+.It Fl q Ar msqid
+The message queue with this id.
+.It Fl m Ar shmid
+The shared memory segment with this id.
+.It Fl s Ar semid
+The semaphore set with this id.
+.It Fl Q Ar msgkey
+The message queue with this key.
+.It Fl M Ar shmkey
+The shared memory segment with this key.
+.It Fl S Ar semkey
+The semaphore set with this key.
+.El
+.Pp
+Ids and keys may be given in decimal, in octal with a leading 0, or in
+hexadecimal with a leading 0x, as
+.Xr ipcs 1
+shows keys.
+.Sh EXIT STATUS
+0 if every object named was removed, 1 if any was not, and 2 for a
+mistake in the command.
+.Sh SEE ALSO
+.Xr ipcs 1 ,
+.Xr msgctl 2 ,
+.Xr semctl 2 ,
+.Xr shmctl 2
+.Sh STANDARDS
+.Nm
+follows
+.St -p1003.1-2008 .
