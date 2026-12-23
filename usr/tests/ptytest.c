@@ -11,7 +11,8 @@
  * SIGTTIN and SIGTTOU for background groups, the signal characters
  * through the master, SIGHUP when the master closes or the session
  * leader exits, and SIGHUP and SIGCONT for an orphaned group with a
- * stopped member.
+ * stopped member; and erasing with IUTF8, by whole UTF-8 characters
+ * and their columns, and without it, by bytes.
  *
  * Exits with the number of failed checks.
  */
@@ -442,6 +443,75 @@ orphan(void *arg)
             WEXITSTATUS(status) == 0);
 }
 
+/*
+ * Type in at the master; what the slave reads of the line and what the
+ * master gets back as its echo.
+ */
+static void
+typed(int m, int s, const char *in, char *line, size_t lsize, char *echo,
+    size_t esize)
+{
+        ssize_t n;
+
+        line[0] = echo[0] = '\0';
+        if (write(m, in, strlen(in)) != (ssize_t)strlen(in))
+                return;
+        n = drain(s, line, lsize);
+        (void)n;
+        (void)drain(m, echo, esize);
+}
+
+static void
+test_iutf8(void)
+{
+        struct termios t;
+        char *name, line[64], echo[128];
+        int m, s;
+
+        CHECK((m = posix_openpt(O_RDWR | O_NOCTTY)) >= 0);
+        CHECK(grantpt(m) == 0 && unlockpt(m) == 0);
+        CHECK((name = ptsname(m)) != NULL);
+        CHECK((s = open(name, O_RDWR | O_NOCTTY)) >= 0);
+        CHECK(tcgetattr(s, &t) == 0 && (t.c_iflag & IUTF8) != 0 &&
+            (t.c_lflag & (ICANON | ECHO | ECHOE)) == (ICANON | ECHO | ECHOE));
+
+        /* Two bytes, one column: one erase takes both. */
+        typed(m, s, "a\xc3\xa9\x7f\n", line, sizeof(line), echo,
+            sizeof(echo));
+        CHECK(strcmp(line, "a\n") == 0);
+        CHECK(strcmp(echo, "a\xc3\xa9\b \b\r\n") == 0);
+        /* Three bytes, two columns (CJK). */
+        typed(m, s, "a\xe6\xbc\xa2\x7f\n", line, sizeof(line), echo,
+            sizeof(echo));
+        CHECK(strcmp(line, "a\n") == 0);
+        CHECK(strcmp(echo, "a\xe6\xbc\xa2\b \b\b \b\r\n") == 0);
+        /* Four bytes (an emoji, two columns). */
+        typed(m, s, "\xf0\x9f\x98\x80\x7f" "b\n", line, sizeof(line), echo,
+            sizeof(echo));
+        CHECK(strcmp(line, "b\n") == 0);
+        /* A combining mark: erased alone, no column. */
+        typed(m, s, "e\xcc\x81\x7f\n", line, sizeof(line), echo,
+            sizeof(echo));
+        CHECK(strcmp(line, "e\n") == 0);
+        CHECK(strcmp(echo, "e\xcc\x81\r\n") == 0);
+        /* A stray continuation byte goes alone, not the ASCII before it. */
+        typed(m, s, "a\x80\x7f\n", line, sizeof(line), echo, sizeof(echo));
+        CHECK(strcmp(line, "a\n") == 0);
+        /* A word erase takes UTF-8 words whole. */
+        typed(m, s, "x caf\xc3\xa9\x17\n", line, sizeof(line), echo,
+            sizeof(echo));
+        CHECK(strcmp(line, "x \n") == 0);
+
+        /* Without IUTF8, an erase takes a byte. */
+        t.c_iflag &= ~IUTF8;
+        CHECK(tcsetattr(s, TCSANOW, &t) == 0);
+        typed(m, s, "a\xc3\xa9\x7f\n", line, sizeof(line), echo,
+            sizeof(echo));
+        CHECK(strcmp(line, "a\xc3\n") == 0);
+        close(s);
+        close(m);
+}
+
 int
 main(void)
 {
@@ -451,6 +521,7 @@ main(void)
         setvbuf(stdout, NULL, _IONBF, 0);
         test_devfs();
         test_pair();
+        test_iutf8();
         CHECK(in_child(session, NULL) == 0);
 
         CHECK(pipe(la.pipe) == 0);

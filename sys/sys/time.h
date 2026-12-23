@@ -70,6 +70,7 @@ void gethrestime(struct timespec *);
  * time of day is it plus gethrtime() (gethrestime), so it reaches 2262.
  */
 extern int64_t boottime_ns;
+void clock_adjust(int, int64_t, int64_t *);
 #endif /* _KERNEL */
 
 #endif /* _SYS_TIME_H_ */

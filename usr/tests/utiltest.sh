@@ -1012,6 +1012,7 @@ check "priotest" "priotest: 0 failures" /usr/tests/priotest
 check "priocntl -l" "SYS TS RT" sh -c 'priocntl -l | awk "/^[A-Z]+ [(]/ { printf \"%s%s\", s, \$1; s = \" \" }"'
 check "priocntl -e" "7 RT_TQINF" sh -c 'priocntl -e -c RT -p 7 -t inf sh -c "priocntl -d \$\$" | awk "NR == 3 { print \$2, \$3 }"'
 check "priocntl -s" "-4" sh -c 'sleep 5 & priocntl -s -c TS -p -4 $!; priocntl -d $! | awk "NR == 3 { print \$3 }"; kill $!'
+check "stty iutf8" "iutf8 -iutf8 -istrip iutf8 cs8" sh -c 'f() { stty -f /dev/console -a | tr " " "\n" | grep -E "^-?($1)\$" | tr "\n" " "; }; a=$(f iutf8); stty -f /dev/console -iutf8; b=$(f iutf8); stty -f /dev/console sane; c=$(f "iutf8|cs8|istrip"); echo $a $b $c'
 status "uptime" 0 sh -c 'uptime | grep -q " up .* load average: [0-9]*\.[0-9][0-9], [0-9]*\.[0-9][0-9], [0-9]*\.[0-9][0-9]$"'
 check "w -h" "0" sh -c 'w -h | awk "/^USER/ { n++ } END { print n + 0 }"'
 check "ulimit: processes" "4096 30" sh -c 'echo $(ulimit -p) $(ulimit -p 30; ulimit -p)'

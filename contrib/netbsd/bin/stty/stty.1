@@ -239,6 +239,10 @@ if
 .Cm imaxbel
 is unset and the input queue is full, the next input character causes
 the entire input and output queues to be discarded.
+.It Cm iutf8 Pq Fl iutf8
+Input is UTF-8: an erase takes off a whole character, however many
+bytes it is, and erases as many columns of its echo as it took
+(Belka's addition; set by default).
 .El
 .Ss Output Modes
 This corresponds to the

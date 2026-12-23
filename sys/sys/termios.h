@@ -64,6 +64,7 @@ typedef uint32_t        speed_t;
 #define IXANY           0004000
 #define IXOFF           0010000
 #define IMAXBEL         0020000
+#define IUTF8           0040000 /* input is UTF-8: erase by character */
 
 /* c_oflag */
 #define OPOST           0000001

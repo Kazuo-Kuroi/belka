@@ -10794,3 +10794,53 @@ priocntl, uptime, w and the shells' process limit.
 
 Not yet: per-process RT quanta; counting kernel threads in the load
 average; `who`.
+
+## IUTF8 and adjtime (2026-12-23)
+
+The last two gaps of the kernel review.
+
+**IUTF8.** In canonical mode an erase took one byte off the line, so
+backspace over `é` left half a character for the program to read, and
+the echo was wrong for wide characters. The terminal now has `IUTF8`
+in `c_iflag` (0040000, the bit Linux and the BSDs use; SVR4 had none):
+with it, an erase takes a whole UTF-8 sequence, its continuation bytes
+with the byte that leads them (but never an ASCII byte before a stray
+continuation), and erases as many columns of its echo as it took: none
+for a combining mark, two for the wide East Asian scripts and emoji,
+from a small table of ranges in `tty.c` (libc's `wcwidth` has the full
+one). A word erase is built on it, so takes UTF-8 words whole. Without
+`IUTF8`, an erase takes a byte, as before.
+
+`IUTF8` is on by default (the kernel's defaults, `getty`'s, and libc's
+`TTYDEF_IFLAG`): Belka's only multibyte encoding is UTF-8, and ASCII
+is the same either way. `stty` knows `iutf8` (a Belka change to
+NetBSD's). libc's `<sys/ttydefaults.h>` had musl's defaults, 7 bits
+with parity and `ISTRIP`, which `stty sane` set, stripping the top bit
+of every byte typed; they are now the kernel's own. Dropbear passes a
+client's `IUTF8` on, as its source already looks for the flag.
+
+**adjtime** (138, SVR4's) slews the time of day instead of stepping it:
+the kernel moves `boottime_ns` by at most 5 microseconds a tick, 500
+parts per million, towards the correction asked for, so the clock
+never jumps and never runs backwards across a tick. The correction
+replaces any left of an earlier one, which is given back (to the
+microsecond); a zero delta ends slewing, and so does setting the time.
+Only the superuser may slew; a correction over a day is refused as a
+mistake. `CLOCK_MONOTONIC` is not slewed. libc's `adjtime` is declared
+in `<sys/time.h>`.
+
+Within a tick a reader just before it and one just after can see the
+time of day go back by up to the 5 microseconds a backward slew takes
+at the tick; the real-time clock is written when the time is next set,
+not as it is slewed.
+
+`ntpdate` now slews an offset under half a second, as the classic one
+does, and steps a larger one; `-b` always steps and `-B` always slews
+(30 seconds takes about 17 hours).
+
+Tested by ptytest (erases by character, by columns, a combining mark,
+a stray continuation byte, a word, and without `IUTF8` by byte),
+ntptest (adjtime's errors and permission, a slew forward and back
+measured against `CLOCK_MONOTONIC`, what is left, cancelled by a zero
+delta and by a step; ntpdate slewing, `-B` and `-b`), and utiltest's
+check of `stty iutf8` and `stty sane`.

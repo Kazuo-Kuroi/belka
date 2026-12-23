@@ -104,7 +104,7 @@ tty_init(struct tty *tp)
         tty_list = tp;
         mutex_unlock(&tty_list_lock);
         memset(t, 0, sizeof(*t));
-        t->c_iflag = BRKINT | ICRNL | IXON | IMAXBEL;
+        t->c_iflag = BRKINT | ICRNL | IXON | IMAXBEL | IUTF8;
         t->c_oflag = OPOST | ONLCR;
         t->c_cflag = B38400 | CS8 | CREAD | HUPCL;
         t->c_lflag = ISIG | ICANON | ECHO | ECHOE | ECHOK | IEXTEN |
@@ -429,25 +429,87 @@ tty_echo(struct tty *tp, int c)
         tty_out(tp, buf, 1);
 }
 
-/* Take the last character off the line being edited, and its echo. */
+/*
+ * The columns a character takes on a terminal, roughly: 0 for combining
+ * marks, 2 for the wide East Asian scripts and emoji, else 1. Only for
+ * erasing its echo; a full table is libc's (wcwidth).
+ */
+static int
+tty_columns(uint32_t u)
+{
+        static const struct {
+                uint32_t lo, hi;
+        } zero[] = {
+                { 0x0300, 0x036f }, { 0x0483, 0x0489 }, { 0x0591, 0x05bd },
+                { 0x0610, 0x061a }, { 0x064b, 0x065f }, { 0x1ab0, 0x1aff },
+                { 0x1dc0, 0x1dff }, { 0x200b, 0x200f }, { 0x20d0, 0x20ff },
+                { 0xfe00, 0xfe0f }, { 0xfe20, 0xfe2f },
+        }, wide[] = {
+                { 0x1100, 0x115f }, { 0x2e80, 0x303e }, { 0x3041, 0x33ff },
+                { 0x3400, 0x4dbf }, { 0x4e00, 0x9fff }, { 0xa000, 0xa4cf },
+                { 0xac00, 0xd7a3 }, { 0xf900, 0xfaff }, { 0xfe30, 0xfe4f },
+                { 0xff00, 0xff60 }, { 0xffe0, 0xffe6 }, { 0x1f300, 0x1f64f },
+                { 0x1f900, 0x1f9ff }, { 0x20000, 0x3fffd },
+        };
+
+        for (size_t i = 0; i < sizeof(zero) / sizeof(zero[0]); i++)
+                if (u >= zero[i].lo && u <= zero[i].hi)
+                        return 0;
+        for (size_t i = 0; i < sizeof(wide) / sizeof(wide[0]); i++)
+                if (u >= wide[i].lo && u <= wide[i].hi)
+                        return 2;
+        return 1;
+}
+
+/*
+ * Take the last character off the line being edited, and its echo. With
+ * IUTF8 a character is a UTF-8 sequence: its continuation bytes go with
+ * the byte that leads them, and its echo is erased by its columns.
+ */
 static void
 tty_erase1(struct tty *tp)
 {
         tcflag_t lflag = tp->t_termios.c_lflag;
-        int c;
+        int c, cols = 1;
 
         if (tp->t_linelen == 0)
                 return;
         c = tp->t_line[--tp->t_linelen] & 0xff;
+        if ((tp->t_termios.c_iflag & IUTF8) != 0 && c >= 0x80) {
+                size_t end = tp->t_linelen + 1, n = 1;
+                uint32_t u;
+                int lead;
+
+                /*
+                 * Back over continuation bytes to the lead, up to 4; an
+                 * ASCII byte before them is not part of the character.
+                 */
+                while ((c & 0xc0) == 0x80 && tp->t_linelen > 0 && n < 4 &&
+                    (tp->t_line[tp->t_linelen - 1] & 0x80) != 0) {
+                        c = tp->t_line[--tp->t_linelen] & 0xff;
+                        n++;
+                }
+                lead = c;
+                /* A whole sequence: decode it for its columns. */
+                if ((n == 2 && (lead & 0xe0) == 0xc0) ||
+                    (n == 3 && (lead & 0xf0) == 0xe0) ||
+                    (n == 4 && (lead & 0xf8) == 0xf0)) {
+                        u = (uint32_t)lead & (0x7f >> n);
+                        for (size_t i = tp->t_linelen + 1; i < end; i++)
+                                u = u << 6 | (tp->t_line[i] & 0x3f);
+                        cols = tty_columns(u);
+                }
+        }
         if ((lflag & ECHO) == 0)
                 return;
         if ((lflag & ECHOE) == 0) {
                 tty_echo(tp, tp->t_termios.c_cc[VERASE]);
                 return;
         }
-        tty_out(tp, "\b \b", 3);
         /* A control character echoed as ^X took two columns. */
         if ((lflag & ECHOCTL) != 0 && ((c < ' ' && c != '\t') || c == DEL))
+                cols = 2;
+        while (cols-- > 0)
                 tty_out(tp, "\b \b", 3);
 }
 

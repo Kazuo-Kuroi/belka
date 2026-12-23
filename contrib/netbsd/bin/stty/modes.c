@@ -114,6 +114,9 @@ const struct modes imodes[] = {
 	{ "tandem",	IXOFF },
 	{ "ixany",	IXANY },
 	{ "imaxbel",	IMAXBEL },
+#ifdef IUTF8	/* Belka */
+	{ "iutf8",	IUTF8 },
+#endif
 	{ .name = NULL },
 };
 

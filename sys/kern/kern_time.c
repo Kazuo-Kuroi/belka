@@ -164,9 +164,55 @@ settime(int64_t sec, long nsec)
         if (sec < 0 || nsec < 0 || nsec >= (long)NANOSEC ||
             sec >= INT64_MAX / (int64_t)NANOSEC - 1)
                 return EINVAL;
+        clock_adjust(1, 0, NULL);       /* a step ends any slewing */
         __atomic_store_n(&boottime_ns, sec * (int64_t)NANOSEC + nsec -
             (int64_t)gethrtime(), __ATOMIC_RELAXED);
         md_rtc_set(sec);
+        return 0;
+}
+
+/* adjtime's limit: a correction of more than a day is surely a mistake. */
+#define ADJ_MAX         (86400 * (int64_t)NANOSEC)
+
+/*
+ * adjtime(const struct timeval *delta, struct timeval *olddelta), SVR4's
+ * 138: slew the time of day by delta (the superuser's), and give what
+ * was left of the last correction in olddelta. Either may be NULL. The
+ * clock is corrected gradually, 500 parts per million (clock_adjust),
+ * so it never steps or runs backwards; the real-time clock is set when
+ * the time is next set.
+ */
+int
+sys_adjtime(const uint64_t *args, uint64_t *rv __unused)
+{
+        struct timeval tv;
+        int64_t delta = 0, old;
+        int error, set = args[0] != 0;
+
+        if (set) {
+                if (!CRED_ISROOT(CRED()))
+                        return EPERM;
+                if ((error = copyin((const void *)(uintptr_t)args[0], &tv,
+                    sizeof(tv))) != 0)
+                        return error;
+                if (tv.tv_usec <= -1000000 || tv.tv_usec >= 1000000 ||
+                    tv.tv_sec < -86400 || tv.tv_sec > 86400)
+                        return EINVAL;
+                delta = (int64_t)tv.tv_sec * (int64_t)NANOSEC +
+                    (int64_t)tv.tv_usec * 1000;
+                if (delta < -ADJ_MAX || delta > ADJ_MAX)
+                        return EINVAL;
+        }
+        clock_adjust(set, delta, &old);
+        if (args[1] != 0) {
+                /* Rounded towards zero to microseconds, as timeval has. */
+                old /= 1000;
+                tv.tv_sec = old / 1000000;
+                tv.tv_usec = old % 1000000;
+                if ((error = copyout(&tv, (void *)(uintptr_t)args[1],
+                    sizeof(tv))) != 0)
+                        return error;
+        }
         return 0;
 }
 

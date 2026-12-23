@@ -14,7 +14,10 @@
  * behind: asked only (-q), then stepping the clock, which is put back
  * after; across NTP's era of 2036; and refusing a kiss-o'-death, an
  * unsynchronized server, an answer without the request's cookie, a
- * server that does not answer, and none at all.
+ * server that does not answer, and none at all. adjtime: its errors,
+ * a slew at 500 parts per million against CLOCK_MONOTONIC, what is
+ * left given back, cancelled by a zero delta and by a step; ntpdate
+ * slewing an offset under half a second, -B slewing and -b stepping.
  *
  * Exits with the number of failed checks.
  */
@@ -28,6 +31,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/time.h>
 #include <string.h>
 #include <stropts.h>
 #include <sys/socket.h>
@@ -226,6 +230,86 @@ test_settime(void)
         CHECK(t1 - t0 >= 0 && t1 - t0 < NSEC / 2);
 }
 
+static int64_t
+mono_ns(void)
+{
+        struct timespec ts;
+
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return (int64_t)ts.tv_sec * NSEC + ts.tv_nsec;
+}
+
+/* What adjtime has left to slew, in microseconds. */
+static int64_t
+left_us(void)
+{
+        struct timeval old;
+
+        if (adjtime(NULL, &old) != 0)
+                return INT64_MIN;
+        return (int64_t)old.tv_sec * 1000000 + old.tv_usec;
+}
+
+static void
+test_adjtime(void)
+{
+        struct timeval tv, old;
+        int64_t d0, d1, gain;
+        pid_t pid;
+        int st;
+
+        CHECK(left_us() == 0);
+        tv.tv_sec = 0;
+        tv.tv_usec = 1000000;
+        CHECK(adjtime(&tv, NULL) == -1 && errno == EINVAL);
+        tv.tv_sec = 86401;
+        tv.tv_usec = 0;
+        CHECK(adjtime(&tv, NULL) == -1 && errno == EINVAL);
+        if ((pid = fork()) == 0) {
+                tv.tv_sec = 1;
+                tv.tv_usec = 0;
+                _exit(setuid(1301) == 0 && adjtime(&tv, NULL) == -1 &&
+                    errno == EPERM && adjtime(NULL, &old) == 0 ? 0 : 1);
+        }
+        CHECK(waitpid(pid, &st, 0) == pid && WIFEXITED(st) &&
+            WEXITSTATUS(st) == 0);
+
+        /* Forward 0.1 s: about 0.5 ms gained in a second, the rest left. */
+        tv.tv_sec = 0;
+        tv.tv_usec = 100000;
+        d0 = now_ns() - mono_ns();
+        CHECK(adjtime(&tv, &old) == 0 && old.tv_sec == 0 &&
+            old.tv_usec == 0);
+        sleep(1);
+        d1 = now_ns() - mono_ns();
+        gain = d1 - d0;
+        CHECK(gain > 300000 && gain < 800000);
+        if (gain <= 300000 || gain >= 800000)
+                printf("ntptest: slewed %lld ns in a second\n",
+                    (long long)gain);
+        CHECK(left_us() > 99000 && left_us() < 99800);
+        /* A zero delta ends it, giving back what was left. */
+        tv.tv_sec = tv.tv_usec = 0;
+        CHECK(adjtime(&tv, &old) == 0 && old.tv_sec == 0 &&
+            old.tv_usec > 99000);
+        CHECK(left_us() == 0);
+        d0 = now_ns() - mono_ns();
+        sleep(1);
+        d1 = now_ns() - mono_ns();
+        CHECK(d1 - d0 > -50000 && d1 - d0 < 50000);
+        /* Back too, and a step ends it. */
+        tv.tv_sec = -2;
+        tv.tv_usec = -500000;
+        CHECK(adjtime(&tv, NULL) == 0);
+        CHECK(left_us() < -2490000 && left_us() >= -2500000);
+        d0 = now_ns() - mono_ns();
+        sleep(1);
+        d1 = now_ns() - mono_ns();
+        CHECK(d1 - d0 < -300000 && d1 - d0 > -800000);
+        CHECK(set_ns(now_ns()) == 0);
+        CHECK(left_us() == 0);
+}
+
 static void
 test_ntpdate(void)
 {
@@ -285,6 +369,46 @@ test_ntpdate(void)
         }
         stop(pid);
 
+        /* Under half a second off: slewed, not stepped; -b steps it. */
+        {
+                char *slew[] = { "ntpdate", "-p", "2", "127.0.0.1", NULL };
+                char *slewb[] = { "ntpdate", "-B", "-p", "2", "127.0.0.1",
+                        NULL };
+                char *stepb[] = { "ntpdate", "-b", "-p", "2", "127.0.0.1",
+                        NULL };
+                struct timeval zero = { 0, 0 };
+                int64_t l;
+
+                pid = server(GOOD, 200 * (NSEC / 1000));
+                t0 = now_ns();
+                CHECK(ntpdate(slew, out, sizeof(out)) == 0);
+                t1 = now_ns();
+                CHECK(strstr(out, "adjust time server 127.0.0.1 offset +0.") !=
+                    NULL);
+                CHECK(t1 - t0 >= 0 && t1 - t0 < 5 * NSEC);
+                l = left_us();
+                CHECK(l > 150000 && l <= 200500);
+                CHECK(adjtime(&zero, NULL) == 0);
+                t0 = now_ns();
+                CHECK(ntpdate(stepb, out, sizeof(out)) == 0);
+                t1 = now_ns();
+                CHECK(strstr(out, "step time server") != NULL);
+                CHECK(t1 - t0 > 150 * (NSEC / 1000) && t1 - t0 < 5 * NSEC);
+                CHECK(set_ns(now_ns() - 200 * (NSEC / 1000)) == 0);
+                stop(pid);
+
+                /* -B slews even a large offset. */
+                pid = server(GOOD, 30 * NSEC);
+                CHECK(ntpdate(slewb, out, sizeof(out)) == 0);
+                CHECK(strstr(out, "adjust time server") != NULL);
+                l = left_us();
+                CHECK(l > 29000000 && l <= 30005000);
+                CHECK(adjtime(&zero, NULL) == 0);
+                stop(pid);
+                if (failures)
+                        printf("ntptest: ntpdate said:\n%s", out);
+        }
+
         /* Servers that will not do, and none at all. */
         pid = server(KOD, 0);
         CHECK(ntpdate(once, out, sizeof(out)) == 1);
@@ -312,6 +436,7 @@ main(void)
         int ctl, ipfd;
 
         test_settime();
+        test_adjtime();
         ctl = open("/dev/udp", O_RDWR);
         ipfd = open("/dev/ip", O_RDWR);
         CHECK(ctl >= 0 && ipfd >= 0 && ioctl(ctl, I_PLINK, ipfd) > 0);

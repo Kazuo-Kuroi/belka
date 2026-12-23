@@ -104,6 +104,7 @@
 #define SYS_uname       135
 #define SYS_setegid     136
 #define SYS_sysconfig   137
+#define SYS_adjtime     138     /* slew the time of day (SVR4's) */
 #define SYS_systeminfo  139
 #define SYS_seteuid     141
 #define SYS_setitimer   169

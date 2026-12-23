@@ -55,7 +55,7 @@ modes(int fd)
 
         if (tcgetattr(fd, &t) != 0)
                 return;
-        t.c_iflag = BRKINT | ICRNL | IXON | IMAXBEL;
+        t.c_iflag = BRKINT | ICRNL | IXON | IMAXBEL | IUTF8;
         t.c_oflag = OPOST | ONLCR;
         t.c_cflag = (t.c_cflag & (CBAUD | CSIZE | CLOCAL)) | CREAD | HUPCL;
         if ((t.c_cflag & CSIZE) == 0)

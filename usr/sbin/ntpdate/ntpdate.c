@@ -8,7 +8,7 @@
  * ntpdate: set the time of day from NTP servers, once (an SNTP client,
  * RFC 4330 and RFC 5905).
  *
- *      ntpdate [-bdqsu] [-p samples] [-t timeout] server...
+ *      ntpdate [-bBdqsu] [-p samples] [-t timeout] server...
  *
  * Each server's addresses are asked samples times (4 by default, at
  * most 8), waiting up to timeout seconds (1 by default) for each
@@ -18,13 +18,14 @@
  * time (so neither an old answer nor a forged one is taken, and the
  * request says nothing of this clock). Of all the answers, the one with
  * the least round-trip delay gives the offset. Unless -q (only show
- * what was found), the clock is then stepped by it with clock_settime,
- * which sets the real-time clock too.
- *
- * The clock is always stepped: there is no slewing (adjtime) yet, so
- * -B is refused; -b and -u are accepted, as the steps and unprivileged
- * source ports they ask for are what is done anyway. -d shows each
- * answer, -s logs the result with syslog rather than printing it.
+ * what was found), the clock is then corrected by it: slewed with
+ * adjtime if the offset is under half a second, so it never jumps or
+ * runs backwards, else stepped with clock_settime, which sets the
+ * real-time clock too. -b always steps, -B always slews (a slew runs
+ * at 500 parts per million, about 2000 seconds for each second off).
+ * -u is accepted, as the unprivileged source port it asks for is used
+ * anyway. -d shows each answer, -s logs the result with syslog rather
+ * than printing it.
  *
  * Exits 0 if the time was set (or, with -q, if a server answered), 1
  * if no server would do, 2 on a usage error.
@@ -42,6 +43,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <syslog.h>
 #include <time.h>
@@ -245,7 +247,7 @@ secs(char *buf, size_t size, int64_t ns, int sign)
 static void
 usage(void)
 {
-        fprintf(stderr, "usage: ntpdate [-bdqsu] [-p samples] "
+        fprintf(stderr, "usage: ntpdate [-bBdqsu] [-p samples] "
             "[-t timeout] server...\n");
         exit(2);
 }
@@ -254,18 +256,17 @@ int
 main(int argc, char **argv)
 {
         struct answer best, a;
-        int samples = 4, timeout = 1, have = 0, c;
+        int samples = 4, timeout = 1, have = 0, c, how = 0;
         char off[32], dly[32];
 
         while ((c = getopt(argc, argv, "bBdp:qst:u")) != -1) {
                 switch (c) {
                 case 'b':
+                case 'B':
+                        how = c;
+                        break;
                 case 'u':
                         break;
-                case 'B':
-                        fprintf(stderr, "ntpdate: slewing (-B) is not "
-                            "supported; the clock is stepped\n");
-                        return 2;
                 case 'd':
                         debug = 1;
                         break;
@@ -351,6 +352,22 @@ main(int argc, char **argv)
         secs(off, sizeof(off), best.offset, 1);
         if (query_only) {
                 report(LOG_INFO, "query time server %s offset %s sec",
+                    best.server, off);
+                return 0;
+        }
+        if (how == 'B' || (how == 0 && best.offset > -(int64_t)NSEC / 2 &&
+            best.offset < (int64_t)NSEC / 2)) {
+                int64_t us = best.offset / 1000;
+                struct timeval tv;
+
+                tv.tv_sec = (time_t)(us / 1000000);
+                tv.tv_usec = (suseconds_t)(us % 1000000);
+                if (adjtime(&tv, NULL) != 0) {
+                        report(LOG_ERR, "can't adjust the time: %s",
+                            strerror(errno));
+                        return 1;
+                }
+                report(LOG_NOTICE, "adjust time server %s offset %s sec",
                     best.server, off);
                 return 0;
         }

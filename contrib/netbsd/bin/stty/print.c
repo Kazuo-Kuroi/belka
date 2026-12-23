@@ -125,6 +125,9 @@ print(struct termios *tp, struct winsize *wp, int queue, const char *ldisc,
 	put("-ixoff", IXOFF, 0);
 	put("-ixany", IXANY, 1);
 	put("-imaxbel", IMAXBEL, 1);
+#ifdef IUTF8	/* Belka */
+	put("-iutf8", IUTF8, 1);
+#endif
 	put("-ignbrk", IGNBRK, 0);
 	put("-brkint", BRKINT, 1);
 	put("-inpck", INPCK, 0);

@@ -13,6 +13,11 @@
  * here as they arrive; per-processor work happens in the machine-
  * dependent tick handler on every processor.
  *
+ * adjtime() slews the time of day: clock() moves boottime_ns by at
+ * most ADJ_RATE a tick towards the correction asked for, 500 parts
+ * per million, until it is all made. The high-resolution clock is not
+ * slewed.
+ *
  * gethrtime() is the high-resolution clock: nanoseconds since the clock
  * started, from the machine's nanosecond clock where it has one (the
  * invariant TSC on amd64), else from lbolt. Processors' clocks can
@@ -22,8 +27,10 @@
 
 #include <stdint.h>
 
+#include <sys/errno.h>
 #include <sys/kthread.h>
 #include <sys/param.h>
+#include <sys/spinlock.h>
 #include <sys/systm.h>
 #include <sys/time.h>
 
@@ -33,6 +40,12 @@
 volatile uint64_t lbolt;
 int64_t boottime_ns;
 static volatile uint64_t hrtime_last;
+
+/* 500 ppm of a tick: 5 microseconds at HZ 100. */
+#define ADJ_RATE        ((int64_t)(NANOSEC / HZ / 2000))
+
+static struct spinlock adj_lock = SPINLOCK_INITIALIZER("adjtime");
+static int64_t adj_left;                /* ns still to slew, under adj_lock */
 
 uint64_t
 gethrtime(void)
@@ -62,9 +75,44 @@ gethrestime(struct timespec *ts)
         ts->tv_nsec = (long)(ns - sec * (int64_t)NANOSEC);
 }
 
+/*
+ * Slew the time of day by delta ns from now on, in place of what was
+ * left of an earlier correction, which *oldp is given if oldp is not
+ * NULL. A delta of 0 with set 0 only asks.
+ */
+void
+clock_adjust(int set, int64_t delta, int64_t *oldp)
+{
+        int s = spin_lock(&adj_lock);
+
+        if (oldp != NULL)
+                *oldp = adj_left;
+        if (set)
+                adj_left = delta;
+        spin_unlock(&adj_lock, s);
+}
+
+/* One tick of slewing. */
+static void
+clock_slew(void)
+{
+        int64_t step;
+        int s;
+
+        if (__atomic_load_n(&adj_left, __ATOMIC_RELAXED) == 0)
+                return;
+        s = spin_lock(&adj_lock);
+        step = adj_left > ADJ_RATE ? ADJ_RATE : adj_left < -ADJ_RATE ?
+            -ADJ_RATE : adj_left;
+        adj_left -= step;
+        __atomic_add_fetch(&boottime_ns, step, __ATOMIC_RELAXED);
+        spin_unlock(&adj_lock, s);
+}
+
 void
 clock(void)
 {
         lbolt++;
+        clock_slew();
         callout_tick();
 }
