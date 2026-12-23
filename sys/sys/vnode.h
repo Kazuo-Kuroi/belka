@@ -184,9 +184,12 @@ struct vnodeops {
                     struct cred *);
         int     (*vop_poll)(struct vnode *, short, short *,
                     struct pollhead **, struct cred *);
-        /* Device control; NULL (as for files) is ENOTTY. */
+        /*
+         * Device control; NULL (as for files) is ENOTTY. The last
+         * argument is ioctl()'s return value, 0 unless it sets it.
+         */
         int     (*vop_ioctl)(struct vnode *, unsigned long, uint64_t, int,
-                    struct cred *);
+                    struct cred *, int64_t *);
         /*
          * Device memory for mmap: the segment's arguments for len bytes
          * at off, with the devmap held for the caller; NULL (as for
@@ -223,9 +226,9 @@ struct vnodeops {
 #define VOP_GETPAGE(vp, off, ppp, cr)   (vp)->v_op->vop_getpage(vp, off, ppp, cr)
 #define VOP_POLL(vp, ev, rev, php, cr) \
         (vp)->v_op->vop_poll(vp, ev, rev, php, cr)
-#define VOP_IOCTL(vp, cmd, arg, f, cr) \
+#define VOP_IOCTL(vp, cmd, arg, f, cr, rvp) \
         ((vp)->v_op->vop_ioctl != NULL ? \
-        (vp)->v_op->vop_ioctl(vp, cmd, arg, f, cr) : ENOTTY)
+        (vp)->v_op->vop_ioctl(vp, cmd, arg, f, cr, rvp) : ENOTTY)
 
 /* Statistics of the global vnode cache. */
 struct vn_stats {

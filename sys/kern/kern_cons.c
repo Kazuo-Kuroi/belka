@@ -144,7 +144,7 @@ cons_write(struct vnode *vp __unused, struct uio *uio, int ioflag,
 
 static int
 cons_ioctl(struct vnode *vp __unused, unsigned long cmd, uint64_t arg,
-    int flag, struct cred *cr)
+    int flag, struct cred *cr, int64_t *rvalp __unused)
 {
         return tty_ioctl(&cons_tty, cmd, arg, flag, cr);
 }

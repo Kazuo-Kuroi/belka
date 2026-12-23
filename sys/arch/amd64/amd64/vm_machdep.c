@@ -166,6 +166,9 @@ md_lwp_fork(struct lwp *parent, struct lwp *child)
         int s;
 
         *child->l_tf = *parent->l_tf;
+        /* A step /proc asked of the parent is not the child's. */
+        if ((parent->l_flags & LW_PRSTEP) != 0)
+                child->l_tf->tf_rflags &= ~(uint64_t)PSL_T;
         s = splhi();
         fpu_save(child->l_fpu);
         child->l_fsbase = rdmsr(MSR_FSBASE);

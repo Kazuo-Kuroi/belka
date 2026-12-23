@@ -21,6 +21,8 @@
 
 #include <stdint.h>
 
+#include <sys/fault.h>
+
 #define PIOC            ('q' << 8)
 #define PIOCPSINFO      (PIOC | 30)     /* struct prpsinfo */
 
@@ -40,6 +42,9 @@
 #define PIOCSSIG        (PIOC | 7)      /* int: the signal to deliver, or 0 */
 #define PIOCKILL        (PIOC | 8)      /* int: send a signal */
 #define PIOCUNKILL      (PIOC | 9)      /* int: take a pending one back */
+#define PIOCGFAULT      (PIOC | 14)     /* fltset_t: faults that stop it */
+#define PIOCSFAULT      (PIOC | 15)
+#define PIOCCFAULT      (PIOC | 16)     /* clear the current fault */
 #define PIOCGENTRY      (PIOC | 17)     /* sysset_t: calls stopped at entry */
 #define PIOCSENTRY      (PIOC | 18)
 #define PIOCGEXIT       (PIOC | 19)     /* sysset_t: calls stopped at exit */
@@ -48,8 +53,24 @@
 #define PIOCRFORK       (PIOC | 22)
 #define PIOCSRLC        (PIOC | 23)     /* run on the last close */
 #define PIOCRRLC        (PIOC | 24)
-#define PIOCGREG        (PIOC | 25)     /* gregset_t, of the stopped LWP */
+#define PIOCGREG        (PIOC | 25)     /* gregset_t, of the chosen LWP */
 #define PIOCSREG        (PIOC | 26)
+#define PIOCGFPREG      (PIOC | 27)     /* fpregset_t, of the chosen LWP */
+#define PIOCSFPREG      (PIOC | 28)
+#define PIOCNMAP        (PIOC | 31)     /* int: how many mappings */
+#define PIOCMAP         (PIOC | 32)     /* struct prmap[], ended by a 0 one */
+#define PIOCOPENM       (PIOC | 33)     /* uint64_t addr: the file mapped */
+
+/*
+ * Belka's: the LWPs of a process. System V Release 4.0 had none, so its
+ * registers were the process's; here the register ioctls and PRSTEP act
+ * on one LWP, the one chosen with PIOCSLWP (0 chooses the LWP that
+ * stopped, as each stop does). PIOCGLWP fills an array of PIOCNLWP + 1
+ * prlwp, the last with pr_lwpid 0.
+ */
+#define PIOCNLWP        (PIOC | 100)    /* int: how many LWPs */
+#define PIOCGLWP        (PIOC | 101)    /* struct prlwp[] */
+#define PIOCSLWP        (PIOC | 102)    /* int32_t: the LWP to act on */
 
 #define PRNODEV         ((uint64_t)-1)  /* pr_ttydev: no controlling tty */
 #define PRCLSZ          8
@@ -61,6 +82,7 @@
 #define PR_STOPPED      0x0001          /* stopped */
 #define PR_ISTOP        0x0002          /* stopped on an event of interest */
 #define PR_DSTOP        0x0004          /* a stop has been asked for */
+#define PR_ASLEEP       0x0008          /* an LWP asleep in a call (prlwp) */
 #define PR_FORK         0x0010          /* its children inherit the tracing */
 #define PR_RLC          0x0020          /* set running on the last close */
 #define PR_ISSYS        0x0100          /* a system process (process 0) */
@@ -70,10 +92,15 @@
 #define PR_SIGNALLED    2               /* pr_what is the signal */
 #define PR_SYSENTRY     3               /* pr_what is the call */
 #define PR_SYSEXIT      4
+#define PR_FAULTED      6               /* pr_what is the fault */
 
 /* PIOCRUN's pr_flags */
 #define PRCSIG          0x0001          /* clear the current signal */
+#define PRCFAULT        0x0002          /* clear the current fault */
 #define PRSTRACE        0x0004          /* set the traced signals */
+#define PRSFAULT        0x0010          /* set the traced faults */
+#define PRSVADDR        0x0020          /* resume at pr_vaddr */
+#define PRSTEP          0x0040          /* one instruction, then FLTTRACE */
 #define PRSABORT        0x0080          /* abort the call, at its entry */
 #define PRSTOP          0x0100          /* stop again, as PIOCSTOP asks */
 
@@ -94,6 +121,16 @@ typedef struct {
 
 #define PRSYSARGS       6
 #define PRNGREG         23              /* <sys/ucontext.h>'s NGREG */
+
+/*
+ * PIOCGFPREG's and PIOCSFPREG's argument: <sys/ucontext.h>'s fpregset_t,
+ * the XSAVE image (the FXSAVE layout first), zeros past what the
+ * processor saves.
+ */
+#define PRFPREGSZ       1024
+typedef struct {
+        uint8_t         pr_fpregs[PRFPREGSZ];
+} prfpregset_t;
 
 /*
  * PIOCSTATUS's answer, and PIOCSTOP's and PIOCWSTOP's. Signal sets are
@@ -121,14 +158,52 @@ struct prstatus {
         int32_t         pr_errno;       /* 0 if it succeeded */
         int32_t         pr_lwpid;       /* the LWP that stopped */
         int64_t         pr_reg[PRNGREG];        /* its registers: gregset_t */
-        int64_t         pr_spare[8];
+        int32_t         pr_curflt;      /* the fault it stopped on, or 0 */
+        int32_t         pr_pad;
+        uint64_t        pr_fltaddr;     /* the fault's address */
+        int64_t         pr_spare[6];
 };
 
-/* PIOCRUN's argument; 0 for none of it. */
+/*
+ * PIOCRUN's argument; 0 for none of it. PRSTEP and PRSVADDR act on the
+ * chosen LWP.
+ */
 struct prrun {
         uint64_t        pr_flags;       /* PRCSIG ... */
         uint64_t        pr_trace;       /* with PRSTRACE */
+        fltset_t        pr_fault;       /* with PRSFAULT */
+        uint64_t        pr_vaddr;       /* with PRSVADDR */
+        uint64_t        pr_spare[1];
+};
+
+/*
+ * A mapping, for PIOCMAP: where, how long, its offset in the file it
+ * maps (0 for anonymous memory), and how. PIOCOPENM opens the file
+ * mapped at an address, for reading.
+ */
+struct prmap {
+        uint64_t        pr_vaddr;
+        uint64_t        pr_size;
+        int64_t         pr_off;
+        uint32_t        pr_mflags;      /* MA_* */
+        uint32_t        pr_pad;
         uint64_t        pr_spare[4];
+};
+
+/* pr_mflags */
+#define MA_EXEC         0x0001
+#define MA_WRITE        0x0002
+#define MA_READ         0x0004
+#define MA_SHARED       0x0008          /* shared; otherwise private */
+#define MA_BREAK        0x0010          /* the heap, which brk() grows */
+#define MA_STACK        0x0020          /* the stack */
+#define MA_ANON         0x0040          /* no file (Belka's) */
+
+/* An LWP, for PIOCGLWP. */
+struct prlwp {
+        int32_t         pr_lwpid;
+        uint32_t        pr_flags;       /* PR_STOPPED, PR_ASLEEP */
+        uint64_t        pr_spare[3];
 };
 
 struct prpsinfo {

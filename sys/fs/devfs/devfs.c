@@ -769,7 +769,7 @@ trace_read(struct vnode *vp __unused, struct uio *uio, int ioflag __unused,
 
 static int
 trace_ioctl(struct vnode *vp __unused, unsigned long cmd, uint64_t arg,
-    int flags __unused, struct cred *cr)
+    int flags __unused, struct cred *cr, int64_t *rvalp __unused)
 {
         return trace_dev_ioctl(cmd, arg, cr);
 }
@@ -821,7 +821,7 @@ uen_write(struct vnode *vp, struct uio *uio, int ioflag __unused,
 
 static int
 uen_ioctl(struct vnode *vp, unsigned long cmd, uint64_t arg,
-    int flags __unused, struct cred *cr __unused)
+    int flags __unused, struct cred *cr __unused, int64_t *rvalp __unused)
 {
         return uether_ioctl(ue_unit(vp), cmd, arg);
 }
@@ -881,7 +881,7 @@ pcin_read(struct vnode *vp, struct uio *uio, int ioflag __unused,
 
 static int
 pcin_ioctl(struct vnode *vp, unsigned long cmd, uint64_t arg, int flags,
-    struct cred *cr)
+    struct cred *cr, int64_t *rvalp __unused)
 {
         return pciu_ioctl(pci_of(vp), cmd, arg, flags, cr);
 }
@@ -996,7 +996,7 @@ incl_write(struct vnode *vp __unused, struct uio *uio __unused,
 
 static int
 incl_ioctl(struct vnode *vp, unsigned long cmd, uint64_t arg,
-    int flags __unused, struct cred *cr)
+    int flags __unused, struct cred *cr, int64_t *rvalp __unused)
 {
         return evdev_ioctl(VTOIC(vp)->ic_client, cmd, arg, CRED_ISROOT(cr));
 }
@@ -1107,7 +1107,7 @@ auop_rw(struct vnode *vp __unused, struct uio *uio __unused,
 
 static int
 auop_ioctl(struct vnode *vp, unsigned long cmd, uint64_t arg,
-    int flags __unused, struct cred *cr __unused)
+    int flags __unused, struct cred *cr __unused, int64_t *rvalp __unused)
 {
         return audio_ioctl(VTOAO(vp)->ao_dev, cmd, arg);
 }

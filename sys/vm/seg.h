@@ -22,8 +22,12 @@
 struct as;
 struct seg;
 
-/* Access that caused a fault. */
-enum seg_rw { S_READ, S_WRITE, S_EXEC };
+/*
+ * Access that caused a fault. S_OTHER is a debugger's write through
+ * /proc (fs/procfs/prctl.c): a private page is copied whatever its
+ * protection, and stays as the protection says; anything else refuses.
+ */
+enum seg_rw { S_READ, S_WRITE, S_EXEC, S_OTHER };
 
 /* Fault results. */
 #define FC_OK           0

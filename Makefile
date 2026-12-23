@@ -426,9 +426,14 @@ MLIBC_HDRS      := $(shell find contrib/mlibc/sysdeps/belka contrib/mlibc/abis/b
                    contrib/mlibc/options -name '*.h' -o -name meson.build \
                    2>/dev/null) contrib/mlibc/meson.build
 
-$(MLIBC): $(MLIBC_A) $(MLIBC_HDRS)
+# Headers the kernel shares with user programs, installed as they are:
+# /proc's (System V's, in place of glibc's Linux <sys/procfs.h>).
+KERNEL_UHDRS    := sys/sys/procfs.h sys/sys/fault.h
+
+$(MLIBC): $(MLIBC_A) $(MLIBC_HDRS) $(KERNEL_UHDRS)
 	rm -rf $(SYSROOT)
 	$(MUON) -C $(MLIBC_BUILD) install -d $(abspath $(SYSROOT))
+	cp $(KERNEL_UHDRS) $(SYSROOT)/usr/include/sys/
 	@touch $@
 
 $(MLIBC_SHARED): $(MLIBC_SO) $(MLIBC)

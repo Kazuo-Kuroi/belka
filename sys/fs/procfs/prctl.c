@@ -6,15 +6,21 @@
 
 /*
  * /proc control (<sys/procfs.h>, <sys/prtrace.h>): System V's stop and
- * run, the events that stop a process, its registers, and its address
- * space through the file.
+ * run, the events that stop a process, its registers, its mappings, and
+ * its address space through the file.
  *
  * A stop is the whole process's. The LWP that meets an event (a call's
- * entry or exit, a traced signal about to be delivered, or a requested
- * stop at its next return to user mode) records why, wakes the waiters
- * for a stop, and parks; the others park as they reach a point where
- * they may, as for a job-control stop (lwp_park). PIOCRUN sets them
- * all going. SIGKILL is never traced, and ends any stop.
+ * entry or exit, a traced fault or signal, or a requested stop at its
+ * next return to user mode) records why, wakes the waiters for a stop,
+ * and parks; the others park as they reach a point where they may, as
+ * for a job-control stop (lwp_park). PIOCRUN sets them all going.
+ * SIGKILL is never traced, and ends any stop.
+ *
+ * The register ioctls and PRSTEP act on one LWP: the one that stopped,
+ * or another chosen with PIOCSLWP that is parked (a choice each stop
+ * forgets). Writing memory that the process may not write (text, for a
+ * breakpoint) makes its own copy of a private page, which stays as the
+ * mapping's protection says (S_OTHER, vm/seg.h).
  *
  * Opening a process's file for writing is control: the superuser, or
  * its owner while it runs with its own identity (real, effective and
@@ -32,12 +38,16 @@
 #include <sys/fcntl.h>
 #include <sys/file.h>
 #include <sys/kmem.h>
+#include <sys/kthread.h>
+#include <sys/mman.h>
 #include <sys/proc.h>
 #include <sys/procfs.h>
 #include <sys/prtrace.h>
 #include <sys/signal.h>
 #include <sys/systm.h>
+#include <sys/ucontext.h>
 #include <sys/uio.h>
+#include <sys/vnode.h>
 
 #include <machine/atomic.h>
 #include <machine/md_var.h>
@@ -47,6 +57,7 @@
 #include <vm/as.h>
 #include <vm/hat.h>
 #include <vm/seg.h>
+#include <vm/seg_vn.h>
 
 #include "fs/procfs/prctl.h"
 
@@ -88,6 +99,7 @@ pt_stop_locked(struct proc *p, struct lwp *l, int why, int what, int s)
         pt->pt_why = why;
         pt->pt_what = what;
         pt->pt_lwp = l;
+        pt->pt_sel = 0;
         sv_broadcast(&pt->pt_sv);
         spin_unlock(&pt->pt_lock, ps);
         sig_recalc_all(p);
@@ -183,6 +195,35 @@ prtrace_signal(struct proc *p, struct lwp *l, int sig, int *sp)
         return sig;
 }
 
+/*
+ * A fault in user mode (trap.c, interrupts enabled): if it is traced,
+ * stop. 1 if the tracer cleared it (PRCFAULT, PIOCCFAULT), and no
+ * signal is to be sent.
+ */
+int
+prtrace_fault(int flt, uint64_t addr)
+{
+        struct proc *p = curproc;
+        struct prtrace *pt;
+        int s, cleared = 0;
+
+        s = spin_lock(&p->p_siglock);
+        if ((pt = PRTRACE(p)) == NULL || flt <= 0 || flt >= 128 ||
+            !prismember(&pt->pt_fault, flt)) {
+                spin_unlock(&p->p_siglock, s);
+                return 0;
+        }
+        pt->pt_curflt = flt;
+        pt->pt_fltaddr = addr;
+        s = pt_stop_locked(p, curlwp, PR_FAULTED, flt, s);
+        if ((pt = PRTRACE(p)) != NULL) {
+                cleared = pt->pt_curflt == 0;
+                pt->pt_curflt = 0;
+        }
+        spin_unlock(&p->p_siglock, s);
+        return cleared;
+}
+
 /* fork: the child traced as the parent is, if PR_FORK is set. */
 void
 prtrace_fork(struct proc *parent, struct proc *child)
@@ -198,6 +239,7 @@ prtrace_fork(struct proc *parent, struct proc *child)
         pt->pt_sigtrace = ppt->pt_sigtrace;
         pt->pt_entry = ppt->pt_entry;
         pt->pt_exit = ppt->pt_exit;
+        pt->pt_fault = ppt->pt_fault;
         child->p_prtrace = pt;
 }
 
@@ -323,6 +365,8 @@ pt_clear_locked(struct proc *p, struct prtrace *pt)
         pt->pt_sigtrace = 0;
         premptyset(&pt->pt_entry);
         premptyset(&pt->pt_exit);
+        premptyset(&pt->pt_fault);
+        pt->pt_curflt = 0;
         pt->pt_flags &= ~(uint32_t)(PR_FORK | PR_RLC);
         pt->pt_stopped = pt->pt_dstop = 0;
         spin_unlock(&pt->pt_lock, ps);
@@ -391,8 +435,34 @@ pt_status_locked(struct proc *p, const struct prtrace *pt,
                 st->pr_rval2 = pt->pt_rval2;
                 st->pr_errno = pt->pt_errno;
         }
+        st->pr_curflt = pt->pt_curflt;
+        if (pt->pt_curflt != 0)
+                st->pr_fltaddr = pt->pt_fltaddr;
         if (l != NULL)
                 md_get_gregs(l, st->pr_reg);
+}
+
+/*
+ * The LWP the register ioctls and PRSTEP act on: PIOCSLWP's choice, or
+ * the one that stopped. NULL unless p is stopped and that LWP stands
+ * still (it stopped, or it is parked). p_siglock held.
+ */
+static struct lwp *
+pt_lwp_locked(struct proc *p, const struct prtrace *pt)
+{
+        struct lwp *l;
+
+        if (!pt->pt_stopped || pt->pt_lwp == NULL)
+                return NULL;
+        if (pt->pt_sel == 0)
+                return pt->pt_lwp;
+        for (l = p->p_lwps; l != NULL; l = l->l_next)
+                if ((int32_t)l->l_lwpid == pt->pt_sel)
+                        break;
+        if (l == NULL || (l != pt->pt_lwp &&
+            (l->l_flags & LW_QUIESCED) == 0))
+                return NULL;
+        return l;
 }
 
 /* Wait for a stop, then the status: 0, EINTR, or ENOENT if it went. */
@@ -422,16 +492,33 @@ pt_wstop(pid_t pid, struct prtrace *pt, struct prstatus *st)
 static int
 pt_run_locked(struct proc *p, struct prtrace *pt, const struct prrun *run)
 {
-        int ps;
+        struct lwp *l = NULL;
+        int ps, error;
 
         if (!pt->pt_stopped)
                 return EBUSY;
+        /* The chosen LWP's step and resumption, checked before any change. */
+        if (run != NULL && (run->pr_flags & (PRSTEP | PRSVADDR)) != 0) {
+                if ((l = pt_lwp_locked(p, pt)) == NULL)
+                        return EBUSY;
+                if ((run->pr_flags & PRSVADDR) != 0 &&
+                    (error = md_set_pc(l, run->pr_vaddr)) != 0)
+                        return error;
+                if ((run->pr_flags & PRSTEP) != 0) {
+                        l->l_flags |= LW_PRSTEP;
+                        md_set_step(l, 1);
+                }
+        }
         ps = spin_lock(&pt->pt_lock);
         if (run != NULL) {
                 if ((run->pr_flags & PRCSIG) != 0)
                         pt->pt_cursig = 0;
+                if ((run->pr_flags & PRCFAULT) != 0)
+                        pt->pt_curflt = 0;
                 if ((run->pr_flags & PRSTRACE) != 0)
                         pt->pt_sigtrace = run->pr_trace & ~sigbit(SIGKILL);
+                if ((run->pr_flags & PRSFAULT) != 0)
+                        pt->pt_fault = run->pr_fault;
                 if ((run->pr_flags & PRSABORT) != 0 &&
                     pt->pt_why == PR_SYSENTRY)
                         pt->pt_abort = 1;
@@ -469,11 +556,214 @@ pt_setset(pid_t pid, struct prtrace *pt, int entry, uint64_t arg)
 }
 
 /*
+ * p's address space, held, with proctree_lock dropped; NULL if it has
+ * none (it is exiting).
+ */
+static struct as *
+pt_as(struct proc *p)
+{
+        struct as *as = p->p_as;
+
+        if (as != NULL)
+                as_hold(as);
+        mutex_unlock(&proctree_lock);
+        return as;
+}
+
+/*
+ * PIOCNMAP and PIOCMAP: how many mappings, or each of them and a last
+ * one of zeros. A process that is not stopped may have changed them
+ * between the two; PIOCMAP gives no more than it has room for.
+ */
+static int
+pt_maps(pid_t pid, int count, void *uarg)
+{
+        struct prmap *map;
+        struct proc *p;
+        struct seg *seg;
+        struct as *as;
+        size_t n, i = 0;
+        int error, v;
+
+        if ((p = pt_proc(pid, NULL)) == NULL)
+                return ENOENT;
+        if ((as = pt_as(p)) == NULL)
+                return ENOENT;
+        n = as->a_nsegs;
+        if (count) {
+                as_free(as);
+                v = (int)n;
+                return copyout(&v, uarg, sizeof(v));
+        }
+        map = kmem_zalloc((n + 1) * sizeof(*map), KM_SLEEP);
+        mutex_lock(&as->a_brklock);
+        mraccess(&as->a_lock);
+        for (seg = as->a_segs; seg != NULL && i < n; seg = seg->s_next, i++) {
+                struct prmap *m = &map[i];
+                struct vnode *vp;
+                unsigned int prot;
+                int shared;
+                off_t off;
+
+                m->pr_vaddr = seg->s_base;
+                m->pr_size = seg->s_size;
+                if (segvn_map_info(seg, &prot, &shared, &vp, &off)) {
+                        m->pr_mflags = ((prot & PROT_READ) != 0 ? MA_READ :
+                            0) | ((prot & PROT_WRITE) != 0 ? MA_WRITE : 0) |
+                            ((prot & PROT_EXEC) != 0 ? MA_EXEC : 0) |
+                            (shared ? MA_SHARED : 0) |
+                            (vp == NULL ? MA_ANON : 0);
+                        m->pr_off = vp != NULL ? off : 0;
+                } else {
+                        /* Device memory. */
+                        m->pr_mflags = MA_READ | MA_WRITE | MA_SHARED;
+                }
+                if (as->a_brksize != 0 && as->a_brkbase >= seg->s_base &&
+                    as->a_brkbase - seg->s_base < seg->s_size)
+                        m->pr_mflags |= MA_BREAK;
+                if (USRSTACK - 1 - seg->s_base < seg->s_size)
+                        m->pr_mflags |= MA_STACK;
+        }
+        mrunlock(&as->a_lock);
+        mutex_unlock(&as->a_brklock);
+        as_free(as);
+        error = copyout(map, uarg, (i + 1) * sizeof(*map));
+        kmem_free(map, (n + 1) * sizeof(*map));
+        return error;
+}
+
+/*
+ * PIOCOPENM: the file mapped at an address, opened for reading in the
+ * caller's process, if the caller may read it. The descriptor is
+ * ioctl's value.
+ */
+static int
+pt_openm(pid_t pid, void *uarg, int64_t *rvalp)
+{
+        struct vnode *vp = NULL, *mvp;
+        struct proc *p;
+        struct file *fp;
+        struct seg *seg;
+        struct as *as;
+        unsigned int prot;
+        uint64_t va;
+        off_t off;
+        int shared, fd, error;
+
+        if ((error = copyin(uarg, &va, sizeof(va))) != 0)
+                return error;
+        if ((p = pt_proc(pid, NULL)) == NULL)
+                return ENOENT;
+        if ((as = pt_as(p)) == NULL)
+                return ENOENT;
+        mraccess(&as->a_lock);
+        if ((seg = as_findseg(as, (vaddr_t)va)) != NULL &&
+            segvn_map_info(seg, &prot, &shared, &mvp, &off) && mvp != NULL) {
+                vp = mvp;
+                VN_HOLD(vp);
+        }
+        mrunlock(&as->a_lock);
+        as_free(as);
+        if (vp == NULL)
+                return EINVAL;
+        if ((error = VOP_ACCESS(vp, VREAD, CRED())) != 0 ||
+            (error = VOP_OPEN(&vp, FREAD, CRED())) != 0) {
+                VN_RELE(vp);
+                return error;
+        }
+        fp = falloc(vp, FREAD);
+        if ((error = fd_alloc(curproc, fp, 0, &fd)) != 0) {
+                frele(fp);
+                return error;
+        }
+        *rvalp = fd;
+        return 0;
+}
+
+/*
+ * PIOCNLWP and PIOCGLWP: how many LWPs, or each of them and a last
+ * prlwp of zeros. PIOCGLWP gives no more than PIOCNLWP said, if more
+ * came between the two (the process was not stopped).
+ */
+static int
+pt_lwps(pid_t pid, int count, void *uarg)
+{
+        struct prtrace *pt;
+        struct prlwp *pl;
+        struct proc *p;
+        size_t n, i = 0;
+        int error, s, v;
+
+        if ((p = pt_proc(pid, NULL)) == NULL)
+                return ENOENT;
+        n = (size_t)p->p_nlwp;
+        if (count) {
+                mutex_unlock(&proctree_lock);
+                v = (int)n;
+                return copyout(&v, uarg, sizeof(v));
+        }
+        pl = kmem_zalloc((n + 1) * sizeof(*pl), KM_SLEEP);
+        s = spin_lock(&p->p_siglock);
+        pt = PRTRACE(p);
+        for (struct lwp *l = p->p_lwps; l != NULL && i < n; l = l->l_next) {
+                struct kthread *kt = l->l_kthread;
+
+                pl[i].pr_lwpid = (int32_t)l->l_lwpid;
+                if ((pt != NULL && pt->pt_stopped && l == pt->pt_lwp) ||
+                    (l->l_flags & LW_QUIESCED) != 0)
+                        pl[i].pr_flags |= PR_STOPPED;
+                else if (kt != NULL && kt->kt_state == KT_SLEEP)
+                        pl[i].pr_flags |= PR_ASLEEP;
+                i++;
+        }
+        spin_unlock(&p->p_siglock, s);
+        mutex_unlock(&proctree_lock);
+        error = copyout(pl, uarg, (i + 1) * sizeof(*pl));
+        kmem_free(pl, (n + 1) * sizeof(*pl));
+        return error;
+}
+
+/* PIOCGFPREG and PIOCSFPREG: the chosen LWP's floating-point state. */
+typedef char pt_fpregs_size[sizeof(prfpregset_t) == sizeof(fpregset_t) ?
+    1 : -1];
+
+static int
+pt_fpregs(pid_t pid, struct prtrace *pt, int set, void *uarg)
+{
+        fpregset_t *fp = kmem_alloc(sizeof(*fp), KM_SLEEP);
+        struct proc *p;
+        struct lwp *l;
+        int error = 0, s;
+
+        if (set && (error = copyin(uarg, fp, sizeof(*fp))) != 0)
+                goto out;
+        if ((p = pt_proc(pid, pt)) == NULL) {
+                error = ENOENT;
+                goto out;
+        }
+        s = spin_lock(&p->p_siglock);
+        if ((l = pt_lwp_locked(p, pt)) == NULL)
+                error = EBUSY;
+        else if (set)
+                error = md_set_fpregs(l, fp);
+        else
+                md_get_fpregs(l, fp);
+        spin_unlock(&p->p_siglock, s);
+        mutex_unlock(&proctree_lock);
+        if (error == 0 && !set)
+                error = copyout(fp, uarg, sizeof(*fp));
+out:
+        kmem_free(fp, sizeof(*fp));
+        return error;
+}
+
+/*
  * The ioctls: those that only look need no control open; the rest
- * need one (pt not NULL).
+ * need one (pt not NULL). *rvalp is ioctl's value (PIOCOPENM's).
  */
 int
-prctl_ioctl(pid_t pid, struct prtrace *pt, unsigned long cmd, uint64_t arg)
+prctl_ioctl(pid_t pid, struct prtrace *pt, unsigned long cmd, uint64_t arg,
+    int64_t *rvalp)
 {
         void *uarg = (void *)(uintptr_t)arg;
         struct prstatus st;
@@ -533,6 +823,27 @@ prctl_ioctl(pid_t pid, struct prtrace *pt, unsigned long cmd, uint64_t arg)
                             copyout(&mask, uarg, sizeof(mask)) :
                             copyout(&set, uarg, sizeof(set));
                 }
+        case PIOCGFAULT:
+                if ((p = pt_proc(pid, NULL)) == NULL)
+                        return ENOENT;
+                {
+                        struct prtrace *t = PRTRACE(p);
+                        fltset_t flt;
+
+                        premptyset(&flt);
+                        if (t != NULL)
+                                flt = t->pt_fault;
+                        mutex_unlock(&proctree_lock);
+                        return copyout(&flt, uarg, sizeof(flt));
+                }
+        case PIOCNMAP:
+        case PIOCMAP:
+                return pt_maps(pid, cmd == PIOCNMAP, uarg);
+        case PIOCOPENM:
+                return pt_openm(pid, uarg, rvalp);
+        case PIOCNLWP:
+        case PIOCGLWP:
+                return pt_lwps(pid, cmd == PIOCNLWP, uarg);
         default:
                 break;
         }
@@ -565,6 +876,51 @@ prctl_ioctl(pid_t pid, struct prtrace *pt, unsigned long cmd, uint64_t arg)
         case PIOCSENTRY:
         case PIOCSEXIT:
                 return pt_setset(pid, pt, cmd == PIOCSENTRY, arg);
+        case PIOCSFAULT:
+        case PIOCCFAULT:
+                {
+                        fltset_t flt;
+
+                        if (cmd == PIOCSFAULT && (error = copyin(uarg, &flt,
+                            sizeof(flt))) != 0)
+                                return error;
+                        if ((p = pt_proc(pid, pt)) == NULL)
+                                return ENOENT;
+                        s = spin_lock(&p->p_siglock);
+                        if (cmd == PIOCSFAULT)
+                                pt->pt_fault = flt;
+                        else
+                                pt->pt_curflt = 0;
+                        spin_unlock(&p->p_siglock, s);
+                        mutex_unlock(&proctree_lock);
+                        return 0;
+                }
+        case PIOCGFPREG:
+        case PIOCSFPREG:
+                return pt_fpregs(pid, pt, cmd == PIOCSFPREG, uarg);
+        case PIOCSLWP:
+                {
+                        int32_t id;
+
+                        if ((error = copyin(uarg, &id, sizeof(id))) != 0)
+                                return error;
+                        if ((p = pt_proc(pid, pt)) == NULL)
+                                return ENOENT;
+                        s = spin_lock(&p->p_siglock);
+                        if (id != 0) {
+                                struct lwp *l = p->p_lwps;
+
+                                while (l != NULL && (int32_t)l->l_lwpid != id)
+                                        l = l->l_next;
+                                if (l == NULL)
+                                        error = ESRCH;
+                        }
+                        if (error == 0)
+                                pt->pt_sel = id;
+                        spin_unlock(&p->p_siglock, s);
+                        mutex_unlock(&proctree_lock);
+                        return error;
+                }
         case PIOCSSIG:
         case PIOCKILL:
         case PIOCUNKILL:
@@ -619,12 +975,16 @@ prctl_ioctl(pid_t pid, struct prtrace *pt, unsigned long cmd, uint64_t arg)
                 if ((p = pt_proc(pid, pt)) == NULL)
                         return ENOENT;
                 s = spin_lock(&p->p_siglock);
-                if (!pt->pt_stopped || pt->pt_lwp == NULL)
-                        error = EBUSY;
-                else if (cmd == PIOCGREG)
-                        md_get_gregs(pt->pt_lwp, regs);
-                else
-                        error = md_set_gregs(pt->pt_lwp, regs);
+                {
+                        struct lwp *l = pt_lwp_locked(p, pt);
+
+                        if (l == NULL)
+                                error = EBUSY;
+                        else if (cmd == PIOCGREG)
+                                md_get_gregs(l, regs);
+                        else
+                                error = md_set_gregs(l, regs);
+                }
                 spin_unlock(&p->p_siglock, s);
                 mutex_unlock(&proctree_lock);
                 if (error == 0 && cmd == PIOCGREG)
@@ -638,8 +998,10 @@ prctl_ioctl(pid_t pid, struct prtrace *pt, unsigned long cmd, uint64_t arg)
 /*
  * The address space through the file: uio's offset is the address.
  * Each page is faulted in (written pages copied, if private) and kept
- * from the pager while it is copied. A page that cannot be had ends the
- * transfer: EIO if nothing was moved.
+ * from the pager while it is copied. A page the process may not write
+ * is written all the same if its mapping is private (S_OTHER): a
+ * breakpoint in text. A page that cannot be had ends the transfer: EIO
+ * if nothing was moved.
  */
 int
 prctl_rw(pid_t pid, struct prtrace *pt, struct uio *uio)
@@ -666,10 +1028,19 @@ prctl_rw(pid_t pid, struct prtrace *pt, struct uio *uio)
                 enum seg_rw rw = uio->uio_rw == UIO_READ ? S_READ : S_WRITE;
                 unsigned int attr;
                 paddr_t pa;
+                int fc;
 
                 if (n > (size_t)uio->uio_resid)
                         n = (size_t)uio->uio_resid;
-                if (va >= VM_USER_MAX || as_fault(as, va - off, rw) != FC_OK ||
+                if (va >= VM_USER_MAX)
+                        break;
+                if ((fc = as_fault(as, va - off, rw)) == FC_PROT &&
+                    rw == S_WRITE) {
+                        /* Its own copy, mapped as before: not writable. */
+                        fc = as_fault(as, va - off, S_OTHER);
+                        rw = S_OTHER;
+                }
+                if (fc != FC_OK ||
                     !hat_probe(as->a_hat, va - off, &pa, &attr) ||
                     (rw == S_WRITE && (attr & HAT_WRITE) == 0))
                         break;

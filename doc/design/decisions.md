@@ -10527,3 +10527,79 @@ over libtls and libnghttp2, which offers only `h2`: `curl -V` lists
 HTTP2; curl gets version 2, two requests share one connection, and
 `--http1.1` is refused by that server. Against the HTTP/1 test server
 of phase 4, curl falls back to version 1.
+
+## /proc for a debugger, and dbx (2026-12-22)
+
+**Decision:** `/proc` gains what a source-level debugger needs, keeping
+System V Release 4.0's flat file per process, asked with `ioctl()` and
+read and written at addresses: no directories and no text files. The
+debugger is the user's dbx (MIT, `github.com/Kazuo-Kuroi/dbx`), which
+gains a Belka back end over these ioctls.
+
+- **Faults** (`<sys/fault.h>`, System V's numbers): `PIOCGFAULT`,
+  `PIOCSFAULT` and `PIOCCFAULT`, and `PRCFAULT` and `PRSFAULT` in
+  `prrun`. A traced fault stops the process (`PR_FAULTED`, the fault in
+  `pr_what` and `pr_curflt`, its address in `pr_fltaddr`) before its
+  signal is sent; a fault the tracer clears sends none. amd64 raises
+  `FLTBPT` (int3, `%rip` past it), `FLTTRACE` (a step), `FLTILL`,
+  `FLTPRIV` (a general protection fault), `FLTBOUNDS` and `FLTACCESS`
+  (the page faults that would be SIGSEGV and SIGBUS), `FLTIZDIV` and
+  `FLTFPE`.
+- **Single steps** (`PRSTEP`): the trace flag on the chosen LWP, which
+  stops with `FLTTRACE` after one instruction. A step over `syscall`
+  ends at its return: left to the processor, the flag restored there
+  would trap one instruction later. A forked child does not inherit a
+  step. `PRSVADDR` resumes at `pr_vaddr`.
+- **Breakpoints in text:** a write through the file to a page the
+  process may not write copies the page if its mapping is private (a new
+  fault type, `S_OTHER`), and the copy stays read-only to the process.
+  Shared mappings and device memory refuse it.
+- **Floating-point state:** `PIOCGFPREG` and `PIOCSFPREG`, a
+  `prfpregset_t` (`PRFPREGSZ` bytes: the XSAVE image `<sys/ucontext.h>`'s
+  `fpregset_t` holds), cleaned as `setcontext` cleans it.
+- **Mappings:** `PIOCNMAP` and `PIOCMAP`, System V's `prmap` with
+  `MA_READ`, `MA_WRITE`, `MA_EXEC`, `MA_SHARED`, `MA_BREAK` and
+  `MA_STACK`, and Belka's `MA_ANON`. `PIOCOPENM` opens the file mapped at
+  an address for reading, if the caller may read it; the descriptor is
+  ioctl's value. For that, a vnode's ioctl now returns a value, as
+  System V's did (`VOP_IOCTL`'s last argument); STREAMS ioctls already
+  had one.
+- **LWPs, Belka's own:** System V Release 4.0 had none, so its register
+  ioctls were the process's. `PIOCNLWP` and `PIOCGLWP` list the LWPs
+  (`prlwp`: the id, and `PR_STOPPED` or `PR_ASLEEP`); `PIOCSLWP` chooses
+  the one the register ioctls and `PRSTEP` act on, which must be parked
+  or the one that stopped. Each stop forgets the choice. One file per
+  process still: no per-LWP files, no directories.
+- **Not changed:** a process asleep in an interruptible call already
+  stops at once (the stop interrupts the call, which is restarted), so
+  attaching to a blocked program works.
+
+**The SDK's `<sys/procfs.h>` is now the kernel's**, with
+`<sys/fault.h>`, copied into the sysroot after mlibc's headers. glibc's
+Linux one (`elf_prstatus` and the rest) is no longer installed on Belka.
+
+**dbx's back end** (`src/target/NativeBelka.cpp`):
+- Runs a program by having the child, before `exec`, trace its own
+  `exec` exit, so it stops before its first instruction; attaches with
+  `O_EXCL` and `PIOCSTOP`, and lets go with run-on-last-close.
+- Stops on every signal, `FLTBPT` and `FLTTRACE`, and the exits of
+  `exec` and the forks. Children inherit the tracing, so a child stops
+  at a breakpoint it inherited instead of dying of it; dbx then gives it
+  its memory back and lets it go, or follows it.
+- Threads through `PIOCGLWP` and `PIOCSLWP`; registers through
+  `PIOCGREG` and `PIOCGFPREG`; the program's load address from its ELF
+  header in memory, found through `PIOCMAP`.
+
+**Testing:** `proctest`, in `test-boot`, drives a second child through
+a breakpoint written into its text (the parent's text checked
+untouched), the `FLTBPT` stop and its `%rip`, `PRSVADDR` and one
+`PRSTEP`, a step over `syscall`, MXCSR changed through `PIOCSFPREG` and
+seen by the child, its mappings (text, data and stack) and `PIOCOPENM`,
+and its LWPs, one and then two, the second chosen and its registers
+read. dbx's own suite is to be run on Belka next.
+
+**Not yet:**
+- Watchpoints (the debug registers): dbx single-steps instead.
+- Core files in dbx: Belka's notes are its own.
+- A signal handler entered during a step keeps the trace flag in its
+  saved context.

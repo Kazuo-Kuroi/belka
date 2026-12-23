@@ -457,8 +457,20 @@ segvn_fault(struct seg *seg, vaddr_t va, enum seg_rw rw)
             rw == S_EXEC ? PROT_EXEC : PROT_READ;
         int fc;
 
-        if ((svd->svd_prot & need) == 0)
+        /*
+         * A debugger's write (S_OTHER): a private segment's page becomes
+         * the process's own copy, as a write would make it, but keeps
+         * the segment's protection (segvn_fault1 maps with svd_prot), so
+         * text stays read-only to the process. A shared one would write
+         * the file or another process's memory: refused.
+         */
+        if (rw == S_OTHER) {
+                if (svd->svd_type != MAP_PRIVATE)
+                        return FC_PROT;
+                rw = S_WRITE;
+        } else if ((svd->svd_prot & need) == 0) {
                 return FC_PROT;
+        }
         for (int tries = 0;; tries++) {
                 fc = segvn_fault1(seg, va, rw);
                 if (fc != FC_NOMEM || tries == SEGVN_RETRIES ||
@@ -492,6 +504,27 @@ segvn_shared_key(struct seg *seg, vaddr_t va, const void **objp,
         } else {
                 return 0;
         }
+        return 1;
+}
+
+/*
+ * For /proc's PIOCMAP and PIOCOPENM: seg's protection, whether it is
+ * shared, and the file it maps (NULL for anonymous memory; not held)
+ * with the offset of its first page. 0 if seg is not segvn's. a_lock
+ * is held.
+ */
+int
+segvn_map_info(struct seg *seg, unsigned int *protp, int *sharedp,
+    struct vnode **vpp, off_t *offp)
+{
+        struct segvn_data *svd = seg->s_data;
+
+        if (seg->s_ops != &segvn_ops)
+                return 0;
+        *protp = svd->svd_prot;
+        *sharedp = svd->svd_type == MAP_SHARED;
+        *vpp = svd->svd_vp;
+        *offp = svd->svd_offset;
         return 1;
 }
 

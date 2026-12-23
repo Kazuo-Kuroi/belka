@@ -96,6 +96,7 @@ struct lwp {
 #define LW_DESTROY      0x0008  /* to exit at the next chance */
 #define LW_QUIESCED     0x0010  /* parked for a rendezvous or a stop */
 #define LW_EXITING      0x0020  /* a zombie still leaving its thread */
+#define LW_PRSTEP       0x0040  /* /proc asked for one step (PRSTEP) */
 
 /* A signal's action, as the kernel keeps it. */
 struct ksigaction {

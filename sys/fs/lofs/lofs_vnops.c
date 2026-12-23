@@ -291,9 +291,9 @@ lofs_poll(struct vnode *vp, short events, short *reventsp,
 
 static int
 lofs_ioctl(struct vnode *vp, unsigned long cmd, uint64_t arg, int flag,
-    struct cred *cr)
+    struct cred *cr, int64_t *rvalp)
 {
-        return VOP_IOCTL(REALVP(vp), cmd, arg, flag, cr);
+        return VOP_IOCTL(REALVP(vp), cmd, arg, flag, cr, rvalp);
 }
 
 const struct vnodeops lofs_vnodeops = {

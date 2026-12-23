@@ -25,8 +25,10 @@
 #include <sys/compiler.h>
 #include <sys/cred.h>
 #include <sys/errno.h>
+#include <sys/fault.h>
 #include <sys/kthread.h>
 #include <sys/proc.h>
+#include <sys/prtrace.h>
 #include <sys/signal.h>
 #include <sys/syscall.h>
 #include <sys/sysent.h>
@@ -196,34 +198,77 @@ trap_backtrace(uint64_t rip, uint64_t rbp)
         }
 }
 
-/* The signal, and its si_code, that a user-mode exception raises. */
+/*
+ * The signal, its si_code, and /proc's fault (<sys/fault.h>), that a
+ * user-mode exception raises.
+ */
 static int
-trap_signal(uint64_t vector, int *codep)
+trap_signal(uint64_t vector, int *codep, int *fltp)
 {
         switch (vector) {
         case DIVERR:
                 *codep = FPE_INTDIV;
+                *fltp = FLTIZDIV;
                 return SIGFPE;
         case EXTERRFLT:
         case SIMDFLT:
                 *codep = FPE_FLTINV;
+                *fltp = FLTFPE;
                 return SIGFPE;
         case SGLSTP:
                 *codep = TRAP_TRACE;
+                *fltp = FLTTRACE;
                 return SIGTRAP;
         case BPTFLT:
                 *codep = TRAP_BRKPT;
+                *fltp = FLTBPT;
                 return SIGTRAP;
         case INVOPFLT:
                 *codep = ILL_ILLOPC;
+                *fltp = FLTILL;
                 return SIGILL;
         case ALIGNFLT:
                 *codep = BUS_ADRALN;
+                *fltp = FLTACCESS;
                 return SIGBUS;
+        case GPFLT:
+                *codep = SEGV_ACCERR;
+                *fltp = FLTPRIV;
+                return SIGSEGV;
         default:
                 *codep = SEGV_ACCERR;
+                *fltp = FLTBOUNDS;
                 return SIGSEGV;
         }
+}
+
+/*
+ * A fault in user mode, with interrupts enabled: /proc's stop if the
+ * process traces the fault (fs/procfs/prctl.c), then its signal, unless
+ * the tracer cleared it.
+ */
+static void
+trap_fault(int flt, int sig, int code, uint64_t addr)
+{
+        if (curproc->p_prtrace != NULL && prtrace_fault(flt, addr))
+                return;
+        trapsignal(sig, code, addr);
+}
+
+/*
+ * The end of a step /proc asked for (PRSTEP): the trace flag off, so
+ * that the LWP runs on when it is next set going. Interrupts enabled.
+ */
+static void
+trap_endstep(void)
+{
+        struct proc *p = curproc;
+        struct lwp *l = curlwp;
+        int s = spin_lock(&p->p_siglock);
+
+        l->l_flags &= ~LW_PRSTEP;
+        md_set_step(l, 0);
+        spin_unlock(&p->p_siglock, s);
 }
 
 /*
@@ -286,13 +331,13 @@ trap_pagefault(struct trapframe *tf, int user)
         }
         switch (fc) {
         case FC_NOMAP:
-                trapsignal(SIGSEGV, SEGV_MAPERR, va);
+                trap_fault(FLTBOUNDS, SIGSEGV, SEGV_MAPERR, va);
                 break;
         case FC_PROT:
-                trapsignal(SIGSEGV, SEGV_ACCERR, va);
+                trap_fault(FLTBOUNDS, SIGSEGV, SEGV_ACCERR, va);
                 break;
         case FC_OBJERR:
-                trapsignal(SIGBUS, BUS_OBJERR, va);
+                trap_fault(FLTACCESS, SIGBUS, BUS_OBJERR, va);
                 break;
         default:
                 trapsignal(SIGKILL, 0, va);
@@ -352,10 +397,12 @@ trap(struct trapframe *tf)
                 return;
         if (user && vector != NMIFLT && vector != MCEFLT &&
             vector != DBLFLT) {
-                int code, sig = trap_signal(vector, &code);
+                int code, flt, sig = trap_signal(vector, &code, &flt);
 
                 enable_intr();
-                trapsignal(sig, code, tf->tf_rip);
+                if (vector == SGLSTP && (curlwp->l_flags & LW_PRSTEP) != 0)
+                        trap_endstep();
+                trap_fault(flt, sig, code, tf->tf_rip);
                 userret();
                 disable_intr();
                 return;
@@ -395,5 +442,14 @@ syscall(struct trapframe *tf)
         error = syscall_dispatch(tf->tf_rax, args, rv);
         if (error != EJUSTRETURN)
                 md_syscall_return(tf, error, rv[0], rv[1]);
+        /*
+         * A step over the syscall instruction ends at its return: left
+         * to the processor, the trace flag restored there would trap only
+         * after the next instruction.
+         */
+        if ((curlwp->l_flags & LW_PRSTEP) != 0) {
+                trap_endstep();
+                trap_fault(FLTTRACE, SIGTRAP, TRAP_TRACE, tf->tf_rip);
+        }
         userret();
 }

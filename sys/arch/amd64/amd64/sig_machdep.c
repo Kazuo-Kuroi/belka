@@ -315,3 +315,43 @@ md_set_gregs(struct lwp *l, const int64_t *g)
         l->l_fsbase = (uint64_t)g[REG_FSBASE];
         return 0;
 }
+
+/*
+ * /proc's PIOCGFPREG: an LWP's floating-point state, as a context holds
+ * it (fpregset_t, FPREGS_SIZE bytes). The LWP is not this one, and is
+ * stopped, so its state is in its save area.
+ */
+void
+md_get_fpregs(const struct lwp *l, void *fp)
+{
+        memset(fp, 0, sizeof(fpregset_t));
+        memcpy(fp, l->l_fpu, fpu_area_size());
+}
+
+/* /proc's PIOCSFPREG: the same, set, cleaned as setcontext cleans it. */
+int
+md_set_fpregs(struct lwp *l, const void *fp)
+{
+        load_fpregs(l->l_fpu, (const fpregset_t *)fp);
+        return 0;
+}
+
+/* /proc's PRSTEP: the trace flag on (one instruction) or off. */
+void
+md_set_step(struct lwp *l, int on)
+{
+        if (on)
+                l->l_tf->tf_rflags |= PSL_T;
+        else
+                l->l_tf->tf_rflags &= ~(uint64_t)PSL_T;
+}
+
+/* /proc's PRSVADDR: a stopped LWP resumes at pc. 0, or EINVAL. */
+int
+md_set_pc(struct lwp *l, uint64_t pc)
+{
+        if (pc >= VM_USER_MAX)
+                return EINVAL;
+        l->l_tf->tf_rip = pc;
+        return 0;
+}

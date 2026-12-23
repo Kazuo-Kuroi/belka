@@ -315,7 +315,7 @@ ptm_write(struct vnode *vp, struct uio *uio, int ioflag,
  */
 static int
 ptm_ioctl(struct vnode *vp, unsigned long cmd, uint64_t arg, int flag,
-    struct cred *cr)
+    struct cred *cr, int64_t *rvalp __unused)
 {
         struct pty *pt = MVTOPT(vp);
         int32_t n;
@@ -430,7 +430,7 @@ pts_write(struct vnode *vp, struct uio *uio, int ioflag,
 
 static int
 pts_ioctl(struct vnode *vp, unsigned long cmd, uint64_t arg, int flag,
-    struct cred *cr)
+    struct cred *cr, int64_t *rvalp __unused)
 {
         return tty_ioctl(&SVTOPT(vp)->pt_tty, cmd, arg, flag, cr);
 }

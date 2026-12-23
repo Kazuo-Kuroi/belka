@@ -18,7 +18,7 @@ struct uio;
 int prctl_open(pid_t, int, struct cred *, struct prtrace **);
 void prctl_close(pid_t, struct prtrace *);
 void prctl_rele(struct prtrace *);
-int prctl_ioctl(pid_t, struct prtrace *, unsigned long, uint64_t);
+int prctl_ioctl(pid_t, struct prtrace *, unsigned long, uint64_t, int64_t *);
 int prctl_rw(pid_t, struct prtrace *, struct uio *);
 
 #endif /* _FS_PROCFS_PRCTL_H_ */

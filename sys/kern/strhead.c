@@ -2363,11 +2363,13 @@ str_poll(struct vnode *vp, short events, short *revents,
 
 static int
 str_vioctl(struct vnode *vp, unsigned long cmd, uint64_t arg, int flag,
-    struct cred *cr)
+    struct cred *cr, int64_t *rvalp)
 {
-        uint64_t rv;
+        uint64_t rv = 0;
+        int error = strioctl(vp, cmd, arg, flag, cr, &rv);
 
-        return strioctl(vp, cmd, arg, flag, cr, &rv);
+        *rvalp = (int64_t)rv;
+        return error;
 }
 
 static const struct vnodeops str_vnops = {

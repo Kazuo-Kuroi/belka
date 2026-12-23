@@ -201,7 +201,8 @@ segdev_fault(struct seg *seg, vaddr_t va, enum seg_rw rw)
             rw == S_EXEC ? PROT_EXEC : PROT_READ;
         int fc = FC_OK, r;
 
-        if ((sd->sd_prot & need) == 0)
+        /* Device memory is never a debugger's to write (S_OTHER). */
+        if (rw == S_OTHER || (sd->sd_prot & need) == 0)
                 return FC_PROT;
         mutex_lock(&sd->sd_dm->dm_lock);
         if (sd->sd_dm->dm_revoked) {

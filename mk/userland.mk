@@ -1631,7 +1631,7 @@ $(SYS_OBJ)/parfix.o: usr/tests/parfix.c sys/sys/trace.h $(MLIBC)
 $(SYS_DIR)/parfix: $(SYS_OBJ)/parfix.o $(SYS_DYNDEPS)
 	$(call SYS_DYNLINK,$<)
 
-$(SYS_OBJ)/proctest.o: usr/tests/proctest.c sys/sys/procfs.h $(MLIBC)
+$(SYS_OBJ)/proctest.o: usr/tests/proctest.c sys/sys/procfs.h sys/sys/fault.h $(MLIBC)
 	@mkdir -p $(dir $@)
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
 $(SYS_DIR)/proctest: $(SYS_OBJ)/proctest.o $(SYS_DYNDEPS)

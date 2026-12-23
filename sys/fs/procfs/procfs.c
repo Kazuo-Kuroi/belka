@@ -519,7 +519,7 @@ pr_write(struct vnode *vp, struct uio *uio, int ioflag __unused,
 
 static int
 pr_ioctl(struct vnode *vp, unsigned long cmd, uint64_t arg,
-    int flags, struct cred *cr __unused)
+    int flags, struct cred *cr __unused, int64_t *rvalp)
 {
         struct prnode *pn = VTOPN(vp);
         struct prpsinfo ps;
@@ -535,7 +535,7 @@ pr_ioctl(struct vnode *vp, unsigned long cmd, uint64_t arg,
                         return EINVAL;
                 /* Control only through a file opened for it. */
                 return prctl_ioctl(pn->pn_pid, (flags & FWRITE) != 0 ?
-                    pn->pn_trace : NULL, cmd, arg);
+                    pn->pn_trace : NULL, cmd, arg, rvalp);
         }
 }
 

@@ -499,8 +499,11 @@ sys_ioctl(const uint64_t *args, uint64_t *rv)
                 error = strioctl(fp->f_vnode, cmd, args[2], fp->f_flag,
                     CRED(), rv);
         } else {
+                int64_t rval = 0;
+
                 error = VOP_IOCTL(fp->f_vnode, cmd, args[2], fp->f_flag,
-                    CRED());
+                    CRED(), &rval);
+                rv[0] = (uint64_t)rval;
         }
         frele(fp);
         return error;
