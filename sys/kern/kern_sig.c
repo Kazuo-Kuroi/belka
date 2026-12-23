@@ -228,6 +228,13 @@ sig_jobctl(struct proc *p, int sig)
                         sv_broadcast(&p->p_rendezsv);
                 }
         }
+        /*
+         * SIGKILL ends any park (lwp_must_park), a /proc stop or a
+         * suspension as well as a job-control stop: wake the parked LWPs
+         * to see it. They sleep uninterruptibly.
+         */
+        if (sig == SIGKILL)
+                sv_broadcast(&p->p_rendezsv);
         if ((STOPDEFAULT & bit) != 0)
                 cancel = sigbit(SIGCONT);
         if (cancel != 0)

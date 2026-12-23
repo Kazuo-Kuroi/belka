@@ -10603,3 +10603,8 @@ read. dbx's own suite is to be run on Belka next.
 - Core files in dbx: Belka's notes are its own.
 - A signal handler entered during a step keeps the trace flag in its
   saved context.
+
+**Found by the new test:** SIGKILL woke a process's parked LWPs only
+from a job-control stop, so a process stopped through `/proc` could not
+be killed. It now always wakes them (`sig_jobctl`); `lwp_must_park`
+already let them go with SIGKILL pending.
