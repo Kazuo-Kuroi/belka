@@ -29,8 +29,13 @@
 /*
  * Not in UnixWare 2; the values are the ones later System V releases
  * gave them. open() takes O_NOFOLLOW and O_DIRECTORY; O_CLOEXEC it
- * leaves to the C library.
+ * leaves to the C library. O_DSYNC writes as O_SYNC does: the file
+ * systems write a file's data and inode together. O_RSYNC is kept for
+ * F_GETFL; a read is served from what was written, through the cache,
+ * so asks nothing more.
  */
+#define O_DSYNC         0x0040          /* data written through, as O_SYNC */
+#define O_RSYNC         0x8000          /* reads as O_SYNC or O_DSYNC say */
 #define O_NOFOLLOW      0x20000         /* a last symbolic link is ELOOP */
 #define O_CLOEXEC       0x800000
 #define O_DIRECTORY     0x1000000       /* anything else is ENOTDIR */

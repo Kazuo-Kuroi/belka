@@ -30,6 +30,7 @@
 #include <machine/vmparam.h>
 
 #include <vm/as.h>
+#include <vm/hat.h>
 #include <vm/seg_dev.h>
 #include <vm/seg_vn.h>
 
@@ -314,4 +315,53 @@ sys_memcntl(const uint64_t *args, uint64_t *rv __unused)
         default:
                 return EINVAL;
         }
+}
+
+/*
+ * mincore(addr, len, vec): for each page of the range, bit 0 of its
+ * byte in vec says whether it is in memory and mapped in this process
+ * now. A page held in the page cache but not mapped here counts as out:
+ * touching it would fault, though not wait for the disk. The range must
+ * be mapped throughout (ENOMEM). The answer is gone by the time it is
+ * read; it is a hint.
+ */
+int
+sys_mincore(const uint64_t *args, uint64_t *rv __unused)
+{
+        struct as *as = curproc->p_as;
+        vaddr_t va = (vaddr_t)args[0], end;
+        size_t len = (size_t)args[1];
+        unsigned char *uvec = (unsigned char *)(uintptr_t)args[2];
+        unsigned char buf[256];
+        int error = 0;
+
+        if ((va & PAGEOFFSET) != 0)
+                return EINVAL;
+        if (len == 0)
+                return 0;
+        if (len > SIZE_MAX - PAGEOFFSET || va + pround(len) < va)
+                return ENOMEM;
+        end = va + pround(len);
+        while (va < end && error == 0) {
+                size_t n = 0;
+
+                /* Copied out without a_lock: copyout may fault. */
+                mraccess(&as->a_lock);
+                while (va < end && n < sizeof(buf)) {
+                        struct seg *seg = as_findseg(as, va);
+
+                        if (seg == NULL) {
+                                error = ENOMEM;
+                                break;
+                        }
+                        buf[n++] = hat_probe(as->a_hat, va, NULL, NULL) ?
+                            1 : 0;
+                        va += PAGESIZE;
+                }
+                mrunlock(&as->a_lock);
+                if (n != 0 && error == 0)
+                        error = copyout(buf, uvec, n);
+                uvec += n;
+        }
+        return error;
 }

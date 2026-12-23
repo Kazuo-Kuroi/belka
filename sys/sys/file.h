@@ -27,16 +27,18 @@
 #define FNDELAY         0x0004
 #define FAPPEND         0x0008
 #define FSYNC           0x0010
+#define FDSYNC          0x0040          /* O_DSYNC */
 #define FNONBLOCK       0x0080
 #define FCREAT          0x0100
 #define FTRUNC          0x0200
 #define FEXCL           0x0400
 #define FNOCTTY         0x0800
+#define FRSYNC          0x8000          /* O_RSYNC */
 #define FNOFOLLOW       0x20000
 #define FDIRECTORY      0x1000000
 
 /* What fcntl(F_SETFL) may change. */
-#define FMASK_SETFL     (FNDELAY | FAPPEND | FSYNC | FNONBLOCK)
+#define FMASK_SETFL     (FNDELAY | FAPPEND | FSYNC | FNONBLOCK | FDSYNC | FRSYNC)
 
 struct cred;
 #define FD_AIO          0x02    /* libc's private close-on-exec AIO reference */

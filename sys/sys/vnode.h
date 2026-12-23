@@ -271,6 +271,7 @@ void vattr_to_stat(const struct vattr *, struct stat *);
 
 /* The system root directory; held for the life of the system. */
 extern struct vnode *rootdir;
+int vn_path(struct vnode *, struct vnode *, char *, size_t);
 
 /*
  * File operations by path (vfs_vnops.c). Each returns 0 or an errno

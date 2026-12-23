@@ -129,7 +129,7 @@ rdwrv(int fd, struct iovec *iov, int iovcnt, off_t off, int positioned,
         }
         if (rw == UIO_WRITE && (fp->f_flag & FAPPEND) != 0 && !positioned)
                 ioflag |= IO_APPEND;
-        if ((fp->f_flag & FSYNC) != 0)
+        if ((fp->f_flag & (FSYNC | FDSYNC)) != 0)
                 ioflag |= IO_SYNC;
         if ((fp->f_flag & FNONBLOCK) != 0)
                 ioflag |= IO_NONBLOCK;

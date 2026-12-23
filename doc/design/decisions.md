@@ -10898,4 +10898,63 @@ kernel says which pages are resident (no `mincore`, `pr_rssize` 0).
 
 Not yet: a locked segment made inaccessible (`PROT_NONE`) has no
 translations, so its anonymous pages can be paged out until access is
-given back; `MC_SYNC` and `MC_ADVISE`; `mincore`.
+given back; `MC_SYNC` and `MC_ADVISE`. (`mincore` came the same day, in
+the next section.)
+
+## getcwd, O_DSYNC, fadvise, fallocate, mincore, aio cancellation (2026-12-23)
+
+The small pieces left from the kernel review.
+
+- `getcwd` is a kernel call now, Belka's 285. `vn_path` climbs from
+  the current directory by `..`, and at a mounted root to the directory
+  it covers, finding each directory's name in its parent, all as the
+  kernel; so it works under a directory that can be searched but not
+  read, where the C library's walk up `../..` failed. It names the
+  directory from the process's root: `ENOENT` for one outside it (after
+  `chroot` without `chdir`) or removed, `ERANGE` when the buffer is
+  short. `vfs_mntpath`, which named a chroot's root for the mount
+  table, is built on it.
+- `O_DSYNC` and `O_RSYNC` have values of their own, `0x40` and
+  `0x8000`, as later System V releases gave them, where libc had made
+  both `O_SYNC`. `O_DSYNC` writes as `O_SYNC` does: the file systems
+  write a file's data and inode together. `O_RSYNC` is kept and shown
+  by `F_GETFL`; a read is served through the cache from what was
+  written, so it asks nothing more. `F_SETFL` changes all three.
+- `posix_fadvise` checks its advice and descriptor (`ESPIPE` for a
+  pipe or socket) and does nothing more, which POSIX allows.
+- `posix_fallocate` is the C library's: zeros past the end of the
+  file, and where the file has holes (fewer blocks than bytes), each
+  block's first byte written back over itself so that the file system
+  gives the block storage. A write to that byte by another process
+  between the read and the write back is lost. `EBADF` for a
+  descriptor not open to write, `ENODEV` for anything but a regular
+  file.
+- `mincore` is Belka's 286: a page counts as in memory when this
+  process has it mapped. A page in the page cache but not mapped here
+  counts as out; touching it faults, though it does not wait for the
+  disk. mlibc declared `mincore` only under its Linux option; it is
+  System V's too, so it is declared and built always.
+- `aio_cancel` cancels queued requests: they are done with
+  `ECANCELED`, and their signals sent. The running one is not
+  (`AIO_NOTCANCELED`), since the worker is part way through it.
+- `lio_listio` queues each entry as `aio_read` or `aio_write` would.
+  `LIO_WAIT` waits for them all (`EINTR` if a signal comes first);
+  `LIO_NOWAIT` sends `sevp`'s signal when the last is done, counted in
+  one of 16 groups. An entry that cannot be queued makes the call fail
+  with `EIO` (`EAGAIN` when every failure was for want of room) and
+  gives its own error to `aio_error`. At most 64 entries, the number
+  of request slots. `SIGEV_THREAD` is still refused, so the whole
+  POSIX AIO option is still not claimed.
+
+Tested by `misctest` (getcwd as root and as another user under an
+unreadable directory, across the `/tmp` mount, under chroot, removed,
+and short of room; the three sync flags through `open` and `F_SETFL`;
+fadvise's cases; fallocate on a new and a sparse file, past the end,
+and its errors; mincore on touched and untouched pages, a part page,
+and its errors; cancelling queued, running and finished requests,
+behind a 32 MB `O_DSYNC` write that keeps the worker busy; lio_listio
+waiting, not waiting with a signal, and with a bad entry), and
+utiltest's `pwd` as another user under an unreadable directory.
+
+Not yet: `SIGEV_THREAD` for aio and lio_listio; `aio_cancel` of a
+running request; `mincore` reporting cached pages not mapped here.

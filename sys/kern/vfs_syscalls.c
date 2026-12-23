@@ -126,7 +126,7 @@ do_open(int dirfd, uint64_t uaddr, int oflag, mode_t mode, uint64_t *rv)
         if (error != 0)
                 return error;
         fp = falloc(vp, fflag & (FREAD | FWRITE | FNDELAY | FAPPEND |
-            FSYNC | FNONBLOCK));
+            FSYNC | FDSYNC | FRSYNC | FNONBLOCK));
         if ((error = fd_alloc(p, fp, 0, &fd)) != 0) {
                 frele(fp);
                 return error;
@@ -902,5 +902,40 @@ sys_umount(const uint64_t *args, uint64_t *rv __unused)
                 return error;
         error = vfs_unmount(up.up_path);
         upath_free(&up);
+        return error;
+}
+
+/*
+ * getcwd(buf, size), Belka's: the path of the current directory from
+ * the process's root (vn_path), however readable the directories on the
+ * way. ERANGE if it does not fit; ENOENT if the directory was removed or
+ * is outside the process's root.
+ */
+int
+sys_getcwd(const uint64_t *args, uint64_t *rv __unused)
+{
+        struct proc *p = curproc;
+        struct vnode *cdir, *rdir;
+        size_t size = (size_t)args[1];
+        char *buf;
+        int error;
+
+        if (size == 0)
+                return EINVAL;
+        if (size > MAXPATHLEN)
+                size = MAXPATHLEN;
+        mutex_lock(&p->p_lock);
+        cdir = p->p_cdir;
+        VN_HOLD(cdir);
+        rdir = p->p_rdir != NULL ? p->p_rdir : rootdir;
+        VN_HOLD(rdir);
+        mutex_unlock(&p->p_lock);
+        buf = kmem_alloc(size, KM_SLEEP);
+        if ((error = vn_path(cdir, rdir, buf, size)) == 0)
+                error = copyout(buf, (void *)(uintptr_t)args[0],
+                    strlen(buf) + 1);
+        kmem_free(buf, size);
+        VN_RELE(rdir);
+        VN_RELE(cdir);
         return error;
 }

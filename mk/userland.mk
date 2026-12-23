@@ -1753,6 +1753,11 @@ $(SYS_OBJ)/mlocktest.o: usr/tests/mlocktest.c $(MLIBC)
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
 $(SYS_DIR)/mlocktest: $(SYS_OBJ)/mlocktest.o $(SYS_DYNDEPS)
 	$(call SYS_DYNLINK,$<)
+$(SYS_OBJ)/misctest.o: usr/tests/misctest.c $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/misctest: $(SYS_OBJ)/misctest.o $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$<)
 
 $(SYS_OBJ)/priotest.o: usr/tests/priotest.c $(MLIBC)
 	@mkdir -p $(dir $@)

@@ -1016,6 +1016,8 @@ check "stty iutf8" "iutf8 -iutf8 -istrip iutf8 cs8" sh -c 'f() { stty -f /dev/co
 status "uptime" 0 sh -c 'uptime | grep -q " up .* load average: [0-9]*\.[0-9][0-9], [0-9]*\.[0-9][0-9], [0-9]*\.[0-9][0-9]$"'
 check "w -h" "0" sh -c 'w -h | awk "/^USER/ { n++ } END { print n + 0 }"'
 check "mlocktest" "mlocktest: 0 failures" sh -c "/usr/tests/mlocktest | tail -n 1"
+check "misctest" "misctest: 0 failures" sh -c "/usr/tests/misctest | tail -n 1"
+check "pwd: searchable, unreadable parent" "/var/tmp/pwchk/a/b" sh -c 'mkdir -p /var/tmp/pwchk/a/b && chmod 711 /var/tmp/pwchk/a && su -m nobody -c "cd /var/tmp/pwchk/a/b && /bin/pwd"; rm -rf /var/tmp/pwchk'
 check "ulimit: locked memory" "64 32" sh -c 'echo $(ulimit -l) $(ulimit -l 32; ulimit -l)'
 check "ulimit: processes" "4096 30" sh -c 'echo $(ulimit -p) $(ulimit -p 30; ulimit -p)'
 status "ipctest make" 0 /usr/tests/ipctest make

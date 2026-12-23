@@ -159,22 +159,89 @@ out:
 }
 
 /*
+ * The path of directory vp from top (a process's root, or rootdir), in
+ * buf of size bytes: found by climbing from vp by ".." (and, at a
+ * mounted root, to the directory it covers) and finding each
+ * directory's name in its parent, all as the kernel, so the directories
+ * on the way need not be readable or searchable. 0; ERANGE if it does
+ * not fit in size, ENAMETOOLONG if it is longer than MAXPATHLEN, ENOENT
+ * if vp has been removed or is not under top.
+ */
+int
+vn_path(struct vnode *vp, struct vnode *top, char *buf, size_t size)
+{
+        struct vnode *up;
+        char *path, *name;
+        size_t pos, n;
+        int climbs = 0, error = 0;
+
+        path = kmem_alloc(MAXPATHLEN + MAXNAMELEN, KM_SLEEP);
+        name = path + MAXPATHLEN;
+        pos = MAXPATHLEN - 1;
+        path[pos] = '\0';
+        VN_HOLD(vp);
+        while (vp != top) {
+                if (vp == rootdir || ++climbs > MAXPATHLEN / 2) {
+                        error = ENOENT;
+                        break;
+                }
+                if ((vp->v_flag & VROOT) != 0) {
+                        if ((up = vp->v_vfsp->vfs_vnodecovered) == NULL) {
+                                error = ENOENT;
+                                break;
+                        }
+                        VN_HOLD(up);
+                        VN_RELE(vp);
+                        vp = up;
+                        continue;
+                }
+                if ((error = VOP_LOOKUP(vp, "..", &up, kcred)) != 0)
+                        break;
+                if (up == vp || vfs_name_in(up, vp, name) != 0) {
+                        VN_RELE(up);
+                        error = ENOENT;
+                        break;
+                }
+                n = strlen(name);
+                if (n + 1 > pos) {
+                        VN_RELE(up);
+                        error = ENAMETOOLONG;
+                        break;
+                }
+                pos -= n;
+                memcpy(path + pos, name, n);
+                path[--pos] = '/';
+                VN_RELE(vp);
+                vp = up;
+        }
+        VN_RELE(vp);
+        if (error == 0) {
+                if (pos == MAXPATHLEN - 1)
+                        path[--pos] = '/';      /* top itself */
+                n = MAXPATHLEN - pos;           /* with its NUL */
+                if (n > size)
+                        error = ERANGE;
+                else
+                        memcpy(buf, path + pos, n);
+        }
+        kmem_free(path, MAXPATHLEN + MAXNAMELEN);
+        return error;
+}
+
+/*
  * The mount table names mount points from the system's root. A mount
  * made in a chroot(2) gives path from the process's root, so put the
- * path of that root in front, found by climbing from it to rootdir by
- * ".." (and, at a mounted root, to the directory it covers) and finding
- * each directory's name in its parent. Returns a kmem string, or NULL to
- * record path as given: no chroot, or the root's place cannot be found
- * (it was removed, or is deeper than MAXPATHLEN).
+ * path of that root in front (vn_path). Returns a kmem string, or NULL
+ * to record path as given: no chroot, or the root's place cannot be
+ * found (it was removed, or is deeper than MAXPATHLEN).
  */
 static char *
 vfs_mntpath(const char *path)
 {
         struct proc *p = curproc;
-        struct vnode *vp, *up;
-        char *buf, *name, *full = NULL;
-        size_t pos, n, plen = strlen(path);
-        int climbs = 0;
+        struct vnode *vp;
+        char *buf, *full = NULL;
+        size_t n, plen = strlen(path);
 
         if (p == NULL)
                 return NULL;
@@ -185,52 +252,20 @@ vfs_mntpath(const char *path)
         mutex_unlock(&p->p_lock);
         if (vp == NULL)
                 return NULL;
-        buf = kmem_alloc(MAXPATHLEN + MAXNAMELEN, KM_SLEEP);
-        name = buf + MAXPATHLEN;
-        pos = MAXPATHLEN - 1;
-        buf[pos] = '\0';
-        while (vp != rootdir) {
-                if (++climbs > MAXPATHLEN / 2)
-                        goto fail;
-                if ((vp->v_flag & VROOT) != 0) {
-                        if ((up = vp->v_vfsp->vfs_vnodecovered) == NULL)
-                                goto fail;
-                        VN_HOLD(up);
-                        VN_RELE(vp);
-                        vp = up;
-                        continue;
+        buf = kmem_alloc(MAXPATHLEN, KM_SLEEP);
+        if (vn_path(vp, rootdir, buf, MAXPATHLEN) == 0) {
+                /* The root's path; "" for rootdir itself. */
+                n = strcmp(buf, "/") == 0 ? 0 : strlen(buf);
+                if (n + plen + 1 <= MAXPATHLEN) {
+                        if (n > 0 && strcmp(path, "/") == 0)
+                                plen = 0;       /* the root itself */
+                        full = kmem_alloc(n + plen + 1, KM_SLEEP);
+                        memcpy(full, buf, n);
+                        memcpy(full + n, path, plen + 1);
                 }
-                if (VOP_LOOKUP(vp, "..", &up, kcred) != 0)
-                        goto fail;
-                if (up == vp || vfs_name_in(up, vp, name) != 0) {
-                        VN_RELE(up);
-                        goto fail;
-                }
-                n = strlen(name);
-                if (n + 1 > pos) {
-                        VN_RELE(up);
-                        goto fail;
-                }
-                pos -= n;
-                memcpy(buf + pos, name, n);
-                buf[--pos] = '/';
-                VN_RELE(vp);
-                vp = up;
         }
         VN_RELE(vp);
-        vp = NULL;
-        n = MAXPATHLEN - 1 - pos;       /* the root's path; "" for rootdir */
-        if (n + plen + 1 <= MAXPATHLEN) {
-                if (n > 0 && strcmp(path, "/") == 0)
-                        plen = 0;       /* the root itself */
-                full = kmem_alloc(n + plen + 1, KM_SLEEP);
-                memcpy(full, buf + pos, n);
-                memcpy(full + n, path, plen + 1);
-        }
-fail:
-        if (vp != NULL)
-                VN_RELE(vp);
-        kmem_free(buf, MAXPATHLEN + MAXNAMELEN);
+        kmem_free(buf, MAXPATHLEN);
         return full;
 }
 
