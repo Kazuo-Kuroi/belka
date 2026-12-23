@@ -296,33 +296,37 @@ sig_post(struct proc *p, struct lwp *l, int sig, const siginfo_t *info)
 int
 sigtoproc(struct proc *p, int sig, const siginfo_t *info)
 {
-        k_sigset_t bit;
-        struct lwp *target = NULL;
         int s, error;
 
         if (sig <= 0 || sig > MAXSIG || (p->p_flags & P_SYSTEM) != 0)
                 return 0;
         if (tr_active)
                 tr_sigsend(p, sig);
-        bit = sigbit(sig);
         s = spin_lock(&p->p_siglock);
-        if (p->p_lwps == NULL) {                /* exiting */
-                spin_unlock(&p->p_siglock, s);
+        error = sigtoproc_locked(p, sig, info);
+        spin_unlock(&p->p_siglock, s);
+        return error;
+}
+
+/* sigtoproc, p_siglock held (POSIX timers' callouts). */
+int
+sigtoproc_locked(struct proc *p, int sig, const siginfo_t *info)
+{
+        k_sigset_t bit = sigbit(sig);
+        struct lwp *target = NULL;
+        int error;
+
+        if (p->p_lwps == NULL)                  /* exiting */
                 return 0;
-        }
         sig_jobctl(p, sig);
         if (sig_ignored(p, sig) && !sig_awaited(p, sig)) {
                 sig_recalc_all(p);
-                spin_unlock(&p->p_siglock, s);
                 return 0;
         }
         error = sig_post(p, NULL, sig, info);
-        if (error != 0) {
-                sig_recalc_all(p);
-                spin_unlock(&p->p_siglock, s);
-                return error;
-        }
         sig_recalc_all(p);
+        if (error != 0)
+                return error;
         for (struct lwp *l = p->p_lwps; l != NULL; l = l->l_next) {
                 if ((l->l_sigwait & bit) != 0) {
                         target = l;
@@ -333,7 +337,6 @@ sigtoproc(struct proc *p, int sig, const siginfo_t *info)
         }
         if (target != NULL)
                 sig_nudge_lwp(target);
-        spin_unlock(&p->p_siglock, s);
         return 0;
 }
 
@@ -442,6 +445,8 @@ sig_take(struct proc *p, struct lwp *l, int sig, siginfo_t *info)
                 memmove(&p->p_sigqueue[i], &p->p_sigqueue[i + 1],
                     (p->p_signqueued - i) * sizeof(p->p_sigqueue[0]));
         }
+        if (info->si_code == SI_TIMER)
+                ptimer_taken(p, info);
         for (; i < p->p_signqueued; i++)
                 if (p->p_sigqueue[i].sq_target == target &&
                     p->p_sigqueue[i].sq_info.si_signo == sig)

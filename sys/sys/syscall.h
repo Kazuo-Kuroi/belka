@@ -200,7 +200,13 @@
 #define SYS_mq_notify   273
 #define SYS_mq_getsetattr 274
 #define SYS_clock_settime 275   /* to the nanosecond, CLOCK_REALTIME */
+#define SYS_timer_create 276    /* POSIX timers, Belka's numbers */
+#define SYS_timer_settime 277
+#define SYS_timer_gettime 278
+#define SYS_timer_getoverrun 279
+#define SYS_timer_delete 280
+#define SYS_timer_wait  281     /* Belka's: libc's SIGEV_THREAD */
 
-#define NSYSCALL        276     /* table size: UnixWare's 210, and Belka's */
+#define NSYSCALL        282     /* table size: UnixWare's 210, and Belka's */
 
 #endif /* _SYS_SYSCALL_H_ */

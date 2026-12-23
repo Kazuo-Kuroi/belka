@@ -34,6 +34,7 @@
 #include <sys/prtrace.h>
 #include <sys/schedclass.h>
 #include <sys/sem.h>
+#include <sys/ptimer.h>
 #include <sys/signal.h>
 #include <sys/socket.h>
 #include <sys/synch.h>
@@ -238,6 +239,7 @@ proc_free(struct proc *p)
         if (p->p_fdt != NULL)
                 fd_close_all(p);
         crfree(p->p_cred);
+        ptimer_free(p);
         kmem_zone_free(proc_zone, p);
         (void)atomic_dec_32_nv(&nprocs);
 }
@@ -454,6 +456,7 @@ proc_exit(int code, int data)
                 tr_exit(p, code == CLD_EXITED ? (data & 0xff) << 8 :
                     code == CLD_DUMPED ? (data & 0x7f) | 0x80 : data & 0x7f);
         itimer_exit(p);
+        ptimer_exit(p);
         sem_exit(p);
         sproc_notify_exit(p);
         sproc_unblock_on_exec(p);

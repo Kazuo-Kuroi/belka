@@ -10674,3 +10674,45 @@ without permission), and utiltest checks of `ipcs` and `ipcrm`.
 
 **Not yet:** `SHM_LOCK`, `IPC_INFO` and the other Linux extras; limits
 settable at boot.
+
+## POSIX timers (2026-12-23)
+
+`timer_create`, `timer_settime`, `timer_gettime`, `timer_getoverrun`
+and `timer_delete`, as Belka's calls 276-280, in
+`sys/kern/kern_ptimer.c`; mlibc already had the front ends, and
+Belka's sysdeps now fill them.
+
+**Timers.** A process may have 32 (`_POSIX_TIMER_MAX`), on
+`CLOCK_REALTIME` or `CLOCK_MONOTONIC` (and their aliases); the CPU-time
+clocks are refused. They are kept in clock ticks, as the interval
+timers are, so their resolution is the tick's (10 ms). A time of day
+given with `TIMER_ABSTIME` is measured when the timer is set: setting
+the clock later does not move it. An id carries its slot's generation,
+so a deleted timer's id names nothing even when its slot is used again.
+Timers go at exec and at exit, and fork does not copy them.
+
+**Signals.** A timer signals the process with `si_code` `SI_TIMER`,
+`si_timerid` and its value; without a `sigevent`, `SIGALRM` with the
+timer's id as its value. While its signal is still pending, further
+expirations are not posted but counted, and the count goes with the
+signal as `si_overrun` when an LWP takes it (`sig_take` calls
+`ptimer_taken`); `timer_getoverrun` gives that count. A real-time
+signal is so queued once per timer, not once per expiry. siginfo gains
+`si_timerid` and `si_overrun`, laid over `si_pid` and `si_uid`, with
+`si_value` where it was; abicheck compares them with mlibc's.
+`sigtoproc_locked` posts with `p_siglock` held, for the callout.
+
+**SIGEV_THREAD** is libc's: a detached thread per timer, with every
+signal blocked, waiting in Belka's `timer_wait` (281) and calling the
+function once per wake; `timer_getoverrun` then gives the expirations
+it covered, less one. `timer_delete` ends the wait (`ECANCELED`) and
+the thread goes.
+
+**Tests:** `usr/tests/timertest`, run by utiltest: the signal and its
+information, overruns with the signal held off, a real-time signal
+queued once, re-setting and the old setting, malformed times,
+absolute and past times, `SIGEV_NONE`, `SIGEV_THREAD` and its end, the
+limit, stale ids, fork and exec.
+
+**Not yet:** timers on the CPU-time clocks; `SIGEV_THREAD_ID`; a timer
+that follows a change of the time of day.

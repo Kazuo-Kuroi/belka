@@ -1736,6 +1736,12 @@ $(SYS_OBJ)/aporttest.o: usr/tests/aporttest.c usr/lib/libaport/aport.h \
 $(SYS_DIR)/aporttest: $(SYS_OBJ)/aporttest.o $(APORT_LIB) $(SYS_DYNDEPS)
 	$(call SYS_DYNLINK,$< $(APORT_LIB))
 
+$(SYS_OBJ)/timertest.o: usr/tests/timertest.c $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/timertest: $(SYS_OBJ)/timertest.o $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$<)
+
 $(SYS_OBJ)/ipctest.o: usr/tests/ipctest.c $(MLIBC)
 	@mkdir -p $(dir $@)
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<

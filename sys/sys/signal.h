@@ -90,6 +90,11 @@ typedef struct siginfo {
                         int64_t _stime;
                 } _proc;
                 struct {
+                        int32_t _timerid;       /* SI_TIMER */
+                        int32_t _overrun;
+                        union sigval _value;    /* as _proc's */
+                } _timer;
+                struct {
                         uint64_t _addr;         /* faults */
                 } _fault;
                 struct {
@@ -105,6 +110,8 @@ typedef struct siginfo {
 #define si_value        _data._proc._u._value
 #define si_utime        _data._proc._utime
 #define si_stime        _data._proc._stime
+#define si_timerid      _data._timer._timerid
+#define si_overrun      _data._timer._overrun
 #define si_addr         _data._fault._addr
 #define si_band         _data._poll._band
 
@@ -112,6 +119,7 @@ typedef struct siginfo {
 #define SI_USER         0
 #define SI_LWP          (-1)    /* sent by _lwp_kill */
 #define SI_QUEUE        (-2)    /* sent by sigqueue */
+#define SI_TIMER        (-3)    /* a POSIX timer expired */
 #define SI_ASYNCIO      (-4)    /* asynchronous I/O completion */
 #define SI_MESGQ        (-5)    /* a message reached an empty queue */
 #define SI_FROMUSER(sip) ((sip)->si_code <= 0)

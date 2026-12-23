@@ -236,6 +236,7 @@ struct proc {
         uint64_t        p_alarm_ival;   /* its interval, or 0 */
         uint64_t        p_itvalue[2];   /* VIRTUAL, PROF: left, 0 if off */
         uint64_t        p_itival[2];    /* their intervals */
+        struct ptimers  *p_timers;      /* POSIX timers (kern_ptimer.c) */
 
         char            p_comm[PSCOMSIZ];
         char            p_psargs[PSARGSZ];      /* argv at exec, joined */
@@ -328,6 +329,8 @@ int lwp_timeout_ticks(uint64_t, long *);
 int64_t lwp_timeout_start(long);
 void lwp_timeout_stop(int64_t);
 void itimer_exit(struct proc *);
+int sigtoproc_locked(struct proc *, int, const siginfo_t *);
+void ptimer_taken(struct proc *, siginfo_t *);
 
 /* kern_exec.c */
 struct execargs;

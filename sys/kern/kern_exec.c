@@ -59,6 +59,7 @@
 #include <sys/mman.h>
 #include <sys/pathname.h>
 #include <sys/proc.h>
+#include <sys/ptimer.h>
 #include <sys/prtrace.h>
 #include <sys/signal.h>
 #include <sys/stat.h>
@@ -694,6 +695,7 @@ exec_common(const char *path, struct execargs *ea)
         mutex_unlock(&p->p_lock);
         fd_close_exec(p);
         sig_exec(p);
+        ptimer_exit(p);
         md_setregs(l, ivp != NULL ? ieh.e_entry + ibias : entry, sp);
         kmem_free(ph, 2 * EXEC_MAXPHDR * sizeof(*ph));
         kmem_free(line, EXEC_MAXLINE);

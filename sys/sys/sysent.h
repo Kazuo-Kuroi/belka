@@ -66,6 +66,12 @@ sy_call_t sys_msgsys, sys_shmsys, sys_semsys;
 /* kern_time.c */
 sy_call_t sys_clock_gettime, sys_clock_getres, sys_times, sys_yield;
 sy_call_t sys_clock_settime;
+sy_call_t sys_timer_create;
+sy_call_t sys_timer_settime;
+sy_call_t sys_timer_gettime;
+sy_call_t sys_timer_getoverrun;
+sy_call_t sys_timer_delete;
+sy_call_t sys_timer_wait;
 sy_call_t sys_stime;
 /* kern_cred.c */
 sy_call_t sys_setuid, sys_seteuid, sys_setgid, sys_setegid, sys_getuid;

@@ -1002,6 +1002,9 @@ check "proctest" "proctest: 0 failures" /usr/tests/proctest
 # segment, set and queue with the keys 0x1c1-0x1c3, removed by key and
 # by id.
 check "ipctest" "ipctest: 0 failures" /usr/tests/ipctest
+
+# POSIX timers (timertest).
+check "timertest" "timertest: 0 failures" /usr/tests/timertest
 status "ipctest make" 0 /usr/tests/ipctest make
 check "ipcs: one of each" "m 0x000001c1 --rw-r----- 8192
 q 0x000001c3 --rw-r--r-- 65536
