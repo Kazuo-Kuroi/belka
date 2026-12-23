@@ -14,13 +14,16 @@ name="manpages"
 start_cmd="manpages_start"
 stop_cmd=":"
 
+# The base's pages, and the ports' in /opt (which each port's package
+# keeps indexed as it is installed and removed), when not yet indexed.
 manpages_start()
 {
-        directory=/usr/share/man
-        if [ -d "$directory" ] && [ ! -f "$directory/mandoc.db" ]; then
-                echo 'Indexing the manual pages.'
-                /usr/bin/makewhatis "$directory"
-        fi
+        for directory in /usr/share/man /opt/share/man; do
+                if [ -d "$directory" ] && [ ! -f "$directory/mandoc.db" ]; then
+                        echo "Indexing the manual pages in $directory."
+                        /usr/bin/makewhatis "$directory"
+                fi
+        done
 }
 
 load_rc_config $name

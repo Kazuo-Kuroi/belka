@@ -10490,7 +10490,26 @@ outdated, even in a directory that has none; nothing indexes
 (marked "Belka" in `main.c`). utiltest checks that a page in `/opt` is
 found.
 
-**Not done:** HTTP/2 for curl (nghttp2), git's netrc credential
-helpers, and `makewhatis` for `/opt/share/man`, so `apropos` does not
-see the ports' pages yet.
+**Not done:** HTTP/2 for curl (nghttp2) and git's netrc credential
+helper. (`apropos` and the ports' pages: see the next entry.)
+
+## apropos finds the ports' pages (2026-12-22)
+
+`apropos` and `whatis` read mandoc's database, `mandoc.db`, in each
+directory of the manual path; nothing wrote one for `/opt/share/man`.
+
+- **Each package with pages there keeps it up to date.** The fork's
+  hook that writes a package's INSTALL and REMOVE scripts adds, to a
+  package with files in `/opt/share/man`, a step after it is installed
+  and after it is removed: the base's `makewhatis /opt/share/man`,
+  from the root it is installed in. Not an xbps trigger, since Belka
+  has none of Void's; a failure there fails nothing. Packages built
+  before this need building again to have it.
+- **At boot**, `/etc/rc.d/manpages` indexes `/opt/share/man` as it does
+  `/usr/share/man`, when it has pages and no database: pages put there
+  outside xbps.
+
+Checked in a VM with lowdown: nothing before it is installed; after,
+`apropos` and `whatis` find its three pages and `man` shows them with
+no warning; after it is removed, nothing again.
 
