@@ -10490,8 +10490,8 @@ outdated, even in a directory that has none; nothing indexes
 (marked "Belka" in `main.c`). utiltest checks that a page in `/opt` is
 found.
 
-**Not done:** HTTP/2 for curl (nghttp2) and git's netrc credential
-helper. (`apropos` and the ports' pages: see the next entry.)
+**Not done:** git's netrc credential helper. (`apropos` and the ports'
+pages, and curl's HTTP/2: see the next entries.)
 
 ## apropos finds the ports' pages (2026-12-22)
 
@@ -10513,3 +10513,17 @@ Checked in a VM with lowdown: nothing before it is installed; after,
 `apropos` and `whatis` find its three pages and `man` shows them with
 no warning; after it is removed, nothing again.
 
+## curl speaks HTTP/2 (2026-12-22)
+
+- **nghttp2 1.70.0 is a port, its library alone** (`--enable-lib-only`):
+  `libnghttp2` in `/opt`. Its programs (`nghttp`, `nghttpd`, `nghttpx`,
+  `h2load`) need C++, libev and c-ares, and are left out.
+- **curl is built with it** (`--with-nghttp2`), and offers `h2` by ALPN
+  over LibreSSL, falling back to HTTP/1.1 when a server does not take
+  it.
+
+Checked in a VM, against a small HTTP/2 server written for the test
+over libtls and libnghttp2, which offers only `h2`: `curl -V` lists
+HTTP2; curl gets version 2, two requests share one connection, and
+`--http1.1` is refused by that server. Against the HTTP/1 test server
+of phase 4, curl falls back to version 1.
