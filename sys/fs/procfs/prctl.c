@@ -100,6 +100,7 @@ pt_stop_locked(struct proc *p, struct lwp *l, int why, int what, int s)
         pt->pt_what = what;
         pt->pt_lwp = l;
         pt->pt_sel = 0;
+        pt->pt_steplwp = NULL;
         sv_broadcast(&pt->pt_sv);
         spin_unlock(&pt->pt_lock, ps);
         sig_recalc_all(p);
@@ -107,13 +108,31 @@ pt_stop_locked(struct proc *p, struct lwp *l, int why, int what, int s)
         return lwp_park(p, l, s);
 }
 
-/* Whether p's LWPs must park for its tracing. p_siglock held. */
+/*
+ * Whether LWP l of p must park for its tracing: p is stopped or asked to
+ * stop, or another LWP is taking a step (PRSTEP), which only it runs.
+ * p_siglock held.
+ */
 int
-prtrace_parks(const struct proc *p)
+prtrace_parks(const struct proc *p, const struct lwp *l)
 {
         const struct prtrace *pt = PRTRACE(p);
 
-        return pt != NULL && (pt->pt_stopped || pt->pt_dstop);
+        return pt != NULL && (pt->pt_stopped || pt->pt_dstop ||
+            (pt->pt_steplwp != NULL && pt->pt_steplwp != l));
+}
+
+/* LWP l ends: if it was taking a step, the others run again. */
+void
+prtrace_lwp_exit(struct proc *p, struct lwp *l)
+{
+        struct prtrace *pt = PRTRACE(p);
+
+        if (pt != NULL && pt->pt_steplwp == l) {
+                pt->pt_steplwp = NULL;
+                sig_recalc_all(p);
+                sv_broadcast(&p->p_rendezsv);
+        }
 }
 
 /*
@@ -224,9 +243,13 @@ prtrace_fault(int flt, uint64_t addr)
         return cleared;
 }
 
-/* fork: the child traced as the parent is, if PR_FORK is set. */
+/*
+ * fork (call code): the child traced as the parent is, if PR_FORK is
+ * set; if the call's exit is traced, the child stops there too, on its
+ * way to user mode (prtrace_child_start).
+ */
 void
-prtrace_fork(struct proc *parent, struct proc *child)
+prtrace_fork(struct proc *parent, struct proc *child, unsigned int code)
 {
         struct prtrace *ppt = PRTRACE(parent), *pt;
 
@@ -240,7 +263,32 @@ prtrace_fork(struct proc *parent, struct proc *child)
         pt->pt_entry = ppt->pt_entry;
         pt->pt_exit = ppt->pt_exit;
         pt->pt_fault = ppt->pt_fault;
+        if (code < PRMAXSYS && prismember(&pt->pt_exit, code)) {
+                pt->pt_forkexit = (int)code;
+                pt->pt_rval1 = (int64_t)parent->p_pid;
+        }
         child->p_prtrace = pt;
+}
+
+/*
+ * A forked child's first LWP on its way to user mode: the stop at the
+ * fork's exit, with the child's results (the parent's id, and 1).
+ */
+void
+prtrace_child_start(void)
+{
+        struct proc *p = curproc;
+        struct prtrace *pt;
+        int s = spin_lock(&p->p_siglock);
+
+        if ((pt = PRTRACE(p)) != NULL && pt->pt_forkexit != 0) {
+                pt->pt_syscall = pt->pt_forkexit;
+                pt->pt_forkexit = 0;
+                pt->pt_errno = 0;
+                pt->pt_rval2 = 1;       /* pt_rval1: the parent's id */
+                s = pt_stop_locked(p, curlwp, PR_SYSEXIT, pt->pt_syscall, s);
+        }
+        spin_unlock(&p->p_siglock, s);
 }
 
 /*
@@ -369,6 +417,7 @@ pt_clear_locked(struct proc *p, struct prtrace *pt)
         pt->pt_curflt = 0;
         pt->pt_flags &= ~(uint32_t)(PR_FORK | PR_RLC);
         pt->pt_stopped = pt->pt_dstop = 0;
+        pt->pt_steplwp = NULL;
         spin_unlock(&pt->pt_lock, ps);
         sig_recalc_all(p);
         sv_broadcast(&p->p_rendezsv);
@@ -497,8 +546,19 @@ pt_run_locked(struct proc *p, struct prtrace *pt, const struct prrun *run)
 
         if (!pt->pt_stopped)
                 return EBUSY;
+        /*
+         * A step asked for before that ended otherwise (a signal, a
+         * requested stop) is forgotten.
+         */
+        for (struct lwp *o = p->p_lwps; o != NULL; o = o->l_next) {
+                if ((o->l_flags & LW_PRSTEP) != 0) {
+                        o->l_flags &= ~LW_PRSTEP;
+                        md_set_step(o, 0);
+                }
+        }
         /* The chosen LWP's step and resumption, checked before any change. */
-        if (run != NULL && (run->pr_flags & (PRSTEP | PRSVADDR)) != 0) {
+        if (run != NULL &&
+            (run->pr_flags & (PRSTEP | PRSVADDR | PRSOLO)) != 0) {
                 if ((l = pt_lwp_locked(p, pt)) == NULL)
                         return EBUSY;
                 if ((run->pr_flags & PRSVADDR) != 0 &&
@@ -527,6 +587,12 @@ pt_run_locked(struct proc *p, struct prtrace *pt, const struct prrun *run)
         }
         pt->pt_stopped = 0;
         pt->pt_lwp = NULL;
+        /*
+         * A step, or PRSOLO, runs the chosen LWP alone: the others stay
+         * parked until the next stop.
+         */
+        pt->pt_steplwp = run != NULL &&
+            (run->pr_flags & (PRSTEP | PRSOLO)) != 0 ? l : NULL;
         spin_unlock(&pt->pt_lock, ps);
         sig_recalc_all(p);
         sv_broadcast(&p->p_rendezsv);

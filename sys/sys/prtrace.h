@@ -61,6 +61,8 @@ struct prtrace {
         int             pt_curflt;      /* the fault stopped on, until cleared */
         uint64_t        pt_fltaddr;
         int32_t         pt_sel;         /* PIOCSLWP's LWP id; 0: pt_lwp */
+        struct lwp      *pt_steplwp;    /* PRSTEP's LWP, alone running */
+        int             pt_forkexit;    /* a child's fork exit stop, to take */
 };
 
 /* pt_flags beyond PR_FORK and PR_RLC: a tracer who is not the superuser. */
@@ -74,8 +76,10 @@ void prtrace_sysexit(unsigned int, int, const uint64_t *);
 int prtrace_signal(struct proc *, struct lwp *, int, int *);
 int prtrace_userret(struct proc *, struct lwp *, int);
 int prtrace_fault(int, uint64_t);
-int prtrace_parks(const struct proc *);
-void prtrace_fork(struct proc *, struct proc *);
+int prtrace_parks(const struct proc *, const struct lwp *);
+void prtrace_lwp_exit(struct proc *, struct lwp *);
+void prtrace_fork(struct proc *, struct proc *, unsigned int);
+void prtrace_child_start(void);
 void prtrace_detach(struct proc *);
 
 #endif /* _SYS_PRTRACE_H_ */

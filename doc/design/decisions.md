@@ -10608,3 +10608,20 @@ read. dbx's own suite is to be run on Belka next.
 from a job-control stop, so a process stopped through `/proc` could not
 be killed. It now always wakes them (`sig_jobctl`); `lwp_must_park`
 already let them go with SIGKILL pending.
+
+**Found by running dbx's suite on Belka (2026-12-22):**
+- A step now runs only its LWP; the others stay parked until it stops
+  (or exits). Otherwise another thread could run past a breakpoint dbx
+  had taken out to step over. Belka's `PRSOLO` runs the chosen LWP alone
+  in the same way without a step (dbx's `mt_resume_one`). A step left
+  from a run that ended otherwise is forgotten at the next `PIOCRUN`.
+- A forked child that inherits the tracing stops at the fork's exit,
+  as the parent does, with the child's results (the parent's id, and 1),
+  before its first instruction.
+- `PIOCGFPREG` puts XCR0, the parts the image holds, in bytes 464-471,
+  which the processor leaves to software and debuggers read.
+- dbx's suite, whose expected output was made on Linux: 11 of its 21
+  cases on Belka pass, and the rest differ only where mlibc or illumos
+  ld do (addresses, start-up frames, uninitialized locals), except
+  `__thread` variables, which dbx finds through glibc's thread control
+  block, not yet mlibc's.

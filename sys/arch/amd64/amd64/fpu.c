@@ -126,6 +126,13 @@ fpu_sanitize(void *area)
         }
 }
 
+/* The parts XSAVE saves (XCR0); x87 and SSE alone without XSAVE. */
+uint64_t
+fpu_enabled(void)
+{
+        return fpu_use_xsave ? fpu_xcr0 : XCR0_X87 | XCR0_SSE;
+}
+
 size_t
 fpu_area_size(void)
 {

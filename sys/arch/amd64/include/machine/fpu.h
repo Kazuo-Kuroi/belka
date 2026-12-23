@@ -30,6 +30,7 @@ void fpu_save(void *);
 void fpu_restore(void *);
 void fpu_sanitize(void *);
 size_t fpu_area_size(void);
+uint64_t fpu_enabled(void);
 
 /* fpusubr.S */
 void fpu_fxsave(void *);

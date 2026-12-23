@@ -324,8 +324,15 @@ md_set_gregs(struct lwp *l, const int64_t *g)
 void
 md_get_fpregs(const struct lwp *l, void *fp)
 {
+        uint64_t xcr0 = fpu_enabled();
+
         memset(fp, 0, sizeof(fpregset_t));
         memcpy(fp, l->l_fpu, fpu_area_size());
+        /*
+         * The parts the area holds, in bytes the processor leaves to
+         * software (464-471 of the FXSAVE layout), where debuggers look.
+         */
+        memcpy((char *)fp + 464, &xcr0, sizeof(xcr0));
 }
 
 /* /proc's PIOCSFPREG: the same, set, cleaned as setcontext cleans it. */

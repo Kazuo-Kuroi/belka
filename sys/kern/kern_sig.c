@@ -176,7 +176,7 @@ sig_recalc_lwp(struct proc *p, struct lwp *l)
                 return;
         l->l_kthread->kt_sigpend = avail != 0 || l->l_timedout ||
             (l->l_flags & (LW_DESTROY | LW_SUSPREQ)) != 0 || p->p_stopped ||
-            prtrace_parks(p) ||
+            prtrace_parks(p, l) ||
             ((p->p_lwpflags & PL_RENDEZ) != 0 && p->p_rendez != l);
 }
 

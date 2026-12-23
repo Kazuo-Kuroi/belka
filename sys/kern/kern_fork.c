@@ -23,6 +23,7 @@
 #include <sys/prtrace.h>
 #include <sys/spinlock.h>
 #include <sys/sysent.h>
+#include <sys/syscall.h>
 #include <sys/systm.h>
 #include <sys/trace.h>
 #include <sys/vnode.h>
@@ -55,7 +56,7 @@ fork_copy_lwp(struct proc *p, const struct lwp *src, struct lwp *dst)
  * was interrupted in is reissued in both processes.
  */
 static int
-fork_common(int all, uint64_t *rv)
+fork_common(int all, unsigned int code, uint64_t *rv)
 {
         struct lwp *l = curlwp, *cl, *first;
         struct proc *p = l->l_proc;
@@ -81,7 +82,7 @@ fork_common(int all, uint64_t *rv)
                 return EAGAIN;
         }
         cp->p_as = cas;
-        prtrace_fork(p, cp);            /* PR_FORK: traced as the parent */
+        prtrace_fork(p, cp, code);      /* PR_FORK: traced as the parent */
         fd_dup_table(p, cp);
         mutex_lock(&p->p_lock);
         cp->p_cdir = p->p_cdir;
@@ -137,11 +138,11 @@ fork_common(int all, uint64_t *rv)
 int
 sys_fork(const uint64_t *args __unused, uint64_t *rv)
 {
-        return fork_common(1, rv);
+        return fork_common(1, SYS_fork, rv);
 }
 
 int
 sys_fork1(const uint64_t *args __unused, uint64_t *rv)
 {
-        return fork_common(0, rv);
+        return fork_common(0, SYS_fork1, rv);
 }

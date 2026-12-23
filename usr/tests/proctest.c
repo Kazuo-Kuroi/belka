@@ -365,6 +365,33 @@ debug_tests(void)
         CHECK(ioctl(fd, PIOCGREG, regs) == 0 &&
             regs[REG_RSP] == st.pr_reg[REG_RSP]);
 
+        /*
+         * A step runs its LWP alone: the sleeper, stepping, stays in
+         * pause(), and the other stays parked until a requested stop.
+         */
+        id = pl[0].pr_lwpid == st.pr_lwpid ? pl[1].pr_lwpid : pl[0].pr_lwpid;
+        CHECK(ioctl(fd, PIOCSLWP, &id) == 0);
+        {
+                struct prrun run;
+                struct timespec ts = { 0, 50000000 };
+
+                memset(&run, 0, sizeof(run));
+                run.pr_flags = PRSTEP;
+                CHECK(ioctl(fd, PIOCRUN, &run) == 0);
+                nanosleep(&ts, NULL);
+                CHECK(ioctl(fd, PIOCGLWP, pl) == 0);
+                found = 0;
+                for (int i = 0; i < 2; i++)
+                        if (pl[i].pr_lwpid != id &&
+                            (pl[i].pr_flags & PR_STOPPED) != 0)
+                                found = 1;
+                CHECK(found);
+                /* Interrupted, the step ends at the call's return. */
+                CHECK(ioctl(fd, PIOCSTOP, &st) == 0 &&
+                    (st.pr_why == PR_REQUESTED ||
+                    (st.pr_why == PR_FAULTED && st.pr_what == FLTTRACE)));
+        }
+
         kill(pid, SIGKILL);
         close(fd);
         CHECK(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status));

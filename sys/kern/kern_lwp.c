@@ -161,6 +161,8 @@ lwp_user_start(void *arg __unused)
         if (kthread_getclass(curthread) != SCHED_TS)
                 (void)kthread_setclass(curthread, SCHED_TS,
                     TS_NICEWEIGHT(curproc->p_nice));
+        if (curproc->p_prtrace != NULL)
+                prtrace_child_start();
         if (curthread->kt_sigpend)
                 sig_userret();
         user_enter(curlwp->l_tf);
@@ -174,7 +176,7 @@ lwp_must_park(const struct proc *p, const struct lwp *l)
             ((p->p_sigpend | l->l_sigpend) & sigbit(SIGKILL)) != 0)
                 return 0;
         return (l->l_flags & LW_SUSPREQ) != 0 || p->p_stopped ||
-            prtrace_parks(p) ||
+            prtrace_parks(p, l) ||
             ((p->p_lwpflags & PL_RENDEZ) != 0 && p->p_rendez != l);
 }
 
@@ -234,6 +236,7 @@ lwp_exit(void)
                 continue;
         *link = l->l_next;
         sig_lwp_exit_locked(l);
+        prtrace_lwp_exit(p, l);
         p->p_nlwp--;
         p->p_lwpleaving++;
         p->p_ticks += curthread->kt_ticks;

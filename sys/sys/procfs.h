@@ -103,6 +103,7 @@
 #define PRSTEP          0x0040          /* one instruction, then FLTTRACE */
 #define PRSABORT        0x0080          /* abort the call, at its entry */
 #define PRSTOP          0x0100          /* stop again, as PIOCSTOP asks */
+#define PRSOLO          0x1000          /* Belka: the chosen LWP alone runs */
 
 /* A set of system calls: call n is bit n % 64 of word n / 64. */
 #define PRMAXSYS        512
@@ -125,7 +126,8 @@ typedef struct {
 /*
  * PIOCGFPREG's and PIOCSFPREG's argument: <sys/ucontext.h>'s fpregset_t,
  * the XSAVE image (the FXSAVE layout first), zeros past what the
- * processor saves.
+ * processor saves. PIOCGFPREG puts the parts it holds (XCR0) in bytes
+ * 464-471, which the processor leaves to software.
  */
 #define PRFPREGSZ       1024
 typedef struct {
@@ -165,8 +167,9 @@ struct prstatus {
 };
 
 /*
- * PIOCRUN's argument; 0 for none of it. PRSTEP and PRSVADDR act on the
- * chosen LWP.
+ * PIOCRUN's argument; 0 for none of it. PRSTEP, PRSVADDR and PRSOLO act
+ * on the chosen LWP; with PRSTEP or PRSOLO it alone runs, the others
+ * staying stopped until the next stop.
  */
 struct prrun {
         uint64_t        pr_flags;       /* PRCSIG ... */
