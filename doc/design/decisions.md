@@ -10716,3 +10716,81 @@ limit, stale ids, fork and exec.
 
 **Not yet:** timers on the CPU-time clocks; `SIGEV_THREAD_ID`; a timer
 that follows a change of the time of day.
+
+## Priorities, priocntl, load averages and the process limit (2026-12-23)
+
+The kernel had time-sharing, round-robin and FIFO classes, but a user
+program could only `nice` itself: `renice` changed nothing, and the
+fixed-priority classes were for kernel threads alone. Now:
+
+**setpriority and getpriority** (282, 283) act on a process, a process
+group or a user's processes, as POSIX has them. The superuser may set
+any; another caller only processes whose real or effective user is its
+own real or effective user (else `EPERM`), and may only raise their nice
+value (else `EACCES`). getpriority gives the least nice value of those
+named. NetBSD's `renice` works over them unchanged. `p_nice` is now
+under `p_siglock`, since setpriority walks the process tree under
+`proctree_lock`, which `p_lock` does not follow.
+
+**priocntl** (112, SVR4's number) is the System V interface to the
+classes: `PC_GETCID`, `PC_GETCLINFO`, `PC_SETPARMS` and `PC_GETPARMS`,
+over the id types of `waitid` plus `P_CID`, `P_UID` and `P_GID`. It has
+three classes: SYS (the kernel's, not settable), TS and RT.
+
+- TS's user priority, -20 to 20, is the nice value turned round
+  (`NZERO` less it); its user priority limit is the most a process may
+  raise it to, and only the superuser raises the limit.
+- RT's priorities, 0 to 55, sit above every time-sharing priority and
+  below `PRI_KERNEL`. Only the superuser enters RT or changes RT
+  parameters. A quantum of `RT_TQINF` puts the process in the kernel's
+  FIFO class, anything else in round robin.
+- *A finite quantum is the system slice* (10 ticks) whatever is asked;
+  `PC_GETPARMS` reports the slice. Per-process quanta wait until
+  something needs them.
+
+The class and priority are the process's (`p_schedcls`, `p_rtpri`,
+`p_tsuprilim`, under `p_siglock`), inherited by fork and by new LWPs,
+and kept across exec. A change is taken up by each LWP lazily: it bumps
+`p_schedgen`, and an LWP whose `l_schedgen` differs re-enters its class
+on its way back to user mode (`userret`), so a running thread is never
+moved between class queues by another CPU. Returning from RT to TS, an
+LWP joins a sibling's time-sharing job, its own empty job freed once the
+spinlock is dropped.
+
+libc's `sched_setscheduler`, `sched_getscheduler`, `sched_setparam`,
+`sched_getparam` and the min and max calls are built on priocntl:
+`SCHED_OTHER` is TS, `SCHED_RR` and `SCHED_FIFO` RT. `<sys/priocntl.h>`,
+`<sys/tspriocntl.h>` and `<sys/rtpriocntl.h>` are Belka's own.
+`priocntl(1)` lists the classes (`-l`), shows (`-d`) and sets (`-s`)
+processes' parameters, and runs a command in a class (`-e`).
+
+**Load averages.** A callout every five seconds folds the number of
+user threads running or ready to run into the 1, 5 and 15 minute
+averages, in fixed point with 11 fraction bits, decayed by e^(-5/60),
+e^(-5/300) and e^(-5/900). `getloadavg` (284) returns them; libc's
+`getloadavg(3)` scales them. Kernel threads are not counted. `uptime`
+and `w` are Belka's own: the time up is `CLOCK_MONOTONIC`'s, the users
+are utmpx's, and `w`'s idle time is the terminal's access time, its
+command the newest process with that controlling terminal.
+
+**RLIMIT_NPROC** (7) limits the processes a real user may have. Each
+user's count is kept in a small hash under its own lock, moved when a
+process is made or freed and when its real user changes; a zombie still
+counts until it is reaped. fork and sproc refuse with `EAGAIN` at the
+limit, unless the caller is the superuser. The default, soft and hard,
+is 4096, a quarter of the process table. mksh calls it `ulimit -p`,
+zsh `ulimit -u` (its configuration now says it has it), tcsh
+`limit maxproc`.
+
+**Fixed on the way.** mlibc's `getpriority` returned 0, not -1, on an
+error; it now returns -1 with errno set. mksh's and tcsh's objects now
+depend on the sysroot, so a new libc header rebuilds them.
+
+Tested by `priotest` (setpriority on processes, groups and users with
+their permissions; priocntl and sched_* for TS and RT, inherited by
+fork and threads, and back; the load average under three busy children;
+the process limit, zombies included) and utiltest's checks of renice,
+priocntl, uptime, w and the shells' process limit.
+
+Not yet: per-process RT quanta; counting kernel threads in the load
+average; `who`.

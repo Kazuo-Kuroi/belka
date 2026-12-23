@@ -91,6 +91,25 @@ kthread_alloc(const char *name, int pri)
         return kt;
 }
 
+/*
+ * The threads of LWPs that are running or runnable, for the load
+ * average (kern_loadavg.c). Kernel threads, the idle threads among
+ * them, are not counted.
+ */
+unsigned int
+kthread_nrunnable(void)
+{
+        unsigned int n = 0;
+        int s = spin_lock(&allthreads_lock);
+
+        for (struct kthread *kt = allthreads; kt != NULL; kt = kt->kt_allnext)
+                if (kt->kt_lwp != NULL &&
+                    (kt->kt_state == KT_ONPROC || kt->kt_state == KT_RUN))
+                        n++;
+        spin_unlock(&allthreads_lock, s);
+        return n;
+}
+
 static void
 kthread_free(struct kthread *kt)
 {

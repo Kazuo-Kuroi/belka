@@ -92,6 +92,8 @@ void ts_init(void);
 void ts_redistribute(void);
 int ts_join(struct kthread *, struct kthread *);
 int ts_setweight(struct kthread *, int);
+void *ts_join_defer(struct kthread *, struct kthread *);
+void ts_job_free(void *);
 
 /* The effective priority from base, inheritance, and boost. */
 void sched_recompute(struct kthread *);

@@ -32,6 +32,10 @@
 #include <sys/shm.h>
 #include <sys/sem.h>
 #include <sys/msg.h>
+#include <sys/priocntl.h>
+#include <sys/resource.h>
+#include <sys/tspriocntl.h>
+#include <sys/rtpriocntl.h>
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/mount.h>

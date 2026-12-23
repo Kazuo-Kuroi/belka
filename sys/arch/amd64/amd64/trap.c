@@ -28,6 +28,7 @@
 #include <sys/fault.h>
 #include <sys/kthread.h>
 #include <sys/proc.h>
+#include <sys/priocntl.h>
 #include <sys/prtrace.h>
 #include <sys/signal.h>
 #include <sys/syscall.h>
@@ -282,6 +283,8 @@ userret(void)
         sched_preempt_check();
         if (curlwp != NULL)
                 sproc_userret();
+        if (curlwp != NULL && curlwp->l_schedgen != curproc->p_schedgen)
+                sched_lwp_sync(curlwp);
         if (curlwp != NULL && curproc->p_cpucheck != 0 &&
             lbolt >= curproc->p_cpucheck)
                 rlimit_cpu_check();

@@ -103,6 +103,7 @@ cred_setproc(struct proc *p, struct cred *cr)
         old = p->p_cred;
         p->p_cred = cr;
         spin_unlock(&p->p_crlock, s);
+        uid_nproc_move(old->cr_ruid, cr->cr_ruid);
         crfree(old);
 }
 

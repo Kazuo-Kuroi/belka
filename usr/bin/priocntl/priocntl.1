@@ -1,0 +1,141 @@
+.\" Copyright (c) 2026 Setsuna Software L.C.
+.\" Created: 2026-12-23
+.\" SPDX-License-Identifier: MIT
+.Dd December 23, 2026
+.Dt PRIOCNTL 1
+.Os Belka
+.Sh NAME
+.Nm priocntl
+.Nd show or set processes' scheduling classes and parameters
+.Sh SYNOPSIS
+.Nm
+.Fl l
+.Nm
+.Fl d
+.Op Fl i Ar idtype
+.Op Ar idlist
+.Nm
+.Fl s
+.Op Fl c Ar class
+.Op Ar class options
+.Op Fl i Ar idtype
+.Op Ar idlist
+.Nm
+.Fl e
+.Op Fl c Ar class
+.Op Ar class options
+.Ar command
+.Op Ar argument ...
+.Sh DESCRIPTION
+.Nm
+works with the scheduling classes processes run in, through
+.Xr priocntl 2 .
+There are two a process may be in:
+.Bl -tag -width Ds
+.It Sy TS
+Time sharing, the default: processes share the processors fairly, by
+weight.
+A process's user priority,
+.Ar upri ,
+is its nice value turned round,
+.Dv NZERO
+less the nice value, from \-20 to 20; higher is more favoured.
+Its user priority limit,
+.Ar uprilim ,
+is the most it may raise its user priority to.
+.It Sy RT
+Real time: a fixed priority, from 0 to 55, above every time-sharing
+process and below the kernel's own threads.
+Processes of equal priority share the processor by the system's time
+slice, unless their quantum is infinite, when each keeps it until it
+blocks or yields.
+Only the superuser may put a process in
+.Sy RT
+or change its parameters there.
+.El
+.Pp
+The modes are:
+.Bl -tag -width Ds
+.It Fl l
+List the classes, with their ranges.
+.It Fl d
+Show the class and parameters of each process named, time-sharing ones
+first.
+.It Fl s
+Set the class and parameters of each process named.
+Without
+.Fl c ,
+a process keeps its class and only the parameters given change.
+.It Fl e
+Run
+.Ar command
+in the class and with the parameters given.
+.El
+.Pp
+.Ar idtype
+says what the ids in
+.Ar idlist
+are:
+.Cm pid
+(the default),
+.Cm ppid ,
+.Cm pgid ,
+.Cm sid ,
+.Cm class
+(by name),
+.Cm uid ,
+.Cm gid ,
+or
+.Cm all .
+With no
+.Ar idlist ,
+the id is
+.Nm Ns 's
+own of that type.
+.Pp
+The class options are, for
+.Sy TS :
+.Bl -tag -width Ds
+.It Fl m Ar uprilim
+The user priority limit.
+Only the superuser may raise it.
+.It Fl p Ar upri
+The user priority, at most the limit.
+.El
+.Pp
+and for
+.Sy RT :
+.Bl -tag -width Ds
+.It Fl p Ar pri
+The priority, 0 by default.
+.It Fl t Ar quantum
+The time quantum, in units of
+.Ar res
+a second;
+.Cm inf
+for an infinite one.
+A finite quantum is the system's slice.
+.It Fl r Ar res
+The units of
+.Fl t ,
+1000 (milliseconds) by default.
+.El
+.Sh EXIT STATUS
+0 on success, 1 if a process could not be shown or set, 2 for a mistake
+in the command.
+With
+.Fl e ,
+the command's status, or 126 or 127 if it could not be run.
+.Sh EXAMPLES
+Run a command at real-time priority 10, never sliced:
+.Pp
+.Dl # priocntl -e -c RT -p 10 -t inf ./control-loop
+.Pp
+Make every process of a user less favoured:
+.Pp
+.Dl $ priocntl -s -c TS -p -10 -i uid 1001
+.Sh SEE ALSO
+.Xr nice 1 ,
+.Xr renice 1 ,
+.Xr priocntl 2 ,
+.Xr sched_setscheduler 3

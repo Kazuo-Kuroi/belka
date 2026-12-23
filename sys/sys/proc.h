@@ -87,6 +87,7 @@ struct lwp {
         siginfo_t       l_siginfo[NSIG];
         k_sigset_t      l_sigwait;      /* awaited in sigwait */
         int             l_timedout;     /* a timed wait ran out */
+        uint32_t        l_schedgen;     /* p_schedgen taken up */
 };
 
 /* l_flags */
@@ -201,7 +202,12 @@ struct proc {
         struct vnode    *p_cdir;
         struct vnode    *p_rdir;        /* NULL: the system root */
         mode_t          p_cmask;
-        int             p_nice;         /* 0 to 2 * NZERO - 1 (p_lock) */
+        int             p_nice;         /* 0 to 2 * NZERO - 1 (p_siglock) */
+        /* Scheduling class (kern_priocntl.c), under p_siglock. */
+        int             p_schedcls;     /* SCHED_TS, SCHED_RR, SCHED_FIFO */
+        int             p_rtpri;        /* RR, FIFO: 0 to RT_MAXPRI */
+        int             p_tsuprilim;    /* TS: ts_uprilim */
+        uint32_t        p_schedgen;     /* bumped at a class change */
         struct rlimit   p_rlimit[RLIM_NLIMITS];
         /* lbolt of the next processor time check, 0 for none; racy reads. */
         volatile uint64_t p_cpucheck;

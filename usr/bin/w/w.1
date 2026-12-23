@@ -1,0 +1,46 @@
+.\" Copyright (c) 2026 Setsuna Software L.C.
+.\" Created: 2026-12-23
+.\" SPDX-License-Identifier: MIT
+.Dd December 23, 2026
+.Dt W 1
+.Os Belka
+.Sh NAME
+.Nm w ,
+.Nm uptime
+.Nd who is logged in and what they are doing; how long the system has been up
+.Sh SYNOPSIS
+.Nm w
+.Op Fl h
+.Op Ar user
+.Nm uptime
+.Sh DESCRIPTION
+.Nm uptime
+writes one line: the time of day, how long the system has been up, how
+many users are logged in, and the load averages over the last one, five
+and fifteen minutes \(em the number of processes' threads running or
+waiting to run, averaged.
+.Pp
+.Nm w
+writes that line, then one for each user logged in (or only
+.Ar user ) :
+the login name, the terminal, where the login came from, when it was
+made, how long since the terminal was last read from, and the command
+running there most recently started.
+.Bl -tag -width Ds
+.It Fl h
+Leave out the first line and the column headings.
+.El
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa /var/adm/utmpx
+The users logged in.
+.It Pa /proc/pinfo
+The processes, for what each terminal runs.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh SEE ALSO
+.Xr ps 1 ,
+.Xr who 1 ,
+.Xr getloadavg 3 ,
+.Xr utmpx 5

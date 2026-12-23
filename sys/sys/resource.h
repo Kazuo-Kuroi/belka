@@ -23,7 +23,8 @@
 #define RLIMIT_NOFILE   5       /* open files */
 #define RLIMIT_VMEM     6       /* mapped address space, bytes */
 #define RLIMIT_AS       RLIMIT_VMEM
-#define RLIM_NLIMITS    7
+#define RLIMIT_NPROC    7       /* processes of the real user id */
+#define RLIM_NLIMITS    8
 
 typedef uint64_t        rlim_t;
 
@@ -74,6 +75,13 @@ struct proc;
 void rlimit_init(struct proc *);
 rlim_t rlimit_cur(struct proc *, int);
 void rlimit_cpu_check(void);
+void uid_nproc_move(uint32_t, uint32_t);
+int nproc_check(struct proc *);
+
+/* No uid, to uid_nproc_move: a process made or freed. */
+#define UID_NONE        ((uint32_t)-1)
+/* The default limit on a user's processes, the superuser exempt. */
+#define NPROC_DEFAULT   4096
 
 #endif /* _KERNEL */
 

@@ -60,6 +60,8 @@ MI_SRCS         := sys/kern/init_main.c \
                    sys/kern/sys_sem.c \
                    sys/kern/sys_msg.c \
                    sys/kern/kern_ptimer.c \
+                   sys/kern/kern_priocntl.c \
+                   sys/kern/kern_loadavg.c \
                    sys/kern/tty.c \
                    sys/kern/tty_pty.c \
                    sys/kern/strhead.c \

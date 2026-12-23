@@ -1005,6 +1005,16 @@ check "ipctest" "ipctest: 0 failures" /usr/tests/ipctest
 
 # POSIX timers (timertest).
 check "timertest" "timertest: 0 failures" /usr/tests/timertest
+
+# Priorities, priocntl, the load average and RLIMIT_NPROC (priotest);
+# priocntl, uptime and w; the shells' process limits.
+check "priotest" "priotest: 0 failures" /usr/tests/priotest
+check "priocntl -l" "SYS TS RT" sh -c 'priocntl -l | awk "/^[A-Z]+ [(]/ { printf \"%s%s\", s, \$1; s = \" \" }"'
+check "priocntl -e" "7 RT_TQINF" sh -c 'priocntl -e -c RT -p 7 -t inf sh -c "priocntl -d \$\$" | awk "NR == 3 { print \$2, \$3 }"'
+check "priocntl -s" "-4" sh -c 'sleep 5 & priocntl -s -c TS -p -4 $!; priocntl -d $! | awk "NR == 3 { print \$3 }"; kill $!'
+status "uptime" 0 sh -c 'uptime | grep -q " up .* load average: [0-9]*\.[0-9][0-9], [0-9]*\.[0-9][0-9], [0-9]*\.[0-9][0-9]$"'
+check "w -h" "0" sh -c 'w -h | awk "/^USER/ { n++ } END { print n + 0 }"'
+check "ulimit: processes" "4096 30" sh -c 'echo $(ulimit -p) $(ulimit -p 30; ulimit -p)'
 status "ipctest make" 0 /usr/tests/ipctest make
 check "ipcs: one of each" "m 0x000001c1 --rw-r----- 8192
 q 0x000001c3 --rw-r--r-- 65536
@@ -1165,7 +1175,7 @@ status "par -i" 0 sh -c 'par -i -o pr4 /bin/sh -c "/bin/true; echo" >/dev/null &
 status "par -p" 0 sh -c '/bin/sleep 2 & p=$!; par -s -SS -o pr5 -p $p && grep -q "exit, status" pr5'
 status "par: the system refused" 1 su test -c 'par -s -S -t 1 -o /dev/null' </dev/null
 check "nohup" "ok" sh -c 'nohup sh -c "echo ok" 2>/dev/null; cat nohup.out 2>/dev/null || true'
-status "renice" 0 sh -c 'sleep 5 & renice -n 5 -p $! >/dev/null; kill $!'
+check "renice" "-5" sh -c 'sleep 5 & renice -n 5 -p $! >/dev/null; priocntl -d $! | awk "NR == 3 { print \$3 }"; kill $!'
 status "sync" 0 sync
 
 # Swap, on the boot test's scratch disk vd3: added, listed, refused a

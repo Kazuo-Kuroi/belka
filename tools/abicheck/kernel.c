@@ -21,6 +21,8 @@
 #include <sys/sem.h>
 #include <sys/msg.h>
 #include <sys/ptimer.h>
+#include <sys/priocntl.h>
+#include <sys/resource.h>
 #include <sys/errno.h>
 #include <sys/fcntl.h>
 #include <sys/flock.h>

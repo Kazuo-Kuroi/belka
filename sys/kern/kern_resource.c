@@ -23,6 +23,10 @@
  * - RLIMIT_VMEM: mmap and the break may not make the mapped total pass
  *   it.
  * - RLIMIT_CORE is kept, for when there are core files.
+ * - RLIMIT_NPROC: fork and sproc fail with EAGAIN once the real user id
+ *   has that many processes (zombies too), unless the caller is the
+ *   superuser. The counts per user are kept below (uid_nproc_move),
+ *   from proc_alloc, proc_free and a change of real user id.
  *
  * Only the superuser may raise a hard limit.
  */
@@ -32,11 +36,13 @@
 
 #include <sys/cred.h>
 #include <sys/errno.h>
+#include <sys/kmem.h>
 #include <sys/param.h>
 #include <sys/proc.h>
 #include <sys/resource.h>
 #include <sys/schedclass.h>
 #include <sys/signal.h>
+#include <sys/spinlock.h>
 #include <sys/sysent.h>
 #include <sys/systm.h>
 
@@ -53,7 +59,98 @@ rlimit_init(struct proc *p)
         p->p_rlimit[RLIMIT_STACK].rlim_cur = VM_STACK_SIZE;
         p->p_rlimit[RLIMIT_NOFILE].rlim_cur = NOFILE_MAX;
         p->p_rlimit[RLIMIT_NOFILE].rlim_max = NOFILE_MAX;
+        p->p_rlimit[RLIMIT_NPROC].rlim_cur = NPROC_DEFAULT;
+        p->p_rlimit[RLIMIT_NPROC].rlim_max = NPROC_DEFAULT;
         p->p_cpucheck = 0;
+}
+
+/* --- Processes per user --- */
+
+#define UIDHASH         64
+
+struct uidcount {
+        struct uidcount *uc_next;
+        uid_t           uc_uid;
+        unsigned int    uc_nproc;
+};
+
+static struct spinlock uid_lock = SPINLOCK_INITIALIZER("uidcount");
+static struct uidcount *uid_hash[UIDHASH];
+
+static struct uidcount **
+uid_find_locked(uid_t uid)
+{
+        struct uidcount **link = &uid_hash[uid % UIDHASH];
+
+        while (*link != NULL && (*link)->uc_uid != uid)
+                link = &(*link)->uc_next;
+        return link;
+}
+
+/*
+ * A process moves from user id from to user id to (its real one), or is
+ * made (from UID_NONE) or freed (to UID_NONE). Thread context.
+ */
+void
+uid_nproc_move(uid_t from, uid_t to)
+{
+        struct uidcount *spare = NULL, *gone = NULL, **link;
+        int s;
+
+        if (from == to)
+                return;
+        if (to != UID_NONE)
+                spare = kmem_alloc(sizeof(*spare), KM_SLEEP);
+        s = spin_lock(&uid_lock);
+        if (from != UID_NONE && *(link = uid_find_locked(from)) != NULL &&
+            --(*link)->uc_nproc == 0) {
+                gone = *link;
+                *link = gone->uc_next;
+        }
+        if (to != UID_NONE) {
+                if (*(link = uid_find_locked(to)) == NULL) {
+                        spare->uc_uid = to;
+                        spare->uc_nproc = 0;
+                        spare->uc_next = NULL;
+                        *link = spare;
+                        spare = NULL;
+                }
+                (*link)->uc_nproc++;
+        }
+        spin_unlock(&uid_lock, s);
+        if (spare != NULL)
+                kmem_free(spare, sizeof(*spare));
+        if (gone != NULL)
+                kmem_free(gone, sizeof(*gone));
+}
+
+static unsigned int
+uid_nproc(uid_t uid)
+{
+        struct uidcount *uc;
+        unsigned int n;
+        int s = spin_lock(&uid_lock);
+
+        uc = *uid_find_locked(uid);
+        n = uc != NULL ? uc->uc_nproc : 0;
+        spin_unlock(&uid_lock, s);
+        return n;
+}
+
+/*
+ * Before fork or sproc makes a process for p: EAGAIN if p's real user
+ * has as many as its RLIMIT_NPROC allows. The superuser is exempt.
+ */
+int
+nproc_check(struct proc *p)
+{
+        struct cred *cr = CRED();
+
+        if (CRED_ISROOT(cr) || cr->cr_ruid == 0)
+                return 0;
+        if ((rlim_t)uid_nproc(cr->cr_ruid) >= rlimit_cur(p, RLIMIT_NPROC))
+                return EAGAIN;
+        return 0;
 }
 
 /* p's soft limit for resource which. */
@@ -192,11 +289,11 @@ int
 sys_nice(const uint64_t *args, uint64_t *rv)
 {
         struct proc *p = curproc;
-        int incr = (int)args[0], n;
+        int incr = (int)args[0], n, s;
 
         if (incr < 0 && !CRED_ISROOT(CRED()))
                 return EPERM;
-        mutex_lock(&p->p_lock);
+        s = spin_lock(&p->p_siglock);
         n = p->p_nice + (incr < -2 * NZERO ? -2 * NZERO :
             incr > 2 * NZERO ? 2 * NZERO : incr);
         if (n < 0)
@@ -204,16 +301,10 @@ sys_nice(const uint64_t *args, uint64_t *rv)
         if (n > 2 * NZERO - 1)
                 n = 2 * NZERO - 1;
         p->p_nice = n;
-        mutex_unlock(&p->p_lock);
-        /* The LWPs share one job: setting the weight through one is enough. */
-        {
-                int s = spin_lock(&p->p_siglock);
-
-                if (p->p_lwps != NULL && p->p_lwps->l_kthread != NULL)
-                        (void)ts_setweight(p->p_lwps->l_kthread,
-                            TS_NICEWEIGHT(n));
-                spin_unlock(&p->p_siglock, s);
-        }
+        for (struct lwp *l = p->p_lwps; l != NULL; l = l->l_next)
+                if (l->l_kthread != NULL)
+                        (void)ts_setweight(l->l_kthread, TS_NICEWEIGHT(n));
+        spin_unlock(&p->p_siglock, s);
         rv[0] = (uint64_t)(int64_t)(n - NZERO);
         return 0;
 }

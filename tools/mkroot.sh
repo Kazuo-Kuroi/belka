@@ -161,6 +161,9 @@ install_prog getopt usr/bin/getopt
 install_prog nproc usr/bin/nproc
 install_prog ipcs usr/bin/ipcs
 install_prog ipcrm usr/bin/ipcrm
+install_prog priocntl usr/bin/priocntl
+install_prog w usr/bin/w
+ln "$src/usr/bin/w" "$src/usr/bin/uptime"
 install_prog signify usr/bin/signify
 for name in alternatives checkvers create dgraph digest fbulk fetch install \
     pkgdb query reconfigure remove rindex uhelper; do
@@ -509,11 +512,12 @@ ln "$src/usr/share/man/man1/dig.1" "$src/usr/share/man/man1/drill.1"
 for name in usermod userdel groupadd groupmod groupdel acctrecover; do
         ln "$src/usr/share/man/man8/useradd.8" "$src/usr/share/man/man8/$name.8"
 done
-cp usr/bin/chsh/chsh.1 usr/bin/getopt/getopt.1 usr/bin/nproc/nproc.1 usr/bin/ipcs/ipcs.1 usr/bin/ipcrm/ipcrm.1 contrib/netbsd/usr.bin/gzip/gzip.1 \
+cp usr/bin/chsh/chsh.1 usr/bin/getopt/getopt.1 usr/bin/nproc/nproc.1 usr/bin/ipcs/ipcs.1 usr/bin/ipcrm/ipcrm.1 usr/bin/priocntl/priocntl.1 usr/bin/w/w.1 contrib/netbsd/usr.bin/gzip/gzip.1 \
     contrib/openbsd/usr.bin/signify/signify.1 \
     usr/bin/audioplay/audioplay.1 usr/bin/audioctl/audioctl.1 \
     contrib/netbsd/usr.bin/diff/diff.1 contrib/netbsd/usr.bin/patch/patch.1 \
     "$src/usr/share/man/man1/"
+ln "$src/usr/share/man/man1/w.1" "$src/usr/share/man/man1/uptime.1"
 for name in gunzip gzcat zcat; do
         ln "$src/usr/share/man/man1/gzip.1" "$src/usr/share/man/man1/$name.1"
 done
@@ -615,6 +619,7 @@ if [ $test -eq 1 ]; then
         install_prog proctest usr/tests/proctest
         install_prog ipctest usr/tests/ipctest
         install_prog timertest usr/tests/timertest
+        install_prog priotest usr/tests/priotest
         install_prog pcitest usr/tests/pcitest
         install_prog inputtest usr/tests/inputtest
         install_prog shmtest usr/tests/shmtest

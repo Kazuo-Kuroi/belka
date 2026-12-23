@@ -232,7 +232,7 @@
 /* #undef HAVE_RLIMIT_MSGQUEUE */
 /* #undef HAVE_RLIMIT_NICE */
 #define HAVE_RLIMIT_NOFILE 1
-/* #undef HAVE_RLIMIT_NPROC */
+#define HAVE_RLIMIT_NPROC 1
 /* #undef HAVE_RLIMIT_NPTS */
 /* #undef HAVE_RLIMIT_NTHR */
 /* #undef HAVE_RLIMIT_POSIXLOCKS */

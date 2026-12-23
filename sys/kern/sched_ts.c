@@ -189,6 +189,38 @@ ts_join(struct kthread *kt, struct kthread *leader)
         return 0;
 }
 
+/*
+ * ts_join, for a caller holding a spin lock (kern_priocntl.c): kt's old
+ * job, if it emptied, is returned for ts_job_free to free after it is
+ * dropped. NULL if there is none or kt could not join.
+ */
+void *
+ts_join_defer(struct kthread *kt, struct kthread *leader)
+{
+        struct tsjob *old;
+        int s, empty;
+
+        if (kt->kt_class != &ts_class || leader->kt_class != &ts_class ||
+            kt == leader)
+                return NULL;
+        s = thread_lock(kt);
+        (void)spin_lock(&wt_lock);
+        old = kt->kt_job;
+        empty = ts_unlink(kt);
+        kt->kt_job = leader->kt_job;
+        ts_link(kt->kt_job, kt);
+        spin_unlock(&wt_lock, 0);
+        thread_unlock(kt, s);
+        return empty ? old : NULL;
+}
+
+void
+ts_job_free(void *job)
+{
+        if (job != NULL)
+                kmem_zone_free(tsjob_zone, job);
+}
+
 /* Put job on the active list. kt_lock of one of its threads is held. */
 static void
 ts_activate(struct tsjob *job)

@@ -34,6 +34,7 @@
 #include <sys/prtrace.h>
 #include <sys/schedclass.h>
 #include <sys/sem.h>
+#include <sys/loadavg.h>
 #include <sys/ptimer.h>
 #include <sys/signal.h>
 #include <sys/socket.h>
@@ -90,6 +91,7 @@ proc_init(void)
         sock_init();
         epoll_init();
         mqueue_init();
+        loadavg_init();
         ipc_init();
         mutex_init(&proc0.p_lock, "proc");
         fd_init_table(&proc0);
@@ -174,8 +176,12 @@ proc_alloc(struct proc *parent)
         p->p_stat = SIDL;
         spinlock_init(&p->p_crlock, "cred");
         p->p_cred = cred_getproc(parent);
+        uid_nproc_move(UID_NONE, p->p_cred->cr_ruid);
         p->p_cmask = parent->p_cmask;
         p->p_nice = parent->p_nice;
+        p->p_schedcls = parent->p_schedcls;
+        p->p_rtpri = parent->p_rtpri;
+        p->p_tsuprilim = parent->p_tsuprilim;
         {
                 struct timespec ts;
 
@@ -238,6 +244,7 @@ proc_free(struct proc *p)
         pidfd_free(p);                  /* its descriptors: gone */
         if (p->p_fdt != NULL)
                 fd_close_all(p);
+        uid_nproc_move(p->p_cred->cr_ruid, UID_NONE);
         crfree(p->p_cred);
         ptimer_free(p);
         kmem_zone_free(proc_zone, p);

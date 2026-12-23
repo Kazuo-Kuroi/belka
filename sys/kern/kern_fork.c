@@ -64,6 +64,8 @@ fork_common(int all, unsigned int code, uint64_t *rv)
         struct as *cas;
         int rendez = 0, error;
 
+        if ((error = nproc_check(p)) != 0)
+                return error;
         if (all && p->p_nlwp > 1) {
                 if ((error = lwp_rendezvous()) != 0)
                         return error == EINTR ? EINTR : EAGAIN;

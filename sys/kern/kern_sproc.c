@@ -278,6 +278,8 @@ sproc_create(const uint64_t *args, uint64_t *rv, int supplied)
 
         if (top == 0 && len != (size_t)-1 && len < 8192)
                 return EINVAL;
+        if ((error = nproc_check(p)) != 0)
+                return error;
         if (args[5] != 0 && (error = copyin((const void *)args[5],
             &private, sizeof(private))) != 0)
                 return error;

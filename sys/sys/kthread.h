@@ -147,6 +147,7 @@ void kthread_bind(int);
 void kthread_start(struct kthread *);
 void kthread_reap(struct kthread *);
 struct kthread *kthread_alloc_idle(struct cpu_info *, vaddr_t);
+unsigned int kthread_nrunnable(void);
 
 /* Statistics. */
 unsigned int kthread_count(void);

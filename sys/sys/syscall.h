@@ -90,6 +90,7 @@
 #define SYS_statvfs     103
 #define SYS_fstatvfs    104
 #define SYS_waitsys     107
+#define SYS_priocntl    112     /* System V's */
 #define SYS_mmap        115
 #define SYS_mprotect    116
 #define SYS_munmap      117
@@ -206,7 +207,10 @@
 #define SYS_timer_getoverrun 279
 #define SYS_timer_delete 280
 #define SYS_timer_wait  281     /* Belka's: libc's SIGEV_THREAD */
+#define SYS_setpriority 282     /* Belka's numbers */
+#define SYS_getpriority 283
+#define SYS_getloadavg  284     /* Belka's: fixed point, FSCALE */
 
-#define NSYSCALL        282     /* table size: UnixWare's 210, and Belka's */
+#define NSYSCALL        285     /* table size: UnixWare's 210, and Belka's */
 
 #endif /* _SYS_SYSCALL_H_ */

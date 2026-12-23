@@ -72,6 +72,10 @@ sy_call_t sys_timer_gettime;
 sy_call_t sys_timer_getoverrun;
 sy_call_t sys_timer_delete;
 sy_call_t sys_timer_wait;
+sy_call_t sys_priocntl;
+sy_call_t sys_setpriority;
+sy_call_t sys_getpriority;
+sy_call_t sys_getloadavg;
 sy_call_t sys_stime;
 /* kern_cred.c */
 sy_call_t sys_setuid, sys_seteuid, sys_setgid, sys_setegid, sys_getuid;

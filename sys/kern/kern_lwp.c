@@ -39,6 +39,7 @@
 #include <sys/lwp.h>
 #include <sys/param.h>
 #include <sys/proc.h>
+#include <sys/priocntl.h>
 #include <sys/prtrace.h>
 #include <sys/schedclass.h>
 #include <sys/signal.h>
@@ -158,9 +159,7 @@ lwp_run(struct lwp *l)
 void
 lwp_user_start(void *arg __unused)
 {
-        if (kthread_getclass(curthread) != SCHED_TS)
-                (void)kthread_setclass(curthread, SCHED_TS,
-                    TS_NICEWEIGHT(curproc->p_nice));
+        sched_lwp_sync(curlwp);
         if (curproc->p_prtrace != NULL)
                 prtrace_child_start();
         if (curthread->kt_sigpend)
