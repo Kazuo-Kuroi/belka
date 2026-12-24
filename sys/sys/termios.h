@@ -98,6 +98,8 @@ typedef uint32_t        speed_t;
 #define CLOCAL          0004000
 #define CIBAUD          03600000
 #define IBSHIFT         16
+#define CBAUDEXT        010000000       /* speed codes 16-31 */
+#define CIBAUDEXT       020000000
 
 /* c_lflag */
 #define ISIG            0000001
@@ -116,7 +118,11 @@ typedef uint32_t        speed_t;
 #define PENDIN          0040000
 #define IEXTEN          0100000
 
-/* Speeds, in CBAUD. */
+/*
+ * Speeds, as speed_t codes. Codes 0-15 are CBAUD itself; codes 16-31
+ * are kept as CBAUDEXT and the code's low four bits in CBAUD, as in
+ * SVR4. TERMIOS_SPEED gives the code from c_cflag.
+ */
 #define B0              0
 #define B50             1
 #define B75             2
@@ -133,6 +139,25 @@ typedef uint32_t        speed_t;
 #define B9600           13
 #define B19200          14
 #define B38400          15
+#define B57600          16
+#define B76800          17
+#define B115200         18
+#define B153600         19
+#define B230400         20
+#define B307200         21
+#define B460800         22
+#define B921600         23
+#define B1000000        24
+#define B1152000        25
+#define B1500000        26
+#define B2000000        27
+#define B2500000        28
+#define B3000000        29
+#define B3500000        30
+#define B4000000        31
+
+#define TERMIOS_SPEED(cflag) \
+        (((cflag) & CBAUD) | (((cflag) & CBAUDEXT) != 0 ? 16u : 0u))
 
 struct termios {
         tcflag_t        c_iflag;

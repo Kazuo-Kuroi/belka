@@ -314,6 +314,21 @@ test_misc(const struct termios *base)
         set(base);
         CHECK(tcsetattr(0, 99, base) == -1 && errno == EINVAL);
 
+        /* Speeds past 38400: CBAUDEXT and the code's low four bits. */
+        t = *base;
+        CHECK(cfsetispeed(&t, B115200) == 0 && cfsetospeed(&t, B115200) == 0);
+        CHECK((t.c_cflag & (CBAUD | CBAUDEXT)) ==
+            (CBAUDEXT | (B115200 & CBAUD)));
+        set(&t);
+        CHECK(tcgetattr(0, &t) == 0 && cfgetospeed(&t) == B115200 &&
+            cfgetispeed(&t) == B115200);
+        CHECK(cfsetospeed(&t, B4000000) == 0 && cfgetospeed(&t) == B4000000);
+        CHECK(cfsetospeed(&t, B38400) == 0 && (t.c_cflag & CBAUDEXT) == 0 &&
+            cfgetospeed(&t) == B38400);
+        CHECK(cfsetospeed(&t, B4000000 + 1) == -1 && errno == EINVAL);
+        set(base);
+        CHECK(tcgetattr(0, &t) == 0 && cfgetospeed(&t) == cfgetospeed(base));
+
         /* TCSAFLUSH drops what was typed. */
         type("gone\n");
         CHECK(tcsetattr(0, TCSAFLUSH, base) == 0);

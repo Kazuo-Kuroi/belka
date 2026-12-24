@@ -11086,10 +11086,8 @@ running request; `mincore` reporting cached pages not mapped here.
   is hung up and kept, and the next port plugged in takes it over.
   FTDI is tested with QEMU's `usb-serial` both ways; CDC-ACM is not
   tested, as QEMU has no such device.
-- **Speeds stop at 38400.** Belka's termios has only System V's speeds,
-  B0 to B38400; most USB serial use wants 115200. Faster speeds need
-  new speed codes in the kernel and libc, which is left for its own
-  change.
+- **Speeds stopped at 38400** here; see "Terminal speeds past 38400"
+  below.
 - **CDC-ECM** (`uecm.c`): `/dev/uecm0` on, a dlether interface like the
   PCI drivers'. The station address is the Ethernet Networking
   descriptor's string. The packet filter takes the station's frames,
@@ -11115,3 +11113,36 @@ running request; `mincore` reporting cached pages not mapped here.
 - Not done: ASIX AX88179 and Realtek RTL8152/8153 Ethernet (their own
   protocols, and the most common dongles), CDC-NCM, PL2303 and CP210x
   serial, and the ACM's serial state notifications (carrier).
+
+## Terminal speeds past 38400 (2026-12-24)
+
+Belka's termios had System V's sixteen speeds, B0 to B38400, in the
+four `CBAUD` bits of `c_cflag`, and USB serial devices mostly want
+115200 or more.
+
+- **Encoding.** Speeds 16 to 31 are kept as SVR4 kept them: a new
+  `CBAUDEXT` bit (010000000) and the code's low four bits in `CBAUD`.
+  `CIBAUDEXT` (020000000) is defined beside it for an input speed, as
+  `CIBAUD` is, but Belka's input speed is still its output speed. The
+  kernel's `TERMIOS_SPEED(cflag)` gives the code.
+- **Codes.** B57600 16, B76800 17, B115200 18, B153600 19, B230400 20,
+  B307200 21, B460800 22, B921600 23, B1000000 24, B1152000 25,
+  B1500000 26, B2000000 27, B2500000 28, B3000000 29, B3500000 30,
+  B4000000 31. mlibc's header had Linux's values (`0010001` and up),
+  which the kernel and `cfsetospeed` refused; on Belka it now has these.
+  B500000 and B576000 are gone, as no code was spare for them.
+- **libc.** mlibc is compiled by the host's g++, which does not define
+  `__belka__`, so Belka's termios ABI header defines
+  `__MLIBC_SVR4_SPEEDS` and the speed list and `cf*speed` test that.
+  `cfsetospeed` takes codes up to B4000000 and sets or clears
+  `CBAUDEXT`; `cfgetospeed` puts the code back together.
+- **Users.** `ucom` maps all 32 codes to bits per second; the FT232's
+  divisor already went to 3 Mbaud. `stty` takes and prints the new
+  speeds, and `getty` keeps `CBAUDEXT` with the speed. tcsh lists only
+  speeds to 38400 by name, which is display only.
+- **TCGETA.** The old `struct termio` has 16-bit flags and cannot hold
+  `CBAUDEXT`; a speed past 38400 read through it shows as its low four
+  bits, as on SVR4.
+- **Testing.** ttytest sets and reads back B115200 and B4000000 and
+  refuses code 32; ucomtest runs its port at 115200; utiltest's `stty
+  speed` sets 115200, 921600 and 38400 on the console.

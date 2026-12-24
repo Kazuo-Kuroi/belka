@@ -6,7 +6,7 @@
 
 /*
  * A USB serial port both ways: QEMU's FTDI device (usb-serial) on a pipe
- * character device, as the self-test boot has it. The port, raw at 9600
+ * character device, as the self-test boot has it. The port, raw at 115200
  * baud, says "send" on the console, at which the test runner writes
  * "belka-ucom-in" to the pipe's input (see the Makefile's test target),
  * which must come in; the port answers "belka-ucom-out", which the
@@ -55,9 +55,9 @@ main(void)
         t.c_cflag = CS8 | CREAD | CLOCAL;
         t.c_cc[VMIN] = 0;
         t.c_cc[VTIME] = 0;
-        CHECK(cfsetispeed(&t, B9600) == 0 && cfsetospeed(&t, B9600) == 0);
+        CHECK(cfsetispeed(&t, B115200) == 0 && cfsetospeed(&t, B115200) == 0);
         CHECK(tcsetattr(fd, TCSAFLUSH, &t) == 0);
-        CHECK(tcgetattr(fd, &t) == 0 && cfgetospeed(&t) == B9600);
+        CHECK(tcgetattr(fd, &t) == 0 && cfgetospeed(&t) == B115200);
         printf("ucomtest: send\n");
         fflush(stdout);
         for (tries = 0; tries < 100 && have < sizeof(want) - 1; tries++) {
