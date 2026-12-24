@@ -11020,3 +11020,35 @@ running request; `mincore` reporting cached pages not mapped here.
   `-display none` with its default text consoles; testing by hand with
   injected events needs `-nodefaults`, a VGA device, and the virtio
   input devices bound to it (`display=`).
+
+## rge: the Realtek RTL8168/8111 (2026-12-23)
+
+- `rge` (`sys/dev/pci/rge.c`, the name Solaris gave its driver of these
+  parts) drives Realtek's PCI Express gigabit controllers from the
+  8168G on: the 8168G, 8168GU, 8168EP, 8168H, 8168FP and 8411B, which
+  come up alike. Older ones (8168B to 8168F) and the 2.5 Gb/s 8125 are
+  refused by their revision (TCR's), with it printed; they need more
+  per-revision setup. Each unit is `/dev/rgeN`, a DLPI provider through
+  `net/dlether.c`, major 26.
+- Written from Realtek's register layout, with OpenBSD's re(4) and
+  rgephy(4) (BSD and ISC licences) as the reference for the order
+  these parts are brought up in; no code is taken from either.
+- Descriptors are the C+ mode's (16 bytes, an own bit, end-of-ring on
+  the last), 128 to a ring, each with a 2048-byte buffer; frames are
+  copied in and out, as by e1000g. A frame in more than one buffer is
+  dropped; the receive length limit is set to a buffer's size.
+- The PHY is inside the controller and reached through PHYAR. It is
+  woken, reset, and told to negotiate 10, 100 and 1000 Mb/s, as
+  rgephy(4) does for these parts. The link comes from PHYSTATUS when
+  the device says it changed.
+- MSI where it can be had, the device told so in CONFIG2; else INTx.
+  The PCI Express link's power savings (ASPM, clock power management)
+  are turned off, which these parts are known to want.
+- The group filter is the 64-bit hash (the top 6 bits of the address's
+  big-endian CRC-32), its two words swapped as the PCI Express parts
+  take them.
+- **Not tested.** QEMU has no model of these parts. It is written for
+  an RTL8168H (PCI revision 0x15) that a machine here has; booting with
+  `rge_report` on the kernel's command line prints the chip's and the
+  PHY's registers at attach, and the counters and state every 15
+  seconds for two minutes after.

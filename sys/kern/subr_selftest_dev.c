@@ -11399,7 +11399,7 @@ selftest_dev(void)
         return failures;
 }
 
-/* Network devices registered (not gone) now: e1000g, rtl8139, vionet. */
+/* Network devices registered (not gone) now: e1000g, rtl8139, rge, vionet. */
 static int
 netdevs(char (*names)[16], int max)
 {
@@ -11410,7 +11410,8 @@ netdevs(char (*names)[16], int max)
 
                 if (d->d_gone || (d->d_major != DEV_VIONET_MAJOR &&
                     d->d_major != DEV_E1000G_MAJOR &&
-                    d->d_major != DEV_RTL8139_MAJOR))
+                    d->d_major != DEV_RTL8139_MAJOR &&
+                    d->d_major != DEV_RGE_MAJOR))
                         continue;
                 if (names != NULL && n < max)
                         memcpy(names[n], d->d_name, sizeof(names[n]));
@@ -11422,7 +11423,7 @@ netdevs(char (*names)[16], int max)
 /*
  * Network drivers let go of their functions and take them again, as a
  * user claim has them do (pci_detach, pci_reattach): each e1000g,
- * rtl8139 and virtio-net function whose interface no stream has open.
+ * rtl8139, rge and virtio-net function whose interface no stream has open.
  * Its interface goes while it is let go, and every one is back under
  * its name after. Run before the process tests, whose ethertest then
  * drives the drivers attached anew.
@@ -11442,6 +11443,7 @@ selftest_detach(void)
                 if (pd->pd_driver == NULL ||
                     (strcmp(pd->pd_driver, "e1000g") != 0 &&
                     strcmp(pd->pd_driver, "rtl8139") != 0 &&
+                    strcmp(pd->pd_driver, "rge") != 0 &&
                     !(strcmp(pd->pd_driver, "virtio") == 0 &&
                     pd->pd_device == 0x1041)))
                         continue;

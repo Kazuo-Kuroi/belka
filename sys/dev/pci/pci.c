@@ -33,13 +33,14 @@
 #define PCI_MAXCAPS     48
 
 extern const struct pci_driver virtio_pci_driver, e1000g_pci_driver,
-    rtl8139_pci_driver, nvme_pci_driver, ahci_pci_driver, xhci_pci_driver,
+    rtl8139_pci_driver, rge_pci_driver, nvme_pci_driver, ahci_pci_driver, xhci_pci_driver,
     ac97_pci_driver, hda_pci_driver;
 
 static const struct pci_driver *const pci_drivers[] = {
         &virtio_pci_driver,
         &e1000g_pci_driver,
         &rtl8139_pci_driver,
+        &rge_pci_driver,
         &nvme_pci_driver,
         &ahci_pci_driver,
         &xhci_pci_driver,

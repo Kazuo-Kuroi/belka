@@ -152,6 +152,7 @@ MI_SRCS         := sys/kern/init_main.c \
                    sys/dev/pci/pci_user.c \
                    sys/dev/pci/e1000g.c \
                    sys/dev/pci/rtl8139.c \
+                   sys/dev/pci/rge.c \
                    sys/dev/pci/nvme.c \
                    sys/dev/pci/ahci.c \
                    sys/dev/usb/xhci.c \
