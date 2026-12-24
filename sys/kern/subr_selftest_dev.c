@@ -11372,7 +11372,8 @@ test_xfs_recovery_io(void)
 int
 selftest_dev(void)
 {
-        static const char *const disks[] = { "vd0", "nvd0", "sd0", "ud0" };
+        static const char *const disks[] = { "vd0", "nvd0", "sd0", "ud0",
+            "ud1" };
 
         failures = 0;
         test_pci();

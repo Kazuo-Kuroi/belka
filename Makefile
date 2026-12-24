@@ -71,6 +71,7 @@ DISK_NVME       := build/test-disk-nvme.img
 DISK_SWAP       := build/test-disk-swap.img
 DISK_SATA       := build/test-disk-sata.img
 DISK_USB        := build/test-disk-usb.img
+DISK_UAS        := build/test-disk-uas.img
 DISK_GPT        := build/test-disk-gpt.img
 MKGPT           := build/tools/mkgpt
 MKDISK          := build/tools/mkdisk
@@ -178,7 +179,8 @@ iso: $(ISO)
 
 # mkiso.sh kernel limine-dir timeout cmdline output
 ISO_DEPS        := $(KERNEL) $(LIMINE_DIR)/.stamp tools/mkiso.sh $(DISK) \
-                   $(DISK_NVME) $(DISK_SATA) $(DISK_GPT) $(DISK_USB) $(DISK_SWAP)
+                   $(DISK_NVME) $(DISK_SATA) $(DISK_GPT) $(DISK_USB) $(DISK_UAS) \
+                   $(DISK_SWAP)
 
 $(ISO): $(ISO_DEPS)
 	sh tools/mkiso.sh $(KERNEL) $(LIMINE_DIR) 3 "" $@
@@ -215,7 +217,7 @@ $(MKDISK): tools/mkdisk.c
 # The test disk, and copies of it for each kind of disk the self-tests
 # drives (NVMe, SATA on q35's AHCI, and USB mass storage), as each gets
 # written.
-$(DISK) $(DISK_NVME) $(DISK_SATA) $(DISK_USB): $(MKDISK)
+$(DISK) $(DISK_NVME) $(DISK_SATA) $(DISK_USB) $(DISK_UAS): $(MKDISK)
 	$(MKDISK) $@
 
 # The self-tests' swap (vd8): 16 MB of nothing, written over each time.
@@ -272,6 +274,7 @@ TEST_MAC3       := 52:54:00:12:34:59
 TEST_MAC4       := 52:54:00:12:34:5a
 TEST_MAC5       := 52:54:00:12:34:5b
 TEST_MAC6       := 52:54:00:12:34:5c
+TEST_MAC7       := 52:54:00:12:34:5d
 QEMU_FLAGS      := $(QEMU_BASE) \
                    -drive file=$(DISK),if=none,id=vd0,format=raw \
                    -device virtio-blk-pci,drive=vd0,disable-legacy=on \
@@ -297,7 +300,8 @@ QEMU_FLAGS      := $(QEMU_BASE) \
                    -device nvme,drive=nv1,serial=belka4k,logical_block_size=4096,physical_block_size=4096 \
                    -drive file=$(DISK_SATA),if=none,id=sd0,format=raw \
                    -device ide-hd,drive=sd0,bus=ide.0 \
-                   -device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0,port=1 \
+                   -device qemu-xhci,id=xhci,p2=8,p3=8 \
+                   -device usb-kbd,bus=xhci.0,port=1 \
                    -device usb-hub,bus=xhci.0,port=2 \
                    -device usb-kbd,bus=xhci.0,port=2.1 \
                    -device usb-hub,bus=xhci.0,port=2.2 \
@@ -308,6 +312,11 @@ QEMU_FLAGS      := $(QEMU_BASE) \
                    -device usb-audio,bus=xhci.0,port=2.4,id=usbaudio,audiodev=usbaudio0 \
                    -drive file=$(DISK_USB),if=none,id=ud0,format=raw \
                    -device usb-storage,bus=xhci.0,port=3,drive=ud0 \
+                   -drive file=$(DISK_UAS),if=none,id=ud1,format=raw \
+                   -device usb-uas,bus=xhci.0,port=5,id=uas \
+                   -device scsi-hd,bus=uas.0,scsi-id=0,lun=0,drive=ud1 \
+                   -chardev pipe,id=ucom0,path=$(BUILD)/test-ucom \
+                   -device usb-serial,bus=xhci.0,port=7,chardev=ucom0 \
                    -nic none -netdev user,id=n0 \
                    -device virtio-net-pci,netdev=n0,mac=$(TEST_MAC),disable-legacy=on \
                    -netdev hubport,id=h1,hubid=1 \
@@ -327,6 +336,8 @@ QEMU_FLAGS      := $(QEMU_BASE) \
                    -netdev hubport,id=h6,hubid=1 \
                    -device pcie-root-port,id=rpigb,chassis=9,slot=9 \
                    -device igb,bus=rpigb,netdev=h6,mac=$(TEST_MAC6) \
+                   -netdev hubport,id=h7,hubid=1 \
+                   -device usb-net,bus=xhci.0,port=6,netdev=h7,mac=$(TEST_MAC7) \
                    -device edu \
                    -display none -no-reboot
 # A normal boot: the root image (tools/mkroot.sh) as vd0, and the
@@ -514,7 +525,7 @@ LIBC_PROGS      := hello segv argtest utest sigtest lwptest libctest \
                    threadtest dyntest credtest ttytest ptytest sproctest \
                    strtest nettest iptest udptest tcptest fwdtest \
                    ethertest ip6test maptest epolltest pidfdtest mqtest coretest \
-                   tztest ntptest
+                   tztest ntptest ucomtest
 LIBC_SPROGS     := libctest-static sproctest-static
 LIBC_PIEPROGS   := dyntest-pie
 # Commands the tests run, from usr/bin and usr/sbin: coretest reads its
@@ -674,12 +685,20 @@ run-selftest: $(TEST_ISO) $(DISK) $(LIBC_BINS)
 # half a minute of it fwdtest waiting out a reassembly.
 test: $(TEST_ISO) $(LIBC_BINS)
 	$(MKEXT2)
+	@# The USB serial port's pipe character device: two FIFOs.
+	test -p $(BUILD)/test-ucom.in || mkfifo $(BUILD)/test-ucom.in
+	test -p $(BUILD)/test-ucom.out || mkfifo $(BUILD)/test-ucom.out
 	QEMU_TIMEOUT="$(if $(QEMU_TIMEOUT),$(QEMU_TIMEOUT),180)" \
-	    QEMU_MONITOR="$$(printf '%s\n%s' \
+	    QEMU_MONITOR="$$(printf '%s\n%s\n%s' \
 	    'selftest: usb: unplug the mouse|device_del usbmouse' \
-	    'selftest: usb: unplug the audio device|device_del usbaudio')" \
+	    'selftest: usb: unplug the audio device|device_del usbaudio' \
+	    'ucomtest: send|@$(BUILD)/test-ucom.in belka-ucom-in')" \
+	    QEMU_MONITOR_LOG=$(BUILD)/test-monitor.log \
+	    QEMU_CAPTURE=$(BUILD)/test-ucom.out \
 	    sh tools/qemu-test.sh pass $(BUILD)/test-serial.log \
 	    $(QEMU) $(QEMU_FLAGS) -cdrom $(TEST_ISO)
+	@# What ucomtest wrote to its USB serial port reached the host.
+	grep -q belka-ucom-out $(BUILD)/test-monitor.log
 	@# The kernel unmounted both file systems; they must be clean and
 	@# hold what the self-tests left for us.
 	$(E2FSCK) -fn $(EXT2_1K)

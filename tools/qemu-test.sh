@@ -17,7 +17,11 @@
 # If QEMU_MONITOR is set, each of its lines is "text|command": once the
 # log has the text, the command goes to QEMU's monitor (with socat), in
 # the order given. The kernel's self-test asks for a USB device to be
-# unplugged this way.
+# unplugged this way. A command "@path data" instead writes data to
+# path: the input FIFO of a pipe character device. With QEMU_MONITOR_LOG,
+# what the monitor answers goes to that file, written afresh, and so
+# does, all the run, what is read from QEMU_CAPTURE (a pipe character
+# device's output FIFO).
 #
 # usage: qemu-test.sh pass|panic|reset logfile qemu-command...
 #
@@ -51,6 +55,8 @@ if [ -n "${QEMU_MONITOR:-}" ]; then
         fi
         mon=$(mktemp -u "${TMPDIR:-/tmp}/qemu-test-mon.XXXXXX")
         : >"$log"
+        monlog=${QEMU_MONITOR_LOG:-/dev/null}
+        [ "$monlog" = /dev/null ] || : >"$monlog"
         (
                 nl='
 '
@@ -61,12 +67,27 @@ if [ -n "${QEMU_MONITOR:-}" ]; then
                         until grep -qF -- "$text" "$log" 2>/dev/null; do
                                 sleep 0.2
                         done
-                        printf '%s\n' "$cmd" |
-                            socat -t 2 - "UNIX-CONNECT:$mon" >/dev/null 2>&1
+                        case $cmd in
+                        @*)
+                                path=${cmd%% *}
+                                path=${path#@}
+                                printf '%s' "${cmd#* }" >"$path"
+                                ;;
+                        *)
+                                printf '%s\n' "$cmd" |
+                                    socat -t 2 - "UNIX-CONNECT:$mon" \
+                                    >>"$monlog" 2>&1
+                                ;;
+                        esac
                 done
         ) &
         watcher=$!
         set -- "$@" -monitor "unix:$mon,server=on,wait=off"
+        capture=
+        if [ -n "${QEMU_CAPTURE:-}" ]; then
+                cat "$QEMU_CAPTURE" >>"$monlog" &
+                capture=$!
+        fi
 fi
 
 timeout "$timeout_secs" "$@" -serial "file:$log" </dev/null
@@ -75,6 +96,10 @@ if [ -n "$watcher" ]; then
         kill "$watcher" 2>/dev/null
         wait "$watcher" 2>/dev/null
         rm -f "$mon"
+        if [ -n "$capture" ]; then
+                kill "$capture" 2>/dev/null
+                wait "$capture" 2>/dev/null
+        fi
 fi
 cat "$log"
 

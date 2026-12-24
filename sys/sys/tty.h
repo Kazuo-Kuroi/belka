@@ -65,6 +65,8 @@ struct tty {
         void            *t_softc;
         /* Room for output, if bounded (NULL: always room). */
         size_t          (*t_outspace)(struct tty *);
+        /* The modes changed (NULL: no hardware to set); t_lock held. */
+        void            (*t_param)(struct tty *);
         struct vnode    *t_vnode;       /* the device, for /dev/tty */
         struct tty      *t_next;        /* every terminal */
 };

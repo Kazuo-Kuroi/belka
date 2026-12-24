@@ -42,6 +42,7 @@ static const struct {
         { "e1000g1", "/dev/e1000g1", { 0x52, 0x54, 0x00, 0x12, 0x34, 0x5a } },
         { "rtl81390", "/dev/rtl81390", { 0x52, 0x54, 0x00, 0x12, 0x34, 0x5b } },
         { "e1000g2", "/dev/e1000g2", { 0x52, 0x54, 0x00, 0x12, 0x34, 0x5c } },  /* igb */
+        { "uecm0", "/dev/uecm0", { 0x52, 0x54, 0x00, 0x12, 0x34, 0x5d } },      /* usb-net */
 };
 static const char *test_name, *test_path;  /* the one under test */
 static const uint8_t *test_mac;
@@ -465,8 +466,11 @@ test_device(void)
         vip = open("/dev/vionet2", O_RDWR);
         varp = open("/dev/vionet2", O_RDWR);
         CHECK(nic >= 0 && vio >= 0 && vip >= 0 && varp >= 0);
-        if (nic < 0 || vio < 0 || vip < 0 || varp < 0)
+        if (nic < 0 || vio < 0 || vip < 0 || varp < 0) {
+                printf("ethertest: %s: %s\n", nic < 0 ? test_path :
+                    "/dev/vionet2", strerror(errno));
                 return;
+        }
 
         /* The station address. */
         CHECK(dlreq(nic, &info, sizeof(info)) == DL_INFO_ACK &&

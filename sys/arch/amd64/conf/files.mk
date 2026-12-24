@@ -163,6 +163,8 @@ MI_SRCS         := sys/kern/init_main.c \
                    sys/dev/hid/hid.c \
                    sys/dev/input/evdev.c \
                    sys/dev/usb/umass.c \
+                   sys/dev/usb/ucom.c \
+                   sys/dev/usb/uecm.c \
                    sys/dev/virtio/virtio.c \
                    sys/dev/virtio/virtio_pci.c \
                    sys/dev/virtio/vioblk.c \

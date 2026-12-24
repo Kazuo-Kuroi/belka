@@ -931,6 +931,8 @@ tty_setmodes(struct tty *tp, const struct termios *nt, int flush)
                 tp->t_linelen = 0;
         }
         tp->t_termios = *nt;
+        if (tp->t_param != NULL)
+                tp->t_param(tp);
         if ((nt->c_iflag & IXON) == 0 && tp->t_stopped) {
                 tp->t_stopped = 0;
                 sv_broadcast(&tp->t_outsv);

@@ -108,8 +108,12 @@ struct xhci_pipe {
 struct usb_bulk {
         struct usb_dev  *b_dev;
         unsigned int    b_dci;
+        unsigned int    b_sid;          /* its stream, or 0: none */
         uint8_t         b_ep;
         struct xhci_ring b_ring;
+        uint64_t        *b_streams;     /* the stream context array */
+        void            *b_user;        /* the transfer's caller's buffer */
+        size_t          b_len;
         uint8_t         *b_buf;
         paddr_t         b_bufpa;
         struct mutex    b_lock;         /* one transfer */
@@ -193,6 +197,7 @@ struct xhci_softc {
         unsigned int    xh_maxslots;
         unsigned int    xh_maxports;
         size_t          xh_ctxsize;     /* 32 or 64 */
+        unsigned int    xh_maxpsa;      /* HCCPARAMS1's MaxPSASize: 0, none */
         uint64_t        *xh_dcbaa;
         struct spinlock xh_lock;
         struct mutex    xh_cmdlock;
@@ -350,10 +355,13 @@ xhci_psema(struct sema *sm, uint64_t ms)
         return cpsema(sm);
 }
 
-/* One command, waited for; its completion code (0: no answer). */
+/*
+ * One command, its status dword as given, waited for; its completion
+ * code (0: no answer).
+ */
 static uint32_t
-xhci_command(struct xhci_softc *sc, uint64_t param, uint32_t control,
-    uint32_t *slot)
+xhci_command_st(struct xhci_softc *sc, uint64_t param, uint32_t status,
+    uint32_t control, uint32_t *slot)
 {
         uint32_t code = 0;
         int s, got;
@@ -362,7 +370,7 @@ xhci_command(struct xhci_softc *sc, uint64_t param, uint32_t control,
         s = spin_lock(&sc->xh_lock);
         sc->xh_cmdwaiting = 1;
         sc->xh_cmdcode = 0;
-        sc->xh_cmdpa = xhci_ring_put(&sc->xh_cmd, param, 0, control);
+        sc->xh_cmdpa = xhci_ring_put(&sc->xh_cmd, param, status, control);
         spin_unlock(&sc->xh_lock, s);
         xhci_doorbell(sc, 0, 0);
         got = xhci_psema(&sc->xh_cmddone, XHCI_CMD_MS);
@@ -376,6 +384,13 @@ xhci_command(struct xhci_softc *sc, uint64_t param, uint32_t control,
                 (void)cpsema(&sc->xh_cmddone);  /* it came just too late */
         mutex_unlock(&sc->xh_cmdlock);
         return code;
+}
+
+static uint32_t
+xhci_command(struct xhci_softc *sc, uint64_t param, uint32_t control,
+    uint32_t *slot)
+{
+        return xhci_command_st(sc, param, 0, control, slot);
 }
 
 /* A pipe's transfer i, queued (its buffer, an interrupt on completion). */
@@ -666,7 +681,7 @@ xhci_interval(unsigned int speed, uint8_t binterval)
 }
 
 static int xhci_config_ep(struct usb_dev *, uint8_t, uint32_t, uint16_t,
-    uint8_t, uint32_t, paddr_t);
+    uint8_t, uint32_t, paddr_t, unsigned int);
 
 int
 usb_intr_open(struct usb_dev *ud, uint8_t ep, uint16_t maxpacket,
@@ -689,7 +704,7 @@ usb_intr_open(struct usb_dev *ud, uint8_t ep, uint16_t maxpacket,
         xhci_ring_init(sc, &p->p_ring);
         p->p_buf = xhci_page(sc, &p->p_bufpa);
         if (xhci_config_ep(ud, ep, XHCI_EP_INTR_IN, maxpacket, 0,
-            xhci_interval(ud->ud_speed, interval), p->p_ring.r_pa) != 0)
+            xhci_interval(ud->ud_speed, interval), p->p_ring.r_pa, 0) != 0)
                 return -1;
         s = spin_lock(&sc->xh_lock);
         for (unsigned int i = 0; i < XHCI_PIPEBUFS; i++)
@@ -702,11 +717,14 @@ usb_intr_open(struct usb_dev *ud, uint8_t ep, uint16_t maxpacket,
 
 /*
  * Configure Endpoint for endpoint ep (its address): its type, packet
- * size, burst, interval (the context's form) and ring. 0, or -1.
+ * size, burst, interval (the context's form) and ring; or, with
+ * maxpstreams (the context's MaxPStreams), ring is its linear stream
+ * context array. 0, or -1.
  */
 static int
 xhci_config_ep(struct usb_dev *ud, uint8_t ep, uint32_t type,
-    uint16_t maxpacket, uint8_t maxburst, uint32_t interval, paddr_t ring)
+    uint16_t maxpacket, uint8_t maxburst, uint32_t interval, paddr_t ring,
+    unsigned int maxpstreams)
 {
         struct xhci_softc *sc = ud->ud_sc;
         unsigned int dci = (ep & 0x0f) * 2u + ((ep & UE_DIR_IN) != 0);
@@ -736,9 +754,13 @@ xhci_config_ep(struct usb_dev *ud, uint8_t ep, uint32_t type,
         slotctx[3] = 0;                         /* state: the controller's */
         epctx = xhci_inctx(ud, dci);
         epctx[XHCI_EP_STATE_INTERVAL] = interval << 16;
+        if (maxpstreams != 0)
+                epctx[XHCI_EP_STATE_INTERVAL] |=
+                    XHCI_EP_MAXPSTREAMS(maxpstreams) | XHCI_EP_LSA;
         epctx[XHCI_EP_TYPE_MPS] = (type == XHCI_EP_ISOCH_OUT ? 0 : 3u << 1) |
             type << 3 | (uint32_t)maxburst << 8 | (uint32_t)maxpacket << 16;
-        epctx[XHCI_EP_DEQ_LO] = (uint32_t)ring | 1;
+        /* A stream array's pointer has no cycle bit: its contexts do. */
+        epctx[XHCI_EP_DEQ_LO] = (uint32_t)ring | (maxpstreams != 0 ? 0 : 1);
         epctx[XHCI_EP_DEQ_HI] = (uint32_t)(ring >> 32);
         /* Periodic endpoints have one packet of payload per interval. */
         epctx[XHCI_EP_AVG_LEN] =
@@ -754,17 +776,27 @@ xhci_config_ep(struct usb_dev *ud, uint8_t ep, uint32_t type,
         return 0;
 }
 
-struct usb_bulk *
-usb_bulk_open(struct usb_dev *ud, uint8_t ep, uint16_t maxpacket,
-    uint8_t maxburst)
+/*
+ * A bulk endpoint, with streams or without: with them, the endpoint has
+ * the smallest stream array (MaxPStreams 1: four contexts, of which
+ * streams 1 to 3 can be used) and this one transfers on stream 1.
+ */
+static struct usb_bulk *
+xhci_bulk_open(struct usb_dev *ud, uint8_t ep, uint16_t maxpacket,
+    uint8_t maxburst, int streams)
 {
         struct xhci_softc *sc = ud->ud_sc;
         struct usb_bulk *b;
         struct page *pg;
+        paddr_t ring, arraypa = 0;
         int s;
 
         if (ud->ud_nbulk == XHCI_MAXBULK || maxpacket == 0)
                 return NULL;
+        if (streams && sc->xh_maxpsa == 0) {
+                printf("%s: the controller has no streams\n", ud->ud_name);
+                return NULL;
+        }
         if ((pg = page_alloc(XHCI_BULK_ORDER, PA_ZERO | PA_DMA32)) == NULL)
                 return NULL;
         b = kmem_zalloc(sizeof(*b), KM_SLEEP);
@@ -784,8 +816,17 @@ usb_bulk_open(struct usb_dev *ud, uint8_t ep, uint16_t maxpacket,
         mutex_init(&b->b_lock, "usbbulk");
         sema_init(&b->b_done, 0, "usbbulk");
         xhci_ring_init(sc, &b->b_ring);
+        ring = b->b_ring.r_pa;
+        if (streams) {
+                /* Context 1: the ring, its cycle, a primary ring's type. */
+                b->b_streams = xhci_page(sc, &arraypa);
+                b->b_streams[2] = b->b_ring.r_pa | XHCI_SCT_PRIMARY | 1;
+                b->b_sid = 1;
+                ring = arraypa;
+        }
         if (xhci_config_ep(ud, ep, (ep & UE_DIR_IN) != 0 ? XHCI_EP_BULK_IN :
-            XHCI_EP_BULK_OUT, maxpacket, maxburst, 0, b->b_ring.r_pa) != 0) {
+            XHCI_EP_BULK_OUT, maxpacket, maxburst, 0, ring,
+            streams ? 1 : 0) != 0) {
                 /* The ring and buffer are kept: the controller saw no more. */
                 return NULL;
         }
@@ -793,6 +834,33 @@ usb_bulk_open(struct usb_dev *ud, uint8_t ep, uint16_t maxpacket,
         ud->ud_bulk[ud->ud_nbulk++] = b;
         spin_unlock(&ud->ud_sc->xh_lock, s);
         return b;
+}
+
+struct usb_bulk *
+usb_bulk_open(struct usb_dev *ud, uint8_t ep, uint16_t maxpacket,
+    uint8_t maxburst)
+{
+        return xhci_bulk_open(ud, ep, maxpacket, maxburst, 0);
+}
+
+struct usb_bulk *
+usb_bulk_open_stream(struct usb_dev *ud, uint8_t ep, uint16_t maxpacket,
+    uint8_t maxburst)
+{
+        return xhci_bulk_open(ud, ep, maxpacket, maxburst, 1);
+}
+
+int
+usb_superspeed(const struct usb_dev *ud)
+{
+        return ud->ud_speed >= XHCI_SPEED_SUPER;
+}
+
+/* The doorbell's target for a bulk endpoint: its DCI, and its stream. */
+static uint32_t
+xhci_bulk_target(const struct usb_bulk *b)
+{
+        return b->b_dci | (uint32_t)b->b_sid << 16;
 }
 
 /*
@@ -810,23 +878,20 @@ xhci_bulk_skip(struct usb_bulk *b)
         deq = b->b_ring.r_pa + b->b_ring.r_enq * sizeof(struct xhci_trb);
         deq |= b->b_ring.r_cycle;
         spin_unlock(&ud->ud_sc->xh_lock, s);
-        return xhci_command(ud->ud_sc, deq,
+        if (b->b_sid != 0)
+                deq |= XHCI_SCT_PRIMARY;
+        return xhci_command_st(ud->ud_sc, deq, XHCI_TRB_STREAM(b->b_sid),
             XHCI_TRB_TYPE(XHCI_TRB_SET_TR_DEQ) | XHCI_TRB_SLOT(ud->ud_slot) |
             XHCI_TRB_EP(b->b_dci), NULL);
 }
 
 int
-usb_bulk_xfer(struct usb_bulk *b, void *buf, size_t len, size_t *done,
-    unsigned int ms)
+usb_bulk_start(struct usb_bulk *b, void *buf, size_t len)
 {
         struct usb_dev *ud = b->b_dev;
         struct xhci_softc *sc = ud->ud_sc;
-        int in = (b->b_ep & UE_DIR_IN) != 0, s, r;
-        int got;
-        uint32_t code, residue;
-        int waiting;
+        int in = (b->b_ep & UE_DIR_IN) != 0, s;
 
-        *done = 0;
         if (len > USB_BULK_MAX)
                 return USB_ERR_IO;
         mutex_lock(&b->b_lock);
@@ -834,6 +899,8 @@ usb_bulk_xfer(struct usb_bulk *b, void *buf, size_t len, size_t *done,
                 mutex_unlock(&b->b_lock);
                 return USB_ERR_GONE;
         }
+        b->b_user = buf;
+        b->b_len = len;
         if (!in && len > 0)
                 memcpy(b->b_buf, buf, len);
         s = spin_lock(&sc->xh_lock);
@@ -844,8 +911,22 @@ usb_bulk_xfer(struct usb_bulk *b, void *buf, size_t len, size_t *done,
             XHCI_TRB_TYPE(XHCI_TRB_NORMAL) | XHCI_TRB_IOC |
             (in ? XHCI_TRB_ISP : 0));
         spin_unlock(&sc->xh_lock, s);
-        xhci_doorbell(sc, ud->ud_slot, b->b_dci);
+        xhci_doorbell(sc, ud->ud_slot, xhci_bulk_target(b));
+        return 0;
+}
 
+int
+usb_bulk_finish(struct usb_bulk *b, size_t *done, unsigned int ms)
+{
+        struct usb_dev *ud = b->b_dev;
+        struct xhci_softc *sc = ud->ud_sc;
+        int in = (b->b_ep & UE_DIR_IN) != 0, s, r;
+        size_t len = b->b_len;
+        int got;
+        uint32_t code, residue;
+        int waiting;
+
+        *done = 0;
         got = xhci_psema(&b->b_done, ms);
         s = spin_lock(&sc->xh_lock);
         waiting = b->b_waiting;
@@ -867,15 +948,28 @@ usb_bulk_xfer(struct usb_bulk *b, void *buf, size_t len, size_t *done,
         } else if (code == XHCI_CC_SUCCESS || code == XHCI_CC_SHORT_PACKET) {
                 *done = len - (residue <= len ? residue : len);
                 if (in && *done > 0)
-                        memcpy(buf, b->b_buf, *done);
+                        memcpy(b->b_user, b->b_buf, *done);
                 r = 0;
         } else if (code == XHCI_CC_STALL) {
                 r = USB_ERR_STALL;
         } else {
                 r = USB_ERR_IO;
         }
+        b->b_user = NULL;
         mutex_unlock(&b->b_lock);
         return r;
+}
+
+int
+usb_bulk_xfer(struct usb_bulk *b, void *buf, size_t len, size_t *done,
+    unsigned int ms)
+{
+        int r;
+
+        *done = 0;
+        if ((r = usb_bulk_start(b, buf, len)) != 0)
+                return r;
+        return usb_bulk_finish(b, done, ms);
 }
 
 int
@@ -896,6 +990,40 @@ usb_bulk_clear(struct usb_bulk *b)
         /* And the device's side: its data toggle back to the start. */
         return usb_control(ud, UT_WRITE | UT_ENDPOINT, UR_CLEAR_FEATURE,
             UF_ENDPOINT_HALT, b->b_ep, NULL, 0) < 0 ? USB_ERR_IO : 0;
+}
+
+/*
+ * String descriptor index as ASCII, into buf (size bytes, with its NUL):
+ * the first language the device has, UTF-16 units past 0x7f as '?'.
+ * Its length, or -1.
+ */
+int
+usb_string(struct usb_dev *ud, uint8_t index, char *buf, size_t size)
+{
+        uint8_t d[255];
+        uint16_t lang;
+        int got;
+        size_t n = 0;
+
+        if (size == 0 || index == 0)
+                return -1;
+        if ((got = usb_control(ud, UT_READ | UT_DEVICE, UR_GET_DESCRIPTOR,
+            UDESC_STRING << 8, 0, d, sizeof(d))) < 4 || d[1] != UDESC_STRING)
+                return -1;
+        lang = (uint16_t)(d[2] | d[3] << 8);
+        if ((got = usb_control(ud, UT_READ | UT_DEVICE, UR_GET_DESCRIPTOR,
+            (uint16_t)(UDESC_STRING << 8 | index), lang, d,
+            sizeof(d))) < 2 || d[1] != UDESC_STRING)
+                return -1;
+        if (got > d[0])
+                got = d[0];
+        for (int i = 2; i + 1 < got && n + 1 < size; i += 2) {
+                uint16_t c = (uint16_t)(d[i] | d[i + 1] << 8);
+
+                buf[n++] = c < 0x80 ? (char)c : '?';
+        }
+        buf[n] = '\0';
+        return (int)n;
 }
 
 /* DMA may be freed only after the controller removed the endpoint or slot. */
@@ -965,7 +1093,7 @@ usb_iso_open(struct usb_dev *ud, uint8_t ep, uint16_t maxpacket)
         ud->ud_iso = iso;
         spin_unlock(&sc->xh_lock, s);
         error = xhci_config_ep(ud, ep, XHCI_EP_ISOCH_OUT, maxpacket, 0, 3,
-            iso->i_ring.r_pa);          /* 2^3 microframes per USB frame */
+            iso->i_ring.r_pa, 0);       /* 2^3 microframes per USB frame */
         if (error == 0)
                 return iso;
         if (error != USB_ERR_TIMEOUT)
@@ -1154,6 +1282,47 @@ static void xhci_detach(struct xhci_softc *, struct usb_dev *);
 static int uhub_probe(struct usb_dev *, const uint8_t *, size_t);
 
 /*
+ * Whether a configuration (got bytes) has a RNDIS interface: the
+ * communications class's ACM with Microsoft's vendor protocol, or the
+ * wireless controller class's. No driver here takes RNDIS; a device with
+ * it often has a standard configuration (CDC-ECM) after.
+ */
+static int
+xhci_has_rndis(const uint8_t *cfg, size_t got)
+{
+        for (size_t off = 0; off + 9 <= got && cfg[off] >= 2;
+            off += cfg[off]) {
+                const uint8_t *d = cfg + off;
+
+                if (d[1] != UDESC_INTERFACE || d[0] < 9)
+                        continue;
+                if ((d[UID_CLASS] == UICLASS_CDC &&
+                    d[UID_SUBCLASS] == UISUBCLASS_ACM &&
+                    d[UID_PROTOCOL] == 0xff) || (d[UID_CLASS] == 0xe0 &&
+                    d[UID_SUBCLASS] == 0x01 && d[UID_PROTOCOL] == 0x03))
+                        return 1;
+        }
+        return 0;
+}
+
+/* Configuration index, whole (XHCI_MAXCONFIG at most), into cfg: bytes. */
+static int
+xhci_read_config(struct usb_dev *ud, unsigned int index, uint8_t *cfg)
+{
+        unsigned int total;
+
+        if (usb_control(ud, UT_READ | UT_DEVICE, UR_GET_DESCRIPTOR,
+            (uint16_t)(UDESC_CONFIG << 8 | index), 0, cfg, UCD_SIZE) <
+            UCD_SIZE)
+                return -1;
+        total = cfg[UCD_TOTALLEN] | (unsigned int)cfg[UCD_TOTALLEN + 1] << 8;
+        if (total > XHCI_MAXCONFIG)
+                total = XHCI_MAXCONFIG;
+        return usb_control(ud, UT_READ | UT_DEVICE, UR_GET_DESCRIPTOR,
+            (uint16_t)(UDESC_CONFIG << 8 | index), 0, cfg, (uint16_t)total);
+}
+
+/*
  * A device just reset on port port of hub (or of the root hub, if hub is
  * NULL), at speed: addressed, configured, offered to the class drivers.
  */
@@ -1165,7 +1334,6 @@ xhci_new_device(struct xhci_softc *sc, struct usb_dev *hub, unsigned int port,
         volatile uint32_t *icc, *slotctx, *ep0;
         uint8_t dd[UDD_SIZE], *cfg = NULL;
         uint32_t slot = 0, code;
-        unsigned int total;
         int s, got;
 
         code = xhci_command(sc, 0, XHCI_TRB_TYPE(XHCI_TRB_ENABLE_SLOT), &slot);
@@ -1277,16 +1445,25 @@ xhci_new_device(struct xhci_softc *sc, struct usb_dev *hub, unsigned int port,
                     dd[UDD_VENDOR] | dd[UDD_VENDOR + 1] << 8,
                     dd[UDD_PRODUCT] | dd[UDD_PRODUCT + 1] << 8);
 
-        /* The first configuration, whole, set; its interfaces offered. */
+        /*
+         * The first configuration, whole, set, or the first after it
+         * without RNDIS if it has that; its interfaces offered.
+         */
         cfg = kmem_alloc(XHCI_MAXCONFIG, KM_SLEEP);
-        if (usb_control(ud, UT_READ | UT_DEVICE, UR_GET_DESCRIPTOR,
-            UDESC_CONFIG << 8, 0, cfg, UCD_SIZE) < UCD_SIZE)
-                goto gone;
-        total = cfg[UCD_TOTALLEN] | (unsigned int)cfg[UCD_TOTALLEN + 1] << 8;
-        if (total > XHCI_MAXCONFIG)
-                total = XHCI_MAXCONFIG;
-        if ((got = usb_control(ud, UT_READ | UT_DEVICE, UR_GET_DESCRIPTOR,
-            UDESC_CONFIG << 8, 0, cfg, (uint16_t)total)) < UCD_SIZE ||
+        got = xhci_read_config(ud, 0, cfg);
+        if (got >= UCD_SIZE && xhci_has_rndis(cfg, (size_t)got)) {
+                for (unsigned int i = 1; i < dd[UDD_NCONFIGS]; i++) {
+                        int g = xhci_read_config(ud, i, cfg);
+
+                        if (g >= UCD_SIZE && !xhci_has_rndis(cfg, (size_t)g)) {
+                                got = g;
+                                break;
+                        }
+                        if (i + 1 == dd[UDD_NCONFIGS])
+                                got = xhci_read_config(ud, 0, cfg);
+                }
+        }
+        if (got < UCD_SIZE ||
             usb_control(ud, UT_WRITE | UT_DEVICE, UR_SET_CONFIGURATION,
             cfg[UCD_VALUE], 0, NULL, 0) < 0) {
                 printf("%s: cannot be configured\n", ud->ud_name);
@@ -1299,7 +1476,9 @@ xhci_new_device(struct xhci_softc *sc, struct usb_dev *hub, unsigned int port,
                         continue;
                 if (uhub_probe(ud, cfg + off, (size_t)got - off) == 0 ||
                     umass_probe(ud, cfg + off, (size_t)got - off) == 0 ||
-                    uaudio_probe(ud, cfg + off, (size_t)got - off) == 0)
+                    uaudio_probe(ud, cfg + off, (size_t)got - off) == 0 ||
+                    ucom_probe(ud, cfg + off, (size_t)got - off) == 0 ||
+                    uecm_probe(ud, cfg + off, (size_t)got - off) == 0)
                         continue;
                 /*
                  * Keyboards to the console's driver; mice, and the rest, by
@@ -1692,6 +1871,7 @@ xhci_attach(struct pci_dev *pd)
         sc->xh_maxslots = XHCI_HCS1_MAXSLOTS(hcs1);
         sc->xh_maxports = XHCI_HCS1_MAXPORTS(hcs1);
         sc->xh_ctxsize = (hcc & XHCI_HCC_CSZ) != 0 ? 64 : 32;
+        sc->xh_maxpsa = XHCI_HCC_MAXPSA(hcc);
         if ((xr(sc->xh_op, XHCI_PAGESIZE) & 1) == 0 ||
             (size_t)(sc->xh_rt - sc->xh_regs) + 0x40 > len ||
             (size_t)(sc->xh_db - sc->xh_regs) + 4 * (XHCI_MAXSLOTS + 1) > len) {

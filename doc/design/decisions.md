@@ -11052,3 +11052,66 @@ running request; `mincore` reporting cached pages not mapped here.
   `rge_report` on the kernel's command line prints the chip's and the
   PHY's registers at attach, and the counters and state every 15
   seconds for two minutes after.
+
+## USB Attached SCSI, USB serial ports, CDC-ECM Ethernet (2026-12-24)
+
+- **Bulk streams in xhci.** A bulk endpoint can be opened with streams
+  (`usb_bulk_open_stream`): the smallest linear stream array
+  (MaxPStreams 1, four contexts), with its transfers on stream 1. The
+  doorbell names the stream, and so does Set TR Dequeue after a stall
+  or timeout. A controller whose MaxPSASize is 0 has none, and such an
+  endpoint is refused. Bulk transfers can also be split in two
+  (`usb_bulk_start`, `usb_bulk_finish`), so that one thread has
+  transfers out on several endpoints at once; `usb_bulk_xfer` is the
+  two together.
+- **UAS** is in umass.c, beside bulk-only, sharing its SCSI disk code
+  (the disk is still `ud`). The interface's setting 0 is what the
+  driver is offered; if a later setting of the same interface is UAS
+  (protocol 0x62), it is selected and used instead. Its four pipes come
+  from their Pipe Usage descriptors. One command is out at a time,
+  always tag 1: at SuperSpeed the status and data transfers are queued
+  on stream 1 before the command IU is sent; below it, the device's
+  read or write ready IU asks for the data stage. The sense IU gives
+  the status and the sense data, so REQUEST SENSE is not sent. Anything
+  wrong clears the four pipes and the command is tried again, as
+  bulk-only does; task management IUs are not used. The stream path is
+  tested with QEMU's `usb-uas`; the path below SuperSpeed is not, as
+  QEMU puts that device on a SuperSpeed port.
+- **USB serial ports** (`ucom.c`): CDC-ACM and FTDI's FT232 family
+  (FT232, FT2232, FT4232, FT232H, FT-X), as terminals `/dev/ttyU0` on
+  through the drivers' terminal registry. Terminals got a `t_param`
+  hook, called when the modes change, so the driver sets speed, size,
+  parity and stop bits; DTR and RTS are raised at attach and dropped by
+  B0. A terminal cannot be taken away, so an unplugged port's terminal
+  is hung up and kept, and the next port plugged in takes it over.
+  FTDI is tested with QEMU's `usb-serial` both ways; CDC-ACM is not
+  tested, as QEMU has no such device.
+- **Speeds stop at 38400.** Belka's termios has only System V's speeds,
+  B0 to B38400; most USB serial use wants 115200. Faster speeds need
+  new speed codes in the kernel and libc, which is left for its own
+  change.
+- **CDC-ECM** (`uecm.c`): `/dev/uecm0` on, a dlether interface like the
+  PCI drivers'. The station address is the Ethernet Networking
+  descriptor's string. The packet filter takes the station's frames,
+  broadcasts and every group (there is no `de_multi`; the provider
+  filters), and every frame when a stream is promiscuous. A frame whose
+  length is a whole number of packets is followed by a zero-length
+  transfer. The link comes from the interrupt endpoint's notification,
+  said only when it changes, as QEMU's device repeats it. An unplugged
+  interface still open by a stream is kept, dropping what is sent, and
+  the next ECM device takes it over. It passes ethertest with QEMU's
+  `usb-net`.
+- **Configurations.** A device whose first configuration has RNDIS
+  (which nothing here drives, and which looks like CDC-ACM with
+  protocol 0xff) is set to its first configuration without it; QEMU's
+  `usb-net` and many phones and gadgets put CDC-ECM second.
+- **Testing.** The self-test boot's xHCI now has eight ports of each
+  kind, for a `usb-uas` disk (ud1, in the disk tests), `usb-net` on
+  the network hub (in ethertest) and `usb-serial` on a pipe character
+  device. ucomtest reads what the test runner writes to the pipe and
+  answers; the runner keeps the answer for the Makefile to check.
+  `qemu-test.sh` gained `@path data` actions and `QEMU_CAPTURE` for
+  that.
+- Not done: ASIX AX88179 and Realtek RTL8152/8153 Ethernet (their own
+  protocols, and the most common dongles), CDC-NCM, PL2303 and CP210x
+  serial, and the ACM's serial state notifications (carrier).

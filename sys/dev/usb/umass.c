@@ -6,9 +6,11 @@
 
 /*
  * USB mass storage: the bulk-only transport (class 8, subclass 6,
- * protocol 0x50) and the few SCSI block commands a disk needs, written
- * from the USB Mass Storage Class Bulk-Only Transport specification
- * (1.0) and the SCSI Block Commands as T10 describes them.
+ * protocol 0x50), USB Attached SCSI (protocol 0x62), and the few SCSI
+ * block commands a disk needs, written from the USB Mass Storage Class
+ * Bulk-Only Transport specification (1.0), the USB Attached SCSI
+ * Protocol as T10 describes it (and the class's UAS specification for
+ * its descriptors), and the SCSI Block Commands as T10 describes them.
  *
  * Each command is a 31-byte wrapper (CBW) sent on the bulk OUT
  * endpoint, its data on the IN or OUT endpoint, and a 13-byte status
@@ -18,6 +20,20 @@
  * answer) is the reset recovery the specification gives: a mass storage
  * reset to the interface, then both endpoints cleared. A command that
  * fails is tried three times.
+ *
+ * UAS, when an interface has it (most often as alternate setting 1,
+ * its setting 0 being bulk-only), is used instead. Its four pipes, named
+ * by Pipe Usage descriptors: commands out, status in, data in and out.
+ * A command is a 32-byte command IU; the device answers on the status
+ * pipe with a sense IU (its status, and sense data if it failed), or a
+ * response IU if it could not take it. At SuperSpeed the status and
+ * data pipes have bulk streams, and the command's tag names the stream
+ * its status and data go on: the status and data transfers are queued
+ * first, then the command sent. Below SuperSpeed there are none: the
+ * device asks for the data stage with a read or write ready IU on the
+ * status pipe, then gives the sense IU. One command is out at a time,
+ * always tag 1. Anything wrong is the four pipes cleared, and the
+ * command tried again.
  *
  * Only LUN 0 is used. A disk is "ud" and its unit (ud0), with its GPT
  * partitions as any disk's. Requests are 64 KB at most, one bulk
@@ -50,6 +66,22 @@
 #define UR_BBB_RESET    0xff            /* class requests */
 #define UR_BBB_MAXLUN   0xfe
 
+/* UAS: information units, and the Pipe Usage descriptor. */
+#define UAS_IU_COMMAND  1
+#define UAS_IU_SENSE    3
+#define UAS_IU_RESPONSE 4
+#define UAS_IU_RREADY   6
+#define UAS_IU_WREADY   7
+#define UAS_CMD_SIZE    32
+#define UAS_STATUS_SIZE 256             /* a sense IU, with its sense */
+#define UAS_TAG         1
+#define UDESC_PIPE_USAGE 0x24
+#define UAS_PIPE_CMD    1
+#define UAS_PIPE_STATUS 2
+#define UAS_PIPE_DIN    3
+#define UAS_PIPE_DOUT   4
+#define UAS_ABORT_MS    100             /* what a failed send left out */
+
 /* SCSI operation codes. */
 #define SCSI_TEST_UNIT_READY    0x00
 #define SCSI_REQUEST_SENSE      0x03
@@ -72,14 +104,18 @@
 
 struct umass {
         struct usb_dev  *m_dev;
-        struct usb_bulk *m_in;
-        struct usb_bulk *m_out;
+        struct usb_bulk *m_in;          /* bulk-only; UAS: data in */
+        struct usb_bulk *m_out;         /* bulk-only; UAS: data out */
+        struct usb_bulk *m_cmdp;        /* UAS: commands */
+        struct usb_bulk *m_status;      /* UAS: status */
+        int             m_uas;
+        int             m_streams;      /* UAS at SuperSpeed */
         uint8_t         m_iface;
         struct mutex    m_cmdlock;         /* one command at a time */
         uint32_t        m_tag;
         uint8_t         m_sense;        /* the last command's sense key */
         uint8_t         *m_cbw;         /* CBW_SIZE */
-        uint8_t         *m_csw;         /* CSW_SIZE */
+        uint8_t         *m_csw;         /* CSW_SIZE; UAS: UAS_STATUS_SIZE */
         struct blkdev   m_bd;
 };
 
@@ -115,6 +151,9 @@ put32be(uint8_t *p, uint32_t v)
         p[3] = (uint8_t)v;
 }
 
+static int uas_cmd1(struct umass *, const uint8_t *, size_t, void *,
+    size_t, int);
+
 /* The reset recovery: the interface reset, then both endpoints. */
 static void
 umass_reset(struct umass *m)
@@ -141,6 +180,8 @@ umass_cmd1(struct umass *m, const uint8_t *cdb, size_t cdblen, void *buf,
         size_t done;
         int r;
 
+        if (m->m_uas)
+                return uas_cmd1(m, cdb, cdblen, buf, len, in);
         m->m_sense = 0;
         memset(cbw, 0, CBW_SIZE);
         put32le(cbw, CBW_SIG);
@@ -180,12 +221,142 @@ recover:
         return EIO;
 }
 
+/* UAS: the four pipes cleared, its recovery from anything wrong. */
+static void
+uas_reset(struct umass *m)
+{
+        if (usb_gone(m->m_dev))
+                return;
+        (void)usb_bulk_clear(m->m_cmdp);
+        (void)usb_bulk_clear(m->m_status);
+        (void)usb_bulk_clear(m->m_in);
+        (void)usb_bulk_clear(m->m_out);
+}
+
+/*
+ * The status pipe's IU (in m_csw, got bytes): a sense IU for our tag
+ * gives the command's end, 0 if its status is GOOD, EIO else, with the
+ * sense key; anything else is -1, for the recovery.
+ */
+static int
+uas_sense(struct umass *m, size_t got)
+{
+        const uint8_t *iu = m->m_csw;
+        size_t slen;
+
+        if (got < 16 || iu[0] != UAS_IU_SENSE ||
+            (iu[2] << 8 | iu[3]) != UAS_TAG)
+                return -1;
+        if (iu[6] == 0)
+                return 0;
+        slen = (size_t)(iu[14] << 8 | iu[15]);
+        if (slen >= 3 && 16 + slen <= got && (iu[16] & 0x7e) == 0x70)
+                m->m_sense = iu[18] & 0x0f;
+        return EIO;
+}
+
+/* A READ or WRITE: its data must all have moved. */
+static int
+umass_isrw(const uint8_t *cdb)
+{
+        return cdb[0] == SCSI_READ10 || cdb[0] == SCSI_WRITE10 ||
+            cdb[0] == SCSI_READ16 || cdb[0] == SCSI_WRITE16;
+}
+
+/* One SCSI command by UAS, as umass_cmd1 is by bulk-only. */
+static int
+uas_cmd1(struct umass *m, const uint8_t *cdb, size_t cdblen, void *buf,
+    size_t len, int in)
+{
+        uint8_t *iu = m->m_cbw;
+        struct usb_bulk *data = in ? m->m_in : m->m_out;
+        size_t done = 0, got = 0, sent;
+        int r, rd = 0, rs, error;
+
+        m->m_sense = 0;
+        memset(iu, 0, UAS_CMD_SIZE);
+        iu[0] = UAS_IU_COMMAND;
+        iu[2] = UAS_TAG >> 8;
+        iu[3] = UAS_TAG & 0xff;
+        memcpy(iu + 16, cdb, cdblen);           /* LUN 0, a simple task */
+        if (m->m_streams) {
+                /* The status and data first, on the tag's stream. */
+                if ((r = usb_bulk_start(m->m_status, m->m_csw,
+                    UAS_STATUS_SIZE)) != 0)
+                        goto recover;
+                if (len > 0 && (rd = usb_bulk_start(data, buf, len)) != 0) {
+                        (void)usb_bulk_finish(m->m_status, &got,
+                            UAS_ABORT_MS);
+                        r = rd;
+                        goto recover;
+                }
+                r = usb_bulk_xfer(m->m_cmdp, iu, UAS_CMD_SIZE, &sent,
+                    UMASS_CMD_MS);
+                if (r == 0 && sent != UAS_CMD_SIZE)
+                        r = USB_ERR_IO;
+                if (len > 0)
+                        rd = usb_bulk_finish(data, &done, r == 0 ?
+                            UMASS_CMD_MS : UAS_ABORT_MS);
+                rs = usb_bulk_finish(m->m_status, &got, r == 0 ?
+                    UMASS_CMD_MS : UAS_ABORT_MS);
+                if (r != 0)
+                        goto recover;
+                if (rd == USB_ERR_STALL)
+                        (void)usb_bulk_clear(data);
+                else if (rd != 0) {
+                        r = rd;
+                        goto recover;
+                }
+                if ((r = rs) != 0)
+                        goto recover;
+        } else {
+                if ((r = usb_bulk_xfer(m->m_cmdp, iu, UAS_CMD_SIZE, &sent,
+                    UMASS_CMD_MS)) != 0 || sent != UAS_CMD_SIZE)
+                        goto recover;
+                if ((r = usb_bulk_xfer(m->m_status, m->m_csw,
+                    UAS_STATUS_SIZE, &got, UMASS_CMD_MS)) != 0)
+                        goto recover;
+                /* The data stage, when the device asks for it. */
+                if (got >= 4 && (m->m_csw[0] == UAS_IU_RREADY ||
+                    m->m_csw[0] == UAS_IU_WREADY)) {
+                        if (len == 0 || (m->m_csw[0] == UAS_IU_RREADY) != in)
+                                goto recover;
+                        rd = usb_bulk_xfer(data, buf, len, &done,
+                            UMASS_CMD_MS);
+                        if (rd == USB_ERR_STALL)
+                                (void)usb_bulk_clear(data);
+                        else if (rd != 0) {
+                                r = rd;
+                                goto recover;
+                        }
+                        if ((r = usb_bulk_xfer(m->m_status, m->m_csw,
+                            UAS_STATUS_SIZE, &got, UMASS_CMD_MS)) != 0)
+                                goto recover;
+                }
+        }
+        if ((error = uas_sense(m, got)) < 0) {
+                r = USB_ERR_IO;
+                goto recover;
+        }
+        if (error == 0 && umass_isrw(cdb) && done != len)
+                return EIO;
+        return error;
+recover:
+        if (r != USB_ERR_GONE)
+                uas_reset(m);
+        return EIO;
+}
+
 /* The sense key of the command that just failed, into m_sense. */
 static void
 umass_sense(struct umass *m)
 {
         uint8_t cdb[6] = { SCSI_REQUEST_SENSE, 0, 0, 0, 18, 0 };
-        uint8_t *sense = kmem_zalloc(18, KM_SLEEP);
+        uint8_t *sense;
+
+        if (m->m_uas)
+                return;                 /* its sense IU gave it */
+        sense = kmem_zalloc(18, KM_SLEEP);
 
         if (umass_cmd1(m, cdb, sizeof(cdb), sense, 18, 1) == 0 &&
             (sense[0] & 0x7e) == 0x70)
@@ -350,63 +521,134 @@ fail:
 }
 
 /*
- * A bulk-only SCSI interface: its two bulk endpoints opened, the device
- * made ready, and a disk registered for it.
+ * An interface's bulk endpoints, from its descriptor id on (len bytes):
+ * address, packet size, burst and streams (the SuperSpeed companion's),
+ * and for UAS the pipe each is (its Pipe Usage descriptor), as ep[pipe]
+ * with pipes 1 to 4; for bulk-only, ep[UAS_PIPE_DIN] and ep[UAS_PIPE_DOUT].
  */
-int
-umass_probe(struct usb_dev *ud, const uint8_t *id, size_t len)
-{
-        uint8_t inep = 0, outep = 0, inburst = 0, outburst = 0;
-        uint16_t inmps = 0, outmps = 0;
-        uint8_t *last = NULL;
-        struct umass *m;
-        size_t off;
+struct umass_ep {
+        uint8_t         e_addr;
+        uint8_t         e_burst;
+        uint16_t        e_mps;
+};
 
-        if (id[UID_CLASS] != UICLASS_MASS ||
-            id[UID_SUBCLASS] != UISUBCLASS_SCSI ||
-            id[UID_PROTOCOL] != UIPROTO_BBB)
-                return -1;
-        /* Its endpoints, and the burst each SuperSpeed companion gives. */
-        for (off = id[0]; off + 2 <= len && id[off] >= 2; off += id[off]) {
+static void
+umass_endpoints(const uint8_t *id, size_t len, int uas, struct umass_ep *ep)
+{
+        struct umass_ep cur;
+        int have = 0;
+
+        memset(&cur, 0, sizeof(cur));
+        for (size_t off = id[0]; off + 2 <= len && id[off] >= 2;
+            off += id[off]) {
                 const uint8_t *d = id + off;
 
                 if (d[1] == UDESC_INTERFACE)
                         break;
-                if (d[1] == UDESC_ENDPOINT && d[0] >= 7 && off + 7 <= len &&
-                    (d[UED_ATTRIBUTES] & 3) == UE_BULK) {
-                        uint16_t mps = (uint16_t)(d[UED_MAXPACKET] |
+                if (d[1] == UDESC_ENDPOINT && d[0] >= 7 && off + 7 <= len) {
+                        have = (d[UED_ATTRIBUTES] & 3) == UE_BULK;
+                        cur.e_addr = d[UED_ADDRESS];
+                        cur.e_mps = (uint16_t)(d[UED_MAXPACKET] |
                             (d[UED_MAXPACKET + 1] & 0x07) << 8);
-
-                        if ((d[UED_ADDRESS] & UE_DIR_IN) != 0) {
-                                inep = d[UED_ADDRESS];
-                                inmps = mps;
-                                last = &inburst;
-                        } else {
-                                outep = d[UED_ADDRESS];
-                                outmps = mps;
-                                last = &outburst;
-                        }
-                } else if (d[1] == UDESC_SS_COMPANION && d[0] >= 3 &&
-                    last != NULL) {
-                        *last = d[USSC_MAXBURST];
-                        last = NULL;
+                        cur.e_burst = 0;
+                        if (have && !uas)
+                                ep[(cur.e_addr & UE_DIR_IN) != 0 ?
+                                    UAS_PIPE_DIN : UAS_PIPE_DOUT] = cur;
+                } else if (d[1] == UDESC_SS_COMPANION && d[0] >= 3 && have) {
+                        cur.e_burst = d[USSC_MAXBURST];
+                        if (!uas)
+                                ep[(cur.e_addr & UE_DIR_IN) != 0 ?
+                                    UAS_PIPE_DIN : UAS_PIPE_DOUT] = cur;
+                } else if (d[1] == UDESC_PIPE_USAGE && d[0] >= 3 && have &&
+                    uas && d[2] >= UAS_PIPE_CMD && d[2] <= UAS_PIPE_DOUT) {
+                        ep[d[2]] = cur;
                 }
         }
-        if (inep == 0 || outep == 0) {
-                printf("%s: mass storage without bulk endpoints\n",
+}
+
+/*
+ * A mass storage SCSI interface's setting 0, by bulk-only or UAS; if a
+ * later setting of the same interface is UAS, that one instead. Its
+ * pipes opened, the device made ready, and a disk registered for it.
+ * The other settings, offered after, are passed over.
+ */
+int
+umass_probe(struct usb_dev *ud, const uint8_t *id, size_t len)
+{
+        struct umass_ep ep[UAS_PIPE_DOUT + 1];
+        const uint8_t *use = id;
+        size_t uselen = len;
+        struct umass *m;
+        int uas;
+
+        if (id[UID_CLASS] != UICLASS_MASS ||
+            id[UID_SUBCLASS] != UISUBCLASS_SCSI ||
+            id[UID_ALTSETTING] != 0 || (id[UID_PROTOCOL] != UIPROTO_BBB &&
+            id[UID_PROTOCOL] != UIPROTO_UAS))
+                return -1;
+        uas = id[UID_PROTOCOL] == UIPROTO_UAS;
+        for (size_t off = id[0]; !uas && off + 9 <= len && id[off] >= 2;
+            off += id[off]) {
+                const uint8_t *d = id + off;
+
+                if (d[1] != UDESC_INTERFACE || d[0] < 9)
+                        continue;
+                if (d[UID_NUMBER] != id[UID_NUMBER])
+                        break;
+                if (d[UID_CLASS] == UICLASS_MASS &&
+                    d[UID_SUBCLASS] == UISUBCLASS_SCSI &&
+                    d[UID_PROTOCOL] == UIPROTO_UAS) {
+                        use = d;
+                        uselen = len - off;
+                        uas = 1;
+                }
+        }
+        memset(ep, 0, sizeof(ep));
+        umass_endpoints(use, uselen, uas, ep);
+        if (ep[UAS_PIPE_DIN].e_addr == 0 || ep[UAS_PIPE_DOUT].e_addr == 0 ||
+            (uas && (ep[UAS_PIPE_CMD].e_addr == 0 ||
+            ep[UAS_PIPE_STATUS].e_addr == 0))) {
+                printf("%s: mass storage without its bulk endpoints\n",
                     usb_name(ud));
+                return 0;
+        }
+        if (uas && use[UID_ALTSETTING] != 0 &&
+            usb_control(ud, UT_WRITE | UT_INTERFACE, UR_SET_INTERFACE,
+            use[UID_ALTSETTING], use[UID_NUMBER], NULL, 0) < 0) {
+                printf("%s: cannot select UAS\n", usb_name(ud));
                 return 0;
         }
         m = kmem_zalloc(sizeof(*m), KM_SLEEP);
         m->m_dev = ud;
         m->m_iface = id[UID_NUMBER];
+        m->m_uas = uas;
+        m->m_streams = uas && usb_superspeed(ud);
         mutex_init(&m->m_cmdlock, "umass");
-        m->m_cbw = kmem_zalloc(CBW_SIZE, KM_SLEEP);
-        m->m_csw = kmem_zalloc(CSW_SIZE, KM_SLEEP);
-        if ((m->m_in = usb_bulk_open(ud, inep, inmps, inburst)) == NULL ||
-            (m->m_out = usb_bulk_open(ud, outep, outmps, outburst)) == NULL) {
-                printf("%s: cannot open its bulk endpoints\n", usb_name(ud));
-                return 0;               /* what was opened is kept */
+        m->m_cbw = kmem_zalloc(uas ? UAS_CMD_SIZE : CBW_SIZE, KM_SLEEP);
+        m->m_csw = kmem_zalloc(uas ? UAS_STATUS_SIZE : CSW_SIZE, KM_SLEEP);
+        for (int p = UAS_PIPE_CMD; p <= UAS_PIPE_DOUT; p++) {
+                struct usb_bulk **bp, *b;
+
+                switch (p) {
+                case UAS_PIPE_CMD:      bp = &m->m_cmdp; break;
+                case UAS_PIPE_STATUS:   bp = &m->m_status; break;
+                case UAS_PIPE_DIN:      bp = &m->m_in; break;
+                default:                bp = &m->m_out; break;
+                }
+                if (!uas && (p == UAS_PIPE_CMD || p == UAS_PIPE_STATUS))
+                        continue;
+                /* The command pipe has no streams: its IUs carry tags. */
+                if (m->m_streams && p != UAS_PIPE_CMD)
+                        b = usb_bulk_open_stream(ud, ep[p].e_addr,
+                            ep[p].e_mps, ep[p].e_burst);
+                else
+                        b = usb_bulk_open(ud, ep[p].e_addr, ep[p].e_mps,
+                            ep[p].e_burst);
+                if ((*bp = b) == NULL) {
+                        printf("%s: cannot open its bulk endpoints\n",
+                            usb_name(ud));
+                        return 0;       /* what was opened is kept */
+                }
         }
         if (umass_start(m) != 0)
                 return 0;
@@ -417,7 +659,8 @@ umass_probe(struct usb_dev *ud, const uint8_t *id, size_t len)
                 printf("%s: no room for another disk\n", usb_name(ud));
                 return 0;
         }
-        printf("%s: %s\n", m->m_bd.bd_name, usb_name(ud));
+        printf("%s: %s%s\n", m->m_bd.bd_name, usb_name(ud),
+            !uas ? "" : m->m_streams ? ", UAS with streams" : ", UAS");
         blkdev_disk_added(&m->m_bd);
         return 0;
 }

@@ -20,6 +20,7 @@
 #define UT_READ                 0x80
 #define UT_WRITE                0x00
 #define UT_CLASS                0x20
+#define UT_VENDOR               0x40
 #define UT_DEVICE               0x00
 #define UT_INTERFACE            0x01
 #define UT_OTHER                0x03            /* a hub's port */
@@ -68,6 +69,7 @@
 /* Descriptor types. */
 #define UDESC_DEVICE            1
 #define UDESC_CONFIG            2
+#define UDESC_STRING            3
 #define UDESC_INTERFACE         4
 #define UDESC_ENDPOINT          5
 #define UDESC_HUB               0x29
@@ -121,6 +123,12 @@
 #define UICLASS_MASS            8
 #define UISUBCLASS_SCSI         6       /* transparent SCSI commands */
 #define UIPROTO_BBB             0x50    /* bulk-only transport */
+#define UIPROTO_UAS             0x62    /* USB Attached SCSI */
+#define UICLASS_CDC             2       /* communications */
+#define UISUBCLASS_ACM          2       /* abstract control model */
+#define UISUBCLASS_ECM          6       /* Ethernet control model */
+#define UICLASS_CDC_DATA        0x0a
+#define UICLASS_VENDOR          0xff
 
 struct usb_dev;
 
@@ -158,6 +166,14 @@ struct usb_bulk *usb_bulk_open(struct usb_dev *, uint8_t ep,
 #define USB_ERR_GONE            (-4)    /* the device was unplugged */
 
 /*
+ * The same, at SuperSpeed, with bulk streams: its transfers go on stream
+ * 1 (a UAS pipe's, for its tag 1). NULL if the controller has none.
+ */
+struct usb_bulk *usb_bulk_open_stream(struct usb_dev *, uint8_t ep,
+    uint16_t maxpacket, uint8_t maxburst);
+int usb_superspeed(const struct usb_dev *);
+
+/*
  * One transfer of len bytes (USB_BULK_MAX at most) to or from buf,
  * waited for up to ms milliseconds; *done is the bytes moved. Thread
  * context. 0, or USB_ERR_*. After a stall, usb_bulk_clear before the
@@ -166,6 +182,15 @@ struct usb_bulk *usb_bulk_open(struct usb_dev *, uint8_t ep,
  */
 int usb_bulk_xfer(struct usb_bulk *, void *buf, size_t len, size_t *done,
     unsigned int ms);
+
+/*
+ * The same in two halves, so that transfers on several endpoints can be
+ * out at once: usb_bulk_start queues it (0, or USB_ERR_*: then nothing
+ * is out), and usb_bulk_finish, which must follow from the same thread,
+ * waits for it as usb_bulk_xfer does; buf must last until then.
+ */
+int usb_bulk_start(struct usb_bulk *, void *buf, size_t len);
+int usb_bulk_finish(struct usb_bulk *, size_t *done, unsigned int ms);
 
 /* A halted endpoint ready again: the controller's side and the device's. */
 int usb_bulk_clear(struct usb_bulk *);
@@ -210,6 +235,9 @@ int usb_gone(const struct usb_dev *);
 #define USB_MAXDETACH           8
 int usb_on_detach(struct usb_dev *, void (*fn)(void *), void *arg);
 
+/* String descriptor index, as ASCII in size bytes: its length, or -1. */
+int usb_string(struct usb_dev *, uint8_t index, char *buf, size_t size);
+
 /* Its device descriptor's idVendor and idProduct. */
 uint16_t usb_vendor(const struct usb_dev *);
 uint16_t usb_product(const struct usb_dev *);
@@ -231,5 +259,7 @@ int uhid_probe(struct usb_dev *, const uint8_t *, size_t);
 int uhid_count(void);
 int uhid_selftest(void);
 int uaudio_probe(struct usb_dev *, const uint8_t *, size_t);
+int ucom_probe(struct usb_dev *, const uint8_t *, size_t);
+int uecm_probe(struct usb_dev *, const uint8_t *, size_t);
 
 #endif /* _DEV_USB_USBVAR_H_ */

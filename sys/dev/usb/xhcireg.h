@@ -31,6 +31,7 @@
 #define XHCI_HCCPARAMS1         0x10
 #define  XHCI_HCC_AC64          (1u << 0)       /* 64-bit addresses */
 #define  XHCI_HCC_CSZ           (1u << 2)       /* 64-byte contexts */
+#define  XHCI_HCC_MAXPSA(p)     (((p) >> 12) & 0xf)     /* streams: 2^(n+1) */
 #define  XHCI_HCC_XECP(p)       (((p) >> 16) & 0xffff)  /* dwords */
 #define XHCI_DBOFF              0x14
 #define XHCI_RTSOFF             0x18
@@ -119,6 +120,7 @@ struct xhci_trb {
 #define XHCI_TRB_GETSLOT(c)     (((c) >> 24) & 0xff)
 #define XHCI_TRB_GETEP(c)       (((c) >> 16) & 0x1f)
 #define XHCI_TRB_EP(e)          ((uint32_t)(e) << 16)   /* commands */
+#define XHCI_TRB_STREAM(s)      ((uint32_t)(s) << 16)   /* Set TR Dequeue */
 #define XHCI_TRB_GETCODE(s)     (((s) >> 24) & 0xff)
 #define XHCI_TRB_GETLEN(s)      ((s) & 0xffffff)
 
@@ -160,10 +162,13 @@ struct xhci_erst {
 #define XHCI_SLOT_TT            2       /* TT slot, TT port << 8, TTT << 16 */
 #define XHCI_SLOT_HUB           (1u << 26)
 #define XHCI_EP_STATE_INTERVAL  0       /* interval << 16 */
+#define  XHCI_EP_MAXPSTREAMS(n) ((uint32_t)(n) << 10)   /* 2^(n+1) streams */
+#define  XHCI_EP_LSA            (1u << 15)      /* a linear stream array */
 #define XHCI_EP_TYPE_MPS        1       /* CErr << 1, type << 3, MPS << 16 */
 #define XHCI_EP_DEQ_LO          2       /* the ring, its cycle in bit 0 */
 #define XHCI_EP_DEQ_HI          3
 #define XHCI_EP_AVG_LEN         4       /* average TRB length, max ESIT */
+#define XHCI_SCT_PRIMARY        (1u << 1)       /* a stream context: a ring */
 #define XHCI_EP_ISOCH_OUT       1
 #define XHCI_EP_BULK_OUT        2       /* endpoint types */
 #define XHCI_EP_CONTROL         4
