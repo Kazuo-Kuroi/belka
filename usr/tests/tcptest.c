@@ -397,12 +397,16 @@ test_options(int s)
         close(sp[0]);
         close(sp[1]);
 
-        /* An accepted connection has its listener's; MSS is the peer's. */
+        /*
+         * An accepted connection has its listener's; MSS is the peer's,
+         * over loopback a 16 KB datagram's.
+         */
         CHECK(setint(s, SOL_SOCKET, SO_KEEPALIVE, 1) == 0);
         pair_on(s, PORT, &c, &a);
         CHECK(getint(a, SOL_SOCKET, SO_KEEPALIVE, &v) == 0 && v == 1);
         CHECK(getint(c, SOL_SOCKET, SO_KEEPALIVE, &v) == 0 && v == 0);
-        CHECK(getint(c, IPPROTO_TCP, TCP_MAXSEG, &v) == 0 && v == 1460);
+        CHECK(getint(c, IPPROTO_TCP, TCP_MAXSEG, &v) == 0 && v == 16344);
+        CHECK(getint(a, IPPROTO_TCP, TCP_MAXSEG, &v) == 0 && v == 16344);
         CHECK(setint(s, SOL_SOCKET, SO_KEEPALIVE, 0) == 0);
         close(a);
         close(c);

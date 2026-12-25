@@ -11191,3 +11191,25 @@ and is unchanged. Still to do: the raw disk node copies through a 64 KB
 buffer and every block request waits for the one before it (queue
 depth 1); on hardware without caching mode, unloads still invalidate
 once per request.
+
+## TCP over loopback takes 16 KB segments (2026-12-25)
+
+TCP offered and took an Ethernet's MSS (1460, or 1220 over IPv6) on
+every connection, though the loopback interface's MTU is 65535: a
+loopback stream was cut into 1460-byte segments, each paying the
+per-segment cost through TCP, IP and STREAMS.
+
+A connection whose peer is a loopback address (127/8, or `::1`) now
+offers and takes an MSS of 16344, a 16 KB datagram. That is a quarter of
+the default 64 KB send buffer, so four segments are in flight and the
+receiver's ACK still comes every second segment; a full 64 KB segment
+would leave one in flight, held up by the delayed ACK each time. The
+MSS sent in the SYN, the one taken from the peer's, and the window
+update's two-segment threshold use it. IP's route table is not looked
+at: it is IP's, under IP's syncq. Other interfaces keep the Ethernet
+value, jumbo frames included.
+
+TCP over loopback with 64 KB writes went from about 156 MB/s (85% of
+a processor) to about 1360 MB/s in the 4-processor QEMU/KVM guest;
+100-byte writes still stream (88 MB/s). tcptest checks the MSS both
+ends of a loopback connection see.

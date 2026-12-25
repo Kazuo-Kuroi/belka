@@ -67,6 +67,7 @@
 #define TCP_MSS         1460    /* what we take: an Ethernet's */
 #define TCP_DEFMSS      536     /* what a peer takes without saying */
 #define TCP6_MSS        1220    /* fits the IPv6 minimum MTU */
+#define TCP_LOMSS       16344   /* over loopback: a 16 KB datagram */
 #define TCP_SNDBUF      65536
 #define TCP_RCVBUF      131072  /* a window past 64 KB needs scaling */
 #define TCP_MAXRCVBUF   262144
@@ -341,6 +342,26 @@ static uint32_t
 tcp_maxmss(const struct tcp_stack *stack)
 {
         return stack == &tcp6 ? TCP6_MSS : TCP_MSS;
+}
+
+/*
+ * What a connection takes: an Ethernet's segment, or over loopback
+ * (127/8, ::1) a 16 KB datagram's, a quarter of the default send buffer
+ * so that ACKs still come every second segment.
+ */
+static uint32_t
+tcp_connmss(const struct tcb *tc)
+{
+        if (tc->tc_stack == &tcp6) {
+                const uint8_t *a = tc->tc_faddr.ta_ip.v6.s6_addr;
+
+                for (int i = 0; i < 15; i++)
+                        if (a[i] != 0)
+                                return TCP6_MSS;
+                return a[15] == 1 ? TCP_LOMSS : TCP6_MSS;
+        }
+        return (ntohl(tc->tc_faddr.ta_ip.v4) >> 24) == 127 ? TCP_LOMSS :
+            TCP_MSS;
 }
 
 static uint32_t
@@ -892,7 +913,7 @@ tcp_send(struct tcb *tc, uint32_t seq, uint8_t flags, mblk_t *data)
         size_t optlen = 0;
 
         if (syn) {
-                uint32_t mss = tcp_maxmss(tc->tc_stack);
+                uint32_t mss = tcp_connmss(tc);
 
                 opt[0] = 2;             /* MSS */
                 opt[1] = 4;
@@ -1129,7 +1150,7 @@ tcp_push(struct tcb *tc)
         /* A window update, once it has grown by two segments. */
         edge = tc->tc_rcv_nxt + tcp_window(tc);
         if (TCPS_SYNCED(tc->tc_state) && tc->tc_state != TCPS_TIME_WAIT &&
-            SEQ_GEQ(edge, tc->tc_rcv_adv + 2 * tcp_maxmss(tc->tc_stack))) {
+            SEQ_GEQ(edge, tc->tc_rcv_adv + 2 * tcp_connmss(tc))) {
                 tc->tc_flags |= TF_ACKNOW;
                 tcp_output(tc);
         }
@@ -1393,7 +1414,7 @@ tcp_listen_input(struct tcb *l, const struct tcp_seg *sg)
         tc->tc_faddr = sg->ts_src;
         tc->tc_fport = sg->ts_sport;
         if (sg->ts_mss != 0) {
-                uint32_t mss = tcp_maxmss(tc->tc_stack);
+                uint32_t mss = tcp_connmss(tc);
 
                 tc->tc_mss = sg->ts_mss < mss ? sg->ts_mss : mss;
         }
@@ -1440,7 +1461,7 @@ tcp_synsent_input(struct tcb *tc, const struct tcp_seg *sg)
         tc->tc_irs = sg->ts_seq;
         tc->tc_rcv_nxt = tc->tc_rcv_adv = sg->ts_seq + 1;
         if (sg->ts_mss != 0) {
-                uint32_t mss = tcp_maxmss(tc->tc_stack);
+                uint32_t mss = tcp_connmss(tc);
 
                 tc->tc_mss = sg->ts_mss < mss ? sg->ts_mss : mss;
         }
