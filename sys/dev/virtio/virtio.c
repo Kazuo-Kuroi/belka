@@ -44,12 +44,33 @@
 
 static int vq_reap(struct virtqueue *);
 
+/*
+ * A buffer given to or taken back from the device. Only a device that
+ * negotiated VIRTIO_F_ACCESS_PLATFORM goes through the IOMMU; any other
+ * uses physical addresses, and loading for it would only cost the
+ * IOMMU's invalidations.
+ */
+static int
+vio_load(struct virtio_softc *sc, paddr_t pa, size_t len)
+{
+        if (!virtio_has_feature(sc, VIRTIO_F_ACCESS_PLATFORM))
+                return 0;
+        return pci_dma_load(sc->vs_pci, pa, len);
+}
+
+static void
+vio_unload(struct virtio_softc *sc, paddr_t pa, size_t len)
+{
+        if (virtio_has_feature(sc, VIRTIO_F_ACCESS_PLATFORM))
+                pci_dma_unload(sc->vs_pci, pa, len);
+}
+
 /* Unload the pages of the descriptors from first up to (not) stop. */
 static void
 vq_unload(struct virtqueue *vq, uint16_t first, uint16_t stop)
 {
         for (uint16_t i = first; i != stop; i = vq->vq_desc[i].next)
-                pci_dma_unload(vq->vq_sc->vs_pci, vq->vq_desc[i].addr,
+                vio_unload(vq->vq_sc, vq->vq_desc[i].addr,
                     vq->vq_desc[i].len);
 }
 
@@ -72,8 +93,8 @@ vq_init(struct virtqueue *vq, int size)
             ((volatile char *)vq->vq_desc + 16 * size);
         vq->vq_used = page_to_kva(used);
         /* The rings, the device's for as long as the queue is. */
-        if (pci_dma_load(vq->vq_sc->vs_pci, page_to_pa(ring), PAGESIZE) != 0 ||
-            pci_dma_load(vq->vq_sc->vs_pci, page_to_pa(used), PAGESIZE) != 0)
+        if (vio_load(vq->vq_sc, page_to_pa(ring), PAGESIZE) != 0 ||
+            vio_load(vq->vq_sc, page_to_pa(used), PAGESIZE) != 0)
                 panic("vq_init: cannot give the rings to the device");
         vq->vq_cookie = kmem_zalloc((size_t)size * sizeof(void *), KM_SLEEP);
         for (int i = 0; i < size; i++)
@@ -90,7 +111,6 @@ void
 vq_alloc_indirect(struct virtqueue *vq)
 {
         struct page *tables;
-        struct pci_dev *pd = vq->vq_sc->vs_pci;
 
         if (!virtio_has_feature(vq->vq_sc, VIRTIO_F_INDIRECT_DESC) ||
             vq->vq_size < 2 ||
@@ -99,7 +119,7 @@ vq_alloc_indirect(struct virtqueue *vq)
         tables = page_alloc(0, PA_ZERO);
         if (tables == NULL)
                 return;
-        if (pci_dma_load(pd, page_to_pa(tables), PAGESIZE) != 0) {
+        if (vio_load(vq->vq_sc, page_to_pa(tables), PAGESIZE) != 0) {
                 page_free(tables, 0);
                 return;
         }
@@ -152,7 +172,7 @@ vq_prepare(struct virtqueue *vq, const struct vq_seg *segs, int nout,
                                 panic("vq_submit: buffer %p is not mapped",
                                     (void *)va);
                         /* Each page the device's until it is done. */
-                        if (pci_dma_load(vq->vq_sc->vs_pci, pa, chunk) != 0) {
+                        if (vio_load(vq->vq_sc, pa, chunk) != 0) {
                                 vq_unload(vq, head, idx);
                                 return -1;
                         }
@@ -181,7 +201,6 @@ vq_prepare_indirect(struct virtqueue *vq, const struct vq_seg *segs,
         uint16_t head = vq->vq_free_head;
         volatile struct vring_desc *d = &vq->vq_desc[head];
         struct vring_desc *table = vq->vq_indirect[head];
-        struct pci_dev *pd = vq->vq_sc->vs_pci;
 
         for (int i = 0; i < 2; i++) {
                 paddr_t pa;
@@ -189,9 +208,10 @@ vq_prepare_indirect(struct virtqueue *vq, const struct vq_seg *segs,
                 if (hat_kextract((uintptr_t)segs[i].vs_buf, &pa) != 0)
                         panic("vq_submit: buffer %p is not mapped",
                             segs[i].vs_buf);
-                if (pci_dma_load(pd, pa, segs[i].vs_len) != 0) {
+                if (vio_load(vq->vq_sc, pa, segs[i].vs_len) != 0) {
                         if (i != 0)
-                                pci_dma_unload(pd, table[0].addr, table[0].len);
+                                vio_unload(vq->vq_sc, table[0].addr,
+                                    table[0].len);
                         return -1;
                 }
                 table[i] = (struct vring_desc){ pa, (uint32_t)segs[i].vs_len,
@@ -364,7 +384,6 @@ vq_submit_rx_batch(struct virtqueue *vq, const struct vq_rxbuf *bufs,
 static unsigned int
 vq_unload_chain(struct virtqueue *vq, uint16_t id, uint16_t *last)
 {
-        struct pci_dev *pd = vq->vq_sc->vs_pci;
         unsigned int n = 1;
 
         *last = id;
@@ -372,13 +391,13 @@ vq_unload_chain(struct virtqueue *vq, uint16_t id, uint16_t *last)
                 const struct vring_desc *table = vq->vq_indirect[id];
 
                 for (int i = 0; i < 2; i++)
-                        pci_dma_unload(pd, table[i].addr, table[i].len);
+                        vio_unload(vq->vq_sc, table[i].addr, table[i].len);
                 return n;
         }
         for (;;) {
                 volatile struct vring_desc *d = &vq->vq_desc[*last];
 
-                pci_dma_unload(pd, d->addr, d->len);
+                vio_unload(vq->vq_sc, d->addr, d->len);
                 if ((d->flags & VRING_DESC_F_NEXT) == 0)
                         return n;
                 *last = d->next;
@@ -485,7 +504,6 @@ vq_release_intr(struct virtqueue *vq)
 void
 vq_teardown(struct virtqueue *vq, void (*drop)(void *))
 {
-        struct pci_dev *pd = vq->vq_sc->vs_pci;
         paddr_t ring = kva_to_phys((const void *)(uintptr_t)vq->vq_desc);
         paddr_t used = kva_to_phys((const void *)(uintptr_t)vq->vq_used);
 
@@ -501,12 +519,12 @@ vq_teardown(struct virtqueue *vq, void (*drop)(void *))
                 if (drop != NULL)
                         drop(cookie);
         }
-        pci_dma_unload(pd, ring, PAGESIZE);
-        pci_dma_unload(pd, used, PAGESIZE);
+        vio_unload(vq->vq_sc, ring, PAGESIZE);
+        vio_unload(vq->vq_sc, used, PAGESIZE);
         if (vq->vq_indirect != NULL) {
                 paddr_t tables = kva_to_phys(vq->vq_indirect);
 
-                pci_dma_unload(pd, tables, PAGESIZE);
+                vio_unload(vq->vq_sc, tables, PAGESIZE);
                 page_free(pa_to_page(tables), 0);
         }
         page_free(pa_to_page(ring), 0);

@@ -204,8 +204,11 @@ virtio_pci_attach(struct pci_dev *pd)
 
 /*
  * Accept the features in wanted that the device offers, always
- * requiring VIRTIO_F_VERSION_1. Returns the negotiated set, or 0 if the
- * device refused it.
+ * requiring VIRTIO_F_VERSION_1. VIRTIO_F_ACCESS_PLATFORM is taken
+ * whenever it is offered, as a driver must: the device then reaches
+ * memory through the IOMMU, and its buffers are loaded for it; without
+ * it the device uses physical addresses and nothing is loaded. Returns
+ * the negotiated set, or 0 if the device refused it.
  */
 uint64_t
 virtio_negotiate(struct virtio_softc *sc, uint64_t wanted)
@@ -217,7 +220,8 @@ virtio_negotiate(struct virtio_softc *sc, uint64_t wanted)
         common_write32(sc, VIRTIO_COMMON_DFSELECT, 1);
         offered |= (uint64_t)common_read32(sc, VIRTIO_COMMON_DF) << 32;
 
-        chosen = offered & (wanted | ((uint64_t)1 << VIRTIO_F_VERSION_1));
+        chosen = offered & (wanted | ((uint64_t)1 << VIRTIO_F_VERSION_1) |
+            ((uint64_t)1 << VIRTIO_F_ACCESS_PLATFORM));
         if ((chosen & ((uint64_t)1 << VIRTIO_F_VERSION_1)) == 0)
                 return 0;
         common_write32(sc, VIRTIO_COMMON_GFSELECT, 0);

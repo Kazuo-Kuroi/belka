@@ -706,62 +706,156 @@ vtd_domain_new(struct vtd_unit *u, struct pci_dev *pd)
  * them, at their physical addresses, until they are unloaded. 0, or
  * ENOMEM. Without an IOMMU (or for a device under none), nothing to do.
  */
+/*
+ * One page's load or unload in d, under vd_lock: 0, or ENOMEM (no
+ * table) or EBUSY (another page there); unload says whether the page
+ * went, its last load taken back.
+ */
+static int
+vtd_load1(struct vtd_domain *d, paddr_t p)
+{
+        struct vtd_unit *u = d->vd_unit;
+        uint64_t *e;
+
+        p &= ~(paddr_t)PAGEOFFSET;
+        if ((p >> (12 + 9 * u->vu_levels)) != 0 ||
+            (e = vtd_pte(d, p, 1)) == NULL)
+                return ENOMEM;
+        if ((*e & (SL_R | SL_W)) != 0) {
+                uint64_t n = (*e & SL_CNT_MASK) >> SL_CNT_SHIFT;
+
+                if ((*e & SL_ADDR) != p)
+                        return EBUSY;
+                if (n == SL_CNT_MAX)
+                        panic("iommu: page %#jx loaded too often",
+                            (uintmax_t)p);
+                *e = (*e & ~SL_CNT_MASK) | ((n + 1) << SL_CNT_SHIFT);
+        } else {
+                *e = p | SL_R | SL_W | (UINT64_C(1) << SL_CNT_SHIFT);
+                d->vd_pages++;
+        }
+        vtd_flush(u, e, sizeof(*e));
+        return 0;
+}
+
+static int
+vtd_unload1(struct vtd_domain *d, paddr_t p)
+{
+        uint64_t *e, n;
+        int gone = 0;
+
+        p &= ~(paddr_t)PAGEOFFSET;
+        e = vtd_pte(d, p, 0);
+        if (e == NULL || (*e & (SL_R | SL_W)) == 0)
+                panic("iommu: page %#jx unloaded but not loaded",
+                    (uintmax_t)p);
+        n = (*e & SL_CNT_MASK) >> SL_CNT_SHIFT;
+        if (n > 1) {
+                *e = (*e & ~SL_CNT_MASK) | ((n - 1) << SL_CNT_SHIFT);
+        } else {
+                *e = 0;
+                d->vd_pages--;
+                gone = 1;
+        }
+        vtd_flush(d->vd_unit, e, sizeof(*e));
+        return gone;
+}
+
+/* The IOTLB invalidated for d: the one page, or (paddr_t)-1 all. */
+static void
+vtd_domain_inval(struct vtd_domain *d, paddr_t page)
+{
+        struct vtd_unit *u = d->vd_unit;
+        int s = spin_lock(&u->vu_lock);
+
+        vtd_wbf(u);
+        vtd_iotlb(u, d->vd_did, page);
+        spin_unlock(&u->vu_lock, s);
+}
+
 int
 pci_dma_load(struct pci_dev *pd, paddr_t pa, size_t len)
 {
         struct vtd_domain *d = pd->pd_iommu;
-        struct vtd_unit *u;
-        paddr_t p, end;
-        int s, error = 0, cm;
+        paddr_t p, start, end;
+        int s, error = 0;
 
         if (d == NULL || len == 0)
                 return 0;
-        u = d->vd_unit;
-        cm = (u->vu_cap & CAP_CM) != 0;
+        start = pa & ~(paddr_t)PAGEOFFSET;
         end = (pa + len + PAGEOFFSET) & ~(paddr_t)PAGEOFFSET;
         s = spin_lock(&d->vd_lock);
-        for (p = pa & ~(paddr_t)PAGEOFFSET; p < end; p += PAGESIZE) {
-                uint64_t *e;
-
-                if ((p >> (12 + 9 * u->vu_levels)) != 0 ||
-                    (e = vtd_pte(d, p, 1)) == NULL) {
-                        error = ENOMEM;
+        for (p = start; p < end; p += PAGESIZE)
+                if ((error = vtd_load1(d, p)) != 0)
                         break;
-                }
-                if ((*e & (SL_R | SL_W)) != 0) {
-                        uint64_t n = (*e & SL_CNT_MASK) >> SL_CNT_SHIFT;
-
-                        if ((*e & SL_ADDR) != p) {
-                                error = EBUSY;
-                                break;
-                        }
-                        if (n == SL_CNT_MAX)
-                                panic("iommu: page %#jx loaded too often",
-                                    (uintmax_t)p);
-                        *e = (*e & ~SL_CNT_MASK) | ((n + 1) << SL_CNT_SHIFT);
-                } else {
-                        *e = p | SL_R | SL_W | (UINT64_C(1) << SL_CNT_SHIFT);
-                        d->vd_pages++;
-                }
-                vtd_flush(u, e, sizeof(*e));
-        }
         spin_unlock(&d->vd_lock, s);
         if (error != 0) {
                 /* Back out what was loaded. */
-                if (p > (pa & ~(paddr_t)PAGEOFFSET))
-                        pci_dma_unload(pd, pa & ~(paddr_t)PAGEOFFSET,
-                            (size_t)(p - (pa & ~(paddr_t)PAGEOFFSET)));
+                if (p > start)
+                        pci_dma_unload(pd, start, (size_t)(p - start));
                 return error;
         }
-        if (cm) {
-                /* Caching mode: even new entries must be invalidated. */
-                s = spin_lock(&u->vu_lock);
-                vtd_wbf(u);
-                vtd_iotlb(u, d->vd_did, end - PAGESIZE == (pa &
-                    ~(paddr_t)PAGEOFFSET) ? pa : (paddr_t)-1);
-                spin_unlock(&u->vu_lock, s);
-        }
+        /* Caching mode: even new entries must be invalidated. */
+        if ((d->vd_unit->vu_cap & CAP_CM) != 0)
+                vtd_domain_inval(d, end - PAGESIZE == start ? start :
+                    (paddr_t)-1);
         return 0;
+}
+
+/*
+ * The n pages at pages[] (each address's page) loaded for pd's device
+ * at once: as pci_dma_load on each, under one lock and with at most
+ * one invalidation. 0, or an error with none of them loaded.
+ */
+int
+pci_dma_load_pages(struct pci_dev *pd, const paddr_t *pages, size_t n)
+{
+        struct vtd_domain *d = pd->pd_iommu;
+        size_t i;
+        int s, error = 0;
+
+        if (d == NULL || n == 0)
+                return 0;
+        s = spin_lock(&d->vd_lock);
+        for (i = 0; i < n; i++)
+                if ((error = vtd_load1(d, pages[i])) != 0)
+                        break;
+        spin_unlock(&d->vd_lock, s);
+        if (error != 0) {
+                pci_dma_unload_pages(pd, pages, i);
+                return error;
+        }
+        /* Caching mode: even new entries must be invalidated. */
+        if ((d->vd_unit->vu_cap & CAP_CM) != 0)
+                vtd_domain_inval(d, n == 1 ? pages[0] & ~(paddr_t)PAGEOFFSET :
+                    (paddr_t)-1);
+        return 0;
+}
+
+/*
+ * The n pages at pages[] taken back, as pci_dma_unload on each, with
+ * one invalidation for those whose last load went.
+ */
+void
+pci_dma_unload_pages(struct pci_dev *pd, const paddr_t *pages, size_t n)
+{
+        struct vtd_domain *d = pd->pd_iommu;
+        paddr_t last = (paddr_t)-1;
+        unsigned int gone = 0;
+        size_t i;
+        int s;
+
+        if (d == NULL || n == 0)
+                return;
+        s = spin_lock(&d->vd_lock);
+        for (i = 0; i < n; i++)
+                if (vtd_unload1(d, pages[i])) {
+                        gone++;
+                        last = pages[i] & ~(paddr_t)PAGEOFFSET;
+                }
+        spin_unlock(&d->vd_lock, s);
+        if (gone != 0)
+                vtd_domain_inval(d, gone == 1 ? last : (paddr_t)-1);
 }
 
 /*
@@ -832,41 +926,22 @@ void
 pci_dma_unload(struct pci_dev *pd, paddr_t pa, size_t len)
 {
         struct vtd_domain *d = pd->pd_iommu;
-        struct vtd_unit *u;
         paddr_t p, end, last = (paddr_t)-1;
         unsigned int gone = 0;
         int s;
 
         if (d == NULL || len == 0)
                 return;
-        u = d->vd_unit;
         end = (pa + len + PAGEOFFSET) & ~(paddr_t)PAGEOFFSET;
         s = spin_lock(&d->vd_lock);
-        for (p = pa & ~(paddr_t)PAGEOFFSET; p < end; p += PAGESIZE) {
-                uint64_t *e = vtd_pte(d, p, 0);
-                uint64_t n;
-
-                if (e == NULL || (*e & (SL_R | SL_W)) == 0)
-                        panic("iommu: page %#jx unloaded but not loaded",
-                            (uintmax_t)p);
-                n = (*e & SL_CNT_MASK) >> SL_CNT_SHIFT;
-                if (n > 1) {
-                        *e = (*e & ~SL_CNT_MASK) | ((n - 1) << SL_CNT_SHIFT);
-                } else {
-                        *e = 0;
-                        d->vd_pages--;
+        for (p = pa & ~(paddr_t)PAGEOFFSET; p < end; p += PAGESIZE)
+                if (vtd_unload1(d, p)) {
                         gone++;
                         last = p;
                 }
-                vtd_flush(u, e, sizeof(*e));
-        }
         spin_unlock(&d->vd_lock, s);
-        if (gone == 0)
-                return;
-        s = spin_lock(&u->vu_lock);
-        vtd_wbf(u);
-        vtd_iotlb(u, d->vd_did, gone == 1 ? last : (paddr_t)-1);
-        spin_unlock(&u->vu_lock, s);
+        if (gone != 0)
+                vtd_domain_inval(d, gone == 1 ? last : (paddr_t)-1);
 }
 
 /* Whether pd's device may reach pa now (for the self-tests). */

@@ -68,8 +68,8 @@
 
 #define NVME_AQD        16              /* admin queue entries */
 #define NVME_QD         64              /* I/O queue entries */
-#define NVME_MAXIO      (64 * 1024)
-#define NVME_PRPMAX     32              /* list entries per command */
+#define NVME_MAXIO      (256 * 1024)
+#define NVME_PRPMAX     64              /* list entries per command */
 #define NVME_MAXNS      4               /* namespaces taken */
 #define NVME_MAXQ       16              /* I/O queue pairs, at most */
 #define NVME_REGSIZE    0x2000
@@ -91,6 +91,9 @@ struct nvme_req {
         uint16_t        nr_status;
         uint64_t        *nr_prpl;       /* NVME_PRPMAX entries */
         paddr_t         nr_prplpa;
+        /* The transfer's pages, loaded for the device as one list. */
+        paddr_t         nr_pages[NVME_PRPMAX + 1];
+        size_t          nr_npages;
 };
 
 struct nvme_ns {
@@ -452,14 +455,17 @@ struct nvme_prpstate {
         size_t          ps_total;       /* pages in all */
 };
 
-/* One page of a transfer: the device's, and in PRP1, PRP2 or the list. */
+/* One page of a transfer: kept, and in PRP1, PRP2 or the list. */
 static int
 nvme_prp1(struct nvme_softc *sc, paddr_t pa, size_t chunk, void *arg)
 {
         struct nvme_prpstate *ps = arg;
 
-        if (pci_dma_load(sc->nv_pd, pa, chunk) != 0)
+        (void)sc;
+        (void)chunk;
+        if (ps->ps_n > NVME_PRPMAX)
                 return ENOMEM;
+        ps->ps_r->nr_pages[ps->ps_n] = pa;
         if (ps->ps_n == 0)
                 *ps->ps_prp1 = pa;
         else if (ps->ps_total == 2)
@@ -470,28 +476,18 @@ nvme_prp1(struct nvme_softc *sc, paddr_t pa, size_t chunk, void *arg)
         return 0;
 }
 
-static int
-nvme_unload1(struct nvme_softc *sc, paddr_t pa, size_t chunk, void *arg)
-{
-        size_t *left = arg;
-
-        if (*left == 0)
-                return 1;               /* stop: no more were loaded */
-        pci_dma_unload(sc->nv_pd, pa, chunk);
-        (*left)--;
-        return 0;
-}
-
-/* The pages of a transfer taken back: the first n of them. */
+/* A transfer's pages taken back from the device. */
 static void
-nvme_unprp(struct nvme_softc *sc, const void *buf, size_t len, size_t n)
+nvme_unprp(struct nvme_softc *sc, struct nvme_req *r)
 {
-        (void)nvme_pages(sc, buf, len, nvme_unload1, &n);
+        pci_dma_unload_pages(sc->nv_pd, r->nr_pages, r->nr_npages);
+        r->nr_npages = 0;
 }
 
 /*
- * PRP1 and PRP2 for len bytes at buf, with r's list if need be, each
- * page loaded for the device: 0, or ENOMEM with none left loaded.
+ * PRP1 and PRP2 for len bytes at buf, with r's list if need be, the
+ * pages loaded for the device as one list: 0, or ENOMEM with none
+ * loaded.
  */
 static int
 nvme_prp(struct nvme_softc *sc, struct nvme_req *r, const void *buf,
@@ -504,10 +500,11 @@ nvme_prp(struct nvme_softc *sc, struct nvme_req *r, const void *buf,
         if (len > first)
                 ps.ps_total += (len - first + PAGESIZE - 1) / PAGESIZE;
         *prp1 = *prp2 = 0;
-        if (nvme_pages(sc, buf, len, nvme_prp1, &ps) != 0) {
-                nvme_unprp(sc, buf, len, ps.ps_n);
+        r->nr_npages = 0;
+        if (nvme_pages(sc, buf, len, nvme_prp1, &ps) != 0 ||
+            pci_dma_load_pages(sc->nv_pd, r->nr_pages, ps.ps_n) != 0)
                 return ENOMEM;
-        }
+        r->nr_npages = ps.ps_n;
         if (ps.ps_total > 2)
                 *prp2 = r->nr_prplpa;
         return 0;
@@ -580,7 +577,7 @@ nvme_io(struct nvme_ns *ns, uint8_t opc, uint64_t lba, const void *buf,
                 nvme_reset(sc, resets);
         /* The controller is done with it, or was reset. */
         if (buf != NULL)
-                nvme_unprp(sc, buf, nblk * ns->ns_bd.bd_secsize, SIZE_MAX);
+                nvme_unprp(sc, r);
         error = state == NR_DONE && status == 0 ? 0 :
             state == NR_TIMEDOUT ? ETIMEDOUT : EIO;
 out:

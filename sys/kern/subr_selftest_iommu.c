@@ -260,6 +260,18 @@ selftest_iommu(void)
         pci_dma_unload(pd, pa + 2048, 32);
         CHECK(!pci_dma_loaded(pd, pa));
 
+        /* A page list: one load and one unload for all of them. */
+        {
+                paddr_t list[2] = { pa + 100, pa };     /* the same page */
+
+                CHECK(pci_dma_load_pages(pd, list, 2) == 0);
+                CHECK(pci_dma_loaded(pd, pa));
+                pci_dma_unload_pages(pd, list, 1);
+                CHECK(pci_dma_loaded(pd, pa));
+                pci_dma_unload_pages(pd, list + 1, 1);
+                CHECK(!pci_dma_loaded(pd, pa));
+        }
+
         /* Not given: the write is stopped, and the fault seen. */
         memset(va, 0xa5, PAGESIZE);
         faults = pci_dma_faults();

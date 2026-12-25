@@ -25,6 +25,7 @@
 /* Transport-independent feature bits. */
 #define VIRTIO_F_INDIRECT_DESC          28
 #define VIRTIO_F_VERSION_1              32
+#define VIRTIO_F_ACCESS_PLATFORM        33
 
 /* Device types. */
 #define VIRTIO_ID_NET                   1

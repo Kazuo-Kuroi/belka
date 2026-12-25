@@ -11146,3 +11146,48 @@ four `CBAUD` bits of `c_cflag`, and USB serial devices mostly want
 - **Testing.** ttytest sets and reads back B115200 and B4000000 and
   refuses code 32; ucomtest runs its port at 115200; utiltest's `stty
   speed` sets 115200, 921600 and 38400 on the console.
+
+## DMA loads in page lists; virtio without the IOMMU (2026-12-25)
+
+A benchmark in a 4-processor QEMU/KVM guest (the self-test machine,
+with QEMU's emulated VT-d) found the devices paced by IOMMU
+invalidations, not by data. QEMU's VT-d sets caching mode, so every
+`pci_dma_load` is followed by an IOTLB invalidation, and every unload
+that frees a page by another; each is a trap to QEMU. Drivers loaded
+page by page: NVMe twice per 4 KB page, virtio-net twice per frame.
+
+- **Page lists.** `pci_dma_load_pages` and `pci_dma_unload_pages` take
+  a list of pages (each address's page): one domain lock and at most
+  one invalidation per list, page-selective for a single page and
+  domain-wide otherwise. `pci_dma_load` and `pci_dma_unload` share
+  their per-page code. The IOMMU self-test checks the list calls'
+  counts.
+- **NVMe** keeps each request's pages in the request, loads them as
+  one list once the PRPs are built, and unloads the same list at
+  completion, without walking the buffer again. Commands go to 256 KB
+  (64 list entries), within the controller's MDTS.
+- **Virtio.** A virtio device that has not negotiated
+  `VIRTIO_F_ACCESS_PLATFORM` (bit 33) uses physical addresses and
+  never goes through the IOMMU, so its buffers are no longer loaded
+  for it. `virtio_negotiate` now takes `VIRTIO_F_ACCESS_PLATFORM`
+  whenever a device offers it, as the specification requires of a
+  driver; such a device's buffers are loaded as before.
+
+Results (MB/s, before and after), 1 MB transfers through the raw disk
+nodes and 64 KB TCP writes; the other end of TCP is QEMU's user-mode
+network unless said:
+
+| | Before | After |
+|---|---|---|
+| virtio-blk read | 255 | 1230 |
+| NVMe read | 220 | 530 (CPU 82% to 45%) |
+| TCP send / receive | 35 / 57 | 123 / 108 |
+| TCP Belka to Belka, send / receive | 27 / 23 | 85 / 122 |
+| ext2 file write | 83 | 141 |
+
+Belka to Belka is two guests joined by QEMU's `socket` network back
+end. TCP over loopback (about 156 MB/s at 85% CPU) involves no device
+and is unchanged. Still to do: the raw disk node copies through a 64 KB
+buffer and every block request waits for the one before it (queue
+depth 1); on hardware without caching mode, unloads still invalidate
+once per request.
