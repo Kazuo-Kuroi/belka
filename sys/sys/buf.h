@@ -16,7 +16,15 @@
  *
  * bdwrite() is a delayed write: the bdflush thread writes such buffers
  * once they are BDFLUSH_AGE ticks old, and bflush() writes them at once.
- * The block devices are synchronous for now, so bawrite() is bwrite().
+ * bawrite() is bwrite() for now.
+ *
+ * The same structure carries a transfer through blkdev_strategy(): a raw
+ * buffer (getrbuf(), or one of the caller's after bioinit()) names the
+ * device, first sector, kernel address and byte count, and BIO_READ or
+ * not. The driver finishes it with biodone(), from any context; then
+ * b_iodone, if set, is called from the biodone thread, or else biowait()
+ * returns. The I/O fields are the transfer's alone, apart from the
+ * cache's own.
  *
  * Locking: bc_lock (a spin lock) protects the hash chains, the free
  * list, and every buffer's flags; it is never held during I/O. Busy
@@ -29,6 +37,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <sys/synch.h>
 #include <sys/types.h>
 
 struct blkdev;
@@ -46,7 +55,20 @@ struct buf {
         volatile uint32_t b_flags;
         int             b_error;
         uint64_t        b_dirtied;      /* lbolt when B_DELWRI was set */
+        /* A transfer through blkdev_strategy. */
+        uint32_t        b_ioflags;      /* BIO_* */
+        size_t          b_resid;        /* bytes not moved, on an error */
+        void            (*b_iodone)(struct buf *);
+        void            *b_private;     /* the b_iodone caller's */
+        struct buf      *b_ionext;      /* on the biodone thread's list */
+        struct buf      *b_parent;      /* a piece's whole transfer */
+        volatile uint32_t b_pending;    /* a split transfer's pieces */
+        struct sema     b_iowait;
 };
+
+#define BIO_READ        0x0001          /* device to memory */
+#define BIO_DONE        0x0002          /* biodone has been called */
+#define BIO_PIECE       0x0004          /* a piece of a split transfer */
 
 #define B_BUSY          0x0001
 #define B_DONE          0x0002  /* data valid */
@@ -83,5 +105,12 @@ int bflush(struct blkdev *);
 void binval(struct blkdev *);
 void binvalblk(struct blkdev *, daddr_t);
 void bc_get_stats(struct bc_stats *);
+
+/* Raw buffers and their completion (kern/subr_blkdev.c). */
+struct buf *getrbuf(int);
+void freerbuf(struct buf *);
+void bioinit(struct buf *);
+void biodone(struct buf *);
+int biowait(struct buf *);
 
 #endif /* _SYS_BUF_H_ */

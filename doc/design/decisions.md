@@ -11213,3 +11213,70 @@ TCP over loopback with 64 KB writes went from about 156 MB/s (85% of
 a processor) to about 1360 MB/s in the 4-processor QEMU/KVM guest;
 100-byte writes still stream (88 MB/s). tcptest checks the MSS both
 ends of a loopback connection see.
+
+## Block transfers started and left (2026-12-25)
+
+Every block request was waited for before the next was made: a caller
+asked for a range, blkdev_read() or blkdev_write() cut it into the
+disk's request size, and each piece went to the driver and was slept
+on. A disk saw one request at a time, however deep its queue.
+
+A transfer is now a `struct buf` given to blkdev_strategy(), which
+returns once it has started; the driver ends it with biodone().
+blkdev_strategy() checks the range, maps a partition's sectors onto
+its disk (bd_start, walked up to the disk), and splits a transfer
+larger than the disk's limit into pieces, each a raw buffer
+(getrbuf()), all started before any is waited for. A count in the
+whole transfer, holding one extra until the last piece is started,
+ends it when its last piece ends, with the first error. A driver with
+a strategy routine (bo_strategy) has every piece in flight at once; a
+driver without one (AHCI, USB mass storage, the self-test's disks) is
+called synchronously for each piece, as before. blkdev_read() and
+blkdev_write() are a transfer waited for (biowait()), traced as one.
+
+biodone() may be called with the driver's own locks held (virtio's
+vq_lock, NVMe's queue locks), so it does no more than a spin lock's
+worth: it ends a piece in its whole transfer with atomics, wakes a
+waiter, or puts a transfer that has a b_iodone routine on a list for
+the biodone thread, which calls it in order. b_resid is the whole
+count when a transfer fails.
+
+virtio-blk puts a started transfer on its queue and returns; the
+queue's interrupt thread ends it. A device that takes one data
+descriptor still bounces a buffer crossing a page, waited for. NVMe
+starts the command and returns. Its completion handler marks each
+completion under the completion lock and, the lock let go, finishes
+the requests: timeout cancelled, pages unloaded, command identifier
+freed, biodone(). A timeout hands the request to the controller's
+recovery thread, which resets the controller (unless a reset came
+since the request was sent) and finishes it with ETIMEDOUT; a reset
+finishes the requests it failed with EIO once it is over. Flushes are
+transfers waited for.
+
+The raw disk node now moves 1 MB per transfer through its kernel
+buffer, rather than 64 KB, so one reader or writer has several of the
+disk's requests in flight. The user's pages are not handed to the
+driver: the copy costs little next to the device, and pinning a user
+range is a separate piece of work.
+
+In the 4-processor QEMU/KVM guest with 1 MB reads and writes:
+
+| Raw device | Before (MB/s) | After (MB/s) |
+|---|---|---|
+| virtio-blk write | 1230 | 2620 |
+| virtio-blk read | 1170 | 2350 |
+| NVMe write | 560 | 1620 |
+| NVMe read | 510 | 1620 |
+
+Writes of random data with 1 MB and 3000-byte blocks read back the
+same through both nodes. The self-test starts 24 transfers at once on
+every kind of disk and checks each, reads one twice the disk's limit
+long from an odd address, and sees a transfer past the end fail with
+ENXIO and its whole count left; NVMe's lost-completion recovery runs
+through the new thread.
+
+Not yet: AHCI (NCQ) and USB mass storage are still synchronous; the
+buffer cache's bawrite() still waits; XFS fills a read cluster with one
+synchronous transfer through a bounce buffer, and its read-ahead is
+that same transfer made larger. File reads and writes are unchanged
+(XFS file write about 140 MB/s).

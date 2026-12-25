@@ -122,7 +122,7 @@ static int ahci_write(struct blkdev *, uint64_t, const void *, size_t);
 static int ahci_flush(struct blkdev *);
 
 static const struct blkdev_ops ahci_ops = {
-        ahci_read, ahci_write, ahci_flush
+        ahci_read, ahci_write, ahci_flush, NULL
 };
 
 static uint32_t

@@ -6,15 +6,22 @@
 
 /*
  * Block device registry and range-checked I/O. See <sys/blkdev.h>.
- * Requests larger than a device's read or write limit are split.
+ * Transfers larger than a device's read or write limit are split into
+ * pieces started together. biodone() wakes a waiter or finishes a piece
+ * itself, and leaves b_iodone callbacks to the biodone thread, so that
+ * a driver may call it holding its own locks.
  */
 
 #include <stddef.h>
 #include <stdint.h>
 
 #include <sys/blkdev.h>
+#include <sys/buf.h>
 #include <sys/errno.h>
+#include <sys/kmem.h>
+#include <sys/kthread.h>
 #include <sys/param.h>
+#include <sys/spinlock.h>
 #include <sys/synch.h>
 #include <sys/systm.h>
 #include <sys/trace.h>
@@ -26,16 +33,122 @@ static int nblkdevs;
 static struct mutex blkdev_lock;
 static int blkdev_ready;
 
+/* Raw buffers, and the transfers waiting for their b_iodone call. */
+static struct kmem_zone *rbuf_zone;
+static struct spinlock biod_lock;
+static struct buf *biod_head, *biod_tail;
+static struct sema biod_work;
+
+static void biod(void *);
+
 /*
  * The registry and the partition scan's lock, before any driver can
- * register a disk (a USB controller's thread among them).
+ * register a disk (a USB controller's thread among them), and the
+ * biodone thread.
  */
 void
 blkdev_init(void)
 {
         mutex_init(&blkdev_lock, "blkdev");
+        rbuf_zone = kmem_zone_init(sizeof(struct buf), "rbuf");
+        spinlock_init(&biod_lock, "biodone");
+        sema_init(&biod_work, 0, "biodone");
         blkdev_gpt_init();
         blkdev_ready = 1;
+        (void)kthread_create(biod, NULL, PRI_KERNEL, "biodone");
+}
+
+/* --- Raw buffers and their completion. --- */
+
+void
+bioinit(struct buf *bp)
+{
+        memset(bp, 0, sizeof(*bp));
+        sema_init(&bp->b_iowait, 0, "biowait");
+}
+
+struct buf *
+getrbuf(int kmflag)
+{
+        struct buf *bp = kmem_zone_alloc(rbuf_zone, kmflag);
+
+        if (bp != NULL)
+                bioinit(bp);
+        return bp;
+}
+
+void
+freerbuf(struct buf *bp)
+{
+        kmem_zone_free(rbuf_zone, bp);
+}
+
+/* The b_iodone calls, in the order the transfers finished. */
+static void
+biod(void *arg __unused)
+{
+        for (;;) {
+                struct buf *bp;
+                int s;
+
+                psema(&biod_work);
+                s = spin_lock(&biod_lock);
+                bp = biod_head;
+                biod_head = bp->b_ionext;
+                if (biod_head == NULL)
+                        biod_tail = NULL;
+                spin_unlock(&biod_lock, s);
+                bp->b_ionext = NULL;
+                bp->b_iodone(bp);
+        }
+}
+
+/* A piece is done: the whole transfer, once its last piece is. */
+static void
+bio_piecedone(struct buf *pb)
+{
+        if (atomic_add_32_nv(&pb->b_pending, -1) == 0)
+                biodone(pb);
+}
+
+void
+biodone(struct buf *bp)
+{
+        if ((bp->b_ioflags & BIO_PIECE) != 0) {
+                struct buf *pb = bp->b_parent;
+                int error = bp->b_error;
+
+                freerbuf(bp);
+                if (error != 0)
+                        (void)atomic_cas_32((volatile uint32_t *)&pb->b_error,
+                            0, (uint32_t)error);
+                bio_piecedone(pb);
+                return;
+        }
+        if (bp->b_error != 0 && bp->b_resid == 0)
+                bp->b_resid = bp->b_bcount;
+        atomic_or_32(&bp->b_ioflags, BIO_DONE);
+        if (bp->b_iodone != NULL) {
+                int s = spin_lock(&biod_lock);
+
+                bp->b_ionext = NULL;
+                if (biod_tail != NULL)
+                        biod_tail->b_ionext = bp;
+                else
+                        biod_head = bp;
+                biod_tail = bp;
+                spin_unlock(&biod_lock, s);
+                vsema(&biod_work);
+                return;
+        }
+        vsema(&bp->b_iowait);
+}
+
+int
+biowait(struct buf *bp)
+{
+        psema(&bp->b_iowait);
+        return bp->b_error;
 }
 
 long blkdev_timeout = 30 * HZ;
@@ -190,48 +303,117 @@ blkdev_check(const struct blkdev *bd, uint64_t sector, size_t nsec)
         return 0;
 }
 
+/* --- Transfers. --- */
+
+/* Start a transfer within disk bd's limits, by its driver. */
+static void
+blkdev_start(struct blkdev *bd, struct buf *bp)
+{
+        size_t nsec;
+
+        if (bd->bd_ops->bo_strategy != NULL) {
+                bd->bd_ops->bo_strategy(bd, bp);
+                return;
+        }
+        nsec = bp->b_bcount / bd->bd_secsize;
+        bp->b_error = (bp->b_ioflags & BIO_READ) != 0 ?
+            bd->bd_ops->bo_read(bd, (uint64_t)bp->b_blkno, bp->b_data, nsec) :
+            bd->bd_ops->bo_write(bd, (uint64_t)bp->b_blkno, bp->b_data, nsec);
+        biodone(bp);
+}
+
+void
+blkdev_strategy(struct buf *bp)
+{
+        struct blkdev *bd = bp->b_dev;
+        uint64_t sector = (uint64_t)bp->b_blkno;
+        int read = (bp->b_ioflags & BIO_READ) != 0;
+        size_t ss = bd->bd_secsize, maxio, off, n;
+        int error = 0;
+
+        bp->b_ioflags &= ~(uint32_t)BIO_DONE;
+        bp->b_error = 0;
+        bp->b_resid = 0;
+        if (bp->b_bcount % ss != 0)
+                error = EINVAL;
+        else
+                error = blkdev_check(bd, sector, bp->b_bcount / ss);
+        /* A partition's sectors are its disk's, from where it starts. */
+        while (error == 0 && bd->bd_parent != NULL) {
+                if (!read && bd->bd_readonly)
+                        error = EROFS;
+                sector += bd->bd_start;
+                bd = bd->bd_parent;
+        }
+        if (error == 0 && !read && bd->bd_readonly)
+                error = EROFS;
+        if (error != 0 || bp->b_bcount == 0) {
+                bp->b_error = error;
+                biodone(bp);
+                return;
+        }
+        maxio = read ? blkdev_read_maxio(bd) : bd->bd_maxio;
+        maxio -= maxio % ss;
+        if (bd == bp->b_dev && bp->b_bcount <= maxio) {
+                blkdev_start(bd, bp);
+                return;
+        }
+        /*
+         * Pieces of the disk's limit, all started before any is waited
+         * for; the count holds one extra until the last is started.
+         */
+        bp->b_pending = 1;
+        for (off = 0; off < bp->b_bcount; off += n) {
+                struct buf *cb = getrbuf(KM_SLEEP);
+
+                n = bp->b_bcount - off < maxio ? bp->b_bcount - off : maxio;
+                cb->b_dev = bd;
+                cb->b_blkno = (daddr_t)(sector + off / ss);
+                cb->b_data = (char *)bp->b_data + off;
+                cb->b_bcount = n;
+                cb->b_ioflags = (bp->b_ioflags & BIO_READ) | BIO_PIECE;
+                cb->b_parent = bp;
+                (void)atomic_add_32_nv(&bp->b_pending, 1);
+                blkdev_start(bd, cb);
+        }
+        bio_piecedone(bp);
+}
+
+/* A transfer waited for, traced as one. */
+static int
+blkdev_rw(struct blkdev *bd, uint64_t sector, void *buf, size_t nsec,
+    int read)
+{
+        struct buf b;
+        int error;
+
+        if (nsec > bd->bd_nsectors)
+                return ENXIO;
+        bioinit(&b);
+        b.b_dev = bd;
+        b.b_blkno = (daddr_t)sector;
+        b.b_data = buf;
+        b.b_bcount = nsec * bd->bd_secsize;
+        b.b_ioflags = read ? BIO_READ : 0;
+        if (tr_active)
+                tr_disk(0, bd, sector, nsec, read ? 0 : TRK_WRITE);
+        blkdev_strategy(&b);
+        error = biowait(&b);
+        if (tr_active)
+                tr_disk(1, bd, sector, nsec, read ? 0 : TRK_WRITE);
+        return error;
+}
+
 int
 blkdev_read(struct blkdev *bd, uint64_t sector, void *buf, size_t nsec)
 {
-        size_t per = blkdev_read_maxio(bd) / bd->bd_secsize;
-        int error = blkdev_check(bd, sector, nsec);
-
-        while (error == 0 && nsec > 0) {
-                size_t n = nsec < per ? nsec : per;
-
-                if (tr_active)
-                        tr_disk(0, bd, sector, n, 0);
-                error = bd->bd_ops->bo_read(bd, sector, buf, n);
-                if (tr_active)
-                        tr_disk(1, bd, sector, n, 0);
-                sector += n;
-                buf = (char *)buf + n * bd->bd_secsize;
-                nsec -= n;
-        }
-        return error;
+        return blkdev_rw(bd, sector, buf, nsec, 1);
 }
 
 int
 blkdev_write(struct blkdev *bd, uint64_t sector, const void *buf, size_t nsec)
 {
-        size_t per = bd->bd_maxio / bd->bd_secsize;
-        int error = blkdev_check(bd, sector, nsec);
-
-        if (error == 0 && bd->bd_readonly)
-                error = EROFS;
-        while (error == 0 && nsec > 0) {
-                size_t n = nsec < per ? nsec : per;
-
-                if (tr_active)
-                        tr_disk(0, bd, sector, n, TRK_WRITE);
-                error = bd->bd_ops->bo_write(bd, sector, buf, n);
-                if (tr_active)
-                        tr_disk(1, bd, sector, n, TRK_WRITE);
-                sector += n;
-                buf = (const char *)buf + n * bd->bd_secsize;
-                nsec -= n;
-        }
-        return error;
+        return blkdev_rw(bd, sector, (void *)(uintptr_t)buf, nsec, 0);
 }
 
 int

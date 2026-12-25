@@ -6,14 +6,21 @@
 
 /*
  * Block devices, as file systems will see them: a named array of
- * fixed-size sectors with synchronous read, write, and flush.
+ * fixed-size sectors with read, write, and flush.
  *
- * This is the simple interface for bring-up. Asynchronous buffers and
- * the buffer cache come with the VFS work; drivers will keep this
- * registration and gain a strategy routine.
+ * blkdev_strategy() starts a transfer described by a struct buf
+ * (<sys/buf.h>) and returns; the transfer ends with biodone(). It maps
+ * a partition's sectors onto its disk and splits a transfer larger than
+ * the disk's limit into pieces, all started at once, so a driver with a
+ * strategy routine (bo_strategy) has several in flight. A driver
+ * without one is called synchronously for each piece (bo_read,
+ * bo_write). blkdev_read() and blkdev_write() are a transfer waited
+ * for.
  *
  * Every operation returns 0 or an errno value. Buffers may be anywhere
- * in kernel virtual memory. Thread context only.
+ * in kernel virtual memory. blkdev_strategy() and the synchronous calls
+ * in thread context only; a driver's bo_strategy may wait for room in
+ * its queues, but not for the transfer.
  */
 
 #ifndef _SYS_BLKDEV_H_
@@ -26,11 +33,17 @@
 #define BLKDEV_MAX      64              /* disks and their partitions */
 
 struct blkdev;
+struct buf;
 
 struct blkdev_ops {
         int     (*bo_read)(struct blkdev *, uint64_t, void *, size_t);
         int     (*bo_write)(struct blkdev *, uint64_t, const void *, size_t);
         int     (*bo_flush)(struct blkdev *);
+        /*
+         * Start bp (b_dev this disk, within its limits); biodone() it
+         * when done. NULL: bo_read and bo_write, waited for.
+         */
+        void    (*bo_strategy)(struct blkdev *, struct buf *);
 };
 
 enum blkdev_claim {
@@ -114,6 +127,7 @@ blkdev_read_maxio(const struct blkdev *bd)
         return bd->bd_maxread != 0 ? bd->bd_maxread : bd->bd_maxio;
 }
 
+void blkdev_strategy(struct buf *);
 int blkdev_read(struct blkdev *, uint64_t, void *, size_t);
 int blkdev_write(struct blkdev *, uint64_t, const void *, size_t);
 /* Return EOPNOTSUPP if the driver cannot confirm durability. */

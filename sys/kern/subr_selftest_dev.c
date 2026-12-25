@@ -161,6 +161,76 @@ test_large_block_read(struct blkdev *bd, uint64_t sector, uint64_t disk_sector)
         kmem_free(buf, bytes);
 }
 
+/*
+ * blkdev_strategy: transfers started together and ended by b_iodone
+ * (from the biodone thread), one split into pieces of the disk's limit,
+ * and one out of range ended at once with ENXIO.
+ */
+#define ASYNC_N         24
+
+static volatile uint32_t async_left;
+static struct sema async_all;
+
+static void
+async_iodone(struct buf *bp)
+{
+        if (atomic_add_32_nv(&async_left, -1) == 0)
+                vsema(&async_all);
+        (void)bp;
+}
+
+static void
+test_async_io(void)
+{
+        struct buf *bp[ASYNC_N], big;
+        size_t nbig = 2 * blkdev_read_maxio(disk) / SECSIZE + 3;
+        unsigned char *data = kmem_alloc(ASYNC_N * 8 * SECSIZE, KM_SLEEP);
+        unsigned char *bdata = kmem_alloc(nbig * SECSIZE + 7, KM_SLEEP);
+
+        sema_init(&async_all, 0, "asynctest");
+        async_left = ASYNC_N;
+        for (int i = 0; i < ASYNC_N; i++) {
+                bp[i] = getrbuf(KM_SLEEP);
+                bp[i]->b_dev = disk;
+                bp[i]->b_blkno = (daddr_t)(300 * i + 7);
+                bp[i]->b_data = data + (size_t)i * 8 * SECSIZE;
+                bp[i]->b_bcount = 8 * SECSIZE;
+                bp[i]->b_ioflags = BIO_READ;
+                bp[i]->b_iodone = async_iodone;
+        }
+        for (int i = 0; i < ASYNC_N; i++)
+                blkdev_strategy(bp[i]);
+        psema(&async_all);
+        for (int i = 0; i < ASYNC_N; i++) {
+                CHECK((bp[i]->b_ioflags & BIO_DONE) != 0 &&
+                    bp[i]->b_error == 0);
+                CHECK(pattern_ok(bp[i]->b_data, 300 * (uint64_t)i + 7, 8));
+                freerbuf(bp[i]);
+        }
+
+        /* Larger than the read limit twice over, at an odd address. */
+        bioinit(&big);
+        big.b_dev = disk;
+        big.b_blkno = 1001;
+        big.b_data = bdata + 7;
+        big.b_bcount = nbig * SECSIZE;
+        big.b_ioflags = BIO_READ;
+        blkdev_strategy(&big);
+        CHECK(biowait(&big) == 0 && big.b_resid == 0);
+        CHECK(pattern_ok(bdata + 7, 1001, nbig));
+
+        bioinit(&big);
+        big.b_dev = disk;
+        big.b_blkno = DISK_SECTORS - 1;
+        big.b_data = bdata;
+        big.b_bcount = 2 * SECSIZE;
+        big.b_ioflags = BIO_READ;
+        blkdev_strategy(&big);
+        CHECK(biowait(&big) == ENXIO && big.b_resid == 2 * SECSIZE);
+        kmem_free(data, ASYNC_N * 8 * SECSIZE);
+        kmem_free(bdata, nbig * SECSIZE + 7);
+}
+
 static void
 test_block_io(const char *name)
 {
@@ -188,6 +258,7 @@ test_block_io(const char *name)
         CHECK(blkdev_read(disk, 8100, big, 200) == 0);
         CHECK(pattern_ok(big, 8100, 200));
         test_scattered_buffer();
+        test_async_io();
         if (strcmp(name, "vd0") == 0)
                 test_large_block_read(disk, 6000, 6000);
 
@@ -11220,7 +11291,8 @@ static void
 test_xfs_recovery_io(void)
 {
         static const struct blkdev_ops ops = {
-                recovery_test_read, recovery_test_write, recovery_test_flush
+                recovery_test_read, recovery_test_write, recovery_test_flush,
+                NULL
         };
         static struct blkdev testdev = {
                 .bd_name = "xfsreplaytest", .bd_maxio = XFS_BLOCK_SIZE, .bd_ops = &ops

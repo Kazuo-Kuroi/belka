@@ -1277,7 +1277,12 @@ static const struct vnodeops devfs_auopops = {
  * file system's cache would undo it or be undone.
  */
 
-#define BLK_CHUNK       (64 * 1024)     /* bytes per request */
+/*
+ * Bytes per transfer: blkdev_strategy splits one into the disk's own
+ * request size and starts the pieces together, so a large chunk keeps
+ * several requests in flight for a single reader or writer.
+ */
+#define BLK_CHUNK       (1024 * 1024)
 
 static struct blkdev *
 blk_of(struct vnode *vp)

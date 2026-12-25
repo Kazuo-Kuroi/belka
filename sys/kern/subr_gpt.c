@@ -107,7 +107,7 @@ gpt_flush(struct blkdev *bd)
         return blkdev_flush(bd->bd_parent);
 }
 
-static const struct blkdev_ops gpt_ops = { gpt_read, gpt_write, gpt_flush };
+static const struct blkdev_ops gpt_ops = { gpt_read, gpt_write, gpt_flush, NULL };
 
 /*
  * The header in sector lba, into hdr (a sector), if it is good: its

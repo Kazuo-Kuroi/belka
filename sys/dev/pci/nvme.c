@@ -19,19 +19,23 @@
  * (pci_msix_establish_on). A request goes to the queue of the processor
  * it starts on, so that processors do not contend for one queue, and
  * its completion is handled where it was sent. Each queue is NVME_QD
- * entries deep. A request takes one of its command identifiers (at most
- * NVME_QD - 1 are out, so the submission queue never overflows), fills
- * the next submission entry, rings the doorbell and sleeps on its
- * semaphore; the completion queue's handler (in its vector's interrupt
- * thread) records each completion's status and wakes its request. Data is described by PRPs: the first
+ * entries deep. A transfer (blkdev_strategy) takes one of its command
+ * identifiers (at most NVME_QD - 1 are out, so the submission queue
+ * never overflows), fills the next submission entry, rings the doorbell
+ * and returns; the completion queue's handler (in its vector's
+ * interrupt thread) records each completion's status and, its lock let
+ * go, finishes the request: its pages unloaded, its identifier freed,
+ * biodone(). A flush is a transfer waited for. Data is described by PRPs: the first
  * page by PRP1, a second by PRP2, or more by a list in PRP2, each
  * command identifier having room for one. Pages are 4 KB (CC.MPS 0).
  *
  * A request not done in blkdev_timeout ticks is timed out (a callout),
- * and its requester resets the controller: disabled, every request in
- * flight failed, then enabled again with fresh queues (nvme_reset). A
- * controller that does not come back is dead, and fails everything. At
- * shutdown (uadmin) the controller is told, and waited for.
+ * which hands it to the controller's recovery thread: that resets the
+ * controller (disabled, every request in flight failed, then enabled
+ * again with fresh queues: nvme_reset) and finishes the requests with
+ * errors. A controller that does not come back is dead, and fails
+ * everything. At shutdown (uadmin) the controller is told, and waited
+ * for.
  *
  * Locks: nv_resetlock (an mrlock) is held shared while a request is
  * submitted, and exclusive by a reset, so that nothing is submitted to
@@ -39,13 +43,15 @@
  * its submission queue's tail and free command identifiers; its
  * q_cqlock (a spin lock) its completion queue's head and phase and its
  * requests' states, which the handler, the timeout callout and a reset
- * change under it. No spin lock is held with another.
+ * change under it; nv_rlock the recovery thread's list. No spin lock is
+ * held with another.
  */
 
 #include <stddef.h>
 #include <stdint.h>
 
 #include <sys/blkdev.h>
+#include <sys/buf.h>
 #include <sys/intr.h>
 #include <sys/errno.h>
 #include <sys/kmem.h>
@@ -86,7 +92,10 @@ struct nvme_queue;
 
 struct nvme_req {
         struct nvme_queue *nr_q;
-        struct sema     nr_done;
+        struct buf      *nr_bp;         /* the transfer, while it is out */
+        struct nvme_req *nr_next;       /* finishing, or for recovery */
+        toid_t          nr_toid;
+        unsigned int    nr_resets;      /* the controller's, when sent */
         int             nr_state;
         uint16_t        nr_status;
         uint64_t        *nr_prpl;       /* NVME_PRPMAX entries */
@@ -148,14 +157,22 @@ struct nvme_softc {
         uint8_t         nv_cpuq[MAXCPUS];       /* each processor's queue */
 
         struct nvme_ns  nv_ns[NVME_MAXNS];
+
+        /* Timed-out requests, for the recovery thread. */
+        struct spinlock nv_rlock;
+        struct nvme_req *nv_rhead;
+        struct sema     nv_rwork;
 };
 
 static int nvme_read(struct blkdev *, uint64_t, void *, size_t);
 static int nvme_write(struct blkdev *, uint64_t, const void *, size_t);
 static int nvme_flush(struct blkdev *);
+static void nvme_strategy(struct blkdev *, struct buf *);
+static void nvme_finish(struct nvme_req *);
+static void nvme_reset(struct nvme_softc *, unsigned int);
 
 static const struct blkdev_ops nvme_ops = {
-        nvme_read, nvme_write, nvme_flush
+        nvme_read, nvme_write, nvme_flush, nvme_strategy
 };
 
 static uint32_t
@@ -330,6 +347,7 @@ nvme_intr(void *arg)
 {
         struct nvme_queue *q = arg;
         struct nvme_softc *sc = q->q_sc;
+        struct nvme_req *done = NULL, **tail = &done;
         int s = spin_lock(&q->q_cqlock), n = 0;
 
         for (;;) {
@@ -354,11 +372,19 @@ nvme_intr(void *arg)
                         continue;
                 r->nr_status = NVME_CQE_STATUS(status);
                 r->nr_state = NR_DONE;
-                vsema(&r->nr_done);
+                r->nr_next = NULL;
+                *tail = r;
+                tail = &r->nr_next;
         }
         if (n > 0)
                 nv_write(sc, NVME_CQHDBL(q->q_id, sc->nv_dstrd), q->q_cqh);
         spin_unlock(&q->q_cqlock, s);
+        while (done != NULL) {
+                struct nvme_req *r = done;
+
+                done = r->nr_next;
+                nvme_finish(r);
+        }
         return n > 0;
 }
 
@@ -371,10 +397,43 @@ nvme_timeout(void *arg)
         int s = spin_lock(&q->q_cqlock);
 
         if (r->nr_state == NR_PENDING) {
+                struct nvme_softc *sc = q->q_sc;
+                int rs;
+
                 r->nr_state = NR_TIMEDOUT;
-                vsema(&r->nr_done);
+                spin_unlock(&q->q_cqlock, s);
+                rs = spin_lock(&sc->nv_rlock);
+                r->nr_next = sc->nv_rhead;
+                sc->nv_rhead = r;
+                spin_unlock(&sc->nv_rlock, rs);
+                vsema(&sc->nv_rwork);
+                return;
         }
         spin_unlock(&q->q_cqlock, s);
+}
+
+/*
+ * The recovery thread: each timed-out request resets the controller
+ * (unless a reset has come since it was sent) and is finished with
+ * ETIMEDOUT.
+ */
+static void
+nvme_recover(void *arg)
+{
+        struct nvme_softc *sc = arg;
+
+        for (;;) {
+                struct nvme_req *r;
+                int s;
+
+                psema(&sc->nv_rwork);
+                s = spin_lock(&sc->nv_rlock);
+                r = sc->nv_rhead;
+                sc->nv_rhead = r->nr_next;
+                spin_unlock(&sc->nv_rlock, s);
+                nvme_reset(sc, r->nr_resets);
+                nvme_finish(r);
+        }
 }
 
 /*
@@ -386,6 +445,7 @@ nvme_timeout(void *arg)
 static void
 nvme_reset(struct nvme_softc *sc, unsigned int resets)
 {
+        struct nvme_req *failed = NULL;
         int s;
 
         mrupdate(&sc->nv_resetlock);
@@ -407,7 +467,8 @@ nvme_reset(struct nvme_softc *sc, unsigned int resets)
 
                         if (r->nr_state == NR_PENDING) {
                                 r->nr_state = NR_FAILED;
-                                vsema(&r->nr_done);
+                                r->nr_next = failed;
+                                failed = r;
                         }
                 }
                 spin_unlock(&q->q_cqlock, s);
@@ -419,6 +480,12 @@ nvme_reset(struct nvme_softc *sc, unsigned int resets)
         }
         sc->nv_resets++;
         mrunlock(&sc->nv_resetlock);
+        while (failed != NULL) {
+                struct nvme_req *r = failed;
+
+                failed = r->nr_next;
+                nvme_finish(r);
+        }
 }
 
 /*
@@ -510,20 +577,55 @@ nvme_prp(struct nvme_softc *sc, struct nvme_req *r, const void *buf,
         return 0;
 }
 
-/* One I/O command on namespace ns, waited for; 0 or an errno value. */
-static int
-nvme_io(struct nvme_ns *ns, uint8_t opc, uint64_t lba, const void *buf,
-    size_t nblk)
+/*
+ * A request done, timed out or failed by a reset, in thread context
+ * with no lock held: its pages unloaded, its identifier freed, and its
+ * transfer ended.
+ */
+static void
+nvme_finish(struct nvme_req *r)
+{
+        struct nvme_queue *q = r->nr_q;
+        struct nvme_softc *sc = q->q_sc;
+        struct buf *bp = r->nr_bp;
+        uint16_t cid = (uint16_t)(r - q->q_req);
+        int s, state, error;
+        uint16_t status;
+
+        (void)untimeout(r->nr_toid);
+        s = spin_lock(&q->q_cqlock);
+        state = r->nr_state;
+        status = r->nr_status;
+        r->nr_state = NR_IDLE;
+        spin_unlock(&q->q_cqlock, s);
+        /* The controller is done with it, or was reset. */
+        nvme_unprp(sc, r);
+        error = state == NR_DONE && status == 0 ? 0 :
+            state == NR_TIMEDOUT ? ETIMEDOUT : EIO;
+        r->nr_bp = NULL;
+        s = spin_lock(&q->q_sqlock);
+        q->q_free[q->q_nfree++] = cid;
+        spin_unlock(&q->q_sqlock, s);
+        vsema(&q->q_slots);
+        bp->b_error = error;
+        biodone(bp);
+}
+
+/*
+ * Start a command on namespace ns for bp: opc, from lba, bp's data (or
+ * none, for a flush). It ends with biodone(bp).
+ */
+static void
+nvme_start(struct nvme_ns *ns, uint8_t opc, uint64_t lba, struct buf *bp)
 {
         struct nvme_softc *sc = ns->ns_sc;
         /* This processor's queue (it may move on; the queue serves). */
         struct nvme_queue *q = sc->nv_q[sc->nv_cpuq[cpu_number()]];
+        size_t nblk = bp->b_bcount / ns->ns_bd.bd_secsize;
         struct nvme_sqe sqe;
         struct nvme_req *r;
-        unsigned int resets;
-        uint16_t cid, status;
-        int s, state, error;
-        toid_t toid;
+        uint16_t cid;
+        int s, error = 0;
 
         memset(&sqe, 0, sizeof(sqe));
         sqe.sqe_opc = opc;
@@ -533,12 +635,13 @@ nvme_io(struct nvme_ns *ns, uint8_t opc, uint64_t lba, const void *buf,
         cid = q->q_free[--q->q_nfree];
         spin_unlock(&q->q_sqlock, s);
         r = &q->q_req[cid];
-        if (buf != NULL) {
-                if (nvme_prp(sc, r, buf, nblk * ns->ns_bd.bd_secsize,
+        r->nr_bp = bp;
+        r->nr_npages = 0;
+        if (nblk > 0) {
+                if (nvme_prp(sc, r, bp->b_data, bp->b_bcount,
                     &sqe.sqe_prp1, &sqe.sqe_prp2) != 0) {
                         error = ENOMEM;
-                        buf = NULL;     /* nothing to take back */
-                        goto out;
+                        goto fail;
                 }
                 sqe.sqe_cdw10 = (uint32_t)lba;
                 sqe.sqe_cdw11 = (uint32_t)(lba >> 32);
@@ -547,17 +650,18 @@ nvme_io(struct nvme_ns *ns, uint8_t opc, uint64_t lba, const void *buf,
         sqe.sqe_cid = cid;
 
         mraccess(&sc->nv_resetlock);
-        resets = sc->nv_resets;
+        r->nr_resets = sc->nv_resets;
         if (sc->nv_dead) {
                 mrunlock(&sc->nv_resetlock);
                 error = EIO;
-                goto out;
+                goto fail;
         }
         s = spin_lock(&q->q_cqlock);
         r->nr_state = NR_PENDING;
         r->nr_status = 0xffff;
         spin_unlock(&q->q_cqlock, s);
-        toid = timeout(nvme_timeout, r, blkdev_timeout);
+        /* Armed before the doorbell, so no completion can come first. */
+        r->nr_toid = timeout(nvme_timeout, r, blkdev_timeout);
         s = spin_lock(&q->q_sqlock);
         memcpy((void *)(uintptr_t)&q->q_sq[q->q_sqt], &sqe, sizeof(sqe));
         q->q_sqt = (q->q_sqt + 1) % NVME_QD;
@@ -565,27 +669,41 @@ nvme_io(struct nvme_ns *ns, uint8_t opc, uint64_t lba, const void *buf,
         nv_write(sc, NVME_SQTDBL(q->q_id, sc->nv_dstrd), q->q_sqt);
         spin_unlock(&q->q_sqlock, s);
         mrunlock(&sc->nv_resetlock);
+        return;
 
-        psema(&r->nr_done);
-        (void)untimeout(toid);
-        s = spin_lock(&q->q_cqlock);
-        state = r->nr_state;
-        status = r->nr_status;
-        r->nr_state = NR_IDLE;
-        spin_unlock(&q->q_cqlock, s);
-        if (state == NR_TIMEDOUT)
-                nvme_reset(sc, resets);
-        /* The controller is done with it, or was reset. */
-        if (buf != NULL)
-                nvme_unprp(sc, r);
-        error = state == NR_DONE && status == 0 ? 0 :
-            state == NR_TIMEDOUT ? ETIMEDOUT : EIO;
-out:
+fail:
+        nvme_unprp(sc, r);
+        r->nr_bp = NULL;
         s = spin_lock(&q->q_sqlock);
         q->q_free[q->q_nfree++] = cid;
         spin_unlock(&q->q_sqlock, s);
         vsema(&q->q_slots);
-        return error;
+        bp->b_error = error;
+        biodone(bp);
+}
+
+static void
+nvme_strategy(struct blkdev *bd, struct buf *bp)
+{
+        nvme_start(bd->bd_softc, (bp->b_ioflags & BIO_READ) != 0 ?
+            NVME_CMD_READ : NVME_CMD_WRITE, (uint64_t)bp->b_blkno, bp);
+}
+
+/* One command waited for; 0 or an errno value. */
+static int
+nvme_io(struct nvme_ns *ns, uint8_t opc, uint64_t lba, const void *buf,
+    size_t nblk)
+{
+        struct buf b;
+
+        bioinit(&b);
+        b.b_dev = &ns->ns_bd;
+        b.b_blkno = (daddr_t)lba;
+        b.b_data = (void *)(uintptr_t)buf;
+        b.b_bcount = nblk * ns->ns_bd.bd_secsize;
+        b.b_ioflags = opc == NVME_CMD_READ ? BIO_READ : 0;
+        nvme_start(ns, opc, lba, &b);
+        return biowait(&b);
 }
 
 static int
@@ -705,7 +823,6 @@ nv_queue(struct nvme_softc *sc, unsigned int i, unsigned int iv)
                 r->nr_q = q;
                 r->nr_prpl = (uint64_t *)(void *)(lists + off);
                 r->nr_prplpa = lpa + off;
-                sema_init(&r->nr_done, 0, "nvmeio");
                 if (k < NVME_QD - 1)
                         q->q_free[q->q_nfree++] = (uint16_t)k;
         }
@@ -762,6 +879,9 @@ nvme_attach(struct pci_dev *pd)
         sc->nv_acq = nv_page(sc, &sc->nv_acqpa);
         sc->nv_id = nv_page(sc, &sc->nv_idpa);
         mrinit(&sc->nv_resetlock, "nvmereset");
+        spinlock_init(&sc->nv_rlock, "nvmerecover");
+        sema_init(&sc->nv_rwork, 0, "nvmerecover");
+        (void)kthread_create(nvme_recover, sc, PRI_KERNEL, "nvmerecover");
 
         if (nv_enable(sc) != 0)
                 goto fail;

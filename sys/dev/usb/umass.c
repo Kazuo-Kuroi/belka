@@ -439,7 +439,7 @@ umass_flush(struct blkdev *bd)
 }
 
 static const struct blkdev_ops umass_ops = {
-        umass_read, umass_write, umass_flush
+        umass_read, umass_write, umass_flush, NULL
 };
 
 /* The device brought to readiness, and its size read. 0, or -1. */
