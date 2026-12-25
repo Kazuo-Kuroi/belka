@@ -380,19 +380,23 @@ xfs_getattr(struct vnode *vp, struct vattr *va, struct cred *cr __unused)
         return 0;
 }
 
-#define XFS_READ_CLUSTER (256 * 1024 / PAGESIZE)
+#define XFS_READ_CLUSTER (1024 * 1024 / PAGESIZE)
+#define XFS_RA_WINDOWS  2               /* clusters read ahead of the reader */
 #define XFS_READ_DEFAULT (64 * 1024 / PAGESIZE)
 #define XFS_RA_SHIFT    3
 #define XFS_RA_MASK     ((1U << XFS_RA_SHIFT) - 1)
 #define XFS_RA_MAX      7
 
+/*
+ * Pages per cluster. blkdev_strategy() splits a cluster into the disk's
+ * own requests and starts them together, so the disk's limit does not
+ * bound it; a disk without a separate read limit (one request at a
+ * time) gets a smaller one.
+ */
 static size_t
 read_cluster_limit(const struct blkdev *dev)
 {
-        size_t cap = dev->bd_maxread != 0 ? XFS_READ_CLUSTER : XFS_READ_DEFAULT;
-        size_t pages = blkdev_read_maxio(dev) / PAGESIZE;
-
-        return pages < cap ? pages : cap;
+        return dev->bd_maxread != 0 ? XFS_READ_CLUSTER : XFS_READ_DEFAULT;
 }
 
 /*
@@ -443,6 +447,98 @@ read_cluster(struct xfs_inode *ip, struct page *first, uint64_t fsb, uint32_t li
                 }
         }
         return error == 0;
+}
+
+/*
+ * Read-ahead started and left: a run of new busy pages, held, filled
+ * when the transfer ends (on the biodone thread) and let go together.
+ * Nothing else is touched then: a truncation or the vnode's teardown
+ * waits for busy pages, so the vnode outlives the transfer.
+ */
+struct xfs_ra {
+        uint32_t        count;
+        unsigned char   *data;
+        struct buf      b;
+        struct page     *pages[XFS_READ_CLUSTER];
+};
+
+static void
+xfs_ra_done(struct buf *bp)
+{
+        struct xfs_ra *ra = bp->b_private;
+        int error = bp->b_error;
+
+        /*
+         * Last page first: a reader waiting on the first page wakes with
+         * the whole run settled.
+         */
+        for (uint32_t i = ra->count; i-- > 0;) {
+                if (error == 0) {
+                        memcpy(page_to_kva(ra->pages[i]),
+                            ra->data + (size_t)i * PAGESIZE, PAGESIZE);
+                        page_unbusy_rele(ra->pages[i]);
+                } else {
+                        page_abort(ra->pages[i]);
+                }
+        }
+        kmem_free(ra->data, (size_t)ra->count * PAGESIZE);
+        kmem_free(ra, sizeof(*ra));
+}
+
+/*
+ * Start reading up to limit pages from page index, whole pages below
+ * the end of the file within one written extent, stopping at the first
+ * page already cached. Returns the page after the last one asked for,
+ * index + 1 if page index is cached already, or index to stop: the end
+ * of the file, a hole, or no memory. The caller holds the inode's lock
+ * shared.
+ */
+static uint64_t
+xfs_readahead(struct xfs_inode *ip, uint64_t index, uint64_t limit)
+{
+        uint64_t whole = (uint64_t)ip->attr.va_size / PAGESIZE;
+        struct xfs_extent ex;
+        struct xfs_ra *ra;
+        uint32_t count = 0;
+
+        if (index >= whole)
+                return index;
+        if (limit > whole - index)
+                limit = whole - index;
+        if (limit > XFS_READ_CLUSTER)
+                limit = XFS_READ_CLUSTER;
+        if (xfs_find_extent(ip, index, &ex) != 0 || ex.count == 0 ||
+            ex.start > index || ex.unwritten)
+                return index;
+        if (limit > ex.start + ex.count - index)
+                limit = ex.start + ex.count - index;
+        if ((ra = kmem_alloc(sizeof(*ra), KM_NOSLEEP)) == NULL)
+                return index;
+        while (count < limit) {
+                ra->pages[count] = page_trycreate(ip->vp, index + count);
+                if (ra->pages[count] == NULL)
+                        break;
+                count++;
+        }
+        ra->count = count;
+        if (count == 0) {
+                kmem_free(ra, sizeof(*ra));
+                return index + 1;
+        }
+        if (
+            (ra->data = kmem_alloc((size_t)count * PAGESIZE, KM_NOSLEEP)) != NULL) {
+                bioinit(&ra->b);
+                ra->b.b_iodone = xfs_ra_done;
+                ra->b.b_private = ra;
+                if (xfs_start_blocks(ip->mount, ex.disk + index - ex.start,
+                    count, ra->data, 1, &ra->b) == 0)
+                        return index + count;
+                kmem_free(ra->data, (size_t)count * PAGESIZE);
+        }
+        for (uint32_t i = 0; i < count; i++)
+                page_abort(ra->pages[i]);
+        kmem_free(ra, sizeof(*ra));
+        return index;
 }
 
 /* Find or fill a page, clustering within the supplied read range. */
@@ -574,6 +670,30 @@ xfs_read(struct vnode *vp, struct uio *uio, int flags __unused, struct cred *cr 
                 page_rele(pp);
                 if (error != 0)
                         break;
+        }
+        /*
+         * A sequential reader gets the next XFS_RA_WINDOWS clusters read
+         * ahead, started and left, from wherever the last read-ahead
+         * reached; a reader out of sequence starts the count again.
+         */
+        if (error == 0 && streak >= 2) {
+                uint64_t cap = read_cluster_limit(ip->mount->dev);
+                uint64_t from = ((uint64_t)uio->uio_offset + PAGESIZE - 1) / PAGESIZE;
+                uint64_t until = from + XFS_RA_WINDOWS * cap;
+                uint64_t at = atomic_load_64(&ip->ra_end);
+
+                if (at < from || at > until)
+                        at = from;
+                while (at < until) {
+                        uint64_t got = xfs_readahead(ip, at, until - at);
+
+                        if (got == at)
+                                break;
+                        at = got;
+                }
+                atomic_swap_64(&ip->ra_end, at);
+        } else if (error == 0) {
+                atomic_swap_64(&ip->ra_end, 0);
         }
         /* Record completed reads without replacing a concurrent reader's hint. */
         if (error == 0 && uio->uio_offset - start >= (off_t)PAGESIZE)

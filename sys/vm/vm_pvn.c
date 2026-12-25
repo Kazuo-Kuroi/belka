@@ -349,6 +349,30 @@ page_unbusy(struct page *pp)
 }
 
 /*
+ * page_unbusy() and page_rele() as one step, for a page filled by a
+ * transfer that ended in another thread: pvn_trunc(), waiting for the
+ * page, never finds it unbusy but still held.
+ */
+void
+page_unbusy_rele(struct page *pp)
+{
+        struct vpcache *pc = &pp->p_vnode->v_pc;
+        int s = spin_lock(&pc->pc_lock);
+        int wanted = (pp->p_vflags & P_WANTED) != 0;
+
+        if (pp->p_use == 0)
+                panic("page_unbusy_rele: page %#jx is not held",
+                    (uintmax_t)page_to_pa(pp));
+        pp->p_vflags &= (uint16_t)~(P_BUSY | P_WANTED);
+        pp->p_use--;
+        if (page_on_cache_list(pc, pp))
+                page_cache_enter(pp);
+        spin_unlock(&pc->pc_lock, s);
+        if (wanted)
+                sv_broadcast(page_sv(pp));
+}
+
+/*
  * A new page could not be filled: take it out of the cache and free it.
  * The caller holds it busy, as page_lookup_create() returned it.
  */

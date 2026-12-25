@@ -80,6 +80,7 @@ struct xfs_inode {
         struct vnode *vp;
         struct vattr attr;
         volatile uint64_t read_ahead;   /* expected page and sequential streak */
+        volatile uint64_t ra_end;       /* first page not yet read ahead */
         uint32_t nextents, anextents;
         uint16_t fork_size, afork_size, literal_size;
         uint8_t format, aformat;
@@ -370,6 +371,9 @@ int xfs_read_blocks(struct xfs_mount *, uint64_t, uint32_t, void *);
 int xfs_write_block(struct xfs_mount *, uint64_t, const void *);
 int xfs_write_blocks(struct xfs_mount *, uint64_t, uint32_t, const void *);
 int xfs_fsblock(struct xfs_mount *, uint64_t, uint32_t, uint64_t *);
+struct buf;
+int xfs_start_blocks(struct xfs_mount *, uint64_t, uint32_t, void *, int,
+    struct buf *);
 int xfs_vget(struct xfs_mount *, uint64_t, struct vnode **);
 int xfs_lookup(struct vnode *, const char *, struct vnode **, struct cred *);
 int xfs_readdir(struct vnode *, struct uio *, int *, struct cred *);

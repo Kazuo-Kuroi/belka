@@ -11278,5 +11278,66 @@ through the new thread.
 Not yet: AHCI (NCQ) and USB mass storage are still synchronous; the
 buffer cache's bawrite() still waits; XFS fills a read cluster with one
 synchronous transfer through a bounce buffer, and its read-ahead is
-that same transfer made larger. File reads and writes are unchanged
-(XFS file write about 140 MB/s).
+that same transfer made larger. File reads and writes are unchanged.
+(This section first gave 140 MB/s as XFS's file write speed; that was
+the test image's root file system, which is ext2.)
+
+## XFS read-ahead started and left; write batches overlapped (2026-12-25)
+
+A sequential XFS reader now has the next two clusters read ahead
+without waiting. At the end of a read() that continues a sequential
+run, xfs_read() starts transfers for the pages from where the inode's
+last read-ahead reached (`ra_end`) to two clusters past the reader:
+whole pages below the end of the file, within one written extent, new
+in the cache. Each page is entered busy and held; the transfer's
+b_iodone, on the biodone thread, copies the data into the pages and
+lets each go with page_unbusy_rele(), one step under the cache lock,
+so that pvn_trunc() never finds a page unbusy but still held. A reader
+reaching such a page waits for it, as for any busy page. Nothing else
+is touched when the transfer ends: a truncation and the vnode's
+teardown both wait for busy pages, so the read-ahead holds no
+reference to the vnode, and the biodone thread never runs
+VOP_INACTIVE. A cached first page is stepped over; the end of the
+file, a hole, an unwritten extent or a shortage of memory stops it. A
+reader out of sequence sets `ra_end` back. A finished read-ahead lets
+its pages go last first, so that a reader waiting on the first page
+wakes with the whole run settled (filled, or taken out after an
+error).
+
+A cluster is now 1 MB rather than the disk's request limit (256 KB on
+virtio-blk), since blkdev_strategy() splits it into the disk's own
+requests; a disk with no separate read limit keeps 64 KB.
+
+write() keeps its promise: its data is on the device when it returns.
+Within the call, write_pages() stages 256 KB batches and starts each
+without waiting, up to four in flight, staging the next while the
+others are written, then waits for all of them before the caller
+commits. The blocks counted written stop at the first batch that
+failed, as before.
+
+On a fresh 2 GB V4 XFS disk (virtio-blk) in the 4-processor QEMU/KVM
+guest, reads after a remount; typical of four runs, which spread by
+about a tenth:
+
+| XFS | Before (MB/s) | After (MB/s) |
+|---|---|---|
+| 1 MB writes, new file | 450 | 620 |
+| 1 MB writes, overwrite | 645 | 1150 |
+| 64 KB writes | 116 | 116 |
+| 1 MB reads, cold | 1155 | 2000 |
+| 64 KB reads, cold | 1184 | 1900 |
+
+64 KB writes are held by the inode commit at the end of every call
+(a log write, the inode's home write and flushes), which this does
+not change. Random data written with 1 MB and 7777-byte blocks reads
+back the same with 3333-byte and 12345-byte reads across remounts.
+The self-test's page-by-page reader now sees its third page bring in
+the rest of the written extent with one more request (four in all,
+twenty pages), later reads and a seek within it make none, and a
+read-ahead that fails leaves only the pages read on demand. test-xfs
+passes: the writer's images are clean under xfs_repair with every
+inode as written, and recovery survives a power cut before each of
+its writes.
+
+The test image's root file system is ext2, which writes its pages back
+one 4 KB request at a time (about 113 MB/s); it has none of this.

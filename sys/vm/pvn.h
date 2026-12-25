@@ -78,6 +78,7 @@ struct page *page_lookup(struct vnode *, uint64_t);
 struct page *page_lookup_create(struct vnode *, uint64_t, int *);
 struct page *page_trycreate(struct vnode *, uint64_t);
 void page_unbusy(struct page *);
+void page_unbusy_rele(struct page *);
 void page_abort(struct page *);
 void page_rele(struct page *);
 void page_setdirty(struct page *);

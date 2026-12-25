@@ -119,6 +119,34 @@ xfs_write_blocks(struct xfs_mount *xm, uint64_t fsb, uint32_t count,
         return blkdev_write(xm->dev, bno * sectors, src, (size_t)count * sectors);
 }
 
+/*
+ * Start a read (read nonzero) or write of count blocks from fsb with bp,
+ * which the caller has set up with bioinit() and perhaps b_iodone; it
+ * ends with biodone(bp). A write drops buffer-cache copies first, as
+ * xfs_write_blocks() does. 0, or an errno value if nothing was started.
+ */
+int
+xfs_start_blocks(struct xfs_mount *xm, uint64_t fsb, uint32_t count, void *data,
+    int read, struct buf *bp)
+{
+        uint64_t bno;
+        uint32_t sectors = XFS_BLOCK_SIZE / xm->dev->bd_secsize;
+        int error = fsblock(xm, fsb, count, &bno);
+
+        if (error != 0)
+                return error;
+        if (!read)
+                for (uint32_t i = 0; i < count; i++)
+                        binvalblk(xm->dev, (daddr_t)((bno + i) * sectors));
+        bp->b_dev = xm->dev;
+        bp->b_blkno = (daddr_t)(bno * sectors);
+        bp->b_data = data;
+        bp->b_bcount = (size_t)count * XFS_BLOCK_SIZE;
+        bp->b_ioflags = read ? BIO_READ : 0;
+        blkdev_strategy(bp);
+        return 0;
+}
+
 int
 xfs_write_block(struct xfs_mount *xm, uint64_t fsb, const void *src)
 {

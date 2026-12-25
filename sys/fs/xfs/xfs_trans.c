@@ -614,7 +614,8 @@ out:
  * allocation, the new extent record, the size and the times.
  */
 #define WRITE_RUN       (1024 * 1024 / XFS_BLOCK_SIZE)
-#define WRITE_IO_BLOCKS (64 * 1024 / XFS_BLOCK_SIZE)
+#define WRITE_IO_BLOCKS (256 * 1024 / XFS_BLOCK_SIZE)
+#define WRITE_INFLIGHT  4               /* batches started, not waited for */
 
 static void
 encode_extent(unsigned char *p, uint64_t start, uint64_t disk, uint32_t count, int unwritten)
@@ -701,10 +702,42 @@ write_page(struct xfs_inode *ip, struct uio *uio, uint64_t lbn, uint64_t fsb, in
         return error;
 }
 
+/* A batch of write_pages(): its staging buffer and its transfer. */
+struct write_batch {
+        unsigned char   *stage;
+        uint32_t        count;          /* blocks; 0 if not started */
+        uint32_t        seq;            /* order started */
+        struct buf      b;
+};
+
+/*
+ * Wait for the batch in slot, and count its blocks written if every
+ * batch before it was: 0, or its error.
+ */
+static int
+write_batch_wait(struct write_batch *wb, uint32_t *written, int *failed)
+{
+        int error = 0;
+
+        if (wb->count == 0)
+                return 0;
+        if ((error = biowait(&wb->b)) != 0)
+                *failed = 1;
+        else if (!*failed)
+                *written += wb->count;
+        wb->count = 0;
+        return error;
+}
+
 /*
  * Submit consecutive pages together. Newly allocated space must be
  * initialized even when a user copy faults. Unwritten extents can keep
  * the unvisited part unwritten instead.
+ *
+ * Each batch is started and left while the next is staged, up to
+ * WRITE_INFLIGHT at once; every one is waited for before returning, so
+ * the data is on the device when the caller commits. *written counts
+ * the blocks written up to the first batch that failed.
  */
 static int
 write_pages(struct xfs_inode *ip, struct uio *uio, uint64_t lbn, uint64_t fsb,
@@ -712,8 +745,9 @@ write_pages(struct xfs_inode *ip, struct uio *uio, uint64_t lbn, uint64_t fsb,
 {
         const uint32_t capacity = count < WRITE_IO_BLOCKS ? count : WRITE_IO_BLOCKS;
         const size_t bytes = (size_t)capacity * XFS_BLOCK_SIZE;
-        unsigned char *stage;
-        int error = 0;
+        struct write_batch *wb;
+        uint32_t nslots, slot = 0, staged_total = 0, seq = 0;
+        int error = 0, failed = 0;
 
         *written = 0;
         if (count == 1) {
@@ -722,39 +756,73 @@ write_pages(struct xfs_inode *ip, struct uio *uio, uint64_t lbn, uint64_t fsb,
                         *written = 1;
                 return error;
         }
-        stage = kmem_alloc(bytes, KM_SLEEP);
-        while (*written < count) {
-                uint32_t pending = count - *written;
+        nslots = (count + capacity - 1) / capacity;
+        if (nslots > WRITE_INFLIGHT)
+                nslots = WRITE_INFLIGHT;
+        wb = kmem_zalloc(nslots * sizeof(*wb), KM_SLEEP);
+        for (uint32_t i = 0; i < nslots; i++)
+                wb[i].stage = kmem_alloc(bytes, KM_SLEEP);
+        while (staged_total < count) {
+                struct write_batch *w = &wb[slot];
+                uint32_t pending = count - staged_total;
                 uint32_t batch = pending < capacity ? pending : capacity;
                 uint32_t staged = 0;
+                int werror;
 
+                /* The slot's last batch first: its buffer is reused. */
+                werror = write_batch_wait(w, written, &failed);
+                if (werror != 0) {
+                        error = werror;
+                        break;
+                }
                 while (staged < batch && error == 0 && uio->uio_resid > 0) {
-                        uint32_t i = *written + staged;
+                        uint32_t i = staged_total + staged;
 
                         error = write_page(ip, uio, lbn + i, fsb + i, mapped, size,
-                            stage + (size_t)staged * XFS_BLOCK_SIZE);
+                            w->stage + (size_t)staged * XFS_BLOCK_SIZE);
                         if (error == 0 || error == EFAULT)
                                 staged++;
                 }
                 if (zero_rest && staged < batch && (error == 0 || error == EFAULT)) {
-                        memset(stage + (size_t)staged * XFS_BLOCK_SIZE, 0,
+                        memset(w->stage + (size_t)staged * XFS_BLOCK_SIZE, 0,
                             (size_t)(batch - staged) * XFS_BLOCK_SIZE);
                         staged = batch;
                 }
                 if (staged != 0) {
-                        int werror = xfs_write_blocks(ip->mount, fsb + *written,
-                            staged, stage);
-
+                        bioinit(&w->b);
+                        werror = xfs_start_blocks(ip->mount, fsb + staged_total,
+                            staged, w->stage, 0, &w->b);
                         if (werror != 0) {
                                 error = werror;
+                                failed = 1;
                                 break;
                         }
-                        *written += staged;
+                        w->count = staged;
+                        w->seq = seq++;
+                        staged_total += staged;
                 }
                 if (staged < batch || (error != 0 && error != EFAULT))
                         break;
+                slot = (slot + 1) % nslots;
         }
-        kmem_free(stage, bytes);
+        /* The rest, oldest first, so *written stops at the first failure. */
+        for (;;) {
+                struct write_batch *oldest = NULL;
+                int werror;
+
+                for (uint32_t i = 0; i < nslots; i++)
+                        if (wb[i].count != 0 &&
+                            (oldest == NULL || wb[i].seq < oldest->seq))
+                                oldest = &wb[i];
+                if (oldest == NULL)
+                        break;
+                werror = write_batch_wait(oldest, written, &failed);
+                if (werror != 0 && (error == 0 || error == EFAULT))
+                        error = werror;
+        }
+        for (uint32_t i = 0; i < nslots; i++)
+                kmem_free(wb[i].stage, bytes);
+        kmem_free(wb, nslots * sizeof(*wb));
         return error;
 }
 

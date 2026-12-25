@@ -11152,7 +11152,11 @@ cluster_test_read_page(struct vnode *vp, unsigned index, unsigned char *buf)
         return error;
 }
 
-/* Exercise ramp-up, a seek, and a failure beyond the demanded range. */
+/*
+ * Exercise ramp-up, read-ahead to the end of the written extent (file
+ * pages 0-19; a hole follows), a seek, and a failure beyond the
+ * demanded range.
+ */
 static void
 test_xfs_read_ahead(struct vnode *vp, unsigned ss, unsigned char *buf)
 {
@@ -11161,21 +11165,22 @@ test_xfs_read_ahead(struct vnode *vp, unsigned ss, unsigned char *buf)
         for (unsigned i = 0; i < 2; i++)
                 CHECK(cluster_test_read_page(vp, i, buf) == 0 && buf[0] == 'a');
         CHECK(recovery_disk.reads == 2 && pvn_npages(vp) == 2);
+        /* A two-page cluster, then pages 4-19 read ahead in one request. */
         CHECK(cluster_test_read_page(vp, 2, buf) == 0);
-        CHECK(recovery_disk.reads == 3 && pvn_npages(vp) == 4);
+        CHECK(recovery_disk.reads == 4 && pvn_npages(vp) == 20);
         CHECK(cluster_test_read_page(vp, 3, buf) == 0);
-        CHECK(recovery_disk.reads == 3);
-        CHECK(cluster_test_read_page(vp, 4, buf) == 0);
-        CHECK(recovery_disk.reads == 4 && pvn_npages(vp) == 12);
-        CHECK(cluster_test_read_page(vp, 17, buf) == 0);
-        CHECK(recovery_disk.reads == 5 && pvn_npages(vp) == 13);
+        CHECK(cluster_test_read_page(vp, 4, buf) == 0 && buf[0] == 'a');
+        CHECK(recovery_disk.reads == 4 && pvn_npages(vp) == 20);
+        CHECK(cluster_test_read_page(vp, 19, buf) == 0 && buf[0] == 'a');
+        CHECK(cluster_test_read_page(vp, 17, buf) == 0 && buf[0] == 'a');
+        CHECK(recovery_disk.reads == 4 && pvn_npages(vp) == 20);
 
+        /* The read-ahead fails; the demanded page is read alone. */
         (void)pvn_trunc(vp, 0);
         CHECK(cluster_test_read_page(vp, 0, buf) == 0);
         CHECK(cluster_test_read_page(vp, 1, buf) == 0);
         recovery_disk.fail_read = 67 * (XFS_BLOCK_SIZE / ss);
         CHECK(cluster_test_read_page(vp, 2, buf) == 0 && buf[0] == 'a');
-        CHECK(pvn_npages(vp) == 3);
         CHECK(cluster_test_read_page(vp, 3, buf) == EIO);
         CHECK(pvn_npages(vp) == 3);
 }
