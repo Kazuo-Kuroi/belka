@@ -19,29 +19,40 @@
  * waits for the port to be idle and runs alone. At attach, IDENTIFY
  * DEVICE is polled in slot 0.
  *
- * A requester sleeps on its slot's semaphore. The interrupt (MSI, or
- * MSI-X, one for the HBA, in its interrupt thread) clears each port's
- * causes and wakes the requester of every slot no longer in PxSACT or
- * PxCI. An error (a task file error, or the HBA's), or a command not
- * done in blkdev_timeout ticks (a callout), has its requester recover
- * the port (ap_recover): stopped, so that nothing more is read or
- * written, every command in flight failed, its link reset (COMRESET),
- * and started again. A requester returns only once the port is
- * stopped if its command went wrong, so its buffer is no longer the
- * HBA's.
+ * Reads and writes are transfers (blkdev_strategy, ahci_strategy): a
+ * slot taken, its command built and issued, and the caller goes on; the
+ * interrupt (MSI, or MSI-X, one for the HBA, in its interrupt thread)
+ * clears each port's causes and finishes every slot no longer in PxSACT
+ * or PxCI, its lock let go: its pages unloaded, the slot freed,
+ * biodone(). A flush, waited for, sleeps on its slot's semaphore, which
+ * the interrupt raises instead.
+ *
+ * An error (a task file error, or the HBA's), or a command not done in
+ * blkdev_timeout ticks (a callout), means the port must recover
+ * (ap_recover): stopped, so that nothing more is read or written, every
+ * command in flight failed, its link reset (COMRESET), and started
+ * again. A transfer that went wrong goes to the port's recovery thread,
+ * which recovers the port (unless a recovery has come since the command
+ * went out) and only then finishes it, so its buffer is no longer the
+ * HBA's; a flush recovers the port itself. A flush waiting for the port
+ * to drain recovers it too, if a recovery is wanted (ap_recpend), so as
+ * not to wait for commands that will not finish.
  *
  * Locks: ap_qlock (an mrlock) is held shared while a queued command is
  * issued, and exclusive by a command that is not queued (from issue to
- * completion) and by a recovery. ap_intrlock (a spin lock) covers the
- * slots' states, the free and active masks, and the port's idleness
- * (ap_idlesv), which the handler, the timeout callouts and a recovery
- * change under it.
+ * completion) and by a recovery. A slot is taken (ap_free) before
+ * either, so that nothing holding ap_qlock waits for one: slots are
+ * given back by recoveries. ap_intrlock (a spin lock) covers the
+ * slots' states, the free and active masks, the port's idleness
+ * (ap_idlesv), ap_recpend and the recovery thread's list, which the
+ * handler, the timeout callouts and a recovery change under it.
  */
 
 #include <stddef.h>
 #include <stdint.h>
 
 #include <sys/blkdev.h>
+#include <sys/buf.h>
 #include <sys/errno.h>
 #include <sys/kmem.h>
 #include <sys/kthread.h>
@@ -61,10 +72,10 @@
 #include "dev/pci/pcivar.h"
 
 #define AHCI_SECSIZE    512
-#define AHCI_MAXIO      (64 * 1024)
-#define AHCI_NPRD       32              /* in each command table */
+#define AHCI_MAXIO      (256 * 1024)
+#define AHCI_NPRD       72              /* a page each: AHCI_MAXIO, unaligned */
 #define AHCI_MAXSLOTS   32
-#define AHCI_CT_SIZE    (AHCI_CT_PRDT + AHCI_NPRD * 16)  /* 0x280, aligned */
+#define AHCI_CT_SIZE    (AHCI_CT_PRDT + AHCI_NPRD * 16)  /* 0x500, aligned */
 #define AHCI_CL_OFF     0x000           /* in the port's first page */
 #define AHCI_FB_OFF     0x400
 #define AHCI_ID_OFF     0x800           /* IDENTIFY's data, at attach */
@@ -85,9 +96,15 @@ struct ahci_slot {
         struct ahci_port *sl_ap;
         unsigned int    sl_tag;
         int             sl_state;
-        struct sema     sl_done;
+        struct sema     sl_done;        /* a flush's, waited for */
         uint8_t         *sl_ct;         /* its command table */
         paddr_t         sl_ctpa;
+        struct buf      *sl_bp;         /* a transfer's, or NULL */
+        unsigned int    sl_resets;      /* ap_resets when it went out */
+        toid_t          sl_toid;
+        struct ahci_slot *sl_next;      /* finishing, or for recovery */
+        paddr_t         sl_pages[AHCI_NPRD];    /* loaded for the HBA */
+        unsigned int    sl_npages;
 };
 
 struct ahci_port {
@@ -104,7 +121,10 @@ struct ahci_port {
         struct spinlock ap_intrlock;
         uint32_t        ap_freemask;
         uint32_t        ap_active;      /* slots issued, not yet done */
-        struct sv       ap_idlesv;      /* ap_active is 0 */
+        struct sv       ap_idlesv;      /* ap_active is 0, or ap_recpend */
+        int             ap_recpend;     /* why a recovery is wanted, or 0 */
+        struct ahci_slot *ap_rhead;     /* transfers for the recovery thread */
+        struct sema     ap_rwork;       /* a unit for each */
         struct ahci_slot ap_slot[AHCI_MAXSLOTS];
 };
 
@@ -120,9 +140,10 @@ struct ahci_softc {
 static int ahci_read(struct blkdev *, uint64_t, void *, size_t);
 static int ahci_write(struct blkdev *, uint64_t, const void *, size_t);
 static int ahci_flush(struct blkdev *);
+static void ahci_strategy(struct blkdev *, struct buf *);
 
 static const struct blkdev_ops ahci_ops = {
-        ahci_read, ahci_write, ahci_flush, NULL
+        ahci_read, ahci_write, ahci_flush, ahci_strategy
 };
 
 static uint32_t
@@ -272,17 +293,11 @@ ap_build(struct ahci_port *ap, struct ahci_slot *sl, uint8_t cmd,
 
                 if (chunk > len)
                         chunk = len;
+                if (n == AHCI_NPRD)
+                        return ENOMEM;
                 if (hat_kextract(va, &pa) != 0)
                         panic("ahci: buffer %p is not mapped", (void *)va);
-                /* The device's until the command is over (ap_unbuild). */
-                if (pci_dma_load(ap->ap_sc->ah_pd, pa, chunk) != 0) {
-                        for (int k = 0; k < n; k++)
-                                pci_dma_unload(ap->ap_sc->ah_pd,
-                                    prd[k].prd_dba |
-                                    (paddr_t)prd[k].prd_dbau << 32,
-                                    prd[k].prd_dbc + 1u);
-                        return ENOMEM;
-                }
+                sl->sl_pages[n] = pa;
                 prd[n].prd_dba = (uint32_t)pa;
                 prd[n].prd_dbau = (uint32_t)(pa >> 32);
                 prd[n].prd_dbc = (uint32_t)(chunk - 1);
@@ -290,6 +305,11 @@ ap_build(struct ahci_port *ap, struct ahci_slot *sl, uint8_t cmd,
                 va += chunk;
                 len -= chunk;
         }
+        /* The device's until the command is over (ap_unbuild). */
+        sl->sl_npages = 0;
+        if (pci_dma_load_pages(ap->ap_sc->ah_pd, sl->sl_pages, (size_t)n) != 0)
+                return ENOMEM;
+        sl->sl_npages = (unsigned int)n;
         ch->ch_flags = AHCI_CH_CFL(FIS_H2D_LEN / 4) |
             (write ? AHCI_CH_W : 0);
         ch->ch_prdtl = (uint16_t)n;
@@ -306,13 +326,36 @@ ap_unbuild(struct ahci_port *ap, struct ahci_slot *sl)
 {
         volatile struct ahci_cmdhdr *ch = (volatile struct ahci_cmdhdr *)
             (volatile void *)(ap->ap_page + AHCI_CL_OFF) + sl->sl_tag;
-        const struct ahci_prd *prd = (const struct ahci_prd *)(const void *)
-            (sl->sl_ct + AHCI_CT_PRDT);
 
-        for (unsigned int k = 0; k < ch->ch_prdtl; k++)
-                pci_dma_unload(ap->ap_sc->ah_pd, prd[k].prd_dba |
-                    (paddr_t)prd[k].prd_dbau << 32, prd[k].prd_dbc + 1u);
+        pci_dma_unload_pages(ap->ap_sc->ah_pd, sl->sl_pages, sl->sl_npages);
+        sl->sl_npages = 0;
         ch->ch_prdtl = 0;
+}
+
+/*
+ * A transfer gone wrong, for the recovery thread; under ap_intrlock. The
+ * port's waiters learn a recovery is wanted.
+ */
+static void
+ap_torecover(struct ahci_port *ap, struct ahci_slot *sl, int why)
+{
+        sl->sl_next = ap->ap_rhead;
+        ap->ap_rhead = sl;
+        if (why != 0)
+                ap->ap_recpend = why;
+        sv_broadcast(&ap->ap_idlesv);
+        vsema(&ap->ap_rwork);
+}
+
+/* A slot gone wrong (why), under ap_intrlock: its waiter told. */
+static void
+ap_fail(struct ahci_port *ap, struct ahci_slot *sl, int why)
+{
+        sl->sl_state = why;
+        if (sl->sl_bp == NULL)
+                vsema(&sl->sl_done);
+        else
+                ap_torecover(ap, sl, why == SL_FAILED ? 0 : why);
 }
 
 /* Run slot 0's command, polling (at attach); 0 or an errno value. */
@@ -361,12 +404,11 @@ ap_recover(struct ahci_port *ap, unsigned int resets, int held, int why)
                 for (unsigned int i = 0; i < ap->ap_nslots; i++) {
                         struct ahci_slot *sl = &ap->ap_slot[i];
 
-                        if (sl->sl_state == SL_PENDING) {
-                                sl->sl_state = SL_FAILED;
-                                vsema(&sl->sl_done);
-                        }
+                        if (sl->sl_state == SL_PENDING)
+                                ap_fail(ap, sl, SL_FAILED);
                 }
                 ap->ap_active = 0;
+                ap->ap_recpend = 0;
                 sv_broadcast(&ap->ap_idlesv);
                 spin_unlock(&ap->ap_intrlock, s);
                 ap_comreset(ap);
@@ -387,11 +429,65 @@ ahci_timeout(void *arg)
         struct ahci_port *ap = sl->sl_ap;
         int s = spin_lock(&ap->ap_intrlock);
 
-        if (sl->sl_state == SL_PENDING) {
-                sl->sl_state = SL_TIMEDOUT;
-                vsema(&sl->sl_done);
-        }
+        if (sl->sl_state == SL_PENDING)
+                ap_fail(ap, sl, SL_TIMEDOUT);
         spin_unlock(&ap->ap_intrlock, s);
+}
+
+/*
+ * A transfer done, failed or timed out, in thread context with no lock
+ * held (the port stopped first if it went wrong): its pages unloaded,
+ * its slot freed, and it ended.
+ */
+static void
+ap_finish(struct ahci_port *ap, struct ahci_slot *sl)
+{
+        struct buf *bp = sl->sl_bp;
+        uint32_t bit = 1u << sl->sl_tag;
+        int s, state;
+
+        (void)untimeout(sl->sl_toid);
+        s = spin_lock(&ap->ap_intrlock);
+        state = sl->sl_state;
+        spin_unlock(&ap->ap_intrlock, s);
+        ap_unbuild(ap, sl);
+        sl->sl_bp = NULL;
+        s = spin_lock(&ap->ap_intrlock);
+        sl->sl_state = SL_IDLE;
+        ap->ap_active &= ~bit;
+        ap->ap_freemask |= bit;
+        if (ap->ap_active == 0)
+                sv_broadcast(&ap->ap_idlesv);
+        spin_unlock(&ap->ap_intrlock, s);
+        vsema(&ap->ap_free);
+        bp->b_error = state == SL_DONE ? 0 : state == SL_TIMEDOUT ?
+            ETIMEDOUT : EIO;
+        biodone(bp);
+}
+
+/*
+ * The port's recovery thread: each transfer that went wrong recovers the
+ * port (unless a recovery has come since it went out), then is finished.
+ */
+static void
+ahci_recover(void *arg)
+{
+        struct ahci_port *ap = arg;
+
+        for (;;) {
+                struct ahci_slot *sl;
+                int s, state;
+
+                psema(&ap->ap_rwork);
+                s = spin_lock(&ap->ap_intrlock);
+                sl = ap->ap_rhead;
+                ap->ap_rhead = sl->sl_next;
+                state = sl->sl_state;
+                spin_unlock(&ap->ap_intrlock, s);
+                if (state == SL_TIMEDOUT || state == SL_ERROR)
+                        ap_recover(ap, sl->sl_resets, 0, state);
+                ap_finish(ap, sl);
+        }
 }
 
 /* The HBA's interrupt: each port's causes, its finished slots woken. */
@@ -405,6 +501,7 @@ ahci_intr(void *arg)
                 return 0;
         for (unsigned int p = 0; p < AHCI_NPORTS; p++) {
                 struct ahci_port *ap = sc->ah_ports[p];
+                struct ahci_slot *fin = NULL;
                 uint32_t pis, busy, done;
                 int s;
 
@@ -420,11 +517,11 @@ ahci_intr(void *arg)
                         for (unsigned int i = 0; i < ap->ap_nslots; i++) {
                                 struct ahci_slot *sl = &ap->ap_slot[i];
 
-                                if (sl->sl_state == SL_PENDING) {
-                                        sl->sl_state = SL_ERROR;
-                                        vsema(&sl->sl_done);
-                                }
+                                if (sl->sl_state == SL_PENDING)
+                                        ap_fail(ap, sl, SL_ERROR);
                         }
+                        ap->ap_recpend = SL_ERROR;
+                        sv_broadcast(&ap->ap_idlesv);
                         spin_unlock(&ap->ap_intrlock, s);
                         continue;
                 }
@@ -439,11 +536,23 @@ ahci_intr(void *arg)
                         if (sl->sl_state != SL_PENDING || blkdev_lose_one())
                                 continue;
                         sl->sl_state = SL_DONE;
-                        vsema(&sl->sl_done);
+                        if (sl->sl_bp == NULL) {
+                                vsema(&sl->sl_done);
+                        } else {
+                                sl->sl_next = fin;
+                                fin = sl;
+                        }
                 }
                 if (ap->ap_active == 0)
                         sv_broadcast(&ap->ap_idlesv);
                 spin_unlock(&ap->ap_intrlock, s);
+                /* The transfers done, with no lock held. */
+                while (fin != NULL) {
+                        struct ahci_slot *sl = fin;
+
+                        fin = sl->sl_next;
+                        ap_finish(ap, sl);
+                }
         }
         ah_write(sc, AHCI_IS, is);
         return 1;
@@ -463,18 +572,28 @@ ap_cmd(struct ahci_port *ap, uint8_t cmd, uint64_t lba, uint16_t nsec,
         toid_t toid;
         int s, state;
 
+        /* A slot before the lock: recoveries give slots back. */
+        psema(&ap->ap_free);
         if (ncq) {
                 mraccess(&ap->ap_qlock);
         } else {
                 mrupdate(&ap->ap_qlock);
                 s = spin_lock(&ap->ap_intrlock);
                 while (ap->ap_active != 0) {
+                        int why = ap->ap_recpend;
+
+                        if (why != 0) {
+                                /* Commands that will not finish. */
+                                spin_unlock(&ap->ap_intrlock, s);
+                                ap_recover(ap, ap->ap_resets, 1, why);
+                                s = spin_lock(&ap->ap_intrlock);
+                                continue;
+                        }
                         sv_wait(&ap->ap_idlesv, &ap->ap_intrlock, s);
                         s = spin_lock(&ap->ap_intrlock);
                 }
                 spin_unlock(&ap->ap_intrlock, s);
         }
-        psema(&ap->ap_free);
         resets = ap->ap_resets;
         s = spin_lock(&ap->ap_intrlock);
         for (tag = 0; (ap->ap_freemask & (1u << tag)) == 0; tag++)
@@ -529,29 +648,87 @@ ap_cmd(struct ahci_port *ap, uint8_t cmd, uint64_t lba, uint16_t nsec,
         return state == SL_DONE ? 0 : state == SL_TIMEDOUT ? ETIMEDOUT : EIO;
 }
 
-static int
-ahci_rw(struct blkdev *bd, uint64_t lba, const void *buf, size_t nsec,
-    int write)
+/*
+ * Start bp on its disk: a slot taken (waiting for one if need be), its
+ * command built and issued, queued if the disk queues. It ends with
+ * biodone(bp), from the interrupt or the recovery thread.
+ */
+static void
+ahci_strategy(struct blkdev *bd, struct buf *bp)
 {
         struct ahci_port *ap = bd->bd_softc;
+        int write = (bp->b_ioflags & BIO_READ) == 0;
         uint8_t cmd = ap->ap_ncq ?
             (write ? ATA_WRITE_FPDMA_QUEUED : ATA_READ_FPDMA_QUEUED) :
             (write ? ATA_WRITE_DMA_EXT : ATA_READ_DMA_EXT);
+        size_t nsec = bp->b_bcount / bd->bd_secsize;
+        struct ahci_slot *sl;
+        unsigned int tag;
+        uint32_t bit;
+        int s;
 
-        return ap_cmd(ap, cmd, lba, (uint16_t)nsec, buf,
-            nsec * bd->bd_secsize, write, ap->ap_ncq);
+        psema(&ap->ap_free);
+        s = spin_lock(&ap->ap_intrlock);
+        for (tag = 0; (ap->ap_freemask & (1u << tag)) == 0; tag++)
+                continue;
+        bit = 1u << tag;
+        ap->ap_freemask &= ~bit;
+        sl = &ap->ap_slot[tag];
+        spin_unlock(&ap->ap_intrlock, s);
+        if (ap_build(ap, sl, cmd, (uint64_t)bp->b_blkno, (uint16_t)nsec,
+            bp->b_data, bp->b_bcount, write, ap->ap_ncq) != 0) {
+                ap_unbuild(ap, sl);
+                s = spin_lock(&ap->ap_intrlock);
+                ap->ap_freemask |= bit;
+                spin_unlock(&ap->ap_intrlock, s);
+                vsema(&ap->ap_free);
+                bp->b_error = ENOMEM;
+                biodone(bp);
+                return;
+        }
+        sl->sl_bp = bp;
+        /* Shared: queued commands go out together, recoveries apart. */
+        mraccess(&ap->ap_qlock);
+        sl->sl_resets = ap->ap_resets;
+        /* Armed before the command goes out, so nothing comes first. */
+        sl->sl_toid = timeout(ahci_timeout, sl, blkdev_timeout);
+        s = spin_lock(&ap->ap_intrlock);
+        sl->sl_state = SL_PENDING;
+        ap->ap_active |= bit;
+        if (ap->ap_ncq)
+                ap_write(ap, AHCI_PxSACT, bit);
+        ap_write(ap, AHCI_PxCI, bit);
+        spin_unlock(&ap->ap_intrlock, s);
+        mrunlock(&ap->ap_qlock);
+}
+
+/* One transfer waited for; 0 or an errno value. */
+static int
+ahci_io(struct blkdev *bd, uint64_t lba, const void *buf, size_t nsec,
+    int write)
+{
+        struct buf b;
+
+        bioinit(&b);
+        b.b_dev = bd;
+        b.b_blkno = (daddr_t)lba;
+        b.b_data = (void *)(uintptr_t)buf;
+        b.b_bcount = nsec * bd->bd_secsize;
+        b.b_ioflags = write ? 0 : BIO_READ;
+        ahci_strategy(bd, &b);
+        return biowait(&b);
 }
 
 static int
 ahci_read(struct blkdev *bd, uint64_t lba, void *buf, size_t nsec)
 {
-        return ahci_rw(bd, lba, buf, nsec, 0);
+        return ahci_io(bd, lba, buf, nsec, 0);
 }
 
 static int
 ahci_write(struct blkdev *bd, uint64_t lba, const void *buf, size_t nsec)
 {
-        return ahci_rw(bd, lba, buf, nsec, 1);
+        return ahci_io(bd, lba, buf, nsec, 1);
 }
 
 static int
@@ -707,6 +884,8 @@ ahci_port_attach(struct ahci_softc *sc, unsigned int p)
         sema_init(&ap->ap_free, (int)ap->ap_nslots, "ahcislot");
         spinlock_init(&ap->ap_intrlock, "ahciintr");
         sv_init(&ap->ap_idlesv, "ahciidle");
+        sema_init(&ap->ap_rwork, 0, "ahcirecover");
+        (void)kthread_create(ahci_recover, ap, PRI_KERNEL, "ahcirecover");
         ap->ap_bd.bd_secsize = secsize;
         ap->ap_bd.bd_nsectors = nsec;
         ap->ap_bd.bd_maxio = AHCI_MAXIO;

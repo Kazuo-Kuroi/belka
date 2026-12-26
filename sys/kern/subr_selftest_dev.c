@@ -519,6 +519,70 @@ out:
         kmem_free(buf, SECSIZE);
 }
 
+/*
+ * Lost completions among ASYNC_N transfers in flight (blkdev_strategy),
+ * with the timeout cut to a second: one in a first half, then three in a
+ * second half started half a second later. The first times out
+ * (ETIMEDOUT) and its reset fails the three still waiting (EIO); the
+ * rest end with their data, and every transfer ends once. The disk
+ * works afterwards.
+ */
+static void
+test_recovery_busy(const char *name)
+{
+        struct blkdev *bd = blkdev_lookup(name);
+        struct buf *bp[ASYNC_N];
+        unsigned char *data = kmem_alloc(ASYNC_N * 8 * SECSIZE, KM_SLEEP);
+        long saved = blkdev_timeout;
+        int timedout = 0, ok = 0, failed = 0;
+
+        CHECK(bd != NULL);
+        if (bd == NULL)
+                goto out;
+        blkdev_timeout = HZ;
+        sema_init(&async_all, 0, "asynctest");
+        async_left = ASYNC_N;
+        for (int i = 0; i < ASYNC_N; i++) {
+                bp[i] = getrbuf(KM_SLEEP);
+                bp[i]->b_dev = bd;
+                bp[i]->b_blkno = (daddr_t)(211 * i + 5);
+                bp[i]->b_data = data + (size_t)i * 8 * SECSIZE;
+                bp[i]->b_bcount = 8 * SECSIZE;
+                bp[i]->b_ioflags = BIO_READ;
+                bp[i]->b_iodone = async_iodone;
+        }
+        atomic_store_32(&blkdev_lose, 1);
+        for (int i = 0; i < ASYNC_N / 2; i++)
+                blkdev_strategy(bp[i]);
+        delay(HZ / 2);
+        atomic_store_32(&blkdev_lose, 3);
+        for (int i = ASYNC_N / 2; i < ASYNC_N; i++)
+                blkdev_strategy(bp[i]);
+        psema(&async_all);
+        CHECK(atomic_load_32(&blkdev_lose) == 0);
+        for (int i = 0; i < ASYNC_N; i++) {
+                CHECK((bp[i]->b_ioflags & BIO_DONE) != 0);
+                if (bp[i]->b_error == ETIMEDOUT)
+                        timedout++;
+                else if (bp[i]->b_error == EIO)
+                        failed++;
+                else if (bp[i]->b_error == 0 &&
+                    pattern_ok(bp[i]->b_data, 211 * (uint64_t)i + 5, 8))
+                        ok++;
+                freerbuf(bp[i]);
+        }
+        CHECK(timedout == 1 && failed == 3 && ok == ASYNC_N - 4);
+        CHECK(async_left == 0);
+        blkdev_timeout = saved;
+        CHECK(blkdev_read(bd, 11, data, 1) == 0 && pattern_ok(data, 11, 1));
+        CHECK(blkdev_flush(bd) == 0);
+        printf("selftest: %s: 4 lost completions among %d: %d timed out, "
+            "%d failed, %d done\n", name, ASYNC_N, timedout, failed, ok);
+out:
+        blkdev_timeout = saved;
+        kmem_free(data, ASYNC_N * 8 * SECSIZE);
+}
+
 /* Several threads reading at once, from different sectors. */
 #define READERS         8
 #define READS           100
@@ -11474,6 +11538,8 @@ selftest_dev(void)
         test_xfs_recovery_io();
         test_recovery("nvd0");
         test_recovery("sd0");
+        test_recovery_busy("nvd0");
+        test_recovery_busy("sd0");
         return failures;
 }
 

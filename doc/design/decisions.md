@@ -11509,3 +11509,56 @@ Not done: no test in the suites exercises these paths, since that
 needs a tap back end; UDP segmentation; and the other drivers'
 hardware offloads (e1000g and igb have checksum offload, the I350
 TSO).
+
+## AHCI transfers without waiting (2026-12-26)
+
+AHCI already queued commands (NCQ, up to 32 slots), but each read or
+write waited for its own command, so the block layer, calling it
+synchronously, kept one command out per caller and one in all for a
+single stream. It now has a strategy routine, as virtio-blk and NVMe
+do: a slot is taken, the command built and issued, and the caller goes
+on. The interrupt finishes every slot the HBA has let go of, its lock
+released first: pages unloaded, slot freed, `biodone()`. Disks without
+NCQ go through the same routine with their one slot.
+
+**Errors and timeouts.** A transfer whose command timed out, or was
+in flight when the port reported an error, goes to the port's recovery
+thread, which recovers the port (stopped, everything in flight failed,
+COMRESET, started) unless a recovery has come since the command went
+out, and only then finishes the transfer, so the HBA no longer has its
+buffer. A flush still waits for its command, runs alone on an idle
+port, and recovers the port itself if its own command goes wrong.
+
+Two orderings matter. A slot is taken before the queue lock, never
+while holding it: slots come back through recoveries, which take that
+lock exclusive, so waiting for a slot under it could wait forever. And
+a flush waiting for the port to drain recovers the port itself when a
+recovery is wanted, since commands that went wrong will not drain
+until one has run, and it holds the lock the recovery thread needs.
+
+**Larger commands.** A command table now has 72 PRDs, and the limit
+per command is 256 KB (was 64 KB). Pages are loaded for the IOMMU as one
+list per command (`pci_dma_load_pages`), as NVMe's are.
+
+QEMU's AHCI disk (`ide-hd` on q35's controller, NCQ 32 deep), raw
+device, one stream:
+
+| | Before (MB/s) | After (MB/s) |
+|---|---|---|
+| 1 MB writes / reads | 184 / 186 | 1390 / 1530 |
+| 64 KB writes / reads | 189 / 186 | 383 / 372 |
+| 4 KB reads | 30 | 30 |
+
+Three streams at once (1 MB, 64 KB, 4 KB reads) went from 104, 102
+and 22 MB/s to 1155, 271 and 26. 4 KB reads are one waited-for command
+each, either way. Random data written in 1 MB and 7777-byte pieces read
+back the same in 1 MB and 3000-byte pieces.
+
+A new self-test loses four completions among 24 transfers in flight,
+on NVMe and on AHCI: one in a first half, three in a second half
+started half a second later. The first times out, its reset fails the
+three still waiting, and the other twenty end with their data.
+
+Not done: NCQ's own error recovery (READ LOG EXT for the failed tag,
+so that one bad sector does not fail every queued command); a port
+multiplier; TRIM.
