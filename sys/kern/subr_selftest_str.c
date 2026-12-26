@@ -22,6 +22,8 @@
 #include <sys/strsubr.h>
 #include <sys/systm.h>
 
+#include <sys/dlether.h>
+
 #include <netinet/ip_var.h>
 
 int selftest_str(void);
@@ -457,6 +459,268 @@ test_chain_checksum(void)
         freemsg(first);
 }
 
+/*
+ * Receive coalescing (dlether_lro), with its deliveries caught: which
+ * frames merge, what the merged headers say, and that the data comes
+ * up whole and in order.
+ */
+#define LT_FRAMES       60
+#define LT_FRAMESZ      1600
+#define LT_MSS          1448
+
+static uint8_t lt_frames[LT_FRAMES][LT_FRAMESZ];
+static struct lt_got {
+        int             n;              /* pieces */
+        size_t          len;
+        unsigned int    offload, mss;
+        uint8_t         hdr[80];
+        uint32_t        firstdata;      /* the first data word */
+        int             inorder;        /* data words follow on */
+} lt_got[LT_FRAMES];
+static int lt_ngot;
+
+static uint32_t
+lt_get32(const uint8_t *p)
+{
+        return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 |
+            (uint32_t)p[2] << 8 | p[3];
+}
+
+static void
+lt_put32(uint8_t *p, uint32_t v)
+{
+        p[0] = (uint8_t)(v >> 24);
+        p[1] = (uint8_t)(v >> 16);
+        p[2] = (uint8_t)(v >> 8);
+        p[3] = (uint8_t)v;
+}
+
+/* Data bytes carry their sequence number, a word at a time. */
+static void
+lt_deliver(struct dlether *de __unused, const struct dlether_seg *segs,
+    int n, size_t len, unsigned int offload, unsigned int mss)
+{
+        struct lt_got *g = &lt_got[lt_ngot++];
+        size_t hl = segs[0].dg_len < sizeof(g->hdr) ? segs[0].dg_len :
+            sizeof(g->hdr), skip;
+        const uint8_t *ip = segs[0].dg_buf + ETHER_HDRLEN;
+        size_t iphl = (ip[0] >> 4) == 4 ? 20 : 40;
+        uint32_t want;
+
+        g->n = n;
+        g->len = len;
+        g->offload = offload;
+        g->mss = mss;
+        memcpy(g->hdr, segs[0].dg_buf, hl);
+        skip = ETHER_HDRLEN + iphl + (size_t)(ip[iphl + 12] >> 4) * 4;
+        g->inorder = 1;
+        g->firstdata = segs[0].dg_len > skip ?
+            lt_get32(segs[0].dg_buf + skip) : 0;
+        want = g->firstdata;
+        for (int i = 0; i < n; i++) {
+                const uint8_t *p = segs[i].dg_buf + (i == 0 ? skip : 0);
+                size_t m = segs[i].dg_len - (i == 0 ? skip : 0);
+
+                for (size_t o = 0; o + 4 <= m; o += 4, want += 4)
+                        if (lt_get32(p + o) != want)
+                                g->inorder = 0;
+        }
+}
+
+/*
+ * Frame k: a TCP segment from 10.0.0.2:5001 to 10.0.0.1:40000 (or the
+ * IPv6 pair), sequence seq, dlen data bytes, the given flags, and 12
+ * bytes of timestamp option.
+ */
+static size_t
+lt_frame(int k, int v6, uint32_t seq, size_t dlen, uint8_t flags,
+    uint32_t ack)
+{
+        uint8_t *f = lt_frames[k], *ip = f + ETHER_HDRLEN, *th;
+        size_t iphl = v6 ? 40 : 20, thl = 32, iplen = iphl + thl + dlen;
+
+        memset(f, 0, LT_FRAMESZ);
+        memcpy(f, "\x52\x54\x00\x00\x00\x01\x52\x54\x00\x00\x00\x02",
+            12);
+        f[12] = v6 ? 0x86 : 0x08;
+        f[13] = v6 ? 0xdd : 0x00;
+        if (v6) {
+                ip[0] = 0x60;
+                ip[4] = (uint8_t)((iplen - 40) >> 8);
+                ip[5] = (uint8_t)(iplen - 40);
+                ip[6] = 6;
+                ip[7] = 64;
+                ip[8] = 0xfd;
+                ip[23] = 2;
+                ip[24] = 0xfd;
+                ip[39] = 1;
+        } else {
+                ip[0] = 0x45;
+                ip[2] = (uint8_t)(iplen >> 8);
+                ip[3] = (uint8_t)iplen;
+                ip[4] = (uint8_t)k;             /* IDs differ */
+                ip[6] = 0x40;                   /* DF */
+                ip[8] = 64;
+                ip[9] = 6;
+                lt_put32(ip + 12, 0x0a000002);
+                lt_put32(ip + 16, 0x0a000001);
+        }
+        th = ip + iphl;
+        th[0] = 5001 >> 8;
+        th[1] = 5001 & 0xff;
+        th[2] = 40000 >> 8;
+        th[3] = 40000 & 0xff;
+        lt_put32(th + 4, seq);
+        lt_put32(th + 8, ack);
+        th[12] = (uint8_t)(thl / 4 << 4);
+        th[13] = flags;
+        th[14] = (uint8_t)(k + 1);              /* the window, per frame */
+        th[20] = 1;
+        th[21] = 1;
+        th[22] = 8;
+        th[23] = 10;
+        lt_put32(th + 24, 1000);
+        for (size_t o = 0; o + 4 <= dlen; o += 4)
+                lt_put32(th + thl + o, seq + (uint32_t)o);
+        return ETHER_HDRLEN + iplen;
+}
+
+/* Frame k's TCP checksum, filled in (IPv4). */
+static void
+lt_tcpsum(int k, size_t len)
+{
+        uint8_t *ip = lt_frames[k] + ETHER_HDRLEN, *th = ip + 20;
+        size_t tlen = len - ETHER_HDRLEN - 20;
+        uint32_t sum = 6 + (uint32_t)tlen;
+
+        th[16] = th[17] = 0;
+        for (int i = 12; i < 20; i += 2)
+                sum += (uint32_t)(ip[i] << 8 | ip[i + 1]);
+        for (size_t i = 0; i + 1 < tlen; i += 2)
+                sum += (uint32_t)(th[i] << 8 | th[i + 1]);
+        while (sum > 0xffff)
+                sum = (sum & 0xffff) + (sum >> 16);
+        sum = ~sum & 0xffff;
+        th[16] = (uint8_t)(sum >> 8);
+        th[17] = (uint8_t)sum;
+}
+
+static int
+lt_ipsum_ok(const uint8_t *ip)
+{
+        uint32_t sum = 0;
+
+        for (int i = 0; i < 20; i += 2)
+                sum += (uint32_t)(ip[i] << 8 | ip[i + 1]);
+        while (sum > 0xffff)
+                sum = (sum & 0xffff) + (sum >> 16);
+        return sum == 0xffff;
+}
+
+static void
+test_lro(void)
+{
+        static struct dlether_lro lr;
+        uint32_t seq = 1000000;
+        size_t len[LT_FRAMES];
+        int k;
+
+        memset(&lr, 0, sizeof(lr));
+        lr.lr_deliver = lt_deliver;
+
+        /* Ten full segments, the last with PSH: one datagram. */
+        lt_ngot = 0;
+        for (k = 0; k < 10; k++)
+                len[k] = lt_frame(k, 0, seq + (uint32_t)k * LT_MSS, LT_MSS,
+                    k == 9 ? 0x18 : 0x10, 77);
+        for (k = 0; k < 10; k++)
+                dlether_lro_input(NULL, &lr, lt_frames[k], len[k],
+                    MSGO_CKVALID);
+        CHECK(lt_ngot == 1);
+        CHECK(lt_got[0].n == 10);
+        CHECK(lt_got[0].len == 66 + 10 * LT_MSS);
+        CHECK(lt_got[0].offload == (MSGO_CKVALID | MSGO_TSO));
+        CHECK(lt_got[0].mss == LT_MSS);
+        CHECK(lt_got[0].inorder && lt_got[0].firstdata == seq);
+        CHECK((lt_got[0].hdr[16] << 8 | lt_got[0].hdr[17]) ==
+            52 + 10 * LT_MSS);
+        CHECK(lt_ipsum_ok(lt_got[0].hdr + ETHER_HDRLEN));
+        CHECK(lt_got[0].hdr[47] == 0x18);       /* PSH, from the last */
+        CHECK(lt_got[0].hdr[48] == 10);         /* the last's window */
+
+        /* A gap, a changed acknowledgment, and a frame not checked. */
+        lt_ngot = 0;
+        seq += 10 * LT_MSS;
+        len[0] = lt_frame(0, 0, seq, LT_MSS, 0x10, 77);
+        len[1] = lt_frame(1, 0, seq + LT_MSS, LT_MSS, 0x10, 77);
+        len[2] = lt_frame(2, 0, seq + 3 * LT_MSS, LT_MSS, 0x10, 77);
+        len[3] = lt_frame(3, 0, seq + 4 * LT_MSS, LT_MSS, 0x10, 78);
+        len[4] = lt_frame(4, 0, seq + 5 * LT_MSS, LT_MSS, 0x10, 78);
+        for (k = 0; k < 5; k++)
+                dlether_lro_input(NULL, &lr, lt_frames[k], len[k],
+                    k == 4 ? 0 : MSGO_CKVALID);
+        dlether_lro_flush(NULL, &lr);
+        CHECK(lt_ngot == 4);
+        CHECK(lt_got[0].n == 2 && lt_got[0].inorder);
+        CHECK(lt_got[1].n == 1 && lt_got[1].offload == MSGO_CKVALID &&
+            lt_got[1].mss == 0);
+        CHECK(lt_got[2].n == 1 && lt_got[2].firstdata == seq + 4 * LT_MSS);
+        CHECK(lt_got[3].n == 1 && lt_got[3].offload == 0);
+
+        /* A short segment ends a run; a SYN is never merged. */
+        lt_ngot = 0;
+        seq += 6 * LT_MSS;
+        len[0] = lt_frame(0, 0, seq, LT_MSS, 0x10, 77);
+        len[1] = lt_frame(1, 0, seq + LT_MSS, 100, 0x10, 77);
+        len[2] = lt_frame(2, 0, seq + LT_MSS + 100, LT_MSS, 0x12, 77);
+        for (k = 0; k < 3; k++)
+                dlether_lro_input(NULL, &lr, lt_frames[k], len[k],
+                    MSGO_CKVALID);
+        dlether_lro_flush(NULL, &lr);
+        CHECK(lt_ngot == 2);
+        CHECK(lt_got[0].n == 2 && lt_got[0].len == 66 + LT_MSS + 100);
+        CHECK(lt_got[1].n == 1 && lt_got[1].offload == MSGO_CKVALID);
+
+        /*
+         * Not checked by the device: checked here. Two right ones merge;
+         * a wrong one goes up alone, unmarked.
+         */
+        lt_ngot = 0;
+        seq += LT_MSS + 100;
+        for (k = 0; k < 3; k++) {
+                len[k] = lt_frame(k, 0, seq + (uint32_t)k * LT_MSS, LT_MSS,
+                    0x10, 77);
+                lt_tcpsum(k, len[k]);
+        }
+        lt_frames[2][100] ^= 1;
+        for (k = 0; k < 3; k++)
+                dlether_lro_input(NULL, &lr, lt_frames[k], len[k], 0);
+        dlether_lro_flush(NULL, &lr);
+        CHECK(lt_ngot == 2);
+        CHECK(lt_got[0].n == 2 &&
+            lt_got[0].offload == (MSGO_CKVALID | MSGO_TSO));
+        CHECK(lt_got[1].n == 1 && lt_got[1].offload == 0);
+
+        /* Sixty IPv6 segments: 45 (64 KB at most), then 15. */
+        lt_ngot = 0;
+        for (k = 0; k < LT_FRAMES; k++)
+                len[k] = lt_frame(k, 1, seq + (uint32_t)k * LT_MSS, LT_MSS,
+                    0x10, 77);
+        for (k = 0; k < LT_FRAMES; k++)
+                dlether_lro_input(NULL, &lr, lt_frames[k], len[k],
+                    MSGO_CKVALID);
+        dlether_lro_flush(NULL, &lr);
+        CHECK(lt_ngot == 2);
+        CHECK(lt_got[0].n == DLETHER_LRO_SEGS && lt_got[0].inorder);
+        CHECK(lt_got[0].len - ETHER_HDRLEN <= 65535);
+        CHECK((lt_got[0].hdr[18] << 8 | lt_got[0].hdr[19]) ==
+            32 + DLETHER_LRO_SEGS * LT_MSS);
+        CHECK(lt_got[1].n == LT_FRAMES - DLETHER_LRO_SEGS &&
+            lt_got[1].inorder &&
+            lt_got[1].firstdata == seq + DLETHER_LRO_SEGS * LT_MSS);
+        CHECK(lt_got[1].mss == LT_MSS);
+}
+
 int
 selftest_str(void)
 {
@@ -467,5 +731,6 @@ selftest_str(void)
         test_flow();
         test_syncq();
         test_chain_checksum();
+        test_lro();
         return failures;
 }

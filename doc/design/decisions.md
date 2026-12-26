@@ -11714,3 +11714,66 @@ sends one of 24 queued reads past the end of the disk (`blkdev_badlba`)
 and expects that one to fail, the other 23 to read right, and no reset
 (the new `bd_resets` count). In three runs it passed, once with two
 commands still out to try again.
+
+## Receive coalescing for e1000g (2026-12-26)
+
+e1000g and igb received at 55–72 MB/s on QEMU whatever the socket
+buffer (32 KB to 512 KB gave the same), with the reading process at
+under half a processor. The profiling kernel showed why: with an ACK
+for every second 1500-byte frame, 185,000 ACKs for 512 MB, and each
+ACK ending with a write to the transmit tail register, which on QEMU's
+e1000e is a trap that sends the frame then and there, about 27 µs
+each: 4.9 s of a 7.45 s run. Interrupt throttling and holding the tail
+write until the end of a receive batch changed nothing: TCP's work,
+and the write, moved to the reading process.
+
+The fix is fewer, larger segments, as a device that merges them sends
+(see [virtio-net offloads](#virtio-net-offloads-2026-12-25)).
+`dlether_lro_input()` and `dlether_lro_flush()` coalesce in software,
+for any driver whose device does not merge segments: within one batch,
+back-to-back segments of one flow go up as one datagram of up to 64 KB
+(45 segments), marked `MSGO_TSO` with the first segment's size as the
+MSS, as vionet's merged segments are. A segment merges when:
+
+- its TCP checksum was checked, by the device (`MSGO_CKVALID`) or
+  else here: QEMU's 82540 checks none, and a sum over 1500 bytes
+  costs far less than the ACK it saves. A wrong one goes up alone and
+  unmarked, for TCP to drop;
+- it is IPv4 with no options and no fragment, or IPv6 with no
+  extension headers;
+- its flags are ACK, and perhaps PSH, and it carries data;
+- it has the same Ethernet header, addresses, ports, IP fields,
+  TCP options and acknowledgment as the run, and the next sequence
+  number;
+- it is no longer than the run's first segment.
+
+PSH or a short segment ends a run. The merged datagram has the first
+frame's headers with the total length (and a new IPv4 header
+checksum), the last frame's window, and PSH if any had it. The
+segments' TCP checksums are not checked again. Frames stay in the
+driver's buffers until the flush; e1000g flushes before it hands the
+buffers back with RDT.
+
+e1000g also throttles its interrupts to 20,000 a second (ITR, the
+82574's EITR, igb's EITR), and has the profiling kernel's driver
+counters.
+
+A new STREAMS self-test feeds hand-built frames through the coalescer
+with its deliveries caught (`lr_deliver`): a run of ten, a gap, a
+changed acknowledgment, frames checked here (one wrong), a short
+segment, a SYN, and sixty IPv6 segments (45, then 15), checking the
+merged headers and that the data comes up whole and in order.
+
+The tap rig of the offloads section, the receiving VM's speeds (MB/s),
+no bad bytes in any checked stream:
+
+| | 82576 (igb) | 82574 (e1000e) | 82540 (e1000) |
+|---|---|---|---|
+| IPv4, from Linux | 72 → 280–305 | 69 → 299–310 | 58–60 → 261–292 |
+| IPv6, from Linux | 58–59 → 234–243 | 56–57 → 230–244 | 50–52 → 192–203 |
+| IPv4, from Belka | 65–66 → 172–177 | 62 → 159–162 | 45–46 → 94–100 |
+| IPv6, from Belka | 54–55 → 162–164 | 51–52 → 149–151 | 20 → 20 |
+
+Belka to Belka is now held back by the sender. The 82540's IPv6 send
+(no TSO) stays at 20 MB/s, as before. vionet, uecm and rge do not use
+the coalescer yet.

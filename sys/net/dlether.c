@@ -226,6 +226,224 @@ dlether_inputv(struct dlether *de, const struct dlether_seg *segs, int n,
         mutex_unlock(&de->de_lock);
 }
 
+/* --- Receive coalescing. --- */
+
+#define LRO_ETHERTYPE_IP        0x0800
+#define LRO_ETHERTYPE_IPV6      0x86dd
+#define LRO_TCP_ACK             0x10
+#define LRO_TCP_PSH             0x08
+
+static uint32_t
+lro_get32(const uint8_t *p)
+{
+        return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 |
+            (uint32_t)p[2] << 8 | p[3];
+}
+
+/* Whether a TCP segment's checksum is right (iplen: IP header and on). */
+static int
+lro_tcpsum_ok(const uint8_t *ip, size_t iphl, size_t iplen)
+{
+        const uint8_t *p = ip + iphl;
+        size_t tlen = iplen - iphl;
+        uint64_t sum = 6 + tlen;
+
+        /* The pseudo-header: the addresses, protocol and length. */
+        if (iphl == 20)
+                for (int i = 12; i < 20; i += 2)
+                        sum += (uint32_t)(ip[i] << 8 | ip[i + 1]);
+        else
+                for (int i = 8; i < 40; i += 2)
+                        sum += (uint32_t)(ip[i] << 8 | ip[i + 1]);
+        for (size_t i = 0; i + 1 < tlen; i += 2)
+                sum += (uint32_t)(p[i] << 8 | p[i + 1]);
+        if ((tlen & 1) != 0)
+                sum += (uint32_t)p[tlen - 1] << 8;
+        while (sum > 0xffff)
+                sum = (sum & 0xffff) + (sum >> 16);
+        return sum == 0xffff;
+}
+
+/*
+ * Where a frame's TCP header starts (*iphl the IP header's size) and
+ * how many data bytes it carries, if it may be merged: a TCP segment
+ * over IPv4 with no options and no fragment, or over IPv6 with no
+ * extension headers, carrying data, its flags ACK and perhaps PSH, its
+ * checksum checked (here, if the device did not: *offload says so);
+ * 0 otherwise.
+ */
+static size_t
+lro_parse(const uint8_t *f, size_t len, unsigned int *offload, size_t *iphl,
+    size_t *hlen)
+{
+        uint16_t type;
+        size_t iplen, thl;
+        const uint8_t *ip = f + ETHER_HDRLEN, *th;
+
+        if ((*offload & ~MSGO_CKVALID) != 0 || len < ETHER_HDRLEN + 40 + 20)
+                return 0;
+        type = (uint16_t)(f[12] << 8 | f[13]);
+        if (type == LRO_ETHERTYPE_IP) {
+                if (ip[0] != 0x45 || ip[9] != 6 ||
+                    ((ip[6] & 0x3f) | ip[7]) != 0)
+                        return 0;       /* options, not TCP, or a fragment */
+                *iphl = 20;
+                iplen = (size_t)(ip[2] << 8 | ip[3]);
+        } else if (type == LRO_ETHERTYPE_IPV6) {
+                if ((ip[0] >> 4) != 6 || ip[6] != 6)
+                        return 0;
+                *iphl = 40;
+                iplen = 40 + (size_t)(ip[4] << 8 | ip[5]);
+        } else
+                return 0;
+        if (iplen > len - ETHER_HDRLEN || iplen < *iphl + 20)
+                return 0;
+        th = ip + *iphl;
+        thl = (size_t)(th[12] >> 4) * 4;
+        if (thl < 20 || *iphl + thl >= iplen ||
+            (th[13] & ~LRO_TCP_PSH) != LRO_TCP_ACK)
+                return 0;
+        if ((*offload & MSGO_CKVALID) == 0) {
+                if (!lro_tcpsum_ok(ip, *iphl, iplen))
+                        return 0;
+                *offload |= MSGO_CKVALID;
+        }
+        *hlen = ETHER_HDRLEN + *iphl + thl;
+        return iplen - *iphl - thl;
+}
+
+/*
+ * Whether frame f (headers hlen, data dlen) continues lr's flow: the
+ * same Ethernet and IP header but for the length (and IPv4's ID and
+ * checksum), the same ports, options and acknowledgment, the next
+ * sequence number, and room left.
+ */
+static int
+lro_continues(const struct dlether_lro *lr, const uint8_t *f, size_t iphl,
+    size_t hlen, size_t dlen)
+{
+        const uint8_t *a = lr->lr_frame, *ip = f + ETHER_HDRLEN,
+            *aip = a + ETHER_HDRLEN, *th = ip + iphl, *ath = aip + iphl;
+
+        if (hlen != lr->lr_hlen || iphl != lr->lr_iphl ||
+            lr->lr_n == DLETHER_LRO_SEGS || dlen > lr->lr_mss ||
+            lr->lr_len - ETHER_HDRLEN + dlen > 65535)
+                return 0;
+        if (memcmp(f, a, ETHER_HDRLEN) != 0)
+                return 0;
+        if (iphl == 20) {
+                /* Version, TOS; flags; TTL, protocol; the addresses. */
+                if (ip[0] != aip[0] || ip[1] != aip[1] || ip[6] != aip[6] ||
+                    ip[8] != aip[8] || memcmp(ip + 12, aip + 12, 8) != 0)
+                        return 0;
+        } else {
+                /* Version, class, flow; next header, hop limit; addresses. */
+                if (memcmp(ip, aip, 4) != 0 || ip[7] != aip[7] ||
+                    memcmp(ip + 8, aip + 8, 32) != 0)
+                        return 0;
+        }
+        /* Ports; the sequence number; the acknowledgment; options. */
+        return memcmp(th, ath, 4) == 0 &&
+            lro_get32(th + 4) == lr->lr_next &&
+            memcmp(th + 8, lr->lr_last + ETHER_HDRLEN + iphl + 8, 4) == 0 &&
+            memcmp(th + 20, ath + 20, hlen - ETHER_HDRLEN - iphl - 20) == 0;
+}
+
+static void
+lro_deliver(struct dlether *de, const struct dlether_lro *lr,
+    const struct dlether_seg *segs, int n, size_t len, unsigned int offload,
+    unsigned int mss)
+{
+        if (lr->lr_deliver != NULL)
+                lr->lr_deliver(de, segs, n, len, offload, mss);
+        else
+                dlether_inputv(de, segs, n, len, offload, mss);
+}
+
+void
+dlether_lro_flush(struct dlether *de, struct dlether_lro *lr)
+{
+        uint8_t *ip, *th;
+        const uint8_t *lth;
+        size_t iplen;
+
+        if (lr->lr_n == 0)
+                return;
+        if (lr->lr_n == 1) {
+                lro_deliver(de, lr, lr->lr_seg, 1, lr->lr_len, MSGO_CKVALID,
+                    0);
+                lr->lr_n = 0;
+                return;
+        }
+        /*
+         * The first frame's headers for the whole: its length; the last
+         * one's window and PSH. The TCP checksum is known good for each
+         * piece and is not checked again.
+         */
+        ip = lr->lr_frame + ETHER_HDRLEN;
+        th = ip + lr->lr_iphl;
+        lth = lr->lr_last + ETHER_HDRLEN + lr->lr_iphl;
+        iplen = lr->lr_len - ETHER_HDRLEN;
+        if (lr->lr_iphl == 20) {
+                uint32_t sum = 0;
+
+                ip[2] = (uint8_t)(iplen >> 8);
+                ip[3] = (uint8_t)iplen;
+                ip[10] = ip[11] = 0;
+                for (int i = 0; i < 20; i += 2)
+                        sum += (uint32_t)(ip[i] << 8 | ip[i + 1]);
+                while (sum > 0xffff)
+                        sum = (sum & 0xffff) + (sum >> 16);
+                sum = ~sum & 0xffff;
+                ip[10] = (uint8_t)(sum >> 8);
+                ip[11] = (uint8_t)sum;
+        } else {
+                ip[4] = (uint8_t)((iplen - 40) >> 8);
+                ip[5] = (uint8_t)(iplen - 40);
+        }
+        th[13] |= lth[13] & LRO_TCP_PSH;
+        th[14] = lth[14];
+        th[15] = lth[15];
+        lro_deliver(de, lr, lr->lr_seg, lr->lr_n, lr->lr_len,
+            MSGO_CKVALID | MSGO_TSO, lr->lr_mss);
+        lr->lr_n = 0;
+}
+
+void
+dlether_lro_input(struct dlether *de, struct dlether_lro *lr, uint8_t *f,
+    size_t len, unsigned int offload)
+{
+        size_t iphl, hlen, dlen = lro_parse(f, len, &offload, &iphl, &hlen);
+        const uint8_t *th = f + ETHER_HDRLEN + iphl;
+
+        if (dlen == 0) {
+                struct dlether_seg seg = { f, len };
+
+                dlether_lro_flush(de, lr);
+                lro_deliver(de, lr, &seg, 1, len, offload, 0);
+                return;
+        }
+        if (lr->lr_n != 0 && lro_continues(lr, f, iphl, hlen, dlen)) {
+                lr->lr_seg[lr->lr_n++] = (struct dlether_seg){ f + hlen,
+                    dlen };
+                lr->lr_len += dlen;
+        } else {
+                dlether_lro_flush(de, lr);
+                lr->lr_seg[0] = (struct dlether_seg){ f, hlen + dlen };
+                lr->lr_n = 1;
+                lr->lr_len = hlen + dlen;
+                lr->lr_frame = f;
+                lr->lr_hlen = hlen;
+                lr->lr_iphl = iphl;
+                lr->lr_mss = (unsigned int)dlen;
+        }
+        lr->lr_next = lro_get32(th + 4) + (uint32_t)dlen;
+        lr->lr_last = f;
+        /* A short segment or PSH ends a run, as it would a sender's. */
+        if (dlen < lr->lr_mss || (th[13] & LRO_TCP_PSH) != 0)
+                dlether_lro_flush(de, lr);
+}
+
 /* --- The streams. --- */
 
 static int

@@ -109,6 +109,37 @@ struct dlether_seg {
 void dlether_inputv(struct dlether *, const struct dlether_seg *, int,
     size_t, unsigned int, unsigned int);
 
+/*
+ * Receive coalescing, for a driver whose device does not merge TCP
+ * segments itself; checksums the device did not check are checked here
+ * for the segments that may merge. The driver gives each frame of a
+ * batch to dlether_lro_input(); back-to-back segments of one TCP flow
+ * go up as one datagram of up to 64 KB (MSGO_TSO, as a device that
+ * merges them would send), anything else as it came. A frame stays
+ * the driver's, unchanged but for its headers, until the next
+ * dlether_lro_flush(), which the driver calls at the end of the batch.
+ * One per device, used by one thread at a time.
+ */
+#define DLETHER_LRO_SEGS        45      /* 1448-byte segments in 64 KB */
+struct dlether_lro {
+        struct dlether_seg lr_seg[DLETHER_LRO_SEGS];
+        int             lr_n;           /* frames held; 0: none */
+        size_t          lr_len;         /* bytes, headers included */
+        uint8_t         *lr_frame;      /* the first, whose headers go up */
+        size_t          lr_hlen;        /* its Ethernet, IP, TCP headers */
+        size_t          lr_iphl;        /* IP header (20, or 40) */
+        unsigned int    lr_mss;         /* the first's data bytes */
+        uint32_t        lr_next;        /* the next sequence number */
+        const uint8_t   *lr_last;       /* the last frame merged */
+        /* Where datagrams go: NULL for dlether_inputv (the self-test's). */
+        void            (*lr_deliver)(struct dlether *,
+                            const struct dlether_seg *, int, size_t,
+                            unsigned int, unsigned int);
+};
+void dlether_lro_input(struct dlether *, struct dlether_lro *, uint8_t *,
+    size_t, unsigned int);
+void dlether_lro_flush(struct dlether *, struct dlether_lro *);
+
 /* Take the device away (detaching): 0, or EBUSY while a stream is open. */
 int dlether_unregister(struct dlether *);
 

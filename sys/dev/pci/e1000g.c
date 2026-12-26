@@ -43,9 +43,10 @@
  * (pci_intx_establish), the line perhaps shared. The handler (in the
  * interrupt thread) takes the causes from ICR (a read clears them on the
  * 8254x; the 82574 under MSI-X has them written back) and wakes the
- * device's kernel thread,
- * which drains the receive ring into dlether_input and notes link
- * changes. Transmitted slots are reclaimed as the next frames go out.
+ * device's kernel thread (at most 20,000 times a second: ITR, EITR),
+ * which drains the receive ring through dlether's receive coalescing
+ * (back-to-back TCP segments up as one) and notes link changes.
+ * Transmitted slots are reclaimed as the next frames go out.
  * Group frames come as streams enable them (the multicast table), and
  * all of them (MPE) while one is promiscuous for groups; every unicast
  * one too while a stream is promiscuous (UPE). A write that must take
@@ -80,6 +81,8 @@
 #include <machine/param.h>
 #include <machine/vmparam.h>
 
+#include <net/net_profile.h>
+
 #include <netinet/in.h>
 
 #include <vm/kva.h>
@@ -100,6 +103,7 @@ struct e1k_chip {
         const char      *ec_name;
         int             ec_flags;
 };
+#define E1K_ITR_US      50              /* interrupts at most 20000/s */
 #define E1K_82574       0x1             /* MSI-X, IVAR, TXDCTL bit 22 */
 #define E1K_PCH         0x2             /* I219: MDIO ownership, MSI */
 #define E1K_IGB         0x4             /* 82575 on: queue enables, MSI */
@@ -151,6 +155,7 @@ struct e1000g_softc {
         volatile struct e1000_rxdesc *e1k_rxd;
         uint8_t         *e1k_rxbuf[E1000_NDESC];
         unsigned int    e1k_rxnext;     /* the next to complete */
+        struct dlether_lro e1k_lro;     /* the thread's, as it drains */
 
         struct spinlock e1k_txlock;
         volatile struct e1000_txdesc *e1k_txd;
@@ -266,6 +271,17 @@ e1k_ring(struct e1000g_softc *sc, paddr_t *pa)
         return va;
 }
 
+/* Hand the queued frames to the device; e1k_txlock held. */
+static void
+e1k_txkick(struct e1000g_softc *sc)
+{
+        uint64_t start = NP_START(tx_submit);
+
+        NP_INC(tx_kicks);
+        e1k_write(sc, E1000_TDT, sc->e1k_txnext);
+        NP_END(tx_submit, start);
+}
+
 /* Reclaim the transmit slots the device is done with; e1k_txlock held. */
 static void
 e1k_txreclaim(struct e1000g_softc *sc)
@@ -337,7 +353,7 @@ e1k_output(struct dlether *de, const uint8_t *frame, size_t len)
         sc->e1k_txfree--;
         /* The descriptor before the tail that hands it over. */
         membar_producer();
-        e1k_write(sc, E1000_TDT, sc->e1k_txnext);
+        e1k_txkick(sc);
         if (sc->e1k_txfree < E1000_NDESC / 4)
                 e1k_txreclaim(sc);
         spin_unlock(&sc->e1k_txlock, s);
@@ -564,7 +580,7 @@ e1k_output_msg(struct dlether *de, const uint8_t *header, mblk_t **payload,
         sc->e1k_txfree -= need;
         /* The descriptors before the tail that hands them over. */
         membar_producer();
-        e1k_write(sc, E1000_TDT, sc->e1k_txnext);
+        e1k_txkick(sc);
         if (sc->e1k_txfree < E1000_NDESC / 4)
                 e1k_txreclaim(sc);
         spin_unlock(&sc->e1k_txlock, s);
@@ -674,10 +690,13 @@ e1k_rxdrain(struct e1000g_softc *sc)
                                 offload = MSGO_CKVALID;
                 }
                 if (good && len <= E1000_BUFSZ) {
-                        struct dlether_seg seg = { sc->e1k_rxbuf[i], len };
+                        uint64_t start = NP_START(rx_dispatch);
 
+                        NP_INC(rx_completions);
                         e1k_trace(sc, 1, sc->e1k_rxbuf[i], len);
-                        dlether_inputv(&sc->e1k_dl, &seg, 1, len, offload, 0);
+                        dlether_lro_input(&sc->e1k_dl, &sc->e1k_lro,
+                            sc->e1k_rxbuf[i], len, offload);
+                        NP_END(rx_dispatch, start);
                 } else
                         atomic_inc_64_nv(&sc->e1k_dl.de_drops);
                 if ((sc->e1k_chip->ec_flags & E1K_IGB) != 0) {
@@ -694,10 +713,16 @@ e1k_rxdrain(struct e1000g_softc *sc)
                 last = i;
                 sc->e1k_rxnext = (i + 1) % E1000_NDESC;
         }
+        /* The buffers held, up; only then are they the device's again. */
+        dlether_lro_flush(&sc->e1k_dl, &sc->e1k_lro);
         if (last != E1000_NDESC) {
+                uint64_t start = NP_START(rx_refill);
+
+                NP_INC(rx_kicks);
                 membar_producer();
                 e1k_write(sc, E1000_RDT, last);
                 (void)e1k_read(sc, E1000_STATUS);       /* now, as above */
+                NP_END(rx_refill, start);
         }
 }
 
@@ -737,6 +762,7 @@ e1k_intr(void *arg)
         if (icr == 0)
                 return 0;
         atomic_inc_64_nv(&sc->e1k_nintr);
+        NP_INC(rx_irqs);
         /* Read, ICR is cleared, but for MSI-X: write its bits back. */
         if (sc->e1k_msix)
                 e1k_write(sc, E1000_ICR, icr);
@@ -823,6 +849,7 @@ e1k_thread(void *arg)
                 report = sc->e1k_report_now;
                 sc->e1k_report_now = 0;
                 spin_unlock(&sc->e1k_intrlock, s);
+                NP_INC(rx_worker_batches);
 
                 if ((causes & E1000_INT_LSC) != 0)
                         e1k_linkcheck(sc);
@@ -1643,6 +1670,21 @@ e1000g_attach(struct pci_dev *pd)
                     E1000_IVAR_EVERYWB);
                 e1k_write(sc, E1000_CTRL_EXT,
                     e1k_read(sc, E1000_CTRL_EXT) | E1000_CTRL_EXT_PBA);
+        }
+
+        /*
+         * At most one interrupt in E1K_ITR_US: a burst of frames is
+         * drained by one wakeup, not one each, and each interrupt's
+         * register accesses are shared by the burst.
+         */
+        if ((sc->e1k_chip->ec_flags & E1K_IGB) != 0) {
+                e1k_write(sc, E1000_EITR_IGB(0),
+                    E1000_EITR_IGB_US(E1K_ITR_US));
+        } else {
+                e1k_write(sc, E1000_ITR, E1000_ITR_US(E1K_ITR_US));
+                if ((sc->e1k_chip->ec_flags & E1K_82574) != 0)
+                        e1k_write(sc, E1000_EITR_82574(0),
+                            E1000_ITR_US(E1K_ITR_US));
         }
 
         /* For bring-up: rule out the address filters. */

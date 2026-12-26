@@ -180,6 +180,16 @@
 #define E1000_IMS               0x00d0          /* enable (set) */
 #define E1000_IMC               0x00d8          /* disable (clear) */
 #define E1000_IVAR              0x00e4          /* causes to MSI-X vectors */
+/*
+ * Interrupt throttling: the least time between interrupts. ITR (and
+ * the 82574's EITR for each MSI-X vector) count 256 ns; the igb parts'
+ * EITR counts microseconds in bits 14:2.
+ */
+#define E1000_ITR               0x00c4
+#define E1000_EITR_82574(n)     (0x00e8 + 4 * (n))
+#define E1000_EITR_IGB(n)       (0x1680 + 4 * (n))
+#define  E1000_ITR_US(us)       ((uint32_t)((us) * 1000 / 256))
+#define  E1000_EITR_IGB_US(us)  ((uint32_t)(us) << 2)
 #define  E1000_INT_TXDW         (1u << 0)       /* transmit written back */
 #define  E1000_INT_LSC          (1u << 2)       /* link status change */
 #define  E1000_INT_RXDMT0       (1u << 4)       /* receive ring running low */
