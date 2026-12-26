@@ -231,6 +231,28 @@ page_lookup(struct vnode *vp, uint64_t idx)
         }
 }
 
+/*
+ * Page idx of vp, held, if it is cached and neither busy nor being
+ * recycled; NULL otherwise. Never waits: for mapping pages around a
+ * fault, which may pass any of them over.
+ */
+struct page *
+page_lookup_nowait(struct vnode *vp, uint64_t idx)
+{
+        struct vpcache *pc = &vp->v_pc;
+        int s = spin_lock(&pc->pc_lock);
+        struct page *pp = pc_find(pc, idx);
+
+        if (pp == NULL || (pp->p_vflags & P_BUSY) != 0 ||
+            (page_on_cache_list(pc, pp) && !page_cache_take(pp))) {
+                spin_unlock(&pc->pc_lock, s);
+                return NULL;
+        }
+        pp->p_use++;
+        spin_unlock(&pc->pc_lock, s);
+        return pp;
+}
+
 /* Enter a new busy page without waiting for an existing page. */
 static struct page *
 page_create(struct vnode *vp, uint64_t idx, int *exists)

@@ -81,6 +81,7 @@ struct xfs_inode {
         struct vattr attr;
         volatile uint64_t read_ahead;   /* expected page and sequential streak */
         volatile uint64_t ra_end;       /* first page not yet read ahead */
+        volatile uint64_t fault_next;   /* window after the last fault's */
         uint32_t nextents, anextents;
         uint16_t fork_size, afork_size, literal_size;
         uint8_t format, aformat;

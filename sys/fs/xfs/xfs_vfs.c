@@ -598,6 +598,31 @@ getpage_locked(struct vnode *vp, off_t off, uint64_t demand, struct page **ppp)
         return 0;
 }
 
+#define XFS_FAULT_CLUSTER 16    /* pages read around a fault */
+
+/*
+ * Pages from..until read ahead, started and left, as far as they go:
+ * past cached pages, stopping at a hole, the end of the file, or no
+ * memory. The inode's lock is held shared. Where it got to.
+ */
+static uint64_t
+xfs_readahead_range(struct xfs_inode *ip, uint64_t from, uint64_t until)
+{
+        while (from < until) {
+                uint64_t got = xfs_readahead(ip, from, until - from);
+
+                if (got == from)
+                        break;
+                from = got;
+        }
+        return from;
+}
+
+/*
+ * A page for a mapping, held. One not cached has the aligned
+ * XFS_FAULT_CLUSTER pages around it read with it, and a fault in the
+ * window after the last one's the next clusters read ahead too.
+ */
 static int
 xfs_getpage(struct vnode *vp, off_t off, struct page **ppp,
     struct cred *cr __unused)
@@ -608,6 +633,30 @@ xfs_getpage(struct vnode *vp, off_t off, struct page **ppp,
         if (vp->v_type != VREG)
                 return ENODEV;
         mraccess(&ip->rwlock);
+        if (off >= 0 && off < ip->attr.va_size &&
+            (*ppp = page_lookup_nowait(vp, (uint64_t)off / PAGESIZE)) != NULL) {
+                mrunlock(&ip->rwlock);
+                return 0;
+        }
+        if (off >= 0 && off < ip->attr.va_size) {
+                uint64_t idx = (uint64_t)off / PAGESIZE;
+                uint64_t base = idx & ~(uint64_t)(XFS_FAULT_CLUSTER - 1);
+                uint64_t end = base + XFS_FAULT_CLUSTER;
+
+                if (base != 0 && base == atomic_load_64(&ip->fault_next)) {
+                        uint64_t cap = read_cluster_limit(ip->mount->dev);
+                        uint64_t at = atomic_load_64(&ip->ra_end);
+
+                        (void)xfs_readahead_range(ip, base, end);
+                        if (at < end || at > end + XFS_RA_WINDOWS * cap)
+                                at = end;
+                        atomic_swap_64(&ip->ra_end, xfs_readahead_range(ip,
+                            at, end + XFS_RA_WINDOWS * cap));
+                } else {
+                        (void)xfs_readahead_range(ip, base, end);
+                }
+                atomic_swap_64(&ip->fault_next, end);
+        }
         error = getpage_locked(vp, off, 1, ppp);
         mrunlock(&ip->rwlock);
         return error;

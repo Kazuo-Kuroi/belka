@@ -11,7 +11,11 @@
  * flags of their own; posix_fadvise; posix_fallocate on a new and a
  * sparse file and its errors; mincore on touched and untouched pages;
  * aio_cancel of queued, running and finished requests, with a signal;
- * lio_listio waiting, not waiting with a signal, and with a bad entry.
+ * lio_listio waiting, not waiting with a signal, and with a bad entry;
+ * file faults clustered (a mapped file walked in far fewer faults than
+ * pages, counted by getrusage, with its data right) and the pages mapped
+ * around a fault still copied by a private write and written through
+ * by a shared one (in /tmp: ext2 maps no file shared and writable).
  * Files go in /var/tmp. Run as the superuser; prints "misctest: N
  * failures".
  */
@@ -19,6 +23,7 @@
 #define _DEFAULT_SOURCE
 
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 
@@ -537,6 +542,87 @@ test_listio(void)
         close(fd);
 }
 
+/*
+ * A 256-page file, read once so its pages are cached, mapped and walked
+ * a page at a time: far fewer faults than pages, none reading anything,
+ * and every page's data right. Then writes to pages that a fault mapped
+ * around another: a private mapping's copy leaves the file alone, and a
+ * shared mapping's write reaches the file (a tmpfs one, since ext2 has
+ * no shared writable mappings).
+ */
+#define FA_PAGES        256
+
+static void
+test_fault_around(void)
+{
+        const char *path = "/var/tmp/misct/fa";
+        long pg = sysconf(_SC_PAGESIZE);
+        size_t len = (size_t)FA_PAGES * (size_t)pg;
+        unsigned char *buf = malloc(len), *m;
+        struct rusage r0, r1;
+        long faults, bad = 0;
+        int fd;
+
+        (void)mkdir("/var/tmp/misct", 0755);
+        CHECK(buf != NULL);
+        if (buf == NULL)
+                return;
+        for (size_t i = 0; i < len; i++)
+                buf[i] = (unsigned char)(i * 7 + i / 4096);
+        fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+        CHECK(fd >= 0 && write(fd, buf, len) == (ssize_t)len);
+        CHECK(pread(fd, buf, len, 0) == (ssize_t)len);
+
+        m = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
+        CHECK(m != MAP_FAILED);
+        if (m == MAP_FAILED)
+                goto out;
+        getrusage(RUSAGE_SELF, &r0);
+        for (size_t i = 0; i < len; i += (size_t)pg)
+                bad += m[i] != buf[i];
+        getrusage(RUSAGE_SELF, &r1);
+        faults = (r1.ru_minflt - r0.ru_minflt) + (r1.ru_majflt - r0.ru_majflt);
+        CHECK(bad == 0 && memcmp(m, buf, len) == 0);
+        CHECK(faults >= 1 && faults <= FA_PAGES / 8);
+        CHECK(r1.ru_majflt == r0.ru_majflt);
+        printf("misctest: %d cached pages mapped in %ld faults\n", FA_PAGES,
+            faults);
+        munmap(m, len);
+
+        /* Private: page 5 mapped around page 4's fault, then written. */
+        m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+        CHECK(m != MAP_FAILED);
+        if (m != MAP_FAILED) {
+                unsigned char c = 0;
+
+                CHECK(m[4 * pg] == buf[4 * pg]);
+                m[5 * pg] = (unsigned char)(buf[5 * pg] + 1);
+                CHECK(m[5 * pg] == (unsigned char)(buf[5 * pg] + 1));
+                CHECK(pread(fd, &c, 1, 5 * pg) == 1 && c == buf[5 * pg]);
+                munmap(m, len);
+        }
+        /* Shared: the same, written through to the file. */
+        close(fd);
+        fd = open("/tmp/misct-fa", O_RDWR | O_CREAT | O_TRUNC, 0644);
+        CHECK(fd >= 0 && write(fd, buf, len) == (ssize_t)len);
+        m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        CHECK(m != MAP_FAILED);
+        if (m != MAP_FAILED) {
+                unsigned char c = 0;
+
+                CHECK(m[8 * pg] == buf[8 * pg]);
+                m[9 * pg] = 0xa5;
+                CHECK(msync(m, len, MS_SYNC) == 0);
+                CHECK(pread(fd, &c, 1, 9 * pg) == 1 && c == 0xa5);
+                CHECK(m[10 * pg] == buf[10 * pg]);
+                munmap(m, len);
+        }
+        (void)unlink("/tmp/misct-fa");
+out:
+        close(fd);
+        free(buf);
+}
+
 int
 main(void)
 {
@@ -556,6 +642,7 @@ main(void)
         test_mincore();
         test_cancel();
         test_listio();
+        test_fault_around();
         (void)system("rm -rf /var/tmp/misct");
         printf("misctest: %d failures\n", failures);
         return failures != 0;

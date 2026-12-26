@@ -760,9 +760,13 @@ ext2fs_inactive(struct vnode *vp, struct cred *cr __unused)
         return r;
 }
 
+#define FAULT_CLUSTER   16      /* pages read around a fault */
+
 /*
  * A page of the file for a mapping, held. Past the end of the file is
- * an error: the mapping has nothing there.
+ * an error: the mapping has nothing there. One not cached has the
+ * aligned FAULT_CLUSTER pages around it read with it, and a fault in
+ * the window after the last one's the next clusters read ahead too.
  */
 static int
 ext2fs_vop_getpage(struct vnode *vp, off_t off, struct page **ppp,
@@ -774,10 +778,23 @@ ext2fs_vop_getpage(struct vnode *vp, off_t off, struct page **ppp,
         if (vp->v_type != VREG)
                 return ENODEV;
         mraccess(&ip->i_rwlock);
-        if (off < 0 || (uint64_t)off >= ip->i_size)
+        if (off < 0 || (uint64_t)off >= ip->i_size) {
                 error = EFAULT;
-        else
-                error = ext2fs_getpage(ip, (uint64_t)off / PAGESIZE, 0, ppp);
+        } else if ((*ppp = page_lookup_nowait(vp,
+            (uint64_t)off / PAGESIZE)) != NULL) {
+                error = 0;
+        } else {
+                uint64_t idx = (uint64_t)off / PAGESIZE;
+                uint64_t base = idx & ~(uint64_t)(FAULT_CLUSTER - 1);
+                uint64_t npages = (ip->i_size + PAGESIZE - 1) / PAGESIZE;
+                uint64_t end = base + FAULT_CLUSTER < npages ?
+                    base + FAULT_CLUSTER : npages;
+
+                ext2fs_readahead(ip, base, end - base,
+                    base != 0 && base == atomic_load_64(&ip->i_fnext));
+                atomic_swap_64(&ip->i_fnext, end);
+                error = ext2fs_getpage(ip, idx, 0, ppp);
+        }
         mrunlock(&ip->i_rwlock);
         return error;
 }

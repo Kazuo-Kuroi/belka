@@ -11562,3 +11562,60 @@ three still waiting, and the other twenty end with their data.
 Not done: NCQ's own error recovery (READ LOG EXT for the failed tag,
 so that one bad sector does not fail every queued command); a port
 multiplier; TRIM.
+
+## Mapped-file faults in clusters (2026-12-26)
+
+A program reading a mapped file took a fault for every page, and each
+fault on a page not cached read that page alone, a 4 KB request
+waited for. Mapped reads ran at about 100 MB/s while `read()` of the
+same file ran at 2 GB/s. Two changes, one in each layer:
+
+**Reading around a fault.** ext2's and XFS's `VOP_GETPAGE` now answer
+a cached page at once (`page_lookup_nowait()`, a new page-cache call
+that takes a hold only on a page cached and not busy, and never
+waits). For one not cached they start the aligned 16 pages (64 KB)
+around it as one request, through the read-ahead each already has, and
+wait for that page only. A fault in the window just after the last
+fault's is taken as a sequential walk and also gets the next clusters
+read ahead, as a sequential `read()` does. dosfs is unchanged.
+
+**Mapping around a fault.** After a read or execute fault on a file
+page, segvn maps the other pages of the aligned 16-page window (within
+the segment) that are cached and not busy, where nothing is mapped and
+no anon stands in for the file. They are mapped read-only whatever the
+segment allows, so a later write still faults: a private mapping
+copies the page as before, and a shared one marks it dirty. Each
+mapping holds its page, as any mapping of a file page does. File pages
+are not the pager's, so a mapped page stays until it is unmapped; the
+window is kept small (64 KB, as other systems do) so that a program
+touching scattered pages does not hold much more than it uses. Write
+faults and locked segments (mlock, which maps everything) do not map
+around.
+
+**Counting faults.** getrusage now reports page faults: each fault
+resolved for a process counts, and one that read its page from a file
+or from swap is a major fault (`ru_majflt`), the rest minor
+(`ru_minflt`). Children's are added when they are reaped.
+
+A 512 MB file on a fresh disk in the VM, mapped and touched a byte per
+page after a remount (cold) and again (warm):
+
+| | Before (MB/s) | After (MB/s) | Faults after |
+|---|---|---|---|
+| ext2, cold | 98 | 1405 | 8996 |
+| ext2, warm | 4440 | 8960 | 8193 |
+| XFS, cold | 98 | 1485 | 9131 |
+| XFS, warm | 4410 | 8200 | 8193 |
+
+One fault in sixteen pages, where there was one per page (131072).
+Touching one page per megabyte, cold, now reads 64 KB per fault rather
+than 4 KB: 0.05 s against 0.03 s for 512 faults. Starting a program
+(300 runs of zsh from the same disk, warm) took the same 0.72 s before
+and after; its time goes elsewhere. A mapping compared byte for byte
+with `read()` of a 48 MB random file matched, cold and warm. misctest
+walks a cached 256-page file in 17 faults, none major, and checks that
+a private write to a page mapped around another fault leaves the file
+alone, and that a shared one (in tmpfs) reaches it.
+
+ext2 still has no shared writable mappings (`VFS_MAPWRITE`); only XFS
+and tmpfs do.

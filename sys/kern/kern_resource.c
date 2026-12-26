@@ -46,6 +46,7 @@
 #include <sys/sysent.h>
 #include <sys/systm.h>
 
+#include <machine/atomic.h>
 #include <machine/vmparam.h>
 
 /* The limits process 0 starts with, and so every process. */
@@ -253,23 +254,29 @@ ticks_to_rt(uint64_t ticks, struct rusage_time *rt)
 /*
  * getrusage(who, struct rusage *), Belka's own: the processor time of
  * the process (RUSAGE_SELF) or of its reaped children
- * (RUSAGE_CHILDREN), user and system; the other fields are zero.
+ * (RUSAGE_CHILDREN), user and system, and their page faults: those
+ * that read a page in (ru_majflt) and the rest (ru_minflt). The other
+ * fields are zero.
  */
 int
 sys_getrusage(const uint64_t *args, uint64_t *rv __unused)
 {
         struct proc *p = curproc;
         struct rusage ru;
-        uint64_t all, user;
+        uint64_t all, user, flt, maj;
 
         switch ((int)args[0]) {
         case RUSAGE_SELF:
                 all = proc_ticks(p, &user);
+                maj = atomic_load_64(&p->p_majflt);
+                flt = atomic_load_64(&p->p_flt);
                 break;
         case RUSAGE_CHILDREN:
                 mutex_lock(&proctree_lock);
                 all = p->p_cticks;
                 user = p->p_cuticks;
+                flt = p->p_cflt;
+                maj = p->p_cmajflt;
                 mutex_unlock(&proctree_lock);
                 break;
         default:
@@ -278,6 +285,8 @@ sys_getrusage(const uint64_t *args, uint64_t *rv __unused)
         memset(&ru, 0, sizeof(ru));
         ticks_to_rt(user, &ru.ru_utime);
         ticks_to_rt(all - user, &ru.ru_stime);
+        ru.ru_majflt = (long)maj;
+        ru.ru_minflt = (long)(flt > maj ? flt - maj : 0);
         return copyout(&ru, (void *)(uintptr_t)args[1], sizeof(ru));
 }
 

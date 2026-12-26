@@ -75,6 +75,8 @@ void pvn_init(struct vnode *, uint32_t);
 void pvn_destroy(struct vnode *);
 
 struct page *page_lookup(struct vnode *, uint64_t);
+/* Held if cached and not busy now, else NULL: never waits. */
+struct page *page_lookup_nowait(struct vnode *, uint64_t);
 struct page *page_lookup_create(struct vnode *, uint64_t, int *);
 struct page *page_trycreate(struct vnode *, uint64_t);
 void page_unbusy(struct page *);

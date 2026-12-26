@@ -161,6 +161,16 @@ struct proc {
         uint64_t        p_uticks;
         uint64_t        p_cticks;
         uint64_t        p_cuticks;
+        /*
+         * Page faults resolved, and those that read a page in (from a
+         * file or swap), counted as they happen (atomically); and the
+         * reaped children's (proctree_lock). getrusage's ru_minflt is
+         * the first less the second.
+         */
+        volatile uint64_t p_flt;
+        volatile uint64_t p_majflt;
+        uint64_t        p_cflt;
+        uint64_t        p_cmajflt;
 
         /* LWPs, under p_siglock. */
         struct lwp      *p_lwps;        /* live */

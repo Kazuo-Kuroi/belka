@@ -417,6 +417,8 @@ proc_reap_locked(struct proc *c)
         /* The parent's children's time, as times() reports it. */
         c->p_parent->p_cticks += c->p_ticks + c->p_cticks;
         c->p_parent->p_cuticks += c->p_uticks + c->p_cuticks;
+        c->p_parent->p_cflt += c->p_flt + c->p_cflt;
+        c->p_parent->p_cmajflt += c->p_majflt + c->p_cmajflt;
         proc_unlink(c);
         mutex_unlock(&proctree_lock);
         proc_free(c);

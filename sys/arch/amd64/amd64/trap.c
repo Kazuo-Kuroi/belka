@@ -35,6 +35,7 @@
 #include <sys/sysent.h>
 #include <sys/systm.h>
 
+#include <machine/atomic.h>
 #include <machine/cpu.h>
 #include <machine/cpufunc.h>
 #include <machine/frame.h>
@@ -322,6 +323,7 @@ trap_pagefault(struct trapframe *tf, int user)
         p = curproc;
         fc = p->p_as != NULL ? as_fault(p->p_as, va, rw) : FC_NOMAP;
         if (fc == FC_OK) {
+                atomic_add_64(&p->p_flt, 1);
                 if (user)
                         userret();
                 disable_intr();

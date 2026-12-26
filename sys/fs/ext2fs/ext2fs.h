@@ -230,6 +230,7 @@ struct ext2inode {
         uint32_t        i_lastblk;      /* allocation hint */
         volatile uint64_t i_ranext;     /* page a sequential read starts at */
         volatile uint64_t i_raend;      /* first page not yet read ahead */
+        volatile uint64_t i_fnext;      /* window after the last fault's */
 };
 
 #define VTOI(vp)        ((struct ext2inode *)(vp)->v_data)

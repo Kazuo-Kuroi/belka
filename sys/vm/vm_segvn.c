@@ -18,7 +18,11 @@
  *   other access maps the file page itself, read-only if private, and
  *   the mapping keeps the hold until it is unloaded. A shared mapping
  *   maps the page writable only on a write fault, which marks it dirty
- *   for the file system to write back (VOP_PUTPAGE).
+ *   for the file system to write back (VOP_PUTPAGE). A read or execute
+ *   fault also maps, read-only, the file's pages around it (the aligned
+ *   SEGVN_AROUND pages) that are cached and not busy, where nothing is
+ *   mapped and no anon stands in, so that a program walking a file or
+ *   its text takes a fault per window rather than per page.
  * - Neither: a zero-filled anon.
  *
  * Paging: an anon's lock is held from finding its page (bringing it
@@ -43,6 +47,7 @@
 #include <sys/ipc.h>
 #include <sys/kmem.h>
 #include <sys/mman.h>
+#include <sys/proc.h>
 #include <sys/synch.h>
 #include <sys/systm.h>
 #include <sys/vnode.h>
@@ -406,6 +411,63 @@ segvn_load(struct seg *seg, vaddr_t va, struct page *pp, unsigned int attr)
 
 #define SEGVN_RETRIES   8       /* waits for the pager before giving up */
 
+/* A fault that reads its page in, counted against the process. */
+static void
+segvn_majflt(void)
+{
+        struct proc *p = curproc;
+
+        if (p != NULL)
+                atomic_add_64(&p->p_majflt, 1);
+}
+#define SEGVN_AROUND    16      /* pages mapped around a file fault */
+
+/*
+ * Map, read-only, the pages of svd's file around va (the aligned
+ * SEGVN_AROUND pages within the segment) that are cached and not busy,
+ * where nothing is mapped yet and, if the segment has a map, no anon
+ * is in the slot (the map's lock held). Each mapping holds its page.
+ */
+static void
+segvn_around(struct seg *seg, vaddr_t va)
+{
+        struct segvn_data *svd = seg->s_data;
+        struct anon_map *amp = svd->svd_amp;
+        struct hat *hat = seg->s_as->a_hat;
+        unsigned int attr = seg_attr(svd, svd->svd_prot) &
+            ~(unsigned int)HAT_WRITE;
+        vaddr_t lo = va & ~(vaddr_t)(SEGVN_AROUND * PAGESIZE - 1);
+        vaddr_t hi = lo + SEGVN_AROUND * PAGESIZE;
+        vaddr_t end = seg->s_base + seg->s_size;
+
+        if (lo < seg->s_base)
+                lo = seg->s_base;
+        if (hi > end || hi < lo)
+                hi = end;
+        for (vaddr_t a = lo; a < hi; a += PAGESIZE) {
+                size_t idx = btop(a - seg->s_base);
+                struct page *pp;
+                unsigned int cur;
+                paddr_t pa;
+                int r;
+
+                if (a == va || hat_probe(hat, a, &pa, &cur))
+                        continue;
+                if (amp != NULL && svd->svd_anon_index + idx < amp->am_npages &&
+                    amp->am_slot[svd->svd_anon_index + idx] != NULL)
+                        continue;
+                pp = page_lookup_nowait(svd->svd_vp,
+                    (uint64_t)(svd->svd_offset + (off_t)ptob(idx)) / PAGESIZE);
+                if (pp == NULL)
+                        continue;
+                if ((r = hat_memload(hat, a, page_to_pa(pp), attr)) != 0) {
+                        page_rele(pp);
+                        if (r == -2)
+                                break;          /* no table page */
+                }
+        }
+}
+
 /*
  * One try at the fault; FC_NOMEM if a page could not be had, which the
  * caller answers by waiting for the pager with no locks held.
@@ -433,6 +495,8 @@ segvn_fault1(struct seg *seg, vaddr_t va, enum seg_rw rw)
         if (slot != NULL && (ap = *slot) != NULL) {
                 /* Held until the page is mapped: the pager is kept off. */
                 anon_lock(ap);
+                if (ap->an_page == NULL)
+                        segvn_majflt();
                 if ((error = anon_getpage(ap)) != 0) {
                         anon_unlock(ap);
                         fc = error == ENOMEM ? FC_NOMEM : FC_OBJERR;
@@ -470,6 +534,12 @@ segvn_fault1(struct seg *seg, vaddr_t va, enum seg_rw rw)
         } else if (svd->svd_vp != NULL) {
                 off_t off = svd->svd_offset + (off_t)ptob(idx);
 
+                /* One not cached is read in: a major fault. */
+                if ((pp = page_lookup_nowait(svd->svd_vp,
+                    (uint64_t)off / PAGESIZE)) != NULL)
+                        page_rele(pp);
+                else
+                        segvn_majflt();
                 if ((error = VOP_GETPAGE(svd->svd_vp, off, &pp, kcred)) != 0) {
                         fc = error == ENOMEM ? FC_NOMEM : FC_OBJERR;
                         goto out;
@@ -505,6 +575,9 @@ segvn_fault1(struct seg *seg, vaddr_t va, enum seg_rw rw)
                                 page_rele(pp);
                         if (fc == SEGVN_RACED)
                                 fc = FC_OK;
+                        if (fc == FC_OK && rw != S_WRITE &&
+                            (svd->svd_flags & SVD_LOCKED) == 0)
+                                segvn_around(seg, va);
                 }
         } else {
                 struct anon *nap = anon_zero();
