@@ -11341,3 +11341,40 @@ its writes.
 
 The test image's root file system is ext2, which writes its pages back
 one 4 KB request at a time (about 113 MB/s); it has none of this.
+
+## ext2 write-back gathered into larger requests (2026-12-25)
+
+ext2 wrote each dirty page back with its own waited-for request, so a
+flush ran at one 4 KB request at a time. Write-back
+(`ext2fs_flushpages`) now takes dirty pages in the order they were
+dirtied and gathers those whose blocks follow one another on disk
+into one request of up to 256 KB, copied into a staging buffer. Up to
+four requests are started at once; the next is gathered while they
+run, and the flush waits for all of them before it returns, so fsync,
+O_SYNC writes and unmount still return only with the data on disk.
+
+The pages of a request stay busy until it is done. A page dirtied
+again meanwhile waits, so a second write of the same blocks cannot
+overtake the first. A failed request makes its pages dirty again for
+a later pass, as a failed page did. Two cases keep the old page at a
+time path: a page whose blocks are not contiguous on disk (only
+possible below 4 KB blocks), and a flush whose staging buffers cannot
+be had without sleeping, since the flusher may run when memory is
+short. A flush of a single dirty page also writes it directly.
+
+On a fresh 2 GB ext2 disk (virtio-blk) in the 4-processor QEMU/KVM
+guest, tbench writes then fsyncs:
+
+| ext2 | Before (MB/s) | After (MB/s) |
+|---|---|---|
+| 1 MB writes, 4 KB blocks | 114 | 1200–1500 |
+| 64 KB writes, 4 KB blocks | 95 | 750–780 |
+| 1 MB writes, 1 KB blocks | — | 500–660 |
+
+Random data written with 1 MB and 7777-byte blocks, and a file
+overwritten in place in the middle and far in, read back the same
+after a remount on both block sizes, and e2fsck finds the 1 KB disk
+clean.
+
+Not done: ext2 reads are still a page at a time, about 100 MB/s, with
+no read-ahead.
