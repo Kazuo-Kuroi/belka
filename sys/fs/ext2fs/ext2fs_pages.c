@@ -13,6 +13,15 @@
  * never larger than a page). Pages are read straight from the device,
  * coalescing blocks that are adjacent on disk.
  *
+ * A read first starts the pages it covers, and for a sequential reader
+ * RA_WINDOWS clusters past them, as read-ahead: whole uncached pages
+ * below the end of the file whose blocks follow one another on disk,
+ * up to RA_CLUSTER pages a request, started and left. The pages stay
+ * busy until their request is done, so a reader reaching one waits for
+ * it. A read-ahead that fails, or that cannot get memory without
+ * sleeping, leaves its pages out of the cache, and the reader reads
+ * them on demand, reporting any error itself.
+ *
  * Write-back gathers dirty pages whose blocks follow one another on disk
  * into one request of up to WB_BYTES, copied into a staging buffer, and
  * keeps up to WB_INFLIGHT such requests started at once. The pages stay
@@ -43,6 +52,7 @@
 #include <sys/systm.h>
 #include <sys/vnode.h>
 
+#include <machine/atomic.h>
 #include <machine/param.h>
 
 #include <vm/page.h>
@@ -108,6 +118,144 @@ page_transfer(struct ext2inode *ip, struct page *pp, int writing)
                 run++;
         }
         return error;
+}
+
+#define RA_CLUSTER      ((1024u * 1024) / PAGESIZE)
+#define RA_WINDOWS      2
+
+struct ext2ra {
+        uint32_t        count;
+        char            *data;
+        struct buf      b;
+        struct page     *pages[RA_CLUSTER];
+};
+
+static void
+ra_done(struct buf *bp)
+{
+        struct ext2ra *ra = bp->b_private;
+        int error = bp->b_error;
+
+        /* Last page first: a reader waiting on the first wakes to them all. */
+        for (uint32_t i = ra->count; i-- > 0;) {
+                if (error == 0) {
+                        memcpy(page_to_kva(ra->pages[i]),
+                            ra->data + (size_t)i * PAGESIZE, PAGESIZE);
+                        page_unbusy_rele(ra->pages[i]);
+                } else {
+                        page_abort(ra->pages[i]);
+                }
+        }
+        kmem_free(ra->data, (size_t)ra->count * PAGESIZE);
+        kmem_free(ra, sizeof(*ra));
+}
+
+/*
+ * Disk block of the first block of page idx if all of its blocks follow
+ * one another on disk, else 0. i_rwlock is held.
+ */
+static uint32_t
+page_pbn(struct ext2inode *ip, uint64_t idx)
+{
+        uint32_t bpp = PAGESIZE / ip->i_mnt->em_bsize;
+        uint32_t first = 0;
+
+        for (uint32_t i = 0; i < bpp; i++) {
+                uint32_t pbn;
+
+                if (ext2fs_bmap(ip, idx * bpp + i, &pbn, 0, NULL) != 0 ||
+                    pbn == 0 || (i != 0 && pbn != first + i))
+                        return 0;
+                if (i == 0)
+                        first = pbn;
+        }
+        return first;
+}
+
+/*
+ * Start reading up to limit pages from page idx. Returns the page after
+ * the last one started, idx + 1 if page idx is cached, or idx to stop:
+ * the end of the file, a hole, or no memory.
+ */
+static uint64_t
+ra_start(struct ext2inode *ip, uint64_t idx, uint64_t limit)
+{
+        struct ext2mount *em = ip->i_mnt;
+        uint64_t whole = ip->i_size / PAGESIZE;
+        uint32_t bpp = PAGESIZE / em->em_bsize;
+        uint32_t pbn0, count = 0;
+        struct ext2ra *ra;
+
+        if (idx >= whole)
+                return idx;
+        if (limit > whole - idx)
+                limit = whole - idx;
+        if (limit > RA_CLUSTER)
+                limit = RA_CLUSTER;
+        if ((ra = kmem_alloc(sizeof(*ra), KM_NOSLEEP)) == NULL)
+                return idx;
+        pbn0 = 0;
+        while (count < limit) {
+                uint32_t pbn = page_pbn(ip, idx + count);
+
+                if (pbn == 0 || (count != 0 && pbn != pbn0 + count * bpp))
+                        break;
+                if ((ra->pages[count] = page_trycreate(ITOV(ip),
+                    idx + count)) == NULL)
+                        break;
+                if (count == 0)
+                        pbn0 = pbn;
+                count++;
+        }
+        if ((ra->count = count) == 0) {
+                kmem_free(ra, sizeof(*ra));
+                /* Cached goes on; a hole or a split page stops. */
+                return page_pbn(ip, idx) != 0 ? idx + 1 : idx;
+        }
+        if ((ra->data = kmem_alloc((size_t)count * PAGESIZE,
+            KM_NOSLEEP)) != NULL) {
+                bioinit(&ra->b);
+                ra->b.b_iodone = ra_done;
+                ra->b.b_private = ra;
+                ra->b.b_dev = em->em_dev;
+                ra->b.b_blkno = (daddr_t)pbn0 * em->em_devsects;
+                ra->b.b_data = ra->data;
+                ra->b.b_bcount = (size_t)count * PAGESIZE;
+                ra->b.b_ioflags = BIO_READ;
+                blkdev_strategy(&ra->b);
+                return idx + count;
+        }
+        for (uint32_t i = 0; i < count; i++)
+                page_abort(ra->pages[i]);
+        kmem_free(ra, sizeof(*ra));
+        return idx;
+}
+
+/*
+ * A read of npages pages from page idx is about to start: start those
+ * pages, and with sequential the next RA_WINDOWS clusters past them,
+ * from wherever the last read-ahead reached. i_rwlock is held.
+ */
+void
+ext2fs_readahead(struct ext2inode *ip, uint64_t idx, uint64_t npages,
+    int sequential)
+{
+        uint64_t until = idx + npages + (sequential ? RA_WINDOWS * RA_CLUSTER : 0);
+        uint64_t at = sequential ? atomic_load_64(&ip->i_raend) : idx;
+
+        if (npages <= 1 && !sequential)
+                return;
+        if (at < idx || at > until)
+                at = idx;
+        while (at < until) {
+                uint64_t got = ra_start(ip, at, until - at);
+
+                if (got == at)
+                        break;
+                at = got;
+        }
+        if (sequential)
+                atomic_swap_64(&ip->i_raend, at);
 }
 
 /*

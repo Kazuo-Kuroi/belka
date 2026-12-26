@@ -28,6 +28,7 @@
 #include <sys/vfs.h>
 #include <sys/vnode.h>
 
+#include <machine/atomic.h>
 #include <machine/param.h>
 
 #include <vm/page.h>
@@ -618,6 +619,19 @@ ext2fs_read(struct vnode *vp, struct uio *uio, int ioflag __unused,
         if (uio->uio_offset < 0)
                 return EINVAL;
         mraccess(&ip->i_rwlock);
+        if (uio->uio_resid > 0 && (uint64_t)uio->uio_offset < ip->i_size) {
+                /*
+                 * Start the pages this read covers, and for a reader
+                 * carrying on from where its last read stopped, the
+                 * clusters after them too.
+                 */
+                uint64_t idx = (uint64_t)uio->uio_offset / PAGESIZE;
+                uint64_t last = ((uint64_t)uio->uio_offset +
+                    (uint64_t)uio->uio_resid - 1) / PAGESIZE;
+
+                ext2fs_readahead(ip, idx, last - idx + 1,
+                    idx != 0 && idx == atomic_load_64(&ip->i_ranext));
+        }
         while (uio->uio_resid > 0 && (uint64_t)uio->uio_offset < ip->i_size) {
                 uint64_t idx = (uint64_t)uio->uio_offset / PAGESIZE;
                 size_t off = (size_t)((uint64_t)uio->uio_offset % PAGESIZE);
@@ -636,6 +650,7 @@ ext2fs_read(struct vnode *vp, struct uio *uio, int ioflag __unused,
                 if (error != 0)
                         break;
         }
+        atomic_swap_64(&ip->i_ranext, (uint64_t)uio->uio_offset / PAGESIZE);
         mrunlock(&ip->i_rwlock);
         return error;
 }

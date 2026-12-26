@@ -11376,5 +11376,41 @@ overwritten in place in the middle and far in, read back the same
 after a remount on both block sizes, and e2fsck finds the 1 KB disk
 clean.
 
-Not done: ext2 reads are still a page at a time, about 100 MB/s, with
-no read-ahead.
+ext2 reads were still a page at a time, about 100 MB/s; the next
+section adds read-ahead.
+
+## ext2 read-ahead (2026-12-25)
+
+An ext2 read now starts the pages it covers as read-ahead before it
+copies any of them, and a reader that carries on from where its last
+read stopped also gets the next two 1 MB clusters started, from
+wherever the last read-ahead reached. A read-ahead request covers
+whole uncached pages below the end of the file whose blocks follow one
+another on disk, up to 1 MB; it stops at a hole, at a page already
+cached, or where the blocks jump (each indirect block splits a run).
+The pages stay busy until the request is done, and it hands them over
+last page first, so a reader waiting on the first page finds the rest
+ready. It is started and left, holding no reference to the vnode:
+truncation and teardown already wait for busy pages.
+
+A read-ahead that fails, or that cannot get its memory without
+sleeping, takes its pages back out of the cache, and the reader reads
+them on demand and reports any error itself. A single-page read that
+does not follow the last one reads only its page, as before. The
+first read of a file never reads past what it asked for, so reading a
+header from many large files stays cheap. Faults on mapped files
+still read a page at a time.
+
+Same disk and guest as above, after a remount:
+
+| ext2 reads, cold | Before (MB/s) | After (MB/s) |
+|---|---|---|
+| 1 MB reads, 4 KB blocks | 107 | 1850–1930 |
+| 64 KB reads, 4 KB blocks | 100 | 2100–2350 |
+| 4 KB reads, 4 KB blocks | 97 | 580–650 |
+| 1 MB reads, 1 KB blocks | — | 940 |
+
+Files written with 1 MB and 7777-byte blocks read back the same whole,
+with 3333-byte reads, and from a 12345-byte-aligned offset, on both
+block sizes. The test image's root file system is ext2, so every test
+run reads through this.

@@ -228,6 +228,8 @@ struct ext2inode {
         struct ext2fs_dinode i_din;
         uint64_t        i_size;
         uint32_t        i_lastblk;      /* allocation hint */
+        volatile uint64_t i_ranext;     /* page a sequential read starts at */
+        volatile uint64_t i_raend;      /* first page not yet read ahead */
 };
 
 #define VTOI(vp)        ((struct ext2inode *)(vp)->v_data)
@@ -269,6 +271,7 @@ int ext2fs_readdir_uio(struct ext2inode *, struct uio *, int *);
 /* ext2fs_pages.c */
 int ext2fs_getpage(struct ext2inode *, uint64_t, int, struct page **);
 int ext2fs_flushpages(struct ext2inode *);
+void ext2fs_readahead(struct ext2inode *, uint64_t, uint64_t, int);
 
 /* ext2fs_subr.c */
 int ext2fs_bread(struct ext2mount *, uint32_t, struct buf **);
