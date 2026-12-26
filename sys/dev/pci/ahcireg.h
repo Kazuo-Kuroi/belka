@@ -113,6 +113,12 @@ struct ahci_prd {
 #define ATA_READ_FPDMA_QUEUED   0x60            /* NCQ */
 #define ATA_WRITE_FPDMA_QUEUED  0x61
 #define ATA_FLUSH_CACHE_EXT     0xea
+#define ATA_READ_LOG_EXT        0x2f            /* PIO in, a log's pages */
+#define ATA_LOG_NCQ_ERR         0x10            /* NCQ command error log */
+#define  ATA_NCQLOG_NQ          0x80            /* byte 0: not a queued one */
+#define  ATA_NCQLOG_TAG(b)      ((b) & 0x1f)    /* byte 0: the failed tag */
+#define  ATA_NCQLOG_STATUS      2
+#define  ATA_NCQLOG_ERROR       3
 #define ATA_IDENTIFY            0xec
 #define ATA_DEV_LBA             0x40
 

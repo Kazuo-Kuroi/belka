@@ -11619,3 +11619,98 @@ alone, and that a shared one (in tmpfs) reaches it.
 
 ext2 still has no shared writable mappings (`VFS_MAPWRITE`); only XFS
 and tmpfs do.
+
+## e1000g and igb offloads (2026-12-26)
+
+e1000g (the 8254x, 82574, I219, and the igb parts: 82575, 82576, I350,
+I210, I211) now takes the offloads the virtio-net work added to IP and
+dlether (`DL_OFFLOAD_REQ`, "virtio-net offloads" above). It sends
+through `de_output_msg`, still copying each frame into its slots'
+2 KB buffers, so a large segment takes as many slots as it needs; a
+frame's slots are reclaimed together once its last is written back.
+The rings grew to 256 descriptors (a page each).
+
+- **Transmit checksums.** A TCP checksum IP left partial is finished by
+  the device after a context descriptor: the TCP/IP context and an
+  extended data descriptor (TXSM) on the 8254x, 82574 and I219, the
+  advanced ones on the igb parts. The legacy descriptor's own checksum
+  fields (CSS, CSO) were tried first and dropped: QEMU's e1000 and igb
+  ignore them, and the SYN went out with its seed unfinished. A UDP
+  checksum is finished in the driver, since the device would send a
+  zero sum as zero where UDP needs 0xffff.
+- **TSO.** On the 8254x and 82574, the TCP/IP context descriptor and
+  extended data descriptors; on the igb parts the advanced ones. The
+  driver seeds the TCP checksum with the pseudo-header sum without the
+  length, as the datasheets ask, and zeroes the IPv4 header checksum;
+  the device fills in each segment's lengths, identifier and sums.
+  IPv4 on all of these, IPv6 on the 82574 and igb parts. Not on the
+  I219, whose TSO has errata and was not tried.
+- **Receive checksums.** RXCSUM has the device check TCP and UDP
+  checksums; a frame it checked and found right goes up marked
+  (`MSGO_CKVALID`), from the legacy descriptor's status (TCPCS/UDPCS,
+  no IXSM, no TCPE) or the advanced one's (L4I without L4E).
+
+While at it: igb's receive error bit was wrong. `E1000_ADV_RXE` was bit
+29 of the status and error word, which is the TCP/UDP checksum error
+(L4E); the frame error is bit 31.
+
+Two Belka VMs and a Linux end on taps with vnet headers (the rig of
+"virtio-net offloads"), each NIC model on the kernel before and after;
+MB/s, every patterned stream checked with no bad byte:
+
+| | Before | After |
+|---|---|---|
+| igb (82576), IPv4, Belka to Linux | 42 | 309 |
+| igb, IPv4, Belka to Belka | 43 | 66 |
+| igb, IPv6, Belka to Linux | 31 | 266 |
+| igb, IPv6, Belka to Belka | 32 | 55 |
+| e1000e (82574), IPv4, Belka to Linux | 41 | 305 |
+| e1000e, IPv4, Belka to Belka | 41 | 62 |
+| e1000e, IPv6, Belka to Linux | 31 | 266 |
+| e1000 (82540), IPv4, Belka to Linux | 29 | 112 |
+| e1000, IPv4, Belka to Belka | 27 | 46 |
+| e1000, IPv6, Belka to Linux | 24 | 23 |
+
+Receiving stays where it was (Linux to Belka 60 to 72 MB/s on all
+three), held by copying each frame out of its buffer and one interrupt
+per batch; Belka to Belka is held by the receiving end. QEMU's e1000
+cuts TSO segments itself, so its gain is smaller, and its IPv6, which
+has no TSO here, is unchanged (with more CPU time in the sender).
+
+Not tried on real hardware: the 82574 and 8254x paths are QEMU's e1000e
+and e1000, the igb ones QEMU's 82576.
+
+## NCQ error recovery (2026-12-26)
+
+An error on one queued command used to fail every command out on the
+port and reset its link (COMRESET). Now a task file error while only
+queued transfers are out is recovered without a reset
+(`ap_ncq_recover`, in the port's recovery thread, or by a flush
+waiting for the port to drain), from the AHCI and ATA specifications:
+
+1. The commands no longer in PxSACT or PxCI finished before the error,
+   and are ended as done. The handler leaves the port alone meanwhile
+   (`ap_inrec`).
+2. The port is stopped and started again: no COMRESET, unless the
+   device stays busy.
+3. READ LOG EXT reads the NCQ Command Error log (log 10h), which also
+   lets an NCQ device take commands again. It names the failed tag:
+   that command alone fails (EIO), and the others, which the device
+   dropped, are issued again in their slots as they were built.
+4. With no log, each command out is tried again alone, polled. One
+   that fails again fails, and the port is started again after it.
+   IDENTIFY DEVICE is run after each restart, so the device's status
+   no longer holds the error.
+
+Anything else falls back to the old recovery: an error not for a queued
+command, the HBA's own errors, a timeout, or the device staying busy.
+With NCQ the port keeps its last slot for these commands, so queues
+are one shallower (31 on QEMU).
+
+QEMU's disk has no NCQ error log: it aborts READ LOG EXT and READ LOG
+DMA EXT for every log. So only step 4 has been tried. The log path
+follows the specifications and waits for real disks. The self-test
+sends one of 24 queued reads past the end of the disk (`blkdev_badlba`)
+and expects that one to fail, the other 23 to read right, and no reset
+(the new `bd_resets` count). In three runs it passed, once with two
+commands still out to try again.

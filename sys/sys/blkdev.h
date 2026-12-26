@@ -68,6 +68,7 @@ struct blkdev {
         enum blkdev_claim       bd_claim;
         unsigned                bd_raw_readers;
         int                     bd_scanned;     /* its partitions looked for */
+        uint32_t                bd_resets;      /* its driver reset it (AHCI) */
 };
 
 /* Register bd under a name built from prefix and a unit number. */
@@ -110,6 +111,13 @@ extern long blkdev_timeout;
  */
 extern volatile uint32_t blkdev_lose;
 int blkdev_lose_one(void);
+/*
+ * For the self-test: the next blkdev_badlba queued transfers are sent to
+ * a sector past the end of the disk, so that the device fails them
+ * (AHCI's NCQ error recovery). Counted down by blkdev_badlba_one.
+ */
+extern volatile uint32_t blkdev_badlba;
+int blkdev_badlba_one(void);
 
 /*
  * Serialize use of a registered device and its overlapping aliases.

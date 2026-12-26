@@ -583,6 +583,64 @@ out:
         kmem_free(data, ASYNC_N * 8 * SECSIZE);
 }
 
+/*
+ * A queued command that fails among ASYNC_N in flight, on AHCI with NCQ:
+ * one of the second half is sent past the end of the disk
+ * (blkdev_badlba). It alone fails (EIO), the rest end with their data,
+ * the disk is not reset (NCQ error recovery), and it works afterwards.
+ */
+static void
+test_ncq_error(const char *name)
+{
+        struct blkdev *bd = blkdev_lookup(name);
+        struct buf *bp[ASYNC_N];
+        unsigned char *data = kmem_alloc(ASYNC_N * 8 * SECSIZE, KM_SLEEP);
+        uint32_t resets;
+        int ok = 0, failed = 0;
+
+        CHECK(bd != NULL);
+        if (bd == NULL)
+                goto out;
+        resets = bd->bd_resets;
+        sema_init(&async_all, 0, "asynctest");
+        async_left = ASYNC_N;
+        for (int i = 0; i < ASYNC_N; i++) {
+                bp[i] = getrbuf(KM_SLEEP);
+                bp[i]->b_dev = bd;
+                bp[i]->b_blkno = (daddr_t)(211 * i + 5);
+                bp[i]->b_data = data + (size_t)i * 8 * SECSIZE;
+                bp[i]->b_bcount = 8 * SECSIZE;
+                bp[i]->b_ioflags = BIO_READ;
+                bp[i]->b_iodone = async_iodone;
+        }
+        for (int i = 0; i < ASYNC_N; i++) {
+                if (i == ASYNC_N / 2)
+                        atomic_store_32(&blkdev_badlba, 1);
+                blkdev_strategy(bp[i]);
+        }
+        psema(&async_all);
+        CHECK(atomic_load_32(&blkdev_badlba) == 0);
+        for (int i = 0; i < ASYNC_N; i++) {
+                CHECK((bp[i]->b_ioflags & BIO_DONE) != 0);
+                if (bp[i]->b_error == EIO)
+                        failed++;
+                else if (bp[i]->b_error == 0 &&
+                    pattern_ok(bp[i]->b_data, 211 * (uint64_t)i + 5, 8))
+                        ok++;
+                freerbuf(bp[i]);
+        }
+        CHECK(failed == 1 && ok == ASYNC_N - 1);
+        CHECK(bd->bd_resets == resets);
+        CHECK(async_left == 0);
+        CHECK(blkdev_read(bd, 11, data, 1) == 0 && pattern_ok(data, 11, 1));
+        CHECK(blkdev_flush(bd) == 0);
+        printf("selftest: %s: a queued command failed among %d: %d failed, "
+            "%d done, %u resets\n", name, ASYNC_N, failed, ok,
+            bd->bd_resets - resets);
+out:
+        kmem_free(data, ASYNC_N * 8 * SECSIZE);
+}
+
 /* Several threads reading at once, from different sectors. */
 #define READERS         8
 #define READS           100
@@ -11540,6 +11598,7 @@ selftest_dev(void)
         test_recovery("sd0");
         test_recovery_busy("nvd0");
         test_recovery_busy("sd0");
+        test_ncq_error("sd0");
         return failures;
 }
 

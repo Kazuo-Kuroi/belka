@@ -259,6 +259,9 @@
 #define E1000_MTA               0x5200          /* multicast table, 128 */
 #define E1000_NMTA              128
 #define E1000_NMTA_PCH          32
+#define E1000_RXCSUM            0x5000          /* receive checksums */
+#define  E1000_RXCSUM_IPOFL     (1u << 8)       /* IPv4 header */
+#define  E1000_RXCSUM_TUOFL     (1u << 9)       /* TCP and UDP */
 #define E1000_RAL0              0x5400
 #define E1000_RAH0              0x5404
 #define  E1000_RAH_AV           (1u << 31)      /* address valid */
@@ -274,6 +277,10 @@ struct e1000_rxdesc {
 };
 #define E1000_RXD_DD            0x01            /* descriptor done */
 #define E1000_RXD_EOP           0x02            /* end of packet */
+#define E1000_RXD_IXSM          0x04            /* no checksum results */
+#define E1000_RXD_UDPCS         0x10            /* UDP checksum checked */
+#define E1000_RXD_TCPCS         0x20            /* TCP (or UDP) checked */
+#define E1000_RXE_TCPE          0x20            /* and found wrong */
 #define E1000_RXE_MASK          0x97            /* CE, SE, SEQ, CXE, RXE */
 
 /* The legacy transmit descriptor. */
@@ -288,8 +295,60 @@ struct e1000_txdesc {
 };
 #define E1000_TXC_EOP           0x01            /* end of packet */
 #define E1000_TXC_IFCS          0x02            /* insert the CRC */
+#define E1000_TXC_IC            0x04            /* insert a checksum (CSS, CSO) */
 #define E1000_TXC_RS            0x08            /* report status */
 #define E1000_TXS_DD            0x01
+
+/*
+ * The 8254x, 82574 and I219's TCP/IP context descriptor and extended
+ * data descriptor (for TSO), by 32-bit word: the context's checksum
+ * starts, offsets and ends (IP in word 0, TCP or UDP in word 1), payload
+ * length and command (word 2), header length and MSS (word 3); the data
+ * descriptor's length, type and command (word 2) and options (word 3,
+ * whose low byte is the status the device writes back).
+ */
+#define E1000_CTX_CSS(start, off, end) \
+        ((uint32_t)(start) | (uint32_t)(off) << 8 | (uint32_t)(end) << 16)
+#define E1000_CTX_W2(paylen, tucmd) \
+        ((uint32_t)(paylen) | (uint32_t)(tucmd) << 24)  /* type 0 */
+#define  E1000_TUCMD_TCP        0x01
+#define  E1000_TUCMD_IP         0x02            /* IPv4 */
+#define  E1000_TUCMD_TSE        0x04
+#define  E1000_TUCMD_DEXT       0x20
+#define E1000_CTX_W3(hdrlen, mss) \
+        ((uint32_t)(hdrlen) << 8 | (uint32_t)(mss) << 16)
+#define E1000_DATA_W2(len, dcmd) \
+        ((uint32_t)(len) | 1u << 20 | (uint32_t)(dcmd) << 24)   /* type 1 */
+#define  E1000_DCMD_EOP         0x01
+#define  E1000_DCMD_IFCS        0x02
+#define  E1000_DCMD_TSE         0x04
+#define  E1000_DCMD_RS          0x08
+#define  E1000_DCMD_DEXT        0x20
+#define E1000_POPTS_IXSM        (1u << 8)       /* insert the IPv4 checksum */
+#define E1000_POPTS_TXSM        (1u << 9)       /* and the TCP one */
+
+/*
+ * igb: the advanced context and data descriptors, by word. The context
+ * has the MAC and IP header lengths (word 0), the command with type 2
+ * (word 2: IPv4, TCP) and the TCP header length and MSS (word 3); the
+ * data descriptor its length, type 3 and command (word 2), and in the
+ * first of a packet the options and payload length (word 3).
+ */
+#define E1000_ACTX_LENS(maclen, iplen) \
+        ((uint32_t)(iplen) | (uint32_t)(maclen) << 9)
+#define E1000_ACTX_CMD(ipv4, tcp) \
+        ((ipv4) ? 1u << 10 : 0u) | ((tcp) ? 1u << 11 : 0u) | \
+        2u << 20 | 1u << 29
+#define E1000_ACTX_MSS(l4len, mss) \
+        ((uint32_t)(l4len) << 8 | (uint32_t)(mss) << 16)
+#define E1000_ADATA_W2(len, dcmd) \
+        ((uint32_t)(len) | 3u << 20 | 1u << 29 | (uint32_t)(dcmd))
+#define  E1000_ADCMD_EOP        (1u << 24)
+#define  E1000_ADCMD_IFCS       (1u << 25)
+#define  E1000_ADCMD_RS         (1u << 27)
+#define  E1000_ADCMD_TSE        (1u << 31)
+#define E1000_ADATA_W3(popts, paylen) \
+        ((uint32_t)(popts) | (uint32_t)(paylen) << 14)
 
 /*
  * igb: the advanced receive descriptor, one buffer. Given to the device
@@ -306,6 +365,8 @@ struct e1000_adv_rxdesc {
 #define E1000_ADV_LEN(d)        ((((volatile uint32_t *)(d))[3]) & 0xffff)
 #define  E1000_ADV_DD           (1u << 0)
 #define  E1000_ADV_EOP          (1u << 1)
-#define  E1000_ADV_RXE          (1u << 29)      /* a frame error */
+#define  E1000_ADV_L4I          (1u << 5)       /* TCP or UDP checked */
+#define  E1000_ADV_L4E          (1u << 29)      /* and found wrong */
+#define  E1000_ADV_RXE          (1u << 31)      /* a frame error */
 
 #endif /* _DEV_PCI_E1000REG_H_ */

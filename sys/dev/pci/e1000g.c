@@ -28,6 +28,16 @@
  * back on the ring; a frame to send is copied into the next free
  * slot's buffer. The device strips the CRC and pads short frames.
  *
+ * Offloads (doc/design/decisions.md, "e1000g and igb offloads"): a TCP
+ * checksum IP left partial is finished by the device, after a context
+ * descriptor: the TCP/IP context and extended data descriptors, or on
+ * igb the advanced ones (QEMU's e1000 and igb do not take the legacy
+ * descriptor's CSS and CSO); a UDP one in the driver, since a zero sum
+ * must go out as 0xffff. A TSO frame is copied into as many slots as it
+ * takes, after its context; the I219 has no TSO here. A frame's slots are
+ * reclaimed together once its last is done (e1k_txlast). Received TCP
+ * and UDP checksums the device checked (RXCSUM) go up marked so.
+ *
  * Interrupts are MSI-X on the 82574, all causes on vector 0 (IVAR), MSI
  * on the I219, and INTx on the 8254x, routed by the ACPI _PRT
  * (pci_intx_establish), the line perhaps shared. The handler (in the
@@ -52,6 +62,7 @@
 #include <stdint.h>
 
 #include <sys/dlether.h>
+#include <sys/dlpi.h>
 #include <sys/errno.h>
 #include <sys/intr.h>
 #include <sys/kmem.h>
@@ -59,6 +70,7 @@
 #include <sys/mkdev.h>
 #include <sys/param.h>
 #include <sys/spinlock.h>
+#include <sys/stream.h>
 #include <sys/synch.h>
 #include <sys/systm.h>
 #include <sys/time.h>
@@ -68,13 +80,16 @@
 #include <machine/param.h>
 #include <machine/vmparam.h>
 
+#include <netinet/in.h>
+
 #include <vm/kva.h>
 #include <vm/page.h>
 
 #include "dev/pci/e1000reg.h"
 #include "dev/pci/pcivar.h"
 
-#define E1000_NDESC     128             /* per ring: 2048 bytes of them */
+#define E1000_NDESC     256             /* per ring: a page of them */
+#define E1000_TSO_MAX   65535           /* bytes of IP datagram */
 #define E1000_BUFSZ     2048
 #define E1000_MAXUNITS  8
 #define E1000_REGSIZE   0x20000         /* BAR 0 */
@@ -143,6 +158,7 @@ struct e1000g_softc {
         unsigned int    e1k_txnext;     /* the next to fill */
         unsigned int    e1k_txfree;     /* slots free */
         unsigned int    e1k_txclean;    /* the oldest not reclaimed */
+        uint16_t        e1k_txlast[E1000_NDESC];  /* a frame's last slot */
 
         struct spinlock e1k_intrlock;
         struct sv       e1k_sv;
@@ -254,15 +270,17 @@ e1k_ring(struct e1000g_softc *sc, paddr_t *pa)
 static void
 e1k_txreclaim(struct e1000g_softc *sc)
 {
+        /* A frame at a time: only its last slot is written back. */
         while (sc->e1k_txfree < E1000_NDESC) {
-                volatile struct e1000_txdesc *td =
-                    &sc->e1k_txd[sc->e1k_txclean];
+                unsigned int last = sc->e1k_txlast[sc->e1k_txclean];
+                volatile struct e1000_txdesc *td = &sc->e1k_txd[last];
 
                 if ((td->td_status & E1000_TXS_DD) == 0)
                         break;
                 td->td_status = 0;
-                sc->e1k_txclean = (sc->e1k_txclean + 1) % E1000_NDESC;
-                sc->e1k_txfree++;
+                sc->e1k_txfree += (last + E1000_NDESC - sc->e1k_txclean) %
+                    E1000_NDESC + 1;
+                sc->e1k_txclean = (last + 1) % E1000_NDESC;
         }
 }
 
@@ -314,9 +332,237 @@ e1k_output(struct dlether *de, const uint8_t *frame, size_t len)
         td->td_special = 0;
         td->td_status = 0;
         td->td_cmd = E1000_TXC_EOP | E1000_TXC_IFCS | E1000_TXC_RS;
+        sc->e1k_txlast[slot] = (uint16_t)slot;
         sc->e1k_txnext = (slot + 1) % E1000_NDESC;
         sc->e1k_txfree--;
         /* The descriptor before the tail that hands it over. */
+        membar_producer();
+        e1k_write(sc, E1000_TDT, sc->e1k_txnext);
+        if (sc->e1k_txfree < E1000_NDESC / 4)
+                e1k_txreclaim(sc);
+        spin_unlock(&sc->e1k_txlock, s);
+        return 0;
+}
+
+/* What a datagram's first block says of its headers, for offloads. */
+struct e1k_hdrs {
+        size_t          eh_iphl;        /* IP header */
+        size_t          eh_thl;         /* TCP header, or 0 */
+        size_t          eh_l4len;       /* IP payload */
+        uint8_t         eh_proto;
+        int             eh_v6;
+};
+
+static int
+e1k_parse(const mblk_t *mp, struct e1k_hdrs *h)
+{
+        const uint8_t *ip = mp->b_rptr;
+        size_t have = MBLKL(mp);
+
+        if (have < 20)
+                return -1;
+        h->eh_v6 = (ip[0] >> 4) == 6;
+        h->eh_iphl = h->eh_v6 ? 40 : (size_t)(ip[0] & 0x0f) * 4;
+        h->eh_proto = h->eh_v6 ? ip[6] : ip[9];
+        h->eh_l4len = h->eh_v6 ? (size_t)(ip[4] << 8 | ip[5]) :
+            (size_t)(ip[2] << 8 | ip[3]) - h->eh_iphl;
+        h->eh_thl = 0;
+        if (h->eh_iphl < 20 || have < h->eh_iphl + 8)
+                return -1;
+        if (h->eh_proto == IPPROTO_TCP) {
+                if (have < h->eh_iphl + 20)
+                        return -1;
+                h->eh_thl = (size_t)(ip[h->eh_iphl + 12] >> 4) * 4;
+                if (h->eh_thl < 20 || have < h->eh_iphl + h->eh_thl)
+                        return -1;
+        } else if (h->eh_proto != IPPROTO_UDP) {
+                return -1;
+        }
+        return 0;
+}
+
+/* The one's complement sum of n bytes, folded, from sum. */
+static uint32_t
+e1k_sum(const uint8_t *p, size_t n, uint32_t sum)
+{
+        for (; n > 1; p += 2, n -= 2)
+                sum += (uint32_t)(p[0] << 8 | p[1]);
+        if (n != 0)
+                sum += (uint32_t)p[0] << 8;
+        while (sum >> 16 != 0)
+                sum = (sum & 0xffff) + (sum >> 16);
+        return sum;
+}
+
+/*
+ * A frame out from a header and chain, len bytes padded: copied into
+ * the next free slots, with what the datagram asks the device to do
+ * (b_offload). -1 if the ring is too full, or the frame cannot be sent.
+ */
+static int
+e1k_output_msg(struct dlether *de, const uint8_t *header, mblk_t **payload,
+    size_t len)
+{
+        struct e1000g_softc *sc = de->de_softc;
+        mblk_t *mp = *payload;
+        int igb = (sc->e1k_chip->ec_flags & E1K_IGB) != 0;
+        unsigned int off = mp->b_offload, need, slot, first, n, i;
+        int tso = (off & MSGO_TSO) != 0, ck = (off & MSGO_CKPART) != 0, ctx;
+        size_t dlen = msgdsize(mp), want = dlen < 128 ? dlen : 128;
+        size_t hdrlen = 0, pos, left;
+        struct e1k_hdrs h = { 0 };
+        uint8_t *buf;
+        int s;
+
+        if (tso || ck) {
+                if (MBLKL(mp) < want && !pullupmsg(mp, (ssize_t)want))
+                        return -1;
+                if (e1k_parse(mp, &h) != 0)
+                        return -1;
+                hdrlen = ETHER_HDRLEN + h.eh_iphl + h.eh_thl;
+                if (tso && (h.eh_proto != IPPROTO_TCP || !ck ||
+                    mp->b_mss == 0 || (de->de_offload & (h.eh_v6 ?
+                    DL_OFFLOAD_TSO6 : DL_OFFLOAD_TSO4)) == 0))
+                        return -1;
+        }
+        if (!tso && len > E1000_BUFSZ)
+                return -1;
+        /* A checksum or TSO: a context descriptor first. */
+        ctx = tso || ck;
+        need = (unsigned int)((len + E1000_BUFSZ - 1) / E1000_BUFSZ) +
+            (ctx ? 1 : 0);
+        e1k_trace(sc, 0, header, len);
+        s = spin_lock(&sc->e1k_txlock);
+        if (sc->e1k_txfree < need)
+                e1k_txreclaim(sc);
+        if (sc->e1k_txfree < need) {
+                spin_unlock(&sc->e1k_txlock, s);
+                return -1;
+        }
+        first = (sc->e1k_txnext + (ctx ? 1 : 0)) % E1000_NDESC;
+
+        /* The frame, across the slots' buffers. */
+        slot = first;
+        buf = sc->e1k_txbuf[slot];
+        memcpy(buf, header, ETHER_HDRLEN);
+        pos = ETHER_HDRLEN;
+        for (const mblk_t *bp = mp; bp != NULL; bp = bp->b_cont) {
+                const uint8_t *src = bp->b_rptr;
+
+                for (left = MBLKL(bp); left > 0; ) {
+                        size_t chunk = E1000_BUFSZ - pos;
+
+                        if (chunk == 0) {
+                                slot = (slot + 1) % E1000_NDESC;
+                                buf = sc->e1k_txbuf[slot];
+                                pos = 0;
+                                continue;
+                        }
+                        if (chunk > left)
+                                chunk = left;
+                        memcpy(buf + pos, src, chunk);
+                        pos += chunk;
+                        src += chunk;
+                        left -= chunk;
+                }
+        }
+        if (ETHER_HDRLEN + dlen < len)          /* padded, in one slot */
+                memset(buf + pos, 0, len - ETHER_HDRLEN - dlen);
+
+        buf = sc->e1k_txbuf[first];
+        if (ck && !tso && h.eh_proto == IPPROTO_UDP) {
+                /* UDP: finished here, a zero sum going out as 0xffff. */
+                uint8_t *u = buf + ETHER_HDRLEN + h.eh_iphl;
+                uint16_t sum = (uint16_t)~e1k_sum(u, h.eh_l4len, 0);
+
+                if (sum == 0)
+                        sum = 0xffff;
+                u[6] = (uint8_t)(sum >> 8);
+                u[7] = (uint8_t)sum;
+                ck = 0;
+        }
+        if (tso) {
+                /*
+                 * The device wants the pseudo-header's sum without the
+                 * length in the TCP checksum, and fills in each segment's
+                 * IPv4 length, identifier and header checksum (zeroed).
+                 */
+                uint8_t *t = buf + ETHER_HDRLEN + h.eh_iphl;
+                uint32_t sum = (uint32_t)(t[16] << 8 | t[17]) +
+                    (~(uint32_t)h.eh_l4len & 0xffff);
+
+                while (sum >> 16 != 0)
+                        sum = (sum & 0xffff) + (sum >> 16);
+                t[16] = (uint8_t)(sum >> 8);
+                t[17] = (uint8_t)sum;
+                if (!h.eh_v6)
+                        buf[ETHER_HDRLEN + 10] = buf[ETHER_HDRLEN + 11] = 0;
+        }
+
+        n = need - (ctx ? 1 : 0);
+        if (ctx) {
+                volatile uint32_t *c = (volatile uint32_t *)(volatile void *)
+                    &sc->e1k_txd[sc->e1k_txnext];
+                size_t l4 = ETHER_HDRLEN + h.eh_iphl;
+
+                if (igb) {
+                        c[0] = E1000_ACTX_LENS(ETHER_HDRLEN, h.eh_iphl);
+                        c[1] = 0;
+                        c[2] = E1000_ACTX_CMD(!h.eh_v6, 1);
+                        c[3] = tso ? E1000_ACTX_MSS(h.eh_thl, mp->b_mss) : 0;
+                } else {
+                        c[0] = h.eh_v6 || !tso ? 0 :
+                            E1000_CTX_CSS(ETHER_HDRLEN, ETHER_HDRLEN + 10,
+                            l4 - 1);
+                        c[1] = E1000_CTX_CSS(l4, l4 + 16, 0);
+                        c[2] = E1000_CTX_W2(tso ? len - hdrlen : 0,
+                            E1000_TUCMD_TCP | (h.eh_v6 ? 0 : E1000_TUCMD_IP) |
+                            (tso ? E1000_TUCMD_TSE : 0) | E1000_TUCMD_DEXT);
+                        c[3] = tso ? E1000_CTX_W3(hdrlen, mp->b_mss) : 0;
+                }
+        }
+        for (i = 0, slot = first; i < n; i++, slot = (slot + 1) % E1000_NDESC) {
+                volatile struct e1000_txdesc *td = &sc->e1k_txd[slot];
+                size_t dl = i + 1 < n ? E1000_BUFSZ :
+                    len - (size_t)(n - 1) * E1000_BUFSZ;
+                int last = i + 1 == n;
+
+                td->td_addr = kva_to_phys(sc->e1k_txbuf[slot]);
+                if (ctx) {
+                        volatile uint32_t *w = (volatile uint32_t *)
+                            (volatile void *)td;
+                        uint32_t popts = E1000_POPTS_TXSM |
+                            (tso && !h.eh_v6 ? E1000_POPTS_IXSM : 0);
+
+                        if (igb) {
+                                w[2] = E1000_ADATA_W2(dl, E1000_ADCMD_IFCS |
+                                    (tso ? E1000_ADCMD_TSE : 0) | (last ?
+                                    E1000_ADCMD_EOP | E1000_ADCMD_RS : 0));
+                                w[3] = E1000_ADATA_W3(popts, tso ?
+                                    len - hdrlen : len);
+                        } else {
+                                w[2] = E1000_DATA_W2(dl, E1000_DCMD_IFCS |
+                                    (tso ? E1000_DCMD_TSE : 0) |
+                                    E1000_DCMD_DEXT |
+                                    (last ? E1000_DCMD_EOP | E1000_DCMD_RS :
+                                    0));
+                                w[3] = popts;
+                        }
+                } else {
+                        td->td_len = (uint16_t)dl;
+                        td->td_cso = 0;
+                        td->td_css = 0;
+                        td->td_special = 0;
+                        td->td_status = 0;
+                        td->td_cmd = E1000_TXC_EOP | E1000_TXC_IFCS |
+                            E1000_TXC_RS;
+                }
+        }
+        sc->e1k_txlast[sc->e1k_txnext] = (uint16_t)((first + n - 1) %
+            E1000_NDESC);
+        sc->e1k_txnext = (first + n) % E1000_NDESC;
+        sc->e1k_txfree -= need;
+        /* The descriptors before the tail that hands them over. */
         membar_producer();
         e1k_write(sc, E1000_TDT, sc->e1k_txnext);
         if (sc->e1k_txfree < E1000_NDESC / 4)
@@ -396,7 +642,7 @@ e1k_rxdrain(struct e1000g_softc *sc)
         for (;;) {
                 unsigned int i = sc->e1k_rxnext;
                 volatile struct e1000_rxdesc *rd = &sc->e1k_rxd[i];
-                unsigned int len;
+                unsigned int len, offload = 0;
                 int good;
 
                 if ((sc->e1k_chip->ec_flags & E1K_IGB) != 0) {
@@ -408,6 +654,9 @@ e1k_rxdrain(struct e1000g_softc *sc)
                         len = E1000_ADV_LEN(rd);
                         good = (se & E1000_ADV_EOP) != 0 &&
                             (se & E1000_ADV_RXE) == 0;
+                        if ((se & (E1000_ADV_L4I | E1000_ADV_L4E)) ==
+                            E1000_ADV_L4I)
+                                offload = MSGO_CKVALID;
                 } else {
                         uint8_t status = rd->rd_status;
 
@@ -418,10 +667,17 @@ e1k_rxdrain(struct e1000g_softc *sc)
                         len = rd->rd_len;
                         good = (status & E1000_RXD_EOP) != 0 &&
                             (rd->rd_errors & E1000_RXE_MASK) == 0;
+                        if ((status & E1000_RXD_IXSM) == 0 &&
+                            (status & (E1000_RXD_TCPCS |
+                            E1000_RXD_UDPCS)) != 0 &&
+                            (rd->rd_errors & E1000_RXE_TCPE) == 0)
+                                offload = MSGO_CKVALID;
                 }
                 if (good && len <= E1000_BUFSZ) {
+                        struct dlether_seg seg = { sc->e1k_rxbuf[i], len };
+
                         e1k_trace(sc, 1, sc->e1k_rxbuf[i], len);
-                        dlether_input(&sc->e1k_dl, sc->e1k_rxbuf[i], len);
+                        dlether_inputv(&sc->e1k_dl, &seg, 1, len, offload, 0);
                 } else
                         atomic_inc_64_nv(&sc->e1k_dl.de_drops);
                 if ((sc->e1k_chip->ec_flags & E1K_IGB) != 0) {
@@ -1191,6 +1447,8 @@ e1k_rxinit(struct e1000g_softc *sc)
                 e1k_write(sc, E1000_RDTR, 0);
                 e1k_write(sc, E1000_RADV, 0);
         }
+        /* TCP and UDP checksums checked, and said so. */
+        e1k_write(sc, E1000_RXCSUM, E1000_RXCSUM_IPOFL | E1000_RXCSUM_TUOFL);
         /* Group frames only as streams ask for them (e1k_multi). */
         e1k_write(sc, E1000_RCTL, sc->e1k_rxall | E1000_RCTL_EN |
             E1000_RCTL_BAM | E1000_RCTL_BSIZE_2048 | E1000_RCTL_SECRC);
@@ -1340,6 +1598,14 @@ e1000g_attach(struct pci_dev *pd)
         sc->e1k_dl.de_addr[4] = (uint8_t)rah;
         sc->e1k_dl.de_addr[5] = (uint8_t)(rah >> 8);
         sc->e1k_dl.de_output = e1k_output;
+        sc->e1k_dl.de_output_msg = e1k_output_msg;
+        /* TSO where it has been tried: not the I219, nor IPv6 on 8254x. */
+        sc->e1k_dl.de_offload = DL_OFFLOAD_CSUM4 | DL_OFFLOAD_CSUM6;
+        if ((sc->e1k_chip->ec_flags & E1K_PCH) == 0)
+                sc->e1k_dl.de_offload |= DL_OFFLOAD_TSO4;
+        if ((sc->e1k_chip->ec_flags & (E1K_82574 | E1K_IGB)) != 0)
+                sc->e1k_dl.de_offload |= DL_OFFLOAD_TSO6;
+        sc->e1k_dl.de_tso_max = E1000_TSO_MAX;
         sc->e1k_dl.de_promisc = e1k_promisc;
         sc->e1k_dl.de_multi = e1k_multi;
         sc->e1k_dl.de_softc = sc;

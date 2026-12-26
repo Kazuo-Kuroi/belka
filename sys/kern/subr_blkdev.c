@@ -153,6 +153,7 @@ biowait(struct buf *bp)
 
 long blkdev_timeout = 30 * HZ;
 volatile uint32_t blkdev_lose;
+volatile uint32_t blkdev_badlba;
 
 /* Whether name is prefix and a unit number, nothing more (not nvd0p1). */
 static int
@@ -445,6 +446,18 @@ blkdev_lose_one(void)
 
         while ((n = atomic_load_32(&blkdev_lose)) != 0)
                 if (atomic_cas_32(&blkdev_lose, n, n - 1) == n)
+                        return 1;
+        return 0;
+}
+
+/* Whether to send this transfer past the end (blkdev_badlba), likewise. */
+int
+blkdev_badlba_one(void)
+{
+        uint32_t n;
+
+        while ((n = atomic_load_32(&blkdev_badlba)) != 0)
+                if (atomic_cas_32(&blkdev_badlba, n, n - 1) == n)
                         return 1;
         return 0;
 }

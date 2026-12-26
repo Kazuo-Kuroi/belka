@@ -12,7 +12,8 @@
  *
  * A port has ap_nslots command slots, each with its own command table
  * (room for AHCI_NPRD PRDs): as many as both the HBA and the disk can
- * queue, if both do native command queueing, else one. Reads and
+ * queue, if both do native command queueing, else one; with NCQ the
+ * last (ap_rslot) is kept for reading the error log. Reads and
  * writes are then READ and WRITE FPDMA QUEUED, the slot being the tag,
  * issued by PxSACT and PxCI, many at once; without NCQ, READ and WRITE
  * DMA EXT one at a time. A flush (FLUSH CACHE EXT) is never queued: it
@@ -37,6 +38,17 @@
  * HBA's; a flush recovers the port itself. A flush waiting for the port
  * to drain recovers it too, if a recovery is wanted (ap_recpend), so as
  * not to wait for commands that will not finish.
+ *
+ * A task file error while only queued transfers are out is recovered
+ * without a reset (ap_ncq_recover, in the recovery thread, or by a flush
+ * waiting for the port to drain): the port is stopped, the commands no
+ * longer in PxSACT or PxCI are done, and the port is started again; the
+ * device's NCQ Command Error log names the one that failed, which alone
+ * fails (EIO), and the others, which the device dropped, are issued
+ * again in their slots as they were built. Without the log (QEMU's disk
+ * has none), each command out is tried again alone, polled, and one
+ * that fails again fails. Anything else (an error not for a queued
+ * command, the device still busy) falls back to ap_recover. While it runs (ap_inrec) the handler leaves the port to it.
  *
  * Locks: ap_qlock (an mrlock) is held shared while a queued command is
  * issued, and exclusive by a command that is not queued (from issue to
@@ -123,6 +135,9 @@ struct ahci_port {
         uint32_t        ap_active;      /* slots issued, not yet done */
         struct sv       ap_idlesv;      /* ap_active is 0, or ap_recpend */
         int             ap_recpend;     /* why a recovery is wanted, or 0 */
+        int             ap_ncqerr;      /* a queued command failed */
+        int             ap_inrec;       /* ap_ncq_recover is at work */
+        struct ahci_slot *ap_rslot;     /* its slot, for the log */
         struct ahci_slot *ap_rhead;     /* transfers for the recovery thread */
         struct sema     ap_rwork;       /* a unit for each */
         struct ahci_slot ap_slot[AHCI_MAXSLOTS];
@@ -141,6 +156,7 @@ static int ahci_read(struct blkdev *, uint64_t, void *, size_t);
 static int ahci_write(struct blkdev *, uint64_t, const void *, size_t);
 static int ahci_flush(struct blkdev *);
 static void ahci_strategy(struct blkdev *, struct buf *);
+static void ap_finish(struct ahci_port *, struct ahci_slot *);
 
 static const struct blkdev_ops ahci_ops = {
         ahci_read, ahci_write, ahci_flush, ahci_strategy
@@ -409,9 +425,11 @@ ap_recover(struct ahci_port *ap, unsigned int resets, int held, int why)
                 }
                 ap->ap_active = 0;
                 ap->ap_recpend = 0;
+                ap->ap_ncqerr = 0;
                 sv_broadcast(&ap->ap_idlesv);
                 spin_unlock(&ap->ap_intrlock, s);
                 ap_comreset(ap);
+                ap->ap_bd.bd_resets++;
                 if (ap_start(ap) != 0)
                         printf("%s: the port stays busy\n",
                             ap->ap_bd.bd_name);
@@ -419,6 +437,303 @@ ap_recover(struct ahci_port *ap, unsigned int resets, int held, int why)
         }
         if (!held)
                 mrunlock(&ap->ap_qlock);
+}
+
+/* The bits set in m. */
+static unsigned int
+nset(uint32_t m)
+{
+        unsigned int n = 0;
+
+        for (; m != 0; m &= m - 1)
+                n++;
+        return n;
+}
+
+/* Whether every command out is a queued transfer; under ap_intrlock. */
+static int
+ap_queuedonly(struct ahci_port *ap)
+{
+        if (!ap->ap_ncq || ap->ap_active == 0)
+                return 0;
+        for (unsigned int i = 0; i < ap->ap_nslots; i++)
+                if ((ap->ap_active & (1u << i)) != 0 &&
+                    ap->ap_slot[i].sl_bp == NULL)
+                        return 0;
+        return 1;
+}
+
+/*
+ * Run the command built in tag, not queued, polling: the handler leaves
+ * the port alone (ap_inrec). 0, EIO, or ETIMEDOUT.
+ */
+static int
+ap_poll_tag(struct ahci_port *ap, unsigned int tag)
+{
+        uint64_t end = gethrtime() + 1000000000ull;
+        uint32_t bit = 1u << tag;
+
+        ap_write(ap, AHCI_PxIS, 0xffffffff);
+        ap_write(ap, AHCI_PxCI, bit);
+        for (;;) {
+                if ((ap_read(ap, AHCI_PxIS) & AHCI_PxI_ERRORS) != 0)
+                        return EIO;
+                if ((ap_read(ap, AHCI_PxCI) & bit) == 0)
+                        return (ap_read(ap, AHCI_PxTFD) & AHCI_TFD_ERR) != 0 ?
+                            EIO : 0;
+                if (gethrtime() > end)
+                        return ETIMEDOUT;
+        }
+}
+
+/*
+ * Run the queued command already built in tag, alone, polling (ap_inrec):
+ * 0 once the device has finished it, EIO, or ETIMEDOUT.
+ */
+static int
+ap_poll_queued(struct ahci_port *ap, unsigned int tag)
+{
+        uint64_t end = gethrtime() + AHCI_TIMEOUT * 1000000ull;
+        uint32_t bit = 1u << tag;
+
+        ap_write(ap, AHCI_PxIS, 0xffffffff);
+        ap_write(ap, AHCI_PxSACT, bit);
+        ap_write(ap, AHCI_PxCI, bit);
+        for (;;) {
+                if ((ap_read(ap, AHCI_PxIS) & AHCI_PxI_ERRORS) != 0)
+                        return EIO;
+                if (((ap_read(ap, AHCI_PxSACT) | ap_read(ap, AHCI_PxCI)) &
+                    bit) == 0)
+                        return 0;
+                if (gethrtime() > end)
+                        return ETIMEDOUT;
+        }
+}
+
+/*
+ * Start the port again after an error, without a reset, and run IDENTIFY
+ * DEVICE (in ap_rslot, polled) so that the device's status no longer
+ * holds the error; 0, or -1.
+ */
+static int
+ap_restart(struct ahci_port *ap)
+{
+        struct ahci_slot *rs = ap->ap_rslot;
+        int error;
+
+        (void)ap_stop(ap);
+        ap_write(ap, AHCI_PxSERR, 0xffffffff);
+        ap_write(ap, AHCI_PxIS, 0xffffffff);
+        if ((ap_read(ap, AHCI_PxTFD) & (AHCI_TFD_BSY | AHCI_TFD_DRQ)) != 0 ||
+            ap_start(ap) != 0)
+                return -1;
+        if (ap_build(ap, rs, ATA_IDENTIFY, 0, 0, ap->ap_page + AHCI_ID_OFF,
+            AHCI_SECSIZE, 0, 0) != 0) {
+                ap_unbuild(ap, rs);
+                return -1;
+        }
+        rs->sl_ct[AHCI_CT_CFIS + 7] = 0;
+        error = ap_poll_tag(ap, rs->sl_tag);
+        ap_unbuild(ap, rs);
+        return error != 0 ? -1 : 0;
+}
+
+/*
+ * Recover from a queued command's error (ap_ncqerr) without a reset, if
+ * it is still wanted: the commands done finished, the port started
+ * again, the error log read, the failed command failed and the others
+ * issued again (see the top of this file). ap_qlock is held exclusive if
+ * held, else taken.
+ */
+static void
+ap_ncq_recover(struct ahci_port *ap, int held)
+{
+        struct ahci_slot *fin = NULL, *rs = ap->ap_rslot;
+        uint8_t *log = ap->ap_page + AHCI_ID_OFF;
+        uint32_t active, out, again = 0;
+        unsigned int tag;
+        const char *why;
+        uint64_t lba;
+        int s, error;
+
+        if (!held)
+                mrupdate(&ap->ap_qlock);
+        s = spin_lock(&ap->ap_intrlock);
+        if (!ap->ap_ncqerr) {
+                spin_unlock(&ap->ap_intrlock, s);
+                goto out;
+        }
+        ap->ap_ncqerr = 0;
+        ap->ap_inrec = 1;
+        active = ap->ap_active;
+        out = (ap_read(ap, AHCI_PxSACT) | ap_read(ap, AHCI_PxCI)) & active;
+        /* Those done before the error, finished; the rest set aside. */
+        for (unsigned int i = 0; i < ap->ap_nslots; i++) {
+                struct ahci_slot *sl = &ap->ap_slot[i];
+
+                if (((active & ~out) & (1u << i)) == 0 ||
+                    sl->sl_state != SL_PENDING)
+                        continue;
+                sl->sl_state = SL_DONE;
+                if (sl->sl_bp == NULL) {
+                        vsema(&sl->sl_done);
+                } else {
+                        sl->sl_next = fin;
+                        fin = sl;
+                }
+        }
+        ap->ap_active = 0;
+        spin_unlock(&ap->ap_intrlock, s);
+
+        why = "the port would not stop";
+        if (ap_stop(ap) != 0)
+                goto fallback;
+        ap_write(ap, AHCI_PxSERR, 0xffffffff);
+        ap_write(ap, AHCI_PxIS, 0xffffffff);
+        why = "the device stays busy";
+        if ((ap_read(ap, AHCI_PxTFD) & (AHCI_TFD_BSY | AHCI_TFD_DRQ)) != 0 ||
+            ap_start(ap) != 0)
+                goto fallback;
+        why = "no memory for the log";
+        /* Reading the log also lets the device take commands again. */
+        if (ap_build(ap, rs, ATA_READ_LOG_EXT, ATA_LOG_NCQ_ERR, 1, log,
+            AHCI_SECSIZE, 0, 0) != 0) {
+                ap_unbuild(ap, rs);
+                goto fallback;
+        }
+        rs->sl_ct[AHCI_CT_CFIS + 7] = 0;
+        error = ap_poll_tag(ap, rs->sl_tag);
+        ap_unbuild(ap, rs);
+        if (error != 0) {
+                unsigned int tried = 0, failed = 0;
+
+                /*
+                 * No log (QEMU's disk has none): each command out tried
+                 * again alone, polled; one that fails again is the one
+                 * that failed. The port, stopped by the log's own error,
+                 * is started again first, and after each failure.
+                 */
+                why = "the port would not start again";
+                if (ap_restart(ap) != 0)
+                        goto fallback;
+                for (unsigned int i = 0; i < ap->ap_nslots; i++) {
+                        struct ahci_slot *sl = &ap->ap_slot[i];
+                        volatile struct ahci_cmdhdr *ch;
+
+                        if ((out & (1u << i)) == 0)
+                                continue;
+                        s = spin_lock(&ap->ap_intrlock);
+                        if (sl->sl_state != SL_PENDING) {
+                                spin_unlock(&ap->ap_intrlock, s);
+                                continue;
+                        }
+                        spin_unlock(&ap->ap_intrlock, s);
+                        ch = (volatile struct ahci_cmdhdr *)(volatile void *)
+                            (ap->ap_page + AHCI_CL_OFF) + i;
+                        ch->ch_prdbc = 0;
+                        membar_producer();
+                        error = ap_poll_queued(ap, i);
+                        tried++;
+                        s = spin_lock(&ap->ap_intrlock);
+                        if (sl->sl_state == SL_PENDING) {
+                                if (error == 0) {
+                                        sl->sl_state = SL_DONE;
+                                        if (sl->sl_bp == NULL) {
+                                                vsema(&sl->sl_done);
+                                        } else {
+                                                sl->sl_next = fin;
+                                                fin = sl;
+                                        }
+                                } else {
+                                        ap_fail(ap, sl, SL_FAILED);
+                                }
+                        }
+                        out &= ~(1u << i);
+                        spin_unlock(&ap->ap_intrlock, s);
+                        if (error != 0) {
+                                failed++;
+                                if (ap_restart(ap) != 0)
+                                        goto fallback;
+                        }
+                }
+                printf("%s: a queued command failed; with no error log, "
+                    "%u tried again alone, %u failed\n", ap->ap_bd.bd_name,
+                    tried, failed);
+                ap->ap_resets++;
+                ap_write(ap, AHCI_PxIS, 0xffffffff);
+                s = spin_lock(&ap->ap_intrlock);
+                ap->ap_inrec = 0;
+                if (ap->ap_active == 0)
+                        sv_broadcast(&ap->ap_idlesv);
+                spin_unlock(&ap->ap_intrlock, s);
+                goto out;
+        }
+        {
+                tag = ATA_NCQLOG_TAG(log[0]);
+                why = error != 0 ? "the error log could not be read" :
+                    (log[0] & ATA_NCQLOG_NQ) != 0 ?
+                    "the log names no queued command" :
+                    (out & (1u << tag)) == 0 ?
+                    "the log names a command not out" : NULL;
+                if (why != NULL)
+                        goto fallback;
+                lba = (uint64_t)log[4] | (uint64_t)log[5] << 8 |
+                    (uint64_t)log[6] << 16 | (uint64_t)log[8] << 24 |
+                    (uint64_t)log[9] << 32 | (uint64_t)log[10] << 40;
+                printf("%s: a queued command failed at sector %ju (status "
+                    "%#x, error %#x); %u others sent again\n",
+                    ap->ap_bd.bd_name, (uintmax_t)lba,
+                    log[ATA_NCQLOG_STATUS], log[ATA_NCQLOG_ERROR],
+                    nset(out) - 1);
+        }
+        ap->ap_resets++;
+        ap_write(ap, AHCI_PxIS, 0xffffffff);
+        s = spin_lock(&ap->ap_intrlock);
+        ap->ap_inrec = 0;
+        for (unsigned int i = 0; i < ap->ap_nslots; i++) {
+                struct ahci_slot *sl = &ap->ap_slot[i];
+                volatile struct ahci_cmdhdr *ch;
+
+                /* One timed out meanwhile has gone to the thread. */
+                if ((out & (1u << i)) == 0 || sl->sl_state != SL_PENDING)
+                        continue;
+                if (i == tag) {
+                        ap_fail(ap, sl, SL_FAILED);
+                        continue;
+                }
+                ch = (volatile struct ahci_cmdhdr *)(volatile void *)
+                    (ap->ap_page + AHCI_CL_OFF) + i;
+                ch->ch_prdbc = 0;
+                sl->sl_resets = ap->ap_resets;
+                again |= 1u << i;
+        }
+        ap->ap_active |= again;
+        if (again != 0) {
+                membar_producer();
+                ap_write(ap, AHCI_PxSACT, again);
+                ap_write(ap, AHCI_PxCI, again);
+        }
+        if (ap->ap_active == 0)
+                sv_broadcast(&ap->ap_idlesv);
+        spin_unlock(&ap->ap_intrlock, s);
+        goto out;
+fallback:
+        printf("%s: a queued command failed and %s\n", ap->ap_bd.bd_name,
+            why);
+        s = spin_lock(&ap->ap_intrlock);
+        ap->ap_inrec = 0;
+        spin_unlock(&ap->ap_intrlock, s);
+        /* Every command still pending is failed (ap_recover). */
+        ap_recover(ap, ap->ap_resets, 1, SL_ERROR);
+out:
+        if (!held)
+                mrunlock(&ap->ap_qlock);
+        while (fin != NULL) {
+                struct ahci_slot *sl = fin;
+
+                fin = sl->sl_next;
+                ap_finish(ap, sl);
+        }
 }
 
 /* A slot's callout: blkdev_timeout ticks and no completion. */
@@ -481,9 +796,16 @@ ahci_recover(void *arg)
                 psema(&ap->ap_rwork);
                 s = spin_lock(&ap->ap_intrlock);
                 sl = ap->ap_rhead;
-                ap->ap_rhead = sl->sl_next;
-                state = sl->sl_state;
+                if (sl != NULL) {
+                        ap->ap_rhead = sl->sl_next;
+                        state = sl->sl_state;
+                }
                 spin_unlock(&ap->ap_intrlock, s);
+                if (sl == NULL) {
+                        /* A queued command's error (ap_ncqerr). */
+                        ap_ncq_recover(ap, 0);
+                        continue;
+                }
                 if (state == SL_TIMEDOUT || state == SL_ERROR)
                         ap_recover(ap, sl->sl_resets, 0, state);
                 ap_finish(ap, sl);
@@ -508,10 +830,26 @@ ahci_intr(void *arg)
                 if ((is & (1u << p)) == 0)
                         continue;
                 pis = ah_read(sc, AHCI_PORT(p) + AHCI_PxIS);
-                ah_write(sc, AHCI_PORT(p) + AHCI_PxIS, pis);
-                if (ap == NULL)
+                if (ap == NULL) {
+                        ah_write(sc, AHCI_PORT(p) + AHCI_PxIS, pis);
                         continue;
+                }
                 s = spin_lock(&ap->ap_intrlock);
+                if (ap->ap_inrec) {
+                        /* ap_ncq_recover's: it polls the causes. */
+                        spin_unlock(&ap->ap_intrlock, s);
+                        continue;
+                }
+                ah_write(sc, AHCI_PORT(p) + AHCI_PxIS, pis);
+                if ((pis & AHCI_PxI_ERRORS) == AHCI_PxI_TFES &&
+                    ap_queuedonly(ap)) {
+                        /* A queued command failed: ap_ncq_recover. */
+                        ap->ap_ncqerr = 1;
+                        sv_broadcast(&ap->ap_idlesv);
+                        vsema(&ap->ap_rwork);
+                        spin_unlock(&ap->ap_intrlock, s);
+                        continue;
+                }
                 if ((pis & AHCI_PxI_ERRORS) != 0) {
                         /* Every command in flight: the port must recover. */
                         for (unsigned int i = 0; i < ap->ap_nslots; i++) {
@@ -582,6 +920,13 @@ ap_cmd(struct ahci_port *ap, uint8_t cmd, uint64_t lba, uint16_t nsec,
                 while (ap->ap_active != 0) {
                         int why = ap->ap_recpend;
 
+                        if (ap->ap_ncqerr) {
+                                /* A queued command's error, first. */
+                                spin_unlock(&ap->ap_intrlock, s);
+                                ap_ncq_recover(ap, 1);
+                                s = spin_lock(&ap->ap_intrlock);
+                                continue;
+                        }
                         if (why != 0) {
                                 /* Commands that will not finish. */
                                 spin_unlock(&ap->ap_intrlock, s);
@@ -663,6 +1008,7 @@ ahci_strategy(struct blkdev *bd, struct buf *bp)
             (write ? ATA_WRITE_DMA_EXT : ATA_READ_DMA_EXT);
         size_t nsec = bp->b_bcount / bd->bd_secsize;
         struct ahci_slot *sl;
+        uint64_t lba;
         unsigned int tag;
         uint32_t bit;
         int s;
@@ -675,7 +1021,10 @@ ahci_strategy(struct blkdev *bd, struct buf *bp)
         ap->ap_freemask &= ~bit;
         sl = &ap->ap_slot[tag];
         spin_unlock(&ap->ap_intrlock, s);
-        if (ap_build(ap, sl, cmd, (uint64_t)bp->b_blkno, (uint16_t)nsec,
+        lba = (uint64_t)bp->b_blkno;
+        if (ap->ap_ncq && blkdev_badlba_one())
+                lba = bd->bd_nsectors + 64;     /* the self-test's */
+        if (ap_build(ap, sl, cmd, lba, (uint16_t)nsec,
             bp->b_data, bp->b_bcount, write, ap->ap_ncq) != 0) {
                 ap_unbuild(ap, sl);
                 s = spin_lock(&ap->ap_intrlock);
@@ -880,8 +1229,14 @@ ahci_port_attach(struct ahci_softc *sc, unsigned int p)
                 ap->ap_ncq = 0;
                 nslots = 1;
         }
+        if (ap->ap_ncq) {
+                /* The last slot for the error log, never queued. */
+                ap->ap_rslot = &ap->ap_slot[nslots - 1];
+                ap->ap_freemask &= ~(1u << (nslots - 1));
+        }
         mrinit(&ap->ap_qlock, "ahciq");
-        sema_init(&ap->ap_free, (int)ap->ap_nslots, "ahcislot");
+        sema_init(&ap->ap_free, (int)ap->ap_nslots - (ap->ap_ncq ? 1 : 0),
+            "ahcislot");
         spinlock_init(&ap->ap_intrlock, "ahciintr");
         sv_init(&ap->ap_idlesv, "ahciidle");
         sema_init(&ap->ap_rwork, 0, "ahcirecover");
@@ -900,7 +1255,7 @@ ahci_port_attach(struct ahci_softc *sc, unsigned int p)
         }
         if (ap->ap_ncq)
                 printf("%s: %s, on port %u, NCQ %u deep\n",
-                    ap->ap_bd.bd_name, model, p, ap->ap_nslots);
+                    ap->ap_bd.bd_name, model, p, ap->ap_nslots - 1);
         else
                 printf("%s: %s, on port %u\n", ap->ap_bd.bd_name, model, p);
         return;
