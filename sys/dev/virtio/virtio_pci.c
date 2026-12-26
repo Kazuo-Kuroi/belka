@@ -210,6 +210,19 @@ virtio_pci_attach(struct pci_dev *pd)
  * it the device uses physical addresses and nothing is loaded. Returns
  * the negotiated set, or 0 if the device refused it.
  */
+/* What the device offers, before virtio_negotiate() chooses. */
+uint64_t
+virtio_offered(struct virtio_softc *sc)
+{
+        uint64_t offered;
+
+        common_write32(sc, VIRTIO_COMMON_DFSELECT, 0);
+        offered = common_read32(sc, VIRTIO_COMMON_DF);
+        common_write32(sc, VIRTIO_COMMON_DFSELECT, 1);
+        offered |= (uint64_t)common_read32(sc, VIRTIO_COMMON_DF) << 32;
+        return offered;
+}
+
 uint64_t
 virtio_negotiate(struct virtio_softc *sc, uint64_t wanted)
 {

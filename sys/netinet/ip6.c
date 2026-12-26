@@ -20,6 +20,7 @@
 #include <netinet/ip_var.h>
 #include <netinet/ip6_ext.h>
 #include <netinet/ip6_pmtu.h>
+#include <netinet/in_offload.h>
 #include <netinet/ip6_var.h>
 #include <netinet/spf_var.h>
 #include <netinet/spf_rules.h>
@@ -139,6 +140,8 @@ struct ip6_link {
         int              il_rs_heard;
         uint8_t          il_hlim;
         unsigned int     il_mtu;
+        uint32_t         il_offload;    /* DL_OFFLOAD_* its driver does */
+        uint32_t         il_tso_max;
         struct ip6_pmtu  il_pmtu;
         struct ip6_reassembly il_reass;
         int64_t          il_reass_timer;
@@ -328,9 +331,40 @@ ip6_output_frame(struct ip6_link *il, const uint8_t *mac, const uint8_t *hop,
 {
         const uint8_t *ip = mp->b_rptr;
         size_t len = MBLKL(mp), mtu, chunk;
+        int csum = (il->il_offload & DL_OFFLOAD_CSUM6) != 0;
         uint32_t id;
 
         mtu = ip6_pmtu_get(&il->il_pmtu, hop, ip, il->il_mtu);
+        /*
+         * A TCP segment marked for TSO goes whole if the driver cuts it,
+         * else is cut here (each piece made contiguous again); a partial
+         * checksum is finished here unless the driver will and the
+         * datagram is not to be fragmented.
+         */
+        if ((mp->b_offload & MSGO_TSO) != 0) {
+                if (csum && (il->il_offload & DL_OFFLOAD_TSO6) != 0 &&
+                    len <= il->il_tso_max &&
+                    (mp->b_offload & MSGO_CKPART) != 0 &&
+                    (size_t)mp->b_mss + IP6_BASELEN + 60 <= mtu) {
+                        (void)ip6_xmit(il, mac, mp, NULL);
+                        return;
+                }
+                for (mblk_t *seg = in_segment(mp, IP6_BASELEN, 1, csum),
+                    *next; seg != NULL; seg = next) {
+                        next = seg->b_next;
+                        seg->b_next = NULL;
+                        if (pullupmsg(seg, -1))
+                                ip6_output_frame(il, mac, hop, seg);
+                        else
+                                freemsg(seg);
+                }
+                return;
+        }
+        if ((mp->b_offload & MSGO_CKPART) != 0 && (!csum || len > mtu) &&
+            in_cksum_finish(mp, IP6_BASELEN, ip[6]) != 0) {
+                freemsg(mp);
+                return;
+        }
         if (len <= mtu) {
                 (void)ip6_xmit(il, mac, mp, hop);
                 return;
@@ -1278,7 +1312,8 @@ ip6_transport_valid(const mblk_t *mp, size_t off, size_t end, uint8_t proto)
 
         return ip6_transport_header(th, len, proto) &&
             (proto != IPPROTO_UDP || th[6] != 0 || th[7] != 0) &&
-            ip6_upper_cksum(mp, off, len, proto) == 0;
+            ((mp->b_offload & (MSGO_CKVALID | MSGO_CKPART)) != 0 ||
+            ip6_upper_cksum(mp, off, len, proto) == 0);
 }
 
 /* Prefer an address of the destination's scope, then an on-link match. */
@@ -1394,15 +1429,22 @@ ip6_transport_output(int proto, mblk_t *ctl, struct ip6_datagram info)
         }
         if (src != ip + 8)
                 memcpy(ip + 8, src, 16);
-        th[check] = th[check + 1] = 0;
-        sum = ip6_upper_cksum(mp, IP6_BASELEN, len, proto);
-        if (proto == IPPROTO_UDP && sum == 0)
-                sum = 0xffff;
+        /*
+         * Left partial (the folded pseudo-header sum) when it stays here
+         * or its link's driver finishes checksums; else summed now.
+         */
+        sum = in_partial(in_sum(mp, 8, 32, (uint32_t)len + proto));
         th[check] = sum >> 8;
         th[check + 1] = sum & 0xff;
+        mp->b_offload |= MSGO_CKPART;
+        if (!loop && local == NULL &&
+            (out->il_offload & DL_OFFLOAD_CSUM6) == 0)
+                (void)in_cksum_finish(mp, IP6_BASELEN, proto);
         ctl->b_cont = NULL;
         freeb(ctl);
         if (loop || local != NULL) {
+                /* A partial checksum never left memory. */
+                mp->b_offload = MSGO_CKVALID;
                 info.id_scope = local != NULL ? local->il_muxid : 0;
                 info.id_local = 1;
                 if (spf_ip6(mp, SPF_OUT, 0, NULL, IP6_BASELEN, end, proto))
@@ -1689,7 +1731,8 @@ ip6_input(struct ip6_link *il, mblk_t *mp)
         dest = ip6_dlsap(mp, ind->dl_dest_addr_offset, ind->dl_dest_addr_length,
             sizeof(*ind));
         if (mac == NULL || dest == NULL || !ip6_mac_unicast(mac) ||
-            (end = ip6_check_datagram(dp, IP6_ETHERMTU)) == 0)
+            (end = ip6_check_datagram(dp, (dp->b_offload & MSGO_TSO) != 0 ?
+            IP6_BASELEN + 65535 : IP6_ETHERMTU)) == 0)
                 return;
         ip = dp->b_rptr;
         dst = ip + 24;
@@ -1975,6 +2018,16 @@ ip6_attach(queue_t *q, mblk_t *mp, int32_t muxid, const uint8_t *addr,
         memcpy(bp->b_wptr, &bind, sizeof(bind));
         bp->b_wptr += sizeof(bind);
         (void)putnext(il->il_wq, bp);
+        /* What its driver offloads; none until it says (or if it cannot). */
+        il->il_offload = il->il_tso_max = 0;
+        if ((bp = allocb(sizeof(dl_offload_req_t), BPRI_MED)) != NULL) {
+                dl_offload_req_t off = { DL_OFFLOAD_REQ };
+
+                DB_TYPE(bp) = M_PROTO;
+                memcpy(bp->b_wptr, &off, sizeof(off));
+                bp->b_wptr += sizeof(off);
+                (void)putnext(il->il_wq, bp);
+        }
         return 0;
 }
 
@@ -2247,6 +2300,16 @@ ip6_lrput(queue_t *q, mblk_t *mp)
                         memcpy(il->il_mac, mac, ETHER_ADDRLEN);
                         ip6_join(il, IP6_JOIN_ALLNODES, ip6_allnodes);
                 }
+        } else if (prim == DL_OFFLOAD_ACK &&
+            MBLKL(mp) >= sizeof(dl_offload_ack_t)) {
+                dl_offload_ack_t ack;
+
+                memcpy(&ack, mp->b_rptr, sizeof(ack));
+                il->il_offload = ack.dl_flags &
+                    (DL_OFFLOAD_CSUM6 | DL_OFFLOAD_TSO6);
+                if ((il->il_offload & DL_OFFLOAD_CSUM6) == 0)
+                        il->il_offload = 0;
+                il->il_tso_max = ack.dl_tso_max;
         } else if (prim == DL_OK_ACK && MBLKL(mp) >= sizeof(dl_ok_ack_t)) {
                 const dl_ok_ack_t *ack = (const void *)mp->b_rptr;
 

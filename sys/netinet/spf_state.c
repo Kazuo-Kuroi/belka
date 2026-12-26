@@ -186,6 +186,9 @@ spf_segment_read(const mblk_t *mp, size_t off, size_t end, unsigned int af,
             (f->sf_phase == SPF_ESTABLISHED &&
             (seg->sg_flags & (SPF_SYN | SPF_FIN | SPF_RST)) == 0)))
                 return 1;
+        /* Ours with the checksum still to finish, or a driver checked it. */
+        if ((mp->b_offload & (MSGO_CKPART | MSGO_CKVALID)) != 0)
+                return 1;
         sum = in_sum(mp, af == 4 ? 12 : 8, af == 4 ? 8 : 32,
             (uint32_t)len + proto);
         return in_fold(in_sum(mp, off, len, sum)) == 0;

@@ -49,6 +49,18 @@ typedef int32_t         t_scalar_t;
 #define DL_GET_STATISTICS_REQ   0x34
 #define DL_GET_STATISTICS_ACK   0x35
 
+/*
+ * Belka's: which transmit and receive offloads the provider has
+ * (dl_offload_ack_t). A provider without them answers DL_ERROR_ACK.
+ */
+#define DL_OFFLOAD_REQ          0x80
+#define DL_OFFLOAD_ACK          0x81
+
+#define DL_OFFLOAD_CSUM4        0x01    /* TCP/UDP checksums over IPv4 */
+#define DL_OFFLOAD_CSUM6        0x02    /* and over IPv6 */
+#define DL_OFFLOAD_TSO4         0x04    /* TCP segmentation over IPv4 */
+#define DL_OFFLOAD_TSO6         0x08    /* and over IPv6 */
+
 /* DL_ERROR_ACK's dl_errno. */
 #define DL_BADSAP               0x00
 #define DL_BADADDR              0x01
@@ -227,6 +239,16 @@ typedef struct {
         t_uscalar_t     dl_addr_length;
         t_uscalar_t     dl_addr_offset;
 } dl_disabmulti_req_t;
+
+typedef struct {
+        t_uscalar_t     dl_primitive;
+} dl_offload_req_t;
+
+typedef struct {
+        t_uscalar_t     dl_primitive;
+        t_uscalar_t     dl_flags;       /* DL_OFFLOAD_* */
+        t_uscalar_t     dl_tso_max;     /* largest datagram it will cut */
+} dl_offload_ack_t;
 
 #define DL_INFO_REQ_SIZE        sizeof(dl_info_req_t)
 #define DL_INFO_ACK_SIZE        sizeof(dl_info_ack_t)

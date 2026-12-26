@@ -64,6 +64,13 @@ struct dlether {
          */
         void            (*de_multi)(struct dlether *,
                             const uint8_t (*)[ETHER_ADDRLEN], int, int);
+        /*
+         * Optional: the DL_OFFLOAD_* the driver does with de_output_msg
+         * (a datagram's first block says what it wants, b_offload), and
+         * the largest datagram it cuts for TSO. 0 for none.
+         */
+        uint32_t        de_offload;
+        uint32_t        de_tso_max;
         void            *de_softc;      /* the driver's */
         void            *de_strdev;     /* its device, registered */
         int             de_gone;        /* unregistered (de_lock) */
@@ -89,6 +96,18 @@ void dlether_copy_frame(uint8_t *, const uint8_t *, const struct msgb *,
  * it, from a thread that may take a mutex; it is copied.
  */
 void dlether_input(struct dlether *, const uint8_t *, size_t);
+
+/*
+ * The same for a frame in n pieces (the first holding at least the
+ * Ethernet header), len bytes in all, whose datagram carries offload
+ * (MSGO_CKVALID, MSGO_CKPART, MSGO_TSO with mss) up to IP.
+ */
+struct dlether_seg {
+        const uint8_t   *dg_buf;
+        size_t          dg_len;
+};
+void dlether_inputv(struct dlether *, const struct dlether_seg *, int,
+    size_t, unsigned int, unsigned int);
 
 /* Take the device away (detaching): 0, or EBUSY while a stream is open. */
 int dlether_unregister(struct dlether *);

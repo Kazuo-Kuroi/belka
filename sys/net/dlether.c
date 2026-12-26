@@ -119,11 +119,16 @@ de_dladdr(uint8_t *to, const uint8_t *station, uint16_t sap)
         memcpy(to + ETHER_ADDRLEN, &sap, sizeof(sap));
 }
 
-/* A DL_UNITDATA_IND for one stream: the frame's addresses, then data. */
+/*
+ * A DL_UNITDATA_IND for one stream: the frame's addresses, then its
+ * data, which starts ETHER_HDRLEN into the n pieces and runs len bytes.
+ */
 static mblk_t *
-de_unitdata_ind(const uint8_t *frame, uint16_t type, const uint8_t *data,
-    size_t len)
+de_unitdata_ind(const uint8_t *frame, uint16_t type,
+    const struct dlether_seg *segs, int n, size_t len, unsigned int offload,
+    unsigned int mss)
 {
+        size_t skip = ETHER_HDRLEN;
         dl_unitdata_ind_t ind;
         mblk_t *mp, *dp;
 
@@ -148,9 +153,24 @@ de_unitdata_ind(const uint8_t *frame, uint16_t type, const uint8_t *data,
         de_dladdr(mp->b_wptr + sizeof(ind) + DE_DLADDRLEN,
             frame + ETHER_ADDRLEN, type);
         mp->b_wptr += sizeof(ind) + 2 * DE_DLADDRLEN;
-        memcpy(dp->b_wptr, data, len);
+        for (int i = 0; i < n && (size_t)(dp->b_wptr - dp->b_rptr) < len;
+            i++) {
+                size_t m = segs[i].dg_len;
+
+                if (skip >= m) {
+                        skip -= m;
+                        continue;
+                }
+                m -= skip;
+                if (m > len - (size_t)(dp->b_wptr - dp->b_rptr))
+                        m = len - (size_t)(dp->b_wptr - dp->b_rptr);
+                memcpy(dp->b_wptr, segs[i].dg_buf + skip, m);
+                dp->b_wptr += m;
+                skip = 0;
+        }
         NP_ADD(dl_rx_copy_bytes, len);
-        dp->b_wptr += len;
+        dp->b_offload = (unsigned short)offload;
+        dp->b_mss = (unsigned short)mss;
         mp->b_cont = dp;
         return mp;
 }
@@ -158,10 +178,20 @@ de_unitdata_ind(const uint8_t *frame, uint16_t type, const uint8_t *data,
 void
 dlether_input(struct dlether *de, const uint8_t *frame, size_t len)
 {
+        struct dlether_seg seg = { frame, len };
+
+        dlether_inputv(de, &seg, 1, len, 0, 0);
+}
+
+void
+dlether_inputv(struct dlether *de, const struct dlether_seg *segs, int n,
+    size_t len, unsigned int offload, unsigned int mss)
+{
+        const uint8_t *frame = segs[0].dg_buf;
         uint16_t type;
         int group, multi, forus;
 
-        if (len < ETHER_HDRLEN)
+        if (len < ETHER_HDRLEN || n < 1 || segs[0].dg_len < ETHER_HDRLEN)
                 return;
         type = (uint16_t)(frame[12] << 8 | frame[13]);
         if (type < 0x0600)
@@ -184,8 +214,8 @@ dlether_input(struct dlether *de, const uint8_t *frame, size_t len)
                 if (!ds->ds_promisc_sap &&
                     (ds->ds_state != DL_IDLE || ds->ds_sap != type))
                         continue;
-                mp = de_unitdata_ind(frame, type, frame + ETHER_HDRLEN,
-                    len - ETHER_HDRLEN);
+                mp = de_unitdata_ind(frame, type, segs, n,
+                    len - ETHER_HDRLEN, offload, mss);
                 if (mp == NULL) {
                         NP_INC(dl_rx_drops);
                         atomic_inc_64_nv(&de->de_drops);
@@ -606,6 +636,32 @@ dlether_copy_frame(uint8_t *buf, const uint8_t *header, const mblk_t *payload,
                 memset(p, 0, (size_t)(buf + frame - p));
 }
 
+/* DL_OFFLOAD_REQ: what the driver does for a datagram. */
+static void
+de_offload(queue_t *q, mblk_t *mp)
+{
+        struct dlether_stream *ds = q->q_ptr;
+        struct dlether *de = ds->ds_de;
+        dl_offload_ack_t ack;
+        mblk_t *rp = de_reply(M_PCPROTO, sizeof(ack), DL_OFFLOAD_ACK);
+
+        if (rp == NULL) {
+                freemsg(mp);
+                return;
+        }
+        memset(&ack, 0, sizeof(ack));
+        ack.dl_primitive = DL_OFFLOAD_ACK;
+        if (de->de_output_msg != NULL) {
+                ack.dl_flags = de->de_offload;
+                ack.dl_tso_max = (ack.dl_flags &
+                    (DL_OFFLOAD_TSO4 | DL_OFFLOAD_TSO6)) != 0 ?
+                    de->de_tso_max : 0;
+        }
+        memcpy(rp->b_rptr, &ack, sizeof(ack));
+        freemsg(mp);
+        qreply(q, rp);
+}
+
 /* DL_UNITDATA_REQ: one frame out, to the address given. */
 static void
 de_unitdata(queue_t *q, mblk_t *mp)
@@ -631,14 +687,19 @@ de_unitdata(queue_t *q, mblk_t *mp)
                 de_uderror(q, mp, DL_BADADDR);
                 return;
         }
-        if (len == 0 || len > ETHER_MTU) {
-                de_uderror(q, mp, DL_BADDATA);
-                return;
-        }
         dest = mp->b_rptr + req.dl_dest_addr_offset;
         sap = ds->ds_sap;
         if (req.dl_dest_addr_length == DE_DLADDRLEN)
                 memcpy(&sap, dest + ETHER_ADDRLEN, sizeof(sap));
+        /* Larger than the link takes: only a TSO segment the driver cuts. */
+        if (len == 0 || (len > ETHER_MTU && (de->de_output_msg == NULL ||
+            (mp->b_cont->b_offload & MSGO_TSO) == 0 ||
+            len > de->de_tso_max ||
+            (de->de_offload & (sap == 0x86dd ? DL_OFFLOAD_TSO6 :
+            DL_OFFLOAD_TSO4)) == 0))) {
+                de_uderror(q, mp, DL_BADDATA);
+                return;
+        }
         frame = ETHER_HDRLEN + len;
         if (frame < ETHER_MINFRAME)
                 frame = ETHER_MINFRAME;
@@ -710,6 +771,9 @@ de_proto(queue_t *q, mblk_t *mp)
         case DL_DISABMULTI_REQ:
                 need = sizeof(dl_enabmulti_req_t);
                 break;
+        case DL_OFFLOAD_REQ:
+                need = sizeof(dl_offload_req_t);
+                break;
         case DL_SET_PHYS_ADDR_REQ:
         case DL_GET_STATISTICS_REQ:
         case DL_UDQOS_REQ:
@@ -740,6 +804,9 @@ de_proto(queue_t *q, mblk_t *mp)
                 break;
         case DL_PHYS_ADDR_REQ:
                 de_phys_addr(q, mp);
+                break;
+        case DL_OFFLOAD_REQ:
+                de_offload(q, mp);
                 break;
         default:
                 if (prim == DL_ENABMULTI_REQ || prim == DL_DISABMULTI_REQ) {

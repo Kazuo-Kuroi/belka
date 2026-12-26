@@ -11414,3 +11414,98 @@ Files written with 1 MB and 7777-byte blocks read back the same whole,
 with 3333-byte reads, and from a 12345-byte-aligned offset, on both
 block sizes. The test image's root file system is ext2, so every test
 run reads through this.
+
+## virtio-net offloads (2026-12-25)
+
+A virtio-net device behind a back end with vnet headers (tap, vhost)
+offers to finish TCP and UDP checksums, to cut large TCP segments
+(TSO), and to hand over checked frames and TCP segments merged up to
+64 KB. In a VM, the cost is per frame, so these are most of the
+network throughput there. Belka now uses them all, for IPv4 and IPv6.
+
+**Per-message marks.** A STREAMS message gains two Belka fields,
+`b_offload` and `b_mss`, on the first block of an IP datagram between
+IP and an Ethernet driver. `MSGO_CKPART`: the TCP or UDP checksum
+field holds only the folded pseudo-header sum, and whoever sends the
+datagram on finishes it. `MSGO_CKVALID`: it came in with its checksum
+known good. `MSGO_TSO`: a TCP segment larger than the path takes, to
+be cut into segments of `b_mss` data bytes. The fields are on the
+mblk, not the data block, so they follow the message through
+`pullupmsg()` and `dupb()`, and `copyb()` copies them.
+
+**Asking the driver.** IP learns what an interface's driver does with
+a Belka DLPI primitive, `DL_OFFLOAD_REQ`, answered by
+`DL_OFFLOAD_ACK` (flags for checksums and TSO over IPv4 and IPv6, and
+the largest datagram it cuts). The shared Ethernet provider answers
+from two fields its driver sets, `de_offload` and `de_tso_max`; a
+provider that does not know the primitive answers `DL_ERROR_ACK`,
+which IP takes as no offloads rather than a failed attach. IPv4 asks
+as the last step of attaching an interface; IPv6 asks after its bind.
+
+**Sending.** IP leaves a TCP or UDP checksum partial when the
+datagram stays here or leaves by an interface whose driver finishes
+checksums, and sums it otherwise. TCP, which does not know the
+interface, may hand IP a segment of several MSS (half the send
+buffer, at most 65000 bytes, in whole segments), marked for TSO. At
+the edge, where the interface is known, IP sends it whole if the
+driver cuts segments, or cuts it itself (`in_segment()`, in
+`netinet/in_offload.c`): it copies the IP and TCP headers for each
+piece, shares the data blocks, gives each its length, sequence
+number, IPv4 identifier and checksum, and keeps FIN and PSH for the
+last piece and CWR for the first, as a device does. A partial checksum
+is finished at the same place if the driver will not, or if the
+datagram is to be fragmented. Delivered here, a partial checksum
+counts as checked: the datagram never left memory. Over loopback TCP
+does not use TSO, its segments being 16 KB already, nor does a
+retransmission of one segment. A tail of less than a segment waits
+for the next turn, so Nagle's rule sees the same segments as before.
+
+**Receiving.** A checked frame skips the TCP and UDP checksum
+(and the packet filter's check on segments that open or close a
+flow). A merged TCP segment goes up as one datagram of up to 64 KB;
+IPv6 takes one larger than the link's MTU only when marked so. TCP
+acknowledges a segment of two MSS or more at once, rather than waiting
+for a second one. With forwarding on, a merged segment that leaves by
+another interface is cut to fit there instead of drawing "fragmentation
+needed".
+
+**The virtio driver.** vionet asks for `CSUM`, `HOST_TSO4/6` and
+`GUEST_CSUM`, and, when the device offers merged receive buffers,
+`MRG_RXBUF` and `GUEST_TSO4/6` (merged segments come only into those).
+Receive buffers are now a page each, as many as the ring holds; a
+frame spread over several is gathered as `dlether_inputv()` copies it
+up. A TSO frame's headers go in the transmit buffer and its data blocks
+are mapped as they are, as a chain of descriptors
+(`vq_trysubmit_chain()`); a chain with external or too many blocks is
+copied into one block first. The attach line says what the device
+gave: "checksums, TSO, large receive".
+
+The other Ethernet drivers have none of this; IP finishes checksums
+and cuts segments for them, so they see what they saw before. QEMU's
+user and socket back ends offer no offloads, so the test suites run
+the same paths they did.
+
+Two Belka VMs (4 processors each) and a Linux endpoint on taps with
+vnet headers, bridged in an unprivileged network namespace on the
+build host; tbench, 1 GB (IPv4) or 512 MB (IPv6) per run, the same
+rig on both kernels:
+
+| | Before (MB/s) | After (MB/s) |
+|---|---|---|
+| IPv4, Belka to Belka | 131 | 380 |
+| IPv4, Belka to Linux | 156 | 630–680 |
+| IPv4, Linux to Belka | 104 | 1190–1230 |
+| IPv6, Belka to Belka | 91 | 350 |
+| IPv6, Belka to Linux | 101 | 605 |
+| IPv6, Linux to Belka | 70 | 1240 |
+
+Streams carrying bytes that depend on their offset, checked by the
+reader, arrived with no bad byte in every direction, between the two
+Belkas and between Belka and Linux, over both families. Belka to
+Belka is held at about 380 MB/s by its 64 KB default send and receive
+buffers, not by the frames.
+
+Not done: no test in the suites exercises these paths, since that
+needs a tap back end; UDP segmentation; and the other drivers'
+hardware offloads (e1000g and igb have checksum offload, the I350
+TSO).

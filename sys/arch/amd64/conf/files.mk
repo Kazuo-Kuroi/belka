@@ -181,6 +181,7 @@ MI_SRCS         := sys/kern/init_main.c \
                    sys/netinet/spf_state.c \
                    sys/netinet/ip6_ext.c \
                    sys/netinet/ip6_pmtu.c \
+                   sys/netinet/in_offload.c \
                    sys/netinet/ip_reass.c \
                    sys/netinet/tcp.c \
                    sys/netinet/tpi_opt.c \

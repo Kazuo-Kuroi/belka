@@ -54,6 +54,8 @@ typedef struct msgb {
         struct datab    *b_datap;
         unsigned char   b_band;         /* priority band */
         unsigned short  b_flag;         /* MSG* */
+        unsigned short  b_offload;      /* MSGO_* (Belka's) */
+        unsigned short  b_mss;          /* with MSGO_TSO: segment size */
         struct queue    *b_queue;       /* deferred put's target (Belka's) */
 #ifdef BELKA_NET_PROFILE
         uint64_t        b_prof_put;     /* sampled syncq enqueue time */
@@ -64,6 +66,19 @@ typedef struct msgb {
 #define MSGMARK         0x01    /* last byte of the message is marked */
 #define MSGNOLOOP       0x02
 #define MSGDELIM        0x04    /* message is delimited */
+
+/*
+ * b_offload (Belka's), on the first block of an IP datagram between IP
+ * and an Ethernet driver; see doc/design/decisions.md, "virtio-net
+ * offloads". MSGO_CKPART: the TCP or UDP checksum field holds only the
+ * folded pseudo-header sum, and whoever sends the datagram on finishes
+ * it. MSGO_CKVALID: received with its TCP or UDP checksum known good.
+ * MSGO_TSO: a TCP segment larger than the path takes, to be cut into
+ * segments of b_mss data bytes on the way out.
+ */
+#define MSGO_CKPART     0x01
+#define MSGO_CKVALID    0x02
+#define MSGO_TSO        0x04
 
 /* Message types; QPCTL and above are high priority. */
 #define M_DATA          0x00

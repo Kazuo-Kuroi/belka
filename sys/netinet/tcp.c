@@ -69,6 +69,7 @@
 #define TCP6_MSS        1220    /* fits the IPv6 minimum MTU */
 #define TCP_LOMSS       16344   /* over loopback: a 16 KB datagram */
 #define TCP_SNDBUF      65536
+#define TCP_TSO_MAX     65000   /* data in one TSO segment, at most */
 #define TCP_RCVBUF      131072  /* a window past 64 KB needs scaling */
 #define TCP_MAXRCVBUF   262144
 #define TCP_RCVWSCALE   3       /* ours: 65535 << 3 covers TCP_MAXRCVBUF */
@@ -770,13 +771,14 @@ tcp_sndwin(const struct tcb *tc, const struct tcp_seg *sg)
 
 /*
  * A segment, by way of IP: data (freed) after the header, opt (optlen
- * bytes, a multiple of 4) among its options.
+ * bytes, a multiple of 4) among its options. With more than mss bytes
+ * of data it is marked to be cut into segments of mss (TSO).
  */
 static void
-tcp_xmit(struct tcp_stack *stack, const struct tcp_addr *src,
+tcp_xmit_mss(struct tcp_stack *stack, const struct tcp_addr *src,
     const struct tcp_addr *dst, in_port_t sport, in_port_t dport,
     uint32_t seq, uint32_t ack, uint8_t flags, uint32_t win,
-    const uint8_t *opt, size_t optlen, mblk_t *data)
+    const uint8_t *opt, size_t optlen, mblk_t *data, uint32_t mss)
 {
         size_t hlen = stack == &tcp6 ? IP6_BASELEN : IP_MINHLEN;
         size_t hl = hlen + TCP_HLEN + optlen;
@@ -808,6 +810,11 @@ tcp_xmit(struct tcp_stack *stack, const struct tcp_addr *src,
                 memcpy(th + TCP_HLEN, opt, optlen);
         hp->b_wptr += hl;
         hp->b_cont = data;
+        /* More than a segment: IP or the driver cuts it (TSO). */
+        if (mss != 0 && msgdsize(data) > mss) {
+                hp->b_offload = MSGO_TSO;
+                hp->b_mss = (unsigned short)mss;
+        }
         if (stack == &tcp6) {
                 uint8_t *ip = hp->b_rptr;
                 size_t len = TCP_HLEN + optlen + msgdsize(data);
@@ -852,6 +859,35 @@ tcp_xmit(struct tcp_stack *stack, const struct tcp_addr *src,
         }
 #endif
         (void)putnext(stack->st_lower, hp);
+}
+
+static void
+tcp_xmit(struct tcp_stack *stack, const struct tcp_addr *src,
+    const struct tcp_addr *dst, in_port_t sport, in_port_t dport,
+    uint32_t seq, uint32_t ack, uint8_t flags, uint32_t win,
+    const uint8_t *opt, size_t optlen, mblk_t *data)
+{
+        tcp_xmit_mss(stack, src, dst, sport, dport, seq, ack, flags, win,
+            opt, optlen, data, 0);
+}
+
+/*
+ * The most data one segment of tc's carries: its MSS, or as TSO, half
+ * the send buffer up to TCP_TSO_MAX, in whole segments. Not over
+ * loopback, whose segments are large already, nor for a retransmission
+ * of one segment.
+ */
+static uint32_t
+tcp_sendseg(const struct tcb *tc)
+{
+        uint32_t mss = tc->tc_mss, max = tc->tc_opt.to_sndbuf / 2;
+
+        if ((tc->tc_flags & TF_ONESEG) != 0 || mss >= TCP_LOMSS)
+                return mss;
+        if (max > TCP_TSO_MAX)
+                max = TCP_TSO_MAX;
+        max -= max % mss;
+        return max > mss ? max : mss;
 }
 
 /* len bytes of tc's send queue from off, in a new segment payload. */
@@ -932,9 +968,9 @@ tcp_send(struct tcb *tc, uint32_t seq, uint8_t flags, mblk_t *data)
         if ((flags & TH_ACK) != 0 && win > 0 &&
             SEQ_GT(tc->tc_rcv_nxt + win, tc->tc_rcv_adv))
                 tc->tc_rcv_adv = tc->tc_rcv_nxt + win;
-        tcp_xmit(tc->tc_stack, &tc->tc_laddr, &tc->tc_faddr, tc->tc_lport,
+        tcp_xmit_mss(tc->tc_stack, &tc->tc_laddr, &tc->tc_faddr, tc->tc_lport,
             tc->tc_fport, seq, (flags & TH_ACK) != 0 ? tc->tc_rcv_nxt : 0, flags, field,
-            opt, optlen, data);
+            opt, optlen, data, tc->tc_mss);
         if ((flags & TH_ACK) != 0) {
                 /* Whatever ACK was owed, or held, has gone with this. */
                 tc->tc_flags &= ~(TF_ACKNOW | TF_DELACK);
@@ -999,8 +1035,14 @@ tcp_output_segments(struct tcb *tc)
 #endif
                 if (len > avail)
                         len = avail;
+                /*
+                 * Whole segments in one go (TSO); a tail of less than a
+                 * segment waits for the next turn, and Nagle's rule.
+                 */
+                if (len > tcp_sendseg(tc))
+                        len = tcp_sendseg(tc);
                 if (len > tc->tc_mss)
-                        len = tc->tc_mss;
+                        len -= len % tc->tc_mss;
                 fin = tc->tc_fin && off <= tc->tc_sndcc &&
                     off + len == tc->tc_sndcc;
                 /*
@@ -1794,6 +1836,9 @@ tcp_conn_input(struct tcb *tc, struct tcp_seg *sg, mblk_t *data)
                         if (tcp_ooo_drain(tc))
                                 fin = 1;
                         tc->tc_flags |= TF_ACKNOW;
+                } else if (sg->ts_len >= 2 * tcp_connmss(tc)) {
+                        /* Two segments' worth, merged by the driver. */
+                        tc->tc_flags |= TF_ACKNOW;
                 } else {
                         tcp_delack(tc);
                 }
@@ -1867,8 +1912,9 @@ tcp_input_segment(mblk_t *mp, struct tcp_stack *stack, size_t hlen,
 
                 sg.ts_src.ta_ip.v4 = ip->ip_src;
                 sg.ts_dst.ta_ip.v4 = ip->ip_dst;
-                if (in_fold(in_sum(mp, hlen, len - hlen, in_pseudo(ip->ip_src,
-                    ip->ip_dst, IPPROTO_TCP, len - hlen))) != 0 ||
+                if (((mp->b_offload & (MSGO_CKVALID | MSGO_CKPART)) == 0 &&
+                    in_fold(in_sum(mp, hlen, len - hlen, in_pseudo(ip->ip_src,
+                    ip->ip_dst, IPPROTO_TCP, len - hlen))) != 0) ||
                     ip->ip_dst == INADDR_BROADCAST ||
                     ip->ip_src == INADDR_ANY || ip->ip_src == INADDR_BROADCAST)
                         goto drop;

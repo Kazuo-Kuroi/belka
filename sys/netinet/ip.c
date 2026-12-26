@@ -33,6 +33,7 @@
 #include <net/net_profile.h>
 
 #include <netinet/in.h>
+#include <netinet/in_offload.h>
 #include <netinet/ip.h>
 #include <netinet/ip_var.h>
 #include <netinet/spf_var.h>
@@ -500,13 +501,67 @@ ip_fragment(struct ip_if *ifp, int bcast, in_addr_t hop, mblk_t *mp)
         freemsg(mp);
 }
 
+/*
+ * Out by ifp. A TCP segment marked for TSO goes whole if the driver
+ * cuts it, else is cut here; a partial checksum is left for the driver
+ * if it finishes them and the datagram is not to be fragmented, else
+ * finished here. Then fragments if it must.
+ */
 static void
 ip_send_out(struct ip_if *ifp, int bcast, in_addr_t hop, mblk_t *mp)
 {
-        if (msgdsize(mp) > ifp->if_mtu)
+        size_t len = msgdsize(mp);
+        int csum = (ifp->if_offload & DL_OFFLOAD_CSUM4) != 0;
+
+        if ((mp->b_offload & MSGO_TSO) != 0) {
+                struct ip *ip = (struct ip *)mp->b_rptr;
+
+                if (csum && (ifp->if_offload & DL_OFFLOAD_TSO4) != 0 &&
+                    len <= ifp->if_tso_max && !bcast &&
+                    (mp->b_offload & MSGO_CKPART) != 0) {
+                        ip_hop(ifp, bcast, hop, mp);
+                        return;
+                }
+                for (mblk_t *seg = in_segment(mp, IP_HLEN(ip), 0, csum),
+                    *next; seg != NULL; seg = next) {
+                        next = seg->b_next;
+                        seg->b_next = NULL;
+                        ip_send_out(ifp, bcast, hop, seg);
+                }
+                return;
+        }
+        if ((mp->b_offload & MSGO_CKPART) != 0 &&
+            (!csum || len > ifp->if_mtu)) {
+                struct ip *ip = (struct ip *)mp->b_rptr;
+
+                if (in_cksum_finish(mp, IP_HLEN(ip), ip->ip_p) != 0) {
+                        ifp->if_drops++;
+                        freemsg(mp);
+                        return;
+                }
+        }
+        if (len > ifp->if_mtu)
                 ip_fragment(ifp, bcast, hop, mp);
         else
                 ip_hop(ifp, bcast, hop, mp);
+}
+
+/*
+ * Whether a datagram of ours to dst may leave its TCP or UDP checksum
+ * partial: it stays here, or leaves by an interface whose driver
+ * finishes checksums.
+ */
+static int
+ip_partial_ok(in_addr_t dst)
+{
+        struct ip_rt *rt;
+
+        if (ip_ours(dst) == 1)
+                return 1;
+        if (dst == INADDR_BROADCAST || (rt = ip_route(dst)) == NULL)
+                return 0;
+        return (rt->rt_if->if_flags & IPIF_LOOPBACK) != 0 ||
+            (rt->rt_if->if_offload & DL_OFFLOAD_CSUM4) != 0;
 }
 
 /*
@@ -609,14 +664,17 @@ ip_send(mblk_t *mp)
                     pullupmsg(mp, (ssize_t)(hlen + off + 2))) {
                         ip = (struct ip *)mp->b_rptr;
                         th = mp->b_rptr + hlen;
-                        th[off] = th[off + 1] = 0;
-                        sum = in_fold(in_sum(mp, hlen, len - hlen,
-                            in_pseudo(ip->ip_src, ip->ip_dst, proto,
-                            len - hlen)));
-                        if (sum == 0 && proto == IPPROTO_UDP)
-                                sum = 0xffff;   /* 0: no checksum at all */
+                        /*
+                         * Left partial (the folded pseudo-header sum) for
+                         * the driver or for us to finish, or summed now.
+                         */
+                        sum = in_partial(in_pseudo(ip->ip_src, ip->ip_dst,
+                            proto, len - hlen));
                         th[off] = (uint8_t)(sum >> 8);
                         th[off + 1] = (uint8_t)sum;
+                        mp->b_offload |= MSGO_CKPART;
+                        if (!ip_partial_ok(ip->ip_dst))
+                                (void)in_cksum_finish(mp, hlen, proto);
                 }
         }
         ip_output(mp);
@@ -832,6 +890,11 @@ ip_local(mblk_t *mp, int bcast)
         struct ip *ip = (struct ip *)mp->b_rptr;
         int proto = ip->ip_p, taken = 0;
 
+        /* A partial checksum never left memory: as good as checked. */
+        if ((mp->b_offload & MSGO_CKPART) != 0)
+                mp->b_offload = MSGO_CKVALID;
+        mp->b_offload &= (unsigned short)~MSGO_TSO;
+
         for (struct ip_upper *iu = ip_uppers; iu != NULL; iu = iu->iu_next) {
                 mblk_t *dp;
 
@@ -893,8 +956,11 @@ ip_forward(struct ip_if *inif, mblk_t *mp, int group)
         }
         out = rt->rt_if;
         hop = rt->rt_gateway != 0 ? rt->rt_gateway : dst;
+        /* A large received TCP segment is cut to fit, not refused. */
         needfrag = msgdsize(mp) > out->if_mtu &&
-            (ntohs(ip->ip_off) & IP_DF) != 0;
+            (ntohs(ip->ip_off) & IP_DF) != 0 &&
+            ((mp->b_offload & MSGO_TSO) == 0 || ip->ip_p != IPPROTO_TCP ||
+            (size_t)mp->b_mss + IP_HLEN(ip) + 60 > out->if_mtu);
         if (!spf_ip4_forward(mp, inif->if_ip->il_muxid, inif->if_name,
             out->if_ip->il_muxid, out->if_name, !needfrag))
                 goto blocked;
@@ -1094,9 +1160,32 @@ ip_dlpi(struct ip_lower *il, mblk_t *mp)
                 if (ifp != NULL)
                         ip_attach_step(ifp);
                 break;
+        case DL_OFFLOAD_ACK:
+                if (ifp != NULL && MBLKL(mp) >= sizeof(dl_offload_ack_t)) {
+                        dl_offload_ack_t ack;
+
+                        memcpy(&ack, mp->b_rptr, sizeof(ack));
+                        ifp->if_offload = ack.dl_flags &
+                            (DL_OFFLOAD_CSUM4 | DL_OFFLOAD_TSO4);
+                        if ((ifp->if_offload & DL_OFFLOAD_CSUM4) == 0)
+                                ifp->if_offload = 0;
+                        ifp->if_tso_max = ack.dl_tso_max;
+                        ip_attach_step(ifp);
+                }
+                break;
         case DL_ERROR_ACK:
-                if (ifp != NULL && ifp->if_attaching != 0)
-                        ip_if_detach(ifp, NULL);
+                if (ifp != NULL && ifp->if_attaching != 0) {
+                        dl_error_ack_t err;
+
+                        /* A provider without offloads: none, not failure. */
+                        memset(&err, 0, sizeof(err));
+                        memcpy(&err, mp->b_rptr, MBLKL(mp) < sizeof(err) ?
+                            MBLKL(mp) : sizeof(err));
+                        if (err.dl_error_primitive == DL_OFFLOAD_REQ)
+                                ip_attach_step(ifp);
+                        else
+                                ip_if_detach(ifp, NULL);
+                }
                 break;
         case DL_UDERROR_IND:
                 if (ifp != NULL)
@@ -1143,7 +1232,7 @@ ip_ifattach(queue_t *q, mblk_t *mp, const struct ip_ifattach *ia)
         ipl->il_if = arpl->il_if = ifp;
         ipl->il_kind = IL_IP;
         arpl->il_kind = IL_ARP;
-        ifp->if_attaching = 3;          /* the address and two binds */
+        ifp->if_attaching = 4;  /* the address, two binds, the offloads */
         ifp->if_ioc = mp;
         ifp->if_iocq = q;
         ifp->if_next = ip_ifs;
@@ -1157,6 +1246,11 @@ ip_ifattach(queue_t *q, mblk_t *mp, const struct ip_ifattach *ia)
         ip_dlpi_send(ipl, &bind, sizeof(bind));
         bind.dl_sap = ETHERTYPE_ARP;
         ip_dlpi_send(arpl, &bind, sizeof(bind));
+        {
+                dl_offload_req_t off = { DL_OFFLOAD_REQ };
+
+                ip_dlpi_send(ipl, &off, sizeof(off));
+        }
         return 0;
 }
 

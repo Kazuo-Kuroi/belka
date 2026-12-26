@@ -57,6 +57,8 @@ struct ip_if {
         in_addr_t       if_mask;
         uint32_t        if_flags;       /* IPIF_* */
         uint32_t        if_mtu;
+        uint32_t        if_offload;     /* DL_OFFLOAD_* its driver does */
+        uint32_t        if_tso_max;     /* largest datagram it cuts */
         uint8_t         if_hwaddr[IP_HWADDRLEN];
         struct ip_lower *if_ip;
         struct ip_lower *if_arp;

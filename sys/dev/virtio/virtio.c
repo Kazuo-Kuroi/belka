@@ -337,6 +337,18 @@ vq_trysubmit(struct virtqueue *vq, const struct vq_seg *segs, int nout,
         return vq_submit1(vq, segs, nout, nin, cookie, 0, 1, 0);
 }
 
+/*
+ * Nonblocking and batched, nout readable segments as a chain of direct
+ * descriptors, one per page each touches: 0, 1 if there is no room now,
+ * or -1.
+ */
+int
+vq_trysubmit_chain(struct virtqueue *vq, const struct vq_seg *segs, int nout,
+    void *cookie, unsigned int batch)
+{
+        return vq_submit1(vq, segs, nout, 0, cookie, 0, batch, 0);
+}
+
 /* Nonblocking and batched. Two buffers require one indirect ring entry. */
 int
 vq_trysubmit_batch_notify(struct virtqueue *vq, const struct vq_seg *segs,

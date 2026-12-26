@@ -698,7 +698,9 @@ udp_input(mblk_t *mp)
                 (void)adjmsg(mp, -(ssize_t)(len - hlen - ulen));
         src.sin.sin_addr.s_addr = ip->ip_src;
         dst.sin.sin_addr.s_addr = ip->ip_dst;
-        if ((uh[6] != 0 || uh[7] != 0) && in_fold(in_sum(mp, hlen, ulen,
+        if ((uh[6] != 0 || uh[7] != 0) &&
+            (mp->b_offload & (MSGO_CKVALID | MSGO_CKPART)) == 0 &&
+            in_fold(in_sum(mp, hlen, ulen,
             in_pseudo(ip->ip_src, ip->ip_dst, IPPROTO_UDP, ulen))) != 0)
                 goto drop;
         memcpy(&src.sin.sin_port, uh, 2);

@@ -86,6 +86,7 @@ struct virtio_softc {
 };
 
 /* Transport operations, for drivers. */
+uint64_t virtio_offered(struct virtio_softc *);
 uint64_t virtio_negotiate(struct virtio_softc *, uint64_t);
 int virtio_has_feature(const struct virtio_softc *, int);
 struct virtqueue *virtio_alloc_vq(struct virtio_softc *, int, int,
@@ -102,6 +103,8 @@ int vq_init(struct virtqueue *, int);
 void vq_alloc_indirect(struct virtqueue *);
 int vq_submit(struct virtqueue *, const struct vq_seg *, int, int, void *);
 int vq_trysubmit(struct virtqueue *, const struct vq_seg *, int, int, void *);
+int vq_trysubmit_chain(struct virtqueue *, const struct vq_seg *, int,
+    void *, unsigned int);
 int vq_trysubmit_batch_notify(struct virtqueue *, const struct vq_seg *, int,
     void *, unsigned int);
 unsigned int vq_submit_rx_batch(struct virtqueue *, const struct vq_rxbuf *,

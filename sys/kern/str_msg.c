@@ -47,6 +47,8 @@ mblk_new(dblk_t *db, int km)
         mp->b_datap = db;
         mp->b_band = 0;
         mp->b_flag = 0;
+        mp->b_offload = 0;
+        mp->b_mss = 0;
         mp->b_queue = NULL;
         return mp;
 }
@@ -185,6 +187,8 @@ copyb(mblk_t *mp)
         nmp->b_datap->db_type = mp->b_datap->db_type;
         nmp->b_band = mp->b_band;
         nmp->b_flag = mp->b_flag;
+        nmp->b_offload = mp->b_offload;
+        nmp->b_mss = mp->b_mss;
         nmp->b_rptr = nmp->b_datap->db_base + off;
         nmp->b_wptr = nmp->b_rptr + MBLKL(mp);
         if (MBLKL(mp) != 0)
