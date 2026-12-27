@@ -197,7 +197,10 @@ $(SYS_DIR)/ukiyoe-open: $(UK_OBJ)/src/desktop/ukiyoe_open.o \
 
 # The gallery: every widget, through the C++ binding.
 UK_CXX          := build/toolchain-cross/bin/x86_64-unknown-belka-g++
-UK_CXX_STAMP    := build/toolchain-cross-gcc/runtime.stamp
+# The installed runtime, which no rule makes: an image build must not
+# start the compiler's (make cross-compiler does that).
+UK_CXX_STAMP    := build/toolchain-cross/x86_64-unknown-belka/lib/$\
+                   libstdc++.so.6
 ifneq ($(wildcard $(UK_CXX_STAMP)),)
 UK_PROGS        += $(SYS_DIR)/ukiyoe-gallery
 $(SYS_DIR)/ukiyoe-gallery: $(UK)/examples/gallery.cpp \

@@ -11990,6 +11990,15 @@ server.
 module that throw to and through a program, and catches all three
 exceptions there, natively on Belka.
 
+**CMake** was built again (4.5.1_2) on Belka. It needs `libstdc++.so.6`,
+`libgcc_s.so.1` and `libc.so.1`, all of them world's, and configured,
+built and ran a C++ project with a shared library that throws into the
+program.
+
+**Images do not build the compiler.** They depend on the installed
+`libstdc++.so.6`, which no rule makes, not on the runtime's stamp: that
+has a rule, reached from mlibc, so a change to libc made every image
+build (and even `make -n`, whose `+` recipes run) build GCC again.
+
 **Not yet:** GCC's own test suites, and a native three-stage bootstrap
-with these changes. The ports built before (CMake) keep their static
-runtime until they are built again.
+with these changes.
