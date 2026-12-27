@@ -36,7 +36,10 @@
  * must go out as 0xffff. A TSO frame is copied into as many slots as it
  * takes, after its context; the I219 has no TSO here. A frame's slots are
  * reclaimed together once its last is done (e1k_txlast). Received TCP
- * and UDP checksums the device checked (RXCSUM) go up marked so.
+ * and UDP checksums the device checked (RXCSUM) go up marked so. The
+ * pieces of a segment IP cut (MSGO_MORE) are queued and told to the
+ * device with one tail write, up to E1K_TXHOLD of them; the thread
+ * tells it of any still held when it runs.
  *
  * Interrupts are MSI-X on the 82574, all causes on vector 0 (IVAR), MSI
  * on the I219, and INTx on the 8254x, routed by the ACPI _PRT
@@ -93,6 +96,7 @@
 
 #define E1000_NDESC     256             /* per ring: a page of them */
 #define E1000_TSO_MAX   65535           /* bytes of IP datagram */
+#define E1K_TXHOLD      64              /* frames held for MSGO_MORE */
 #define E1000_BUFSZ     2048
 #define E1000_MAXUNITS  8
 #define E1000_REGSIZE   0x20000         /* BAR 0 */
@@ -163,6 +167,7 @@ struct e1000g_softc {
         unsigned int    e1k_txnext;     /* the next to fill */
         unsigned int    e1k_txfree;     /* slots free */
         unsigned int    e1k_txclean;    /* the oldest not reclaimed */
+        unsigned int    e1k_txheld;     /* queued, not yet told (MSGO_MORE) */
         uint16_t        e1k_txlast[E1000_NDESC];  /* a frame's last slot */
 
         struct spinlock e1k_intrlock;
@@ -278,6 +283,7 @@ e1k_txkick(struct e1000g_softc *sc)
         uint64_t start = NP_START(tx_submit);
 
         NP_INC(tx_kicks);
+        sc->e1k_txheld = 0;
         e1k_write(sc, E1000_TDT, sc->e1k_txnext);
         NP_END(tx_submit, start);
 }
@@ -452,6 +458,8 @@ e1k_output_msg(struct dlether *de, const uint8_t *header, mblk_t **payload,
         if (sc->e1k_txfree < need)
                 e1k_txreclaim(sc);
         if (sc->e1k_txfree < need) {
+                if (sc->e1k_txheld != 0)
+                        e1k_txkick(sc);
                 spin_unlock(&sc->e1k_txlock, s);
                 return -1;
         }
@@ -578,9 +586,16 @@ e1k_output_msg(struct dlether *de, const uint8_t *header, mblk_t **payload,
             E1000_NDESC);
         sc->e1k_txnext = (first + n) % E1000_NDESC;
         sc->e1k_txfree -= need;
-        /* The descriptors before the tail that hands them over. */
+        /*
+         * The descriptors before the tail that hands them over. A frame
+         * with more to follow waits for them, up to E1K_TXHOLD frames
+         * and while the ring has room: each tail write costs a trip to
+         * the device, which a virtual one serves on the spot.
+         */
         membar_producer();
-        e1k_txkick(sc);
+        if ((off & MSGO_MORE) == 0 || ++sc->e1k_txheld >= E1K_TXHOLD ||
+            sc->e1k_txfree < E1000_NDESC / 4)
+                e1k_txkick(sc);
         if (sc->e1k_txfree < E1000_NDESC / 4)
                 e1k_txreclaim(sc);
         spin_unlock(&sc->e1k_txlock, s);
@@ -856,11 +871,13 @@ e1k_thread(void *arg)
                 if (report)
                         e1k_report(sc);
                 e1k_rxdrain(sc);
-                if ((causes & (E1000_INT_TXDW | E1000_INT_TXQ0)) != 0) {
-                        s = spin_lock(&sc->e1k_txlock);
+                s = spin_lock(&sc->e1k_txlock);
+                /* Frames held for a follower that never came. */
+                if (sc->e1k_txheld != 0)
+                        e1k_txkick(sc);
+                if ((causes & (E1000_INT_TXDW | E1000_INT_TXQ0)) != 0)
                         e1k_txreclaim(sc);
-                        spin_unlock(&sc->e1k_txlock, s);
-                }
+                spin_unlock(&sc->e1k_txlock, s);
         }
 }
 

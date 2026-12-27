@@ -74,11 +74,15 @@ typedef struct msgb {
  * folded pseudo-header sum, and whoever sends the datagram on finishes
  * it. MSGO_CKVALID: received with its TCP or UDP checksum known good.
  * MSGO_TSO: a TCP segment larger than the path takes, to be cut into
- * segments of b_mss data bytes on the way out.
+ * segments of b_mss data bytes on the way out. MSGO_MORE: another frame
+ * follows at once (a piece of a segment IP cut), so a driver may queue
+ * this one without telling the device yet; whatever it sends next tells
+ * the device about both.
  */
 #define MSGO_CKPART     0x01
 #define MSGO_CKVALID    0x02
 #define MSGO_TSO        0x04
+#define MSGO_MORE       0x08
 
 /* Message types; QPCTL and above are high priority. */
 #define M_DATA          0x00

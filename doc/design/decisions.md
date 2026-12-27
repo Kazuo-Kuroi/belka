@@ -11824,3 +11824,36 @@ the written pages allocated, on 4 KB and 1 KB block file systems; both
 were clean under `e2fsck`.
 
 dosfs still has no shared writable mappings.
+
+## One tail write per cut segment (2026-12-27)
+
+QEMU's 82540 sent IPv6 at about 20 MB/s, a fifth of its IPv4 rate. It
+has no IPv6 segmentation offload (turning it on hangs the transmitter),
+so IP cuts each large TCP segment into 1440-byte frames itself, and
+e1000g wrote the transmit tail register once per frame. The network
+profiler, which samples one call in 64, showed each tail write taking
+about 38 µs: QEMU's model sends the frames on the spot, inside the
+write, and 250,000 of them made up nearly all of the sender's time.
+
+- **`MSGO_MORE`.** A new message offload bit says that another frame
+  follows at once. IP's cutting loops (`ip.c`, `ip6.c`) set it on every
+  piece of a cut segment but the last.
+- **e1000g holds the tail write.** A frame marked `MSGO_MORE` is queued
+  without telling the device, up to `E1K_TXHOLD` (64) frames and while
+  a quarter of the ring is free; the next frame without the bit tells
+  the device about all of them in one write. If the last piece never
+  arrives (dropped on the way), a full ring, or the device's thread
+  running for any reason, tells the device instead; a TCP stream would
+  otherwise retransmit it. Other drivers ignore the bit.
+
+Measured on the two-VM tap rig, MB/s; every checked stream arrived with
+no bad bytes:
+
+| 82540 | Before | After |
+|---|---|---|
+| IPv6, Belka to Belka | 20 | 57–59 |
+| IPv6, Belka to Linux | 22–25 | 69–74 |
+
+Tail writes for a 256 MB IPv6 send and receive fell from about 250,000
+to 50,000. IPv4 on the 82540, and both families on the 82574 and 82576,
+which segment in hardware, are unchanged.

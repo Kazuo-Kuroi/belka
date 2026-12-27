@@ -353,6 +353,8 @@ ip6_output_frame(struct ip6_link *il, const uint8_t *mac, const uint8_t *hop,
                     *next; seg != NULL; seg = next) {
                         next = seg->b_next;
                         seg->b_next = NULL;
+                        if (next != NULL)
+                                seg->b_offload |= MSGO_MORE;
                         if (pullupmsg(seg, -1))
                                 ip6_output_frame(il, mac, hop, seg);
                         else

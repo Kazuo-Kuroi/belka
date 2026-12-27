@@ -526,6 +526,8 @@ ip_send_out(struct ip_if *ifp, int bcast, in_addr_t hop, mblk_t *mp)
                     *next; seg != NULL; seg = next) {
                         next = seg->b_next;
                         seg->b_next = NULL;
+                        if (next != NULL)
+                                seg->b_offload |= MSGO_MORE;
                         ip_send_out(ifp, bcast, hop, seg);
                 }
                 return;
