@@ -6,3 +6,7 @@ belka-crtbegin.o: $(srcdir)/config/belka/crtbegin.S
 	$(crt_compile) -DBELKA_CRT_ARRAYS_ONLY -c $<
 belka-crtend.o: $(srcdir)/config/belka/crtend.S
 	$(crt_compile) -c $<
+# libgcc_s.so.1 is linked by illumos ld, which takes the version script
+# as a mapfile (System V's version syntax) and wants -h for the soname.
+SHLIB_LDFLAGS = -Wl,-h,$(SHLIB_SONAME) -Wl,-z,text -Wl,-z,defs \
+	-Wl,-M,$(SHLIB_MAP)

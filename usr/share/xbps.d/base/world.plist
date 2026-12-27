@@ -34,12 +34,16 @@ with no version of its own has the base's.
 		<string>samurai-1.3_1</string>
 		<string>muon-0.7.1_1</string>
 		<string>tzdata-2026f_1</string>
+		<string>libgcc-14.2.0_1</string>
+		<string>libstdc++-14.2.0_1</string>
 	</array>
 	<key>shlib-provides</key>
 	<array>
 		<string>libc.so.1</string>
 		<string>libcurses.so.1</string>
+		<string>libgcc_s.so.1</string>
 		<string>libmagic.so.1</string>
+		<string>libstdc++.so.6</string>
 		<string>libterminfo.so.1</string>
 	</array>
 </dict>

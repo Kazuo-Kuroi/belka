@@ -13,6 +13,9 @@
  *     a folder of root's own, mode 0700;
  *   - ukiyoe-hello connects there, draws and presents 30 frames, each
  *     paced by the server, which the driver's presents pace, and ends;
+ *   - ukiyoe-gallery, the C++ binding's example on the shared C++
+ *     runtime, when the image has it, opens its window, sets a slider
+ *     and ends (--selftest);
  *   - a program the server starts (--exec) is reaped when it exits, its
  *     process descriptor saying so, and its status logged;
  *   - a second server cannot have the display (the driver's one client);
@@ -195,6 +198,7 @@ main(void)
             "--display", "/tmp/ukt2.sock", NULL };
         char *hello[] = { "/usr/bin/ukiyoe-hello", "--animate", "--frames",
             "30", NULL };
+        char *gallery[] = { "/usr/bin/ukiyoe-gallery", "--selftest", NULL };
         struct stat sb;
         pid_t drv, srv = -1, two, cli;
         int kbd = -1, r, w, h, colours;
@@ -226,6 +230,13 @@ main(void)
         CHECK(cli > 0 && (r = reap(cli, 30000)) == 0);
         if (cli > 0 && r < 0)
                 stop(cli);
+        if (stat(gallery[0], &sb) == 0) {
+                cli = start(gallery, LOG);
+                CHECK(cli > 0 && (r = reap(cli, 30000)) == 0);
+                if (cli > 0 && r < 0)
+                        stop(cli);
+                CHECK(logged("ukiyoe-gallery: selftest ok", 0));
+        }
 
         /* The display is the first server's: a second (on a socket of
          * its own) is refused it. */

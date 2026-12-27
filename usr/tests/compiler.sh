@@ -325,6 +325,79 @@ int main()
 CPP
 status "native C++ thread compile" 0 g++ -std=c++17 -pthread compiler-thread.cc -o compiler-thread
 check "native C++ thread TLS" 'thread TLS 8 7' ./compiler-thread
+echo "compilertest: shared C++ runtime"
+# With a static runtime each shared object had its own unwinder, so an
+# exception could not leave the object that threw it.
+cat > compiler-cxxlib.cc <<'CPP'
+#include <stdexcept>
+#include <string>
+void cxxlib_throw(const std::string &why)
+{
+        throw std::runtime_error("from library: " + why);
+}
+void cxxlib_call(void (*fn)())
+{
+        try {
+                fn();
+        } catch (const std::logic_error &e) {
+                throw std::runtime_error(std::string("rethrown: ") +
+                    e.what());
+        }
+}
+CPP
+cat > compiler-cxxmod.cc <<'CPP'
+#include <stdexcept>
+extern "C" void cxxmod_throw() { throw std::out_of_range("module"); }
+CPP
+cat > compiler-cxxmain.cc <<'CPP'
+#include <cstdio>
+#include <dlfcn.h>
+#include <stdexcept>
+#include <string>
+void cxxlib_throw(const std::string &);
+void cxxlib_call(void (*)());
+static void thrower() { throw std::invalid_argument("main"); }
+int main()
+{
+        int caught = 0;
+        try {
+                cxxlib_throw("one");
+        } catch (const std::runtime_error &e) {
+                std::printf("%s\n", e.what());
+                caught++;
+        }
+        try {
+                cxxlib_call(thrower);
+        } catch (const std::exception &e) {
+                std::printf("%s\n", e.what());
+                caught++;
+        }
+        void *h = dlopen("./libcxxmod.so", RTLD_NOW);
+        if (h == NULL) {
+                std::printf("dlopen: %s\n", dlerror());
+                return 1;
+        }
+        void (*fn)() = reinterpret_cast<void (*)()>(dlsym(h,
+            "cxxmod_throw"));
+        try {
+                fn();
+        } catch (const std::out_of_range &e) {
+                std::printf("%s\n", e.what());
+                caught++;
+        }
+        dlclose(h);
+        return caught != 3;
+}
+CPP
+status "C++ shared library" 0 g++ -shared -fPIC -O2 compiler-cxxlib.cc \
+    -o libcxxlib.so
+status "C++ loadable module" 0 g++ -shared -fPIC -O2 compiler-cxxmod.cc \
+    -o libcxxmod.so
+status "C++ program over a C++ library" 0 g++ -O2 compiler-cxxmain.cc \
+    -L"$PWD" -Wl,-R,"$PWD" -lcxxlib -o compiler-cxxmain
+check "C++ exceptions across shared objects" 'from library: one
+rethrown: main
+module' ./compiler-cxxmain
 echo "compilertest: multiprecision libraries and diagnostics"
 cat > compiler-search.c <<'C'
 int belka_search_order(void) { return 42; }

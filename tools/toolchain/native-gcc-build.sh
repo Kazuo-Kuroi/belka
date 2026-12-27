@@ -24,7 +24,9 @@ if [ ! -f Makefile ]; then
             --target=x86_64-unknown-belka --prefix=/usr --with-sysroot=/ \
             --with-as=/usr/bin/as --with-ld=/usr/bin/ld \
             --enable-languages=c,c++ --enable-bootstrap --disable-multilib \
-            --disable-shared --disable-nls --disable-lto --disable-libsanitizer \
+            --enable-shared --enable-symvers=no --disable-nls --disable-lto \
+            LDFLAGS_FOR_TARGET=-Wl,-z,ignore \
+            --disable-libsanitizer \
             --disable-libquadmath --disable-libgomp --disable-libatomic \
             --disable-libssp --disable-libvtv --disable-libcc1 --disable-plugin \
             --without-isl --enable-threads=posix --enable-initfini-array \

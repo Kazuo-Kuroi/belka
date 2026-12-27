@@ -21,6 +21,10 @@ mkdir -p "$rt"
 cp "$cross/lib/gcc/x86_64-unknown-belka/14.2.0/"*.a \
     "$cross/lib/gcc/x86_64-unknown-belka/14.2.0/"*.o "$rt/"
 cp "$cross/x86_64-unknown-belka/lib/"*.a "$stage/usr/lib64/"
+# The shared runtime itself is the base's (tools/mkroot.sh); the compiler
+# adds the names the link-editor looks for.
+ln -s libgcc_s.so.1 "$stage/usr/lib64/libgcc_s.so"
+ln -s libstdc++.so.6 "$stage/usr/lib64/libstdc++.so"
 mkdir -p "$stage/usr/include/c++"
 cp -R "$cross/x86_64-unknown-belka/include/c++/14.2.0" \
     "$stage/usr/include/c++/"

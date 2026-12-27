@@ -15,6 +15,7 @@ etc/ukdm.conf
 usr/bin/ukiyoe
 usr/bin/ukiyoe-demo
 usr/bin/ukiyoe-files
+usr/bin/ukiyoe-gallery
 usr/bin/ukiyoe-hello
 usr/bin/ukiyoe-open
 usr/sbin/ukdm

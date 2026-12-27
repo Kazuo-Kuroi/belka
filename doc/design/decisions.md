@@ -11911,3 +11911,85 @@ receive CPU fell from about 30% to 11%. virtio with the host's merging
 on, and the 82574, are unchanged.
 
 rge does not use the coalescer yet.
+
+## A shared C++ runtime (2026-12-27)
+
+**Decision:** GCC's runtime is shared as well as static. `libgcc_s.so.1`
+(the unwinder and the helpers) and `libstdc++.so.6` are the base's, in
+`/usr/lib64`, when the cross compiler has been built (`make
+cross-compiler`); world's plist provides them to xbps (packages
+`libgcc` and `libstdc++`, 14.2.0), so a C++ port runs without the
+compiler. The compiler package adds `libgcc_s.so` and `libstdc++.so`,
+the names the link-editor looks for, beside the archives.
+
+- **What links what:** g++ links `libstdc++.so` and `libgcc_s.so`;
+  `-static` links the archives, as before. gcc links C programs with the
+  static `libgcc.a` and `libgcc_eh.a`, so they need no `libgcc_s`; with
+  `-shared-libgcc` they take the shared one. A C++ program now needs
+  `libstdc++.so.6`, `libgcc_s.so.1` and `libc.so.1`, and is small: a
+  program that throws and prints is 10 KB, where the static one is
+  25 MB.
+- **Why:** with a static runtime each shared object had its own
+  unwinder, with its own list of registered frames, and its own copy of
+  libstdc++'s state. An exception could not leave the object that threw
+  it, and a C++ library or loadable module could not hand its caller a
+  `std::` object safely.
+- **Frames are still registered** by the start files
+  (`__register_frame_info`), now with the one `libgcc_s`. The unwinder
+  does not look for `PT_GNU_EH_FRAME` through `dl_iterate_phdr`.
+- **libgcc_s** is linked as Solaris's is: `-h`, `-z text`, `-z defs`,
+  and libgcc's version script given to illumos ld as a mapfile, which
+  takes System V's version syntax (`GCC_3.0` and on). libstdc++ has **no
+  symbol versions** (`--enable-symvers=no`): Sun-style versions need GNU
+  c++filt and Perl at build time, which a native rebuild on Belka would
+  lack, and the two builds must agree.
+- **libtool knows Belka** in GCC's tree (`libtool.m4`, and the generated
+  `configure` of gcc and libstdc++): Belka links as Solaris does, with
+  GCC as the compiler driver. Without that, libtool built no shared
+  libraries, and gcc configured on Belka itself did not know it had a
+  shared libgcc.
+- **Size:** stripped as the images take them, `libstdc++.so.6` is
+  3.4 MB and `libgcc_s.so.1` 190 KB. libstdc++ exports 4,580 symbols.
+
+**Found on the way:**
+- **GCC took illumos ld for a linker without hidden symbols or COMDAT
+  groups**, since it trusts only GNU ld and a Solaris ld it can read the
+  version of. So every C++ object put its inline functions, vtables and
+  templates in `.gnu.linkonce` sections with default visibility, which
+  made the shared libstdc++ need 270 text relocations (construction
+  vtables reached PC-relatively), and was what the CMake string bug of
+  phase 2 came from. GCC now takes both for Belka (patch 0007): C++
+  objects use COMDAT groups, and hidden symbols are hidden.
+- **libstdc++ asked for `-lm`, and so did g++** for every C++ program.
+  mlibc keeps the maths in libc, and `libm.so` is the compiler's empty
+  compatibility library, so programs needed the compiler installed to
+  run. GCC's own libraries link with `-z ignore`, which drops it, and
+  g++ no longer asks (`MATH_LIBRARY` is empty, as on Darwin).
+- **mlibc's loader refused every program linked against
+  `libgcc_s`.** illumos ld records the versions a program needs, and
+  marks those inherited from the one it really needs `VER_FLG_INFO`,
+  as Solaris's ld does; mlibc took any flag as an error. It now accepts
+  informational and weak needs, and does not ask that the library
+  define them. Nothing before had linked against a library with
+  versions.
+- **GCC's wrappers for the target's tools** found no `nm`, which
+  libgcc's version map needs. The cross build gives configure a
+  directory of the host's binutils (`--with-build-time-tools`).
+- **The native assembler no longer built:** binutils reads core files
+  through `<sys/procfs.h>` laid out as Linux's or Solaris's, and
+  Belka's is now System V's flat `/proc` (the dbx work). The assembler
+  is configured without it, and needs no core files.
+
+**Ukiyo-e's C++ binding** (`lk.hpp`, `lkw.hpp`) and its gallery come
+from the 0.1.0 tarball unchanged. The gallery is built by the cross g++
+when there is one, against the shared runtime, and is in the images as
+`/usr/bin/ukiyoe-gallery`; uktest runs its `--selftest` against the
+server.
+
+**Tested:** compilertest builds a C++ shared library and a loadable
+module that throw to and through a program, and catches all three
+exceptions there, natively on Belka.
+
+**Not yet:** GCC's own test suites, and a native three-stage bootstrap
+with these changes. The ports built before (CMake) keep their static
+runtime until they are built again.

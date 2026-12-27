@@ -38,7 +38,9 @@ var/**
 usr/lib64/ld.so.1
 usr/lib64/libc.so.1
 usr/lib64/libcurses.so.1
+usr/lib64/libgcc_s.so.1
 usr/lib64/libmagic.so.1
+usr/lib64/libstdc++.so.6
 usr/lib64/libterminfo.so.1
 sbin/dmesg
 sbin/ed

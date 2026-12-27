@@ -15,14 +15,30 @@ gcc -c "$repo/usr/lib/crt/crtend.S" \
 mv "$rt/belka-crtbegin.o.tmp" "$rt/belka-crtbegin.o"
 mv "$rt/belka-crtend.o.tmp" "$rt/belka-crtend.o"
 cd "$repo/build/toolchain-cross-gcc"
+# The target's tools are the host's binutils (illumos ld links). GCC's
+# wrappers for them are fixed at configure time, and libgcc's shared
+# library needs nm to make its version map.
+tools=$repo/build/toolchain-cross/x86_64-unknown-belka/bin
+mkdir -p "$tools"
+for tool in ar nm ranlib strip objdump; do
+        ln -sf "$(command -v $tool)" "$tools/$tool"
+done
+ln -sf "$(command -v as)" "$tools/as"
+ln -sf "$repo/build/tools/illumos-ld/ld" "$tools/ld"
+# The target's libraries link with -z ignore: libstdc++ asks for -lm,
+# which mlibc keeps in libc, and an empty libm.so is the compiler's alone.
 "$repo/build/toolchain-src/gcc-14.2.0/configure" \
+    --with-build-time-tools="$tools" \
     --target=x86_64-unknown-belka --prefix="$repo/build/toolchain-cross" \
     --with-sysroot="$repo/build/sysroot-gcc" --with-as="$(command -v as)" \
     --with-ld="$repo/build/tools/illumos-ld/ld" \
     --enable-languages=c,c++ --disable-bootstrap --disable-multilib \
-    --disable-shared --disable-nls --disable-lto --disable-libsanitizer \
+    --enable-shared --enable-symvers=no --disable-nls --disable-lto \
+    LDFLAGS_FOR_TARGET=-Wl,-z,ignore \
+    --disable-libsanitizer \
     --disable-libquadmath --disable-libgomp --disable-libatomic \
-    --disable-libssp --disable-libvtv --without-isl --enable-threads=posix \
+    --disable-libssp --disable-libvtv --disable-libcc1 --without-isl \
+    --enable-threads=posix \
     --enable-initfini-array
 ${MAKE:-make} -j"${JOBS:-8}" all-gcc
 ${MAKE:-make} install-gcc

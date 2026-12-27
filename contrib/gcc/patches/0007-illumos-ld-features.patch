@@ -1,0 +1,93 @@
+--- a/gcc/configure
++++ b/gcc/configure
+@@ -16483,7 +16483,7 @@
+   lt_cv_deplibs_check_method=pass_all
+   ;;
+ 
+-solaris*)
++solaris* | belka*)
+   lt_cv_deplibs_check_method=pass_all
+   ;;
+ 
+@@ -20051,7 +20051,7 @@
+       hardcode_libdir_separator=:
+       ;;
+ 
+-    solaris*)
++    solaris* | belka*)
+       no_undefined_flag=' -z defs'
+       if test "$GCC" = yes; then
+ 	wlarc='${wl}'
+@@ -21018,7 +21018,7 @@
+   dynamic_linker=no
+   ;;
+ 
+-solaris*)
++solaris* | belka*)
+   version_type=linux
+   need_lib_prefix=no
+   need_version=no
+@@ -23149,7 +23149,7 @@
+         esac
+         ;;
+ 
+-      solaris*)
++      solaris* | belka*)
+         case $cc_basename in
+           CC*)
+ 	    # Sun C++ 4.2, 5.x and Centerline C++
+@@ -24744,7 +24744,7 @@
+   dynamic_linker=no
+   ;;
+ 
+-solaris*)
++solaris* | belka*)
+   version_type=linux
+   need_lib_prefix=no
+   need_version=no
+@@ -26181,6 +26181,10 @@
+       hppa64*-*-hpux* | ia64*-*-hpux*)
+ 	gcc_cv_ld_hidden=yes
+ 	;;
++      *-*-belka*)
++	# Belka's link-editor is illumos ld, Solaris ld's successor.
++	gcc_cv_ld_hidden=yes
++	;;
+       *-*-solaris2*)
+ 	# Support for .hidden in Sun ld appeared in Solaris 9 FCS, but
+ 	# .symbolic was only added in Solaris 9 12/02.
+@@ -27278,6 +27282,10 @@
+ 	comdat_group=yes
+       fi
+       ;;
++    *-*-belka*)
++      # illumos ld takes GNU as's COMDAT groups, as Solaris 11's ld does.
++      comdat_group=yes
++      ;;
+     *)
+       # Assume linkers other than GNU ld don't support COMDAT group.
+       comdat_group=no
+--- a/gcc/configure.ac
++++ b/gcc/configure.ac
+@@ -3211,6 +3211,10 @@
+       hppa64*-*-hpux* | ia64*-*-hpux*)
+ 	gcc_cv_ld_hidden=yes
+ 	;;
++      *-*-belka*)
++	# Belka's link-editor is illumos ld, Solaris ld's successor.
++	gcc_cv_ld_hidden=yes
++	;;
+       *-*-solaris2*)
+ 	# Support for .hidden in Sun ld appeared in Solaris 9 FCS, but
+ 	# .symbolic was only added in Solaris 9 12/02.
+@@ -3701,6 +3705,10 @@
+ 	comdat_group=yes
+       fi
+       ;;
++    *-*-belka*)
++      # illumos ld takes GNU as's COMDAT groups, as Solaris 11's ld does.
++      comdat_group=yes
++      ;;
+     *)
+       # Assume linkers other than GNU ld don't support COMDAT group.
+       comdat_group=no

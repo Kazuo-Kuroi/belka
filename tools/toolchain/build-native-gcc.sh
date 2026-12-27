@@ -24,7 +24,9 @@ CFLAGS=-O2 CXXFLAGS=-O2 \
     --with-build-time-tools="$cross/x86_64-unknown-belka/bin" \
     --with-as=/usr/bin/as --with-ld=/usr/bin/ld \
     --enable-languages=c,c++ --disable-bootstrap --disable-multilib \
-    --disable-shared --disable-nls --disable-lto --disable-libsanitizer \
+    --enable-shared --enable-symvers=no --disable-nls --disable-lto \
+    LDFLAGS_FOR_TARGET=-Wl,-z,ignore \
+    --disable-libsanitizer \
     --disable-libquadmath --disable-libgomp --disable-libatomic \
     --disable-libssp --disable-libvtv --disable-libcc1 --disable-plugin \
     --without-isl --enable-threads=posix --enable-initfini-array \

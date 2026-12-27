@@ -73,9 +73,13 @@ images when present. Compiler images use 512 MB instead of the normal
 128 MB. Remove the staging directory to omit the optional package.
 Native commands include `gcc`, `cc`, `g++`, `c++` and `as`. GCC uses
 /usr/lib64 for system libraries and /usr/lib64/ld.so.1 as interpreter.
-Only amd64 LP64 is enabled. The initial runtime is static libgcc and
-libstdc++; shared application libraries remain supported. Multilib, LTO,
-plugins, NLS and optional GCC runtime projects are disabled.
+Only amd64 LP64 is enabled. GCC's runtime is shared: libgcc_s.so.1 (the
+unwinder) and libstdc++.so.6 are the base's, in /usr/lib64, so a C++
+program runs without the compiler installed; the compiler adds their link
+names and the static archives. g++ links them by default and -static
+links the archives; C programs keep the static libgcc and need no
+libgcc_s. Multilib, LTO, plugins, NLS and optional GCC runtime projects
+are disabled.
 
 GCC's exception-registration CRT objects coexist with Belka's libc array
 boundaries. Its executable finalizer calls the executable's C++ destructors

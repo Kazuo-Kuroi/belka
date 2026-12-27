@@ -11,18 +11,19 @@ public domain misc-fixed 8x13 (third_party/misc-fixed).
 
 Only what Belka builds is here: the C sources and headers, ukfontc and
 ukunigen (build-host tools), the fonts' sources, data/, the guides and
-the licences. Not here: the C++ binding and the gallery (Belka has no
-libstdc++ yet), the tests and their golden images, the HTML pages, the
-outline fonts (needed only to prerender the strikes again), and the
-release and site tools. CMakeLists.txt is kept, though Belka does not
+the licences, and the C++ binding and the gallery. Not here: the tests
+and their golden images, the HTML pages, the outline fonts (needed only
+to prerender the strikes again), and the release and site tools. CMakeLists.txt is kept, though Belka does not
 use it, as Ukiyo-e's own build carries the changes below upstream.
 
 Belka builds Ukiyo-e without CMake (mk/ukiyoe.mk): ukfontc and ukunigen
 for the build host, the fonts into build/ukiyoe-fonts and the Unicode
 tables, the chestrc and filetypes compiled in as tools/embed.cmake
-would, the libraries as archives, and the programs static. The images
-have /usr/bin/ukiyoe, ukiyoe-hello, ukiyoe-demo, ukiyoe-files and
-ukiyoe-open, /usr/sbin/ukdm, /usr/share/ukiyoe (the fonts, chestrc and
+would, the libraries as archives, and the C programs static. The
+gallery is built by GCC's g++ when the cross compiler has been built,
+and uses the shared C++ runtime. The images have /usr/bin/ukiyoe,
+ukiyoe-hello, ukiyoe-demo, ukiyoe-files and ukiyoe-open (and
+ukiyoe-gallery, when built), /usr/sbin/ukdm, /usr/share/ukiyoe (the fonts, chestrc and
 filetypes), /etc/ukdm.conf and /usr/share/doc/ukiyoe.
 
 Changes, all meant for Ukiyo-e itself:

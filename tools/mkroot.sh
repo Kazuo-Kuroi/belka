@@ -127,6 +127,10 @@ install_prog audioctl usr/bin/audioctl
 for name in ukiyoe ukiyoe-hello ukiyoe-demo ukiyoe-files ukiyoe-open; do
         install_prog $name usr/bin/$name
 done
+# The gallery is C++, built when GCC's cross compiler is.
+if [ -f "$sys/ukiyoe-gallery" ]; then
+        install_prog ukiyoe-gallery usr/bin/ukiyoe-gallery
+fi
 mkdir -p "$src/usr/share/ukiyoe/fonts" "$src/usr/share/doc/ukiyoe"
 cp build/ukiyoe-fonts/*.ukf "$src/usr/share/ukiyoe/fonts/"
 cp contrib/ukiyoe/third_party/unifont/OFL-1.1.txt "$src/usr/share/ukiyoe/fonts/"
@@ -586,6 +590,15 @@ cp "$sys/obj/file/magic.h" "$src/usr/include/"
 mkdir -p "$src/usr/share/licenses/mlibc" "$src/usr/share/licenses/compiler-runtime"
 cp contrib/mlibc/LICENSE contrib/mlibc/LICENSE.unicode "$src/usr/share/licenses/mlibc/"
 cp -R contrib/compiler-runtime-licenses/. "$src/usr/share/licenses/compiler-runtime/"
+# GCC's C++ runtime, once the cross compiler has been built: libgcc_s
+# (the unwinder) and libstdc++, which g++ links programs against. They
+# are the base's, so a C++ port runs without the compiler installed.
+cxxrt=build/toolchain-cross/x86_64-unknown-belka/lib
+if [ -f "$cxxrt/libstdc++.so.6" ]; then
+        for lib in libgcc_s.so.1 libstdc++.so.6; do
+                $STRIP --strip-debug -o "$src/usr/lib64/$lib" "$cxxrt/$lib"
+        done
+fi
 
 for f in rc rc.conf ttys passwd shadow group shells profile vfstab \
     hosts resolv.conf services defaults/rc.conf dhcpcd.conf inetd.conf \
@@ -726,6 +739,13 @@ for part in $base_parts; do
         sed "s/@RELEASE@/$belka_release/" usr/share/xbps.d/base/$part.plist \
             > "$src/usr/share/xbps.d/base/$part.plist"
 done
+# Without the C++ runtime, world has no libgcc_s or libstdc++.
+if [ ! -f "$cxxrt/libstdc++.so.6" ]; then
+        sed "/<string>libgcc/d; /<string>libstdc++/d" \
+            usr/share/xbps.d/base/world.plist |
+            sed "s/@RELEASE@/$belka_release/" \
+            > "$src/usr/share/xbps.d/base/world.plist"
+fi
 # Without GCC, the compiler fileset is the headers, make and the rest.
 if [ ! -f build/native-compiler-sdk/compiler.stamp ]; then
         sed "/<string>gcc-/d; /<string>lib/d" \

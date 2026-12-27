@@ -13,8 +13,10 @@
 #   - the server (ukiyoe), the C programs (ukiyoe-hello, ukiyoe-demo,
 #     ukiyoe-files, ukiyoe-open) and ukdm, the display manager.
 #
-# The C++ binding and the gallery are not built: Belka has no libstdc++.
-# Neither are the KMS and SDL backends (Linux); the Belka backend takes
+# The C++ binding (lk.hpp, lkw.hpp) is headers. The gallery, its C++
+# example, is built by GCC's g++ once the cross compiler is there (make
+# cross-compiler), against the shared C++ runtime the images then have.
+# The KMS and SDL backends (Linux) are not built; the Belka backend takes
 # their place.
 #
 
@@ -192,6 +194,19 @@ $(SYS_DIR)/ukiyoe-open: $(UK_OBJ)/src/desktop/ukiyoe_open.o \
                 $(UK_DESKTOP_LIB) $(UK_COMMON_LIB) $(SYS_DEPS)
 	$(call SYS_LINK,$(UK_OBJ)/src/desktop/ukiyoe_open.o \
 	    $(UK_DESKTOP_LIB) $(UK_COMMON_LIB))
+
+# The gallery: every widget, through the C++ binding.
+UK_CXX          := build/toolchain-cross/bin/x86_64-unknown-belka-g++
+UK_CXX_STAMP    := build/toolchain-cross-gcc/runtime.stamp
+ifneq ($(wildcard $(UK_CXX_STAMP)),)
+UK_PROGS        += $(SYS_DIR)/ukiyoe-gallery
+$(SYS_DIR)/ukiyoe-gallery: $(UK)/examples/gallery.cpp \
+                $(UK)/include/ukiyoe/lk.hpp $(UK)/include/ukiyoe/lkw.hpp \
+                $(UK_WIDGET_LIB) $(UK_CLIENT_LIB) $(UK_COMMON_LIB) \
+                $(UK_CXX_STAMP)
+	$(UK_CXX) -std=c++11 -O2 -Wall -I$(UK)/include -o $@ $< \
+	    $(UK_WIDGET_LIB) $(UK_CLIENT_LIB) $(UK_COMMON_LIB)
+endif
 
 # ukdm, the display manager (src/dm): its greeter's text is misc-fixed
 # 8x13, its passwords checked with the compat library's crypt.

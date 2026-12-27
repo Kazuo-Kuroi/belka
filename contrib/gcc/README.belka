@@ -11,8 +11,9 @@ Upstream sources keep their GPL and LGPL notices and runtime exceptions.
 The Belka target header is MIT-licensed. Patches to upstream files retain
 those files' licences. The host cross compiler and native compiler are
 built separately; both target x86_64-unknown-belka and use illumos ld.
-Only the amd64 LP64 ABI is enabled. Multilib, LTO, NLS and optional target
-runtimes are disabled for the initial bootstrap.
+Only the amd64 LP64 ABI is enabled. libgcc_s and libstdc++ are built
+shared as well as static; libstdc++ has no symbol versions. Multilib,
+LTO, NLS and optional target runtimes are disabled.
 
 The native source kit is prepared in build/gcc-bootstrap-src, independently
 of the host cross-build sources. libgcc builds Belka's MIT-licensed array

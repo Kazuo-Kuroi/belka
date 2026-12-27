@@ -6,6 +6,9 @@ set -eu
 # Keep native tools on fork/exec; posix_spawn is not part of this port.
 export ac_cv_func_posix_spawn=no ac_cv_func_posix_spawnp=no
 export ac_cv_func_sbrk=no
+# bfd reads core files through <sys/procfs.h> as Linux and Solaris lay
+# it out; Belka's is System V's flat /proc, and as needs no core files.
+export ac_cv_header_sys_procfs_h=no
 repo=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
 mkdir -p "$repo/build/toolchain-native-binutils"
 cd "$repo/build/toolchain-native-binutils"

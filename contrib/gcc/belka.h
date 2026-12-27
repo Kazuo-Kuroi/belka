@@ -27,6 +27,9 @@
         "%{shared|pie:crtendS.o%s;:crtend.o%s} %{!shared:belka-crtend.o%s} crtn.o%s"
 #undef LIB_SPEC
 #define LIB_SPEC "-lc"
+/* libm is in libc; g++ need not ask for the empty compatibility libm. */
+#undef MATH_LIBRARY
+#define MATH_LIBRARY ""
 #undef LIBGCC_SPEC
 #define LIBGCC_SPEC "-lgcc"
 /*

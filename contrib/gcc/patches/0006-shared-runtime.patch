@@ -1,0 +1,106 @@
+--- a/gcc/config.gcc
++++ b/gcc/config.gcc
+@@ -724,6 +724,7 @@
+ case ${target} in
+ *-*-belka*)
+   extra_options="${extra_options} gnu-user.opt"
++  tmake_file="${tmake_file} t-slibgcc"
+   gas=yes
+   gnu_ld=no
+   default_use_cxa_atexit=yes
+--- a/libgcc/config.host
++++ b/libgcc/config.host
+@@ -382,7 +382,7 @@
+   ;;
+ *-*-belka*)
+   extra_parts="crtbegin.o crtbeginS.o crtend.o crtendS.o belka-crtbegin.o belka-crtend.o"
+-  tmake_file="$tmake_file t-belka"
++  tmake_file="$tmake_file t-belka t-slibgcc t-slibgcc-elf-ver"
+   ;;
+ *-*-elf)
+   extra_parts="crtbegin.o crtend.o"
+--- a/libstdc++-v3/configure
++++ b/libstdc++-v3/configure
+@@ -7026,7 +7026,7 @@
+   lt_cv_deplibs_check_method=pass_all
+   ;;
+ 
+-solaris*)
++solaris* | belka*)
+   lt_cv_deplibs_check_method=pass_all
+   ;;
+ 
+@@ -10738,7 +10738,7 @@
+       hardcode_libdir_separator=:
+       ;;
+ 
+-    solaris*)
++    solaris* | belka*)
+       no_undefined_flag=' -z defs'
+       if test "$GCC" = yes; then
+ 	wlarc='${wl}'
+@@ -11708,7 +11708,7 @@
+   dynamic_linker=no
+   ;;
+ 
+-solaris*)
++solaris* | belka*)
+   version_type=linux
+   need_lib_prefix=no
+   need_version=no
+@@ -13860,7 +13860,7 @@
+         esac
+         ;;
+ 
+-      solaris*)
++      solaris* | belka*)
+         case $cc_basename in
+           CC*)
+ 	    # Sun C++ 4.2, 5.x and Centerline C++
+@@ -15458,7 +15458,7 @@
+   dynamic_linker=no
+   ;;
+ 
+-solaris*)
++solaris* | belka*)
+   version_type=linux
+   need_lib_prefix=no
+   need_version=no
+--- a/libtool.m4
++++ b/libtool.m4
+@@ -2655,7 +2655,7 @@
+   dynamic_linker=no
+   ;;
+ 
+-solaris*)
++solaris* | belka*)
+   version_type=linux
+   need_lib_prefix=no
+   need_version=no
+@@ -3220,7 +3220,7 @@
+   lt_cv_deplibs_check_method=pass_all
+   ;;
+ 
+-solaris*)
++solaris* | belka*)
+   lt_cv_deplibs_check_method=pass_all
+   ;;
+ 
+@@ -5141,7 +5141,7 @@
+       _LT_TAGVAR(hardcode_libdir_separator, $1)=:
+       ;;
+ 
+-    solaris*)
++    solaris* | belka*)
+       _LT_TAGVAR(no_undefined_flag, $1)=' -z defs'
+       if test "$GCC" = yes; then
+ 	wlarc='${wl}'
+@@ -6363,7 +6363,7 @@
+         esac
+         ;;
+ 
+-      solaris*)
++      solaris* | belka*)
+         case $cc_basename in
+           CC*)
+ 	    # Sun C++ 4.2, 5.x and Centerline C++
