@@ -12,9 +12,12 @@
  * Queue 0 receives and queue 1 transmits; every frame starts with the
  * 12-byte virtio-net header. Receive buffers are a page each. Receive
  * completions are handed by the queue's interrupt thread to the
- * device's kernel thread, which gives each frame to dlether_inputv and
- * reposts the buffers in bounded batches. Transmit uses reusable buffers,
- * and can map a large payload separately from its headers.
+ * device's kernel thread, which gives each frame to dlether's receive
+ * coalescing (a frame in one buffer; back-to-back TCP segments go up as
+ * one) or straight to dlether_inputv (a merged one), and reposts the
+ * buffers in bounded batches, once coalescing has let go of them.
+ * Transmit uses reusable buffers, and can map a large payload separately
+ * from its headers.
  *
  * Offloads (see doc/design/decisions.md, "virtio-net offloads"), as
  * far as the device has them: it finishes TCP and UDP checksums IP left
@@ -83,6 +86,7 @@
 #define VN_TX_MAXSEGS   32
 #define VN_TSO_MAX      65535
 #define VN_RX_BATCH     8
+#define VN_RX_HOLD      48              /* buffers coalescing may hold */
 #define VN_TX_BATCH     8
 #define VN_TX_TAIL_MIN  512
 #define VN_TX_HEAD_MAX  128
@@ -124,6 +128,7 @@ struct vionet_softc {
         struct vnet_rxbuf *vnet_pkt[VN_MAXRXBUFS];
         unsigned int    vnet_npkt;      /* buffers of it seen */
         unsigned int    vnet_want;      /* buffers it takes */
+        struct dlether_lro vnet_lro;    /* the thread's coalescing */
 };
 
 static uint16_t
@@ -272,7 +277,15 @@ vnet_dispatch(struct vionet_softc *sc, struct vnet_rxbuf **pkt, unsigned int n)
             (mss = vn_get16(h + VNH_GSO_SIZE)) != 0)
                 offload |= MSGO_TSO;
         start = NP_START(rx_dispatch);
-        dlether_inputv(&sc->vnet_dl, segs, (int)n, total, offload, mss);
+        if (n == 1 && (offload & MSGO_TSO) == 0) {
+                dlether_lro_input(&sc->vnet_dl, &sc->vnet_lro,
+                    pkt[0]->rb_data + VN_HDRLEN, segs[0].dg_len, offload);
+        } else {
+                /* In order: what coalescing holds goes up first. */
+                dlether_lro_flush(&sc->vnet_dl, &sc->vnet_lro);
+                dlether_inputv(&sc->vnet_dl, segs, (int)n, total, offload,
+                    mss);
+        }
         NP_END(rx_dispatch, start);
 }
 
@@ -314,7 +327,7 @@ static void
 vnet_thread(void *arg)
 {
         struct vionet_softc *sc = arg;
-        struct vq_rxbuf refill[VN_RX_BATCH + VN_MAXRXBUFS];
+        struct vq_rxbuf refill[VN_RX_HOLD + VN_MAXRXBUFS];
 
         for (;;) {
                 struct vnet_rxbuf *rb, *next;
@@ -347,10 +360,20 @@ vnet_thread(void *arg)
                 for (; rb != NULL; rb = next) {
                         next = rb->rb_next;
                         vnet_rxbuf_in(sc, rb, refill, &nrefill);
-                        /* Do not wait for more traffic to fill a batch. */
-                        if (nrefill != 0 &&
-                            (nrefill >= VN_RX_BATCH || next == NULL)) {
-                                uint64_t start = NP_START(rx_refill);
+                        /*
+                         * Do not wait for more traffic to fill a batch;
+                         * while coalescing holds buffers, let the batch
+                         * grow to VN_RX_HOLD. They are let go of first.
+                         */
+                        if (nrefill != 0 && (next == NULL ||
+                            nrefill >= VN_RX_HOLD ||
+                            (nrefill >= VN_RX_BATCH &&
+                            sc->vnet_lro.lr_n == 0))) {
+                                uint64_t start;
+
+                                dlether_lro_flush(&sc->vnet_dl,
+                                    &sc->vnet_lro);
+                                start = NP_START(rx_refill);
 
                                 if (vq_submit_rx_batch(sc->vnet_rxq, refill,
                                     nrefill) != nrefill)

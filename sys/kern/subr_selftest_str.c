@@ -701,6 +701,27 @@ test_lro(void)
             lt_got[0].offload == (MSGO_CKVALID | MSGO_TSO));
         CHECK(lt_got[1].n == 1 && lt_got[1].offload == 0);
 
+        /*
+         * Left partial by the device (its host's own frames): taken as
+         * good. Three merge, and one alone keeps its marking.
+         */
+        lt_ngot = 0;
+        seq += 3 * LT_MSS;
+        for (k = 0; k < 4; k++)
+                len[k] = lt_frame(k, 0, seq + (uint32_t)k * LT_MSS,
+                    k == 3 ? 100 : LT_MSS, 0x10, 77);
+        len[4] = lt_frame(4, 0, seq + 3 * LT_MSS + 100, LT_MSS, 0x10, 78);
+        for (k = 0; k < 5; k++)
+                dlether_lro_input(NULL, &lr, lt_frames[k], len[k],
+                    MSGO_CKPART);
+        dlether_lro_flush(NULL, &lr);
+        CHECK(lt_ngot == 2);
+        CHECK(lt_got[0].n == 4 && lt_got[0].inorder &&
+            lt_got[0].offload == (MSGO_CKVALID | MSGO_TSO));
+        CHECK(lt_got[1].n == 1 && lt_got[1].offload == MSGO_CKPART &&
+            lt_got[1].mss == 0);
+        seq += 4 * LT_MSS + 100;
+
         /* Sixty IPv6 segments: 45 (64 KB at most), then 15. */
         lt_ngot = 0;
         for (k = 0; k < LT_FRAMES; k++)

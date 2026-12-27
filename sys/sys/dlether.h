@@ -79,6 +79,7 @@ struct dlether {
         struct mutex    de_lock;        /* the streams and their state */
         struct dlether_stream *de_streams;
         int             de_nphys;       /* streams with DL_PROMISC_PHYS */
+        volatile int    de_lro_ok;      /* every IP stream takes merged ones */
         volatile uint64_t de_ipackets;
         volatile uint64_t de_opackets;
         volatile uint64_t de_drops;
@@ -112,13 +113,17 @@ void dlether_inputv(struct dlether *, const struct dlether_seg *, int,
 /*
  * Receive coalescing, for a driver whose device does not merge TCP
  * segments itself; checksums the device did not check are checked here
- * for the segments that may merge. The driver gives each frame of a
+ * for the segments that may merge (one it left partial, MSGO_CKPART, as
+ * a virtual device does for its host's own frames, is taken as good, as
+ * TCP takes it). The driver gives each frame of a
  * batch to dlether_lro_input(); back-to-back segments of one TCP flow
  * go up as one datagram of up to 64 KB (MSGO_TSO, as a device that
  * merges them would send), anything else as it came. A frame stays
  * the driver's, unchanged but for its headers, until the next
  * dlether_lro_flush(), which the driver calls at the end of the batch.
- * One per device, used by one thread at a time.
+ * One per device, used by one thread at a time. Frames merge only while
+ * every stream that would get them has asked what the driver offloads
+ * (DL_OFFLOAD_REQ, as IP does): a raw one sees frames as they came.
  */
 #define DLETHER_LRO_SEGS        45      /* 1448-byte segments in 64 KB */
 struct dlether_lro {
@@ -129,6 +134,7 @@ struct dlether_lro {
         size_t          lr_hlen;        /* its Ethernet, IP, TCP headers */
         size_t          lr_iphl;        /* IP header (20, or 40) */
         unsigned int    lr_mss;         /* the first's data bytes */
+        unsigned int    lr_off;         /* the first's MSGO_*, if alone */
         uint32_t        lr_next;        /* the next sequence number */
         const uint8_t   *lr_last;       /* the last frame merged */
         /* Where datagrams go: NULL for dlether_inputv (the self-test's). */

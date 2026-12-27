@@ -191,6 +191,8 @@ int usb_bulk_xfer(struct usb_bulk *, void *buf, size_t len, size_t *done,
  */
 int usb_bulk_start(struct usb_bulk *, void *buf, size_t len);
 int usb_bulk_finish(struct usb_bulk *, size_t *done, unsigned int ms);
+/* Whether the transfer out has ended, so usb_bulk_finish will not wait. */
+int usb_bulk_done(struct usb_bulk *);
 
 /* A halted endpoint ready again: the controller's side and the device's. */
 int usb_bulk_clear(struct usb_bulk *);

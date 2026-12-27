@@ -916,6 +916,15 @@ usb_bulk_start(struct usb_bulk *b, void *buf, size_t len)
 }
 
 int
+usb_bulk_done(struct usb_bulk *b)
+{
+        if (!cpsema(&b->b_done))
+                return 0;
+        vsema(&b->b_done);              /* for usb_bulk_finish */
+        return 1;
+}
+
+int
 usb_bulk_finish(struct usb_bulk *b, size_t *done, unsigned int ms)
 {
         struct usb_dev *ud = b->b_dev;

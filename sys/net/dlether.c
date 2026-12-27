@@ -54,7 +54,27 @@ struct dlether_stream {
         int             ds_promisc_multi;
         int             ds_nmulti;
         uint8_t         ds_multi[DE_MAXMULTI][ETHER_ADDRLEN];
+        int             ds_offload;     /* asked DL_OFFLOAD_REQ: takes
+                                           merged TCP datagrams */
 };
+
+/*
+ * Whether received TCP segments may be merged: every stream that could
+ * get IP or IPv6 frames has asked for offloads (de_lock held).
+ */
+static void
+de_lro_update(struct dlether *de)
+{
+        int ok = 1;
+
+        for (struct dlether_stream *ds = de->de_streams; ds != NULL;
+            ds = ds->ds_next)
+                if (!ds->ds_offload && (ds->ds_promisc_sap ||
+                    (ds->ds_state == DL_IDLE && (ds->ds_sap == 0x0800 ||
+                    ds->ds_sap == 0x86dd))))
+                        ok = 0;
+        de->de_lro_ok = ok;
+}
 
 static const uint8_t de_broadcast[ETHER_ADDRLEN] = {
         0xff, 0xff, 0xff, 0xff, 0xff, 0xff
@@ -269,8 +289,8 @@ lro_tcpsum_ok(const uint8_t *ip, size_t iphl, size_t iplen)
  * how many data bytes it carries, if it may be merged: a TCP segment
  * over IPv4 with no options and no fragment, or over IPv6 with no
  * extension headers, carrying data, its flags ACK and perhaps PSH, its
- * checksum checked (here, if the device did not: *offload says so);
- * 0 otherwise.
+ * checksum checked (here, if the device did not: *offload says so) or
+ * left partial by the device; 0 otherwise.
  */
 static size_t
 lro_parse(const uint8_t *f, size_t len, unsigned int *offload, size_t *iphl,
@@ -280,7 +300,8 @@ lro_parse(const uint8_t *f, size_t len, unsigned int *offload, size_t *iphl,
         size_t iplen, thl;
         const uint8_t *ip = f + ETHER_HDRLEN, *th;
 
-        if ((*offload & ~MSGO_CKVALID) != 0 || len < ETHER_HDRLEN + 40 + 20)
+        if ((*offload & ~(MSGO_CKVALID | MSGO_CKPART)) != 0 ||
+            len < ETHER_HDRLEN + 40 + 20)
                 return 0;
         type = (uint16_t)(f[12] << 8 | f[13]);
         if (type == LRO_ETHERTYPE_IP) {
@@ -303,7 +324,7 @@ lro_parse(const uint8_t *f, size_t len, unsigned int *offload, size_t *iphl,
         if (thl < 20 || *iphl + thl >= iplen ||
             (th[13] & ~LRO_TCP_PSH) != LRO_TCP_ACK)
                 return 0;
-        if ((*offload & MSGO_CKVALID) == 0) {
+        if ((*offload & (MSGO_CKVALID | MSGO_CKPART)) == 0) {
                 if (!lro_tcpsum_ok(ip, *iphl, iplen))
                         return 0;
                 *offload |= MSGO_CKVALID;
@@ -370,15 +391,16 @@ dlether_lro_flush(struct dlether *de, struct dlether_lro *lr)
         if (lr->lr_n == 0)
                 return;
         if (lr->lr_n == 1) {
-                lro_deliver(de, lr, lr->lr_seg, 1, lr->lr_len, MSGO_CKVALID,
+                lro_deliver(de, lr, lr->lr_seg, 1, lr->lr_len, lr->lr_off,
                     0);
                 lr->lr_n = 0;
                 return;
         }
         /*
          * The first frame's headers for the whole: its length; the last
-         * one's window and PSH. The TCP checksum is known good for each
-         * piece and is not checked again.
+         * one's window and PSH. The TCP checksum is known good (or was
+         * left partial) for each piece and is not checked again; IP
+         * forwarding the whole cuts it up and sums each piece afresh.
          */
         ip = lr->lr_frame + ETHER_HDRLEN;
         th = ip + lr->lr_iphl;
@@ -413,9 +435,13 @@ void
 dlether_lro_input(struct dlether *de, struct dlether_lro *lr, uint8_t *f,
     size_t len, unsigned int offload)
 {
-        size_t iphl, hlen, dlen = lro_parse(f, len, &offload, &iphl, &hlen);
-        const uint8_t *th = f + ETHER_HDRLEN + iphl;
+        size_t iphl = 0, hlen = 0, dlen = 0;
+        const uint8_t *th;
 
+        /* A raw stream may want the frames as they came. */
+        if (de == NULL || de->de_lro_ok)
+                dlen = lro_parse(f, len, &offload, &iphl, &hlen);
+        th = f + ETHER_HDRLEN + iphl;
         if (dlen == 0) {
                 struct dlether_seg seg = { f, len };
 
@@ -436,6 +462,7 @@ dlether_lro_input(struct dlether *de, struct dlether_lro *lr, uint8_t *f,
                 lr->lr_hlen = hlen;
                 lr->lr_iphl = iphl;
                 lr->lr_mss = (unsigned int)dlen;
+                lr->lr_off = offload;
         }
         lr->lr_next = lro_get32(th + 4) + (uint32_t)dlen;
         lr->lr_last = f;
@@ -487,6 +514,7 @@ de_close(queue_t *q, int flag __unused, struct cred *cr __unused)
                         *link = ds->ds_next;
                         break;
                 }
+        de_lro_update(de);
         if (ds->ds_promisc_phys)
                 last = --de->de_nphys == 0;
         if (last && de->de_promisc != NULL)
@@ -638,6 +666,7 @@ de_bind(queue_t *q, mblk_t *mp)
         mutex_lock(&de->de_lock);
         ds->ds_sap = (uint16_t)req.dl_sap;
         ds->ds_state = DL_IDLE;
+        de_lro_update(de);
         mutex_unlock(&de->de_lock);
         memset(&ack, 0, sizeof(ack));
         ack.dl_primitive = DL_BIND_ACK;
@@ -662,6 +691,7 @@ de_unbind(queue_t *q, mblk_t *mp)
         mutex_lock(&ds->ds_de->de_lock);
         ds->ds_state = DL_UNBOUND;
         ds->ds_sap = 0;
+        de_lro_update(ds->ds_de);
         mutex_unlock(&ds->ds_de->de_lock);
         de_ok_ack(q, mp, DL_UNBIND_REQ);
 }
@@ -703,6 +733,7 @@ de_promisc(queue_t *q, mblk_t *mp, t_uscalar_t prim)
                 de->de_promisc(de, on);
         if (flag == &ds->ds_promisc_multi)
                 de_multi_update(de);
+        de_lro_update(de);
         mutex_unlock(&de->de_lock);
         de_ok_ack(q, mp, prim);
 }
@@ -867,6 +898,10 @@ de_offload(queue_t *q, mblk_t *mp)
                 freemsg(mp);
                 return;
         }
+        mutex_lock(&de->de_lock);
+        ds->ds_offload = 1;
+        de_lro_update(de);
+        mutex_unlock(&de->de_lock);
         memset(&ack, 0, sizeof(ack));
         ack.dl_primitive = DL_OFFLOAD_ACK;
         if (de->de_output_msg != NULL) {

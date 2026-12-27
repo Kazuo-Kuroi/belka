@@ -11857,3 +11857,57 @@ no bad bytes:
 Tail writes for a 256 MB IPv6 send and receive fell from about 250,000
 to 50,000. IPv4 on the 82540, and both families on the 82574 and 82576,
 which segment in hardware, are unchanged.
+
+## Receive coalescing for vionet and uecm (2026-12-27)
+
+vionet and uecm now give their frames to dlether's receive coalescing,
+as e1000g does ([Receive coalescing for e1000g](#receive-coalescing-for-e1000g-2026-12-26)).
+
+- **vionet.** A frame in one buffer goes to the coalescer; a merged one
+  (the host's own large segment, `MRG_RXBUF`) goes up as before, after
+  whatever the coalescer holds. Buffers the coalescer holds are not
+  reposted until it lets go: the refill batch may grow to `VN_RX_HOLD`
+  (48) while it holds frames, and stays at 8 otherwise. It matters when
+  the host does not merge segments itself, as with QEMU's user and
+  socket back ends or a tap without offloads.
+- **uecm.** The receive thread reads into a ring of 48 buffers. With a
+  frame held, it asks whether the next read has already finished
+  (`usb_bulk_done`, new, which does not wait or cancel) and lets go of
+  what it holds before waiting for one that has not, so coalescing
+  never adds delay.
+
+Two changes to the coalescer came out of this:
+
+- **Partial checksums merge.** A virtual device marks frames from its
+  host's own stack as needing their checksum finished (`MSGO_CKPART`),
+  and TCP already takes such frames as good. The coalescer did not
+  merge them, so on virtio with the host's own merging off it merged
+  nothing. Now they merge; a merged datagram goes up marked
+  `MSGO_CKVALID | MSGO_TSO`, which IP forwarding cuts up and sums
+  afresh, and a frame left alone keeps its own marking.
+- **Only for streams that understand merged datagrams.** `fwdtest`
+  plays hosts through a raw DLPI stream on a virtio device, and was
+  handed 64 KB datagrams instead of the frames on the wire. dlether now
+  notes which streams have asked what the driver offloads
+  (`DL_OFFLOAD_REQ`, which IP sends) and merges only while every stream
+  that could get IP or IPv6 frames has (`de_lro_ok`). A raw or
+  promiscuous stream that has not asked sees frames as they came. This
+  covers e1000g too.
+
+Measured on the two-VM tap rig, MB/s, no bad bytes in any checked
+stream:
+
+| virtio, host merging off | Before | After |
+|---|---|---|
+| IPv4, Belka to Belka | 130–139 | 221–235 |
+| IPv4, from Linux | 87–119 | 331–375 |
+| IPv6, Belka to Belka | 102–121 | 185–201 |
+| IPv6, from Linux | 99–142 | 294–310 |
+
+With the profiling kernel, nine frames went up per merged datagram and
+ACKs fell from 637,000 to 128,000 for 1.5 GB received. On QEMU's USB
+network device, throughput is held to about 15–19 MB/s by the bus;
+receive CPU fell from about 30% to 11%. virtio with the host's merging
+on, and the 82574, are unchanged.
+
+rge does not use the coalescer yet.

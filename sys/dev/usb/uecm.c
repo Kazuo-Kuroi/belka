@@ -21,7 +21,10 @@
  * group (the provider filters groups), and every frame when a stream is
  * promiscuous. The interrupt endpoint's notifications give the link.
  *
- * A kernel thread reads frames into dlether_input; another sends what
+ * A kernel thread reads frames into a ring of buffers and gives them to
+ * dlether's receive coalescing (back-to-back TCP segments go up as
+ * one), letting go of what it holds whenever the next frame has not
+ * already come (usb_bulk_done); another sends what
  * de_output queued (it may not wait, so frames go into a ring of
  * slots) and sets the filter when it changes. When the device is
  * unplugged its interface goes, unless a stream still has it open: then
@@ -49,6 +52,7 @@
 #define UECM_TXSLOTS    64              /* frames waiting to be sent */
 #define UECM_FRAME      1536            /* a slot, and the receive buffer */
 #define UECM_RXLEN      2048            /* read at once: one frame */
+#define UECM_RXRING     48              /* buffers, more than LRO holds */
 #define UECM_RX_MS      250             /* a read waited for, then again */
 #define UECM_TX_MS      2000
 
@@ -81,7 +85,8 @@ struct uecm {
         uint16_t        e_len[UECM_TXSLOTS];
         uint8_t         e_slot[UECM_TXSLOTS][UECM_FRAME];
         uint8_t         e_tx[UECM_FRAME];
-        uint8_t         e_rx[UECM_RXLEN];
+        uint8_t         e_rx[UECM_RXRING][UECM_RXLEN];
+        struct dlether_lro e_lro;       /* the receive thread's */
 };
 
 static struct uecm *uecm_units[UECM_MAX];
@@ -144,17 +149,29 @@ uecm_exit(struct uecm *e)
         kthread_exit();
 }
 
+/*
+ * Frames in, each into the next buffer of the ring. Coalescing holds at
+ * most DLETHER_LRO_SEGS of them, the latest, so the buffer read into is
+ * never one it holds; it lets go before any wait for a frame.
+ */
 static void
 uecm_rx_thread(void *arg)
 {
         struct uecm *e = arg;
+        unsigned int next = 0;
 
         while (!e->e_gone) {
+                uint8_t *buf = e->e_rx[next];
                 size_t done;
                 int r;
 
-                r = usb_bulk_xfer(e->e_in, e->e_rx, UECM_RXLEN, &done,
-                    UECM_RX_MS);
+                if ((r = usb_bulk_start(e->e_in, buf, UECM_RXLEN)) == 0) {
+                        if (e->e_lro.lr_n != 0 && !usb_bulk_done(e->e_in))
+                                dlether_lro_flush(&e->e_dl, &e->e_lro);
+                        r = usb_bulk_finish(e->e_in, &done, UECM_RX_MS);
+                }
+                if (r != 0 || done == 0)
+                        dlether_lro_flush(&e->e_dl, &e->e_lro);
                 if (r == USB_ERR_GONE)
                         break;
                 if (r == USB_ERR_STALL) {
@@ -167,8 +184,10 @@ uecm_rx_thread(void *arg)
                         atomic_inc_64_nv(&e->e_dl.de_drops);
                         continue;
                 }
-                dlether_input(&e->e_dl, e->e_rx, done);
+                dlether_lro_input(&e->e_dl, &e->e_lro, buf, done, 0);
+                next = (next + 1) % UECM_RXRING;
         }
+        dlether_lro_flush(&e->e_dl, &e->e_lro);
         uecm_exit(e);
 }
 
