@@ -15,9 +15,11 @@
  * file faults clustered (a mapped file walked in far fewer faults than
  * pages, counted by getrusage, with its data right) and the pages mapped
  * around a fault still copied by a private write and written through
- * by a shared one (in /tmp: ext2 maps no file shared and writable).
- * Files go in /var/tmp. Run as the superuser; prints "misctest: N
- * failures".
+ * by a shared one; shared writable mappings of an ext2 file (a store
+ * into a hole gets a block, a store past the end of the file never
+ * reaches it, and stores after a write-back, also into locked pages,
+ * are written by the next). Files go in /var/tmp. Run as the superuser;
+ * prints "misctest: N failures".
  */
 
 #define _DEFAULT_SOURCE
@@ -547,8 +549,7 @@ test_listio(void)
  * a page at a time: far fewer faults than pages, none reading anything,
  * and every page's data right. Then writes to pages that a fault mapped
  * around another: a private mapping's copy leaves the file alone, and a
- * shared mapping's write reaches the file (a tmpfs one, since ext2 has
- * no shared writable mappings).
+ * shared mapping's write reaches the file.
  */
 #define FA_PAGES        256
 
@@ -602,9 +603,6 @@ test_fault_around(void)
                 munmap(m, len);
         }
         /* Shared: the same, written through to the file. */
-        close(fd);
-        fd = open("/tmp/misct-fa", O_RDWR | O_CREAT | O_TRUNC, 0644);
-        CHECK(fd >= 0 && write(fd, buf, len) == (ssize_t)len);
         m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         CHECK(m != MAP_FAILED);
         if (m != MAP_FAILED) {
@@ -617,10 +615,79 @@ test_fault_around(void)
                 CHECK(m[10 * pg] == buf[10 * pg]);
                 munmap(m, len);
         }
-        (void)unlink("/tmp/misct-fa");
 out:
         close(fd);
         free(buf);
+}
+
+/*
+ * A sparse ext2 file of MW_PAGES pages and MW_TAIL bytes, mapped shared
+ * and writable: stores into a written page, a hole and the last page
+ * past the end, then msync; the hole gets a block, the bytes past the
+ * end never become the file's even once it grows over them. Stores
+ * after the msync, into a plain and a locked page, reach the file at
+ * the next one.
+ */
+#define MW_PAGES        10
+#define MW_TAIL         100
+
+static void
+test_mapwrite(void)
+{
+        const char *path = "/var/tmp/misct/mw";
+        long pg = sysconf(_SC_PAGESIZE);
+        off_t size = (off_t)MW_PAGES * pg + MW_TAIL;
+        size_t len = (size_t)(MW_PAGES + 1) * (size_t)pg;
+        unsigned char c = 0, *m, page[8192];
+        struct stat st0, st1;
+        int fd;
+
+        (void)mkdir("/var/tmp/misct", 0755);
+        memset(page, 0x11, sizeof(page));
+        fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+        CHECK(fd >= 0 && pwrite(fd, page, (size_t)pg, 0) == pg);
+        CHECK(ftruncate(fd, size) == 0 && fsync(fd) == 0);
+        CHECK(fstat(fd, &st0) == 0);
+        m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        CHECK(m != MAP_FAILED);
+        if (m == MAP_FAILED)
+                goto out;
+        CHECK(m[3 * pg] == 0 && m[size - 1] == 0);
+        m[1] = 0x22;
+        memset(m + 3 * pg, 0x33, (size_t)pg);
+        m[size - 1] = 0x44;
+        m[size] = 0x55;                 /* past the end */
+        m[len - 1] = 0x66;
+        CHECK(msync(m, len, MS_SYNC) == 0);
+        CHECK(fstat(fd, &st1) == 0 && st1.st_blocks > st0.st_blocks);
+        CHECK(st1.st_size == size);
+        CHECK(pread(fd, &c, 1, 1) == 1 && c == 0x22);
+        CHECK(pread(fd, page, (size_t)pg, 3 * pg) == pg &&
+            page[0] == 0x33 && page[pg - 1] == 0x33);
+        CHECK(pread(fd, &c, 1, size - 1) == 1 && c == 0x44);
+        CHECK(pread(fd, &c, 1, size) == 0);
+
+        /* After a write-back: a plain page, and a locked one. */
+        m[2] = 0x77;
+        CHECK(msync(m, len, MS_SYNC) == 0);
+        CHECK(pread(fd, &c, 1, 2) == 1 && c == 0x77);
+        CHECK(mlock(m + 5 * pg, (size_t)pg) == 0);
+        m[5 * pg] = 0x88;
+        CHECK(msync(m, len, MS_SYNC) == 0);
+        m[5 * pg + 1] = 0x99;
+        CHECK(msync(m, len, MS_SYNC) == 0);
+        CHECK(pread(fd, page, 2, 5 * pg) == 2 &&
+            page[0] == 0x88 && page[1] == 0x99);
+        CHECK(munlock(m + 5 * pg, (size_t)pg) == 0);
+        munmap(m, len);
+
+        /* Growing over the tail shows zeroes, not the mapping's bytes. */
+        CHECK(ftruncate(fd, size + 2 * pg) == 0);
+        CHECK(pread(fd, page, 2, size) == 2 && page[0] == 0 && page[1] == 0);
+        CHECK(pread(fd, &c, 1, (off_t)len - 1) == 1 && c == 0);
+out:
+        close(fd);
+        (void)unlink(path);
 }
 
 int
@@ -643,6 +710,7 @@ main(void)
         test_cancel();
         test_listio();
         test_fault_around();
+        test_mapwrite();
         (void)system("rm -rf /var/tmp/misct");
         printf("misctest: %d failures\n", failures);
         return failures != 0;

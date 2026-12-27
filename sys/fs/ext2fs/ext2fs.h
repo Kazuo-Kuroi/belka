@@ -272,6 +272,7 @@ int ext2fs_readdir_uio(struct ext2inode *, struct uio *, int *);
 /* ext2fs_pages.c */
 int ext2fs_getpage(struct ext2inode *, uint64_t, int, struct page **);
 int ext2fs_flushpages(struct ext2inode *);
+void ext2fs_zerotail(struct ext2inode *);
 void ext2fs_readahead(struct ext2inode *, uint64_t, uint64_t, int);
 
 /* ext2fs_subr.c */

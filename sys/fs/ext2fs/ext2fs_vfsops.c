@@ -475,6 +475,8 @@ ext2fs_mount(struct vfs *vfsp, const void *data, struct cred *cr __unused)
             dev->bd_name);       /* its devfs node */
         if (em->em_ronly)
                 vfsp->vfs_flag |= VFS_RDONLY;
+        else
+                vfsp->vfs_flag |= VFS_MAPWRITE;
         printf("ext2fs: %s: %u blocks of %u bytes, %u groups, %u inodes of "
             "%u bytes%s\n", dev->bd_name, sb->s_blocks_count, em->em_bsize,
             em->em_ngroups, sb->s_inodes_count, em->em_inodesize,

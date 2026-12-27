@@ -681,6 +681,8 @@ ext2fs_write(struct vnode *vp, struct uio *uio, int ioflag,
         mutex_lock(&em->em_lock);
         if ((ioflag & IO_APPEND) != 0)
                 uio->uio_offset = (off_t)ip->i_size;
+        if ((uint64_t)uio->uio_offset + (uint64_t)uio->uio_resid > ip->i_size)
+                ext2fs_zerotail(ip);
         while (uio->uio_resid > 0) {
                 uint64_t off = (uint64_t)uio->uio_offset;
                 uint64_t lbn = off / em->em_bsize;
@@ -799,7 +801,10 @@ ext2fs_vop_getpage(struct vnode *vp, off_t off, struct page **ppp,
         return error;
 }
 
-/* Write back every dirty page of vp. */
+/*
+ * Write back every dirty page of vp. Held for update: a page a shared
+ * mapping dirtied over a hole gets a block.
+ */
 static int
 ext2fs_putpage(struct vnode *vp, int flags __unused, struct cred *cr __unused)
 {
@@ -808,7 +813,7 @@ ext2fs_putpage(struct vnode *vp, int flags __unused, struct cred *cr __unused)
 
         if (vp->v_type != VREG)
                 return 0;
-        mraccess(&ip->i_rwlock);
+        mrupdate(&ip->i_rwlock);
         error = ext2fs_flushpages(ip);
         mrunlock(&ip->i_rwlock);
         return error;

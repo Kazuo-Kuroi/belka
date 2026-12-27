@@ -11618,7 +11618,8 @@ a private write to a page mapped around another fault leaves the file
 alone, and that a shared one (in tmpfs) reaches it.
 
 ext2 still has no shared writable mappings (`VFS_MAPWRITE`); only XFS
-and tmpfs do.
+and tmpfs do. (Since added:
+[Shared writable mappings on ext2](#shared-writable-mappings-on-ext2-2026-12-26).)
 
 ## e1000g and igb offloads (2026-12-26)
 
@@ -11777,3 +11778,49 @@ no bad bytes in any checked stream:
 Belka to Belka is now held back by the sender. The 82540's IPv6 send
 (no TSO) stays at 20 MB/s, as before. vionet, uecm and rge do not use
 the coalescer yet.
+
+## Shared writable mappings on ext2 (2026-12-26)
+
+ext2 now sets `VFS_MAPWRITE`, so a `MAP_SHARED` mapping of an ext2 file
+opened for writing may be writable, as on XFS and tmpfs. segvn already
+marks a page dirty on the first write fault, and ext2's write-back
+already wrote dirty pages; what it lacked was handling pages that the
+write path had not prepared. Write-back (`ext2fs_flushpages`) now
+readies each dirty page first (`page_prepare`):
+
+- **Taken from its mappings.** `pvn_unmap()` removes every translation
+  before the page is copied, so a store after the copy faults and
+  dirties the page again, as on XFS
+  ([Shared writable file mappings](#shared-writable-file-mappings-and-xfs-writeback-2026-12-07)).
+  A page some mapping keeps (a locked one) is written and left dirty.
+  A flush takes only the pages dirty when it began, so pages it dirties
+  again cannot keep it going.
+- **Holes get blocks.** A mapping can store into a hole, which the
+  write path never sees. A hole block in a dirty page whose bytes are
+  not all zero is allocated there (`ext2fs_bmap` with allocation, under
+  `em_lock`), and the inode is written once at the end. A block that
+  is still all zero stays a hole, so a sparse file stays sparse.
+  Allocating needs `i_rwlock` held for update, so `VOP_PUTPAGE` now
+  takes it that way, as XFS's does.
+- **Nothing past the end of the file.** A mapping may store into the
+  last page past the end of the file. Write-back zeroes that part of
+  the page before writing it, so it never reaches the disk; and a
+  write or truncation that grows the file zeroes the cached tail first
+  (`ext2fs_zerotail`), so bytes left there never become the file's.
+
+A full disk shows up at write-back: `msync` or `fsync` returns
+`ENOSPC`, and the page stays dirty. Truncating a mapped file is still
+refused (`ETXTBSY`), as before.
+
+**Tests.** misctest's shared fault-around check now runs on ext2
+rather than tmpfs, and a new check maps a sparse ext2 file and stores
+into a written page, a hole and past the end: after `msync` the hole
+has a block, the size is unchanged, the byte past the end is not
+readable, and it reads as zero once the file grows over it. Stores
+after an `msync`, into a plain and a locked page, reach the file at the
+next one. By hand, a 16 MB sparse file written through a mapping (every
+third page, plus a run) read back exactly after a remount, with only
+the written pages allocated, on 4 KB and 1 KB block file systems; both
+were clean under `e2fsck`.
+
+dosfs still has no shared writable mappings.

@@ -31,11 +31,22 @@
  * cannot be had without sleeping, is written a page at a time.
  *
  * Blocks past the end of the file, and holes, read as zeroes. Write-back
- * writes only blocks inside the file that have disk blocks: the write
- * path allocates a block before it stores into it, and truncation zeroes
- * the tail of the last page and tosses the pages past it before it
- * frees any block, so a page never reaches a block that is no longer
- * the file's.
+ * writes only blocks inside the file: the write path allocates a block
+ * before it stores into it, and truncation zeroes the tail of the last
+ * page and tosses the pages past it before it frees any block, so a
+ * page never reaches a block that is no longer the file's.
+ *
+ * Shared mappings store into pages without the write path, so write-back
+ * first prepares each dirty page (page_prepare): it takes the page from
+ * every mapping, so that a later store faults and dirties it again;
+ * zeroes the part of the last page past the end of the file, which a
+ * mapping may have written but which is not the file's; and gives a disk
+ * block to each hole in the page whose bytes are not all zero, which
+ * needs i_rwlock held for update. A page some mapping keeps (a locked
+ * one, which cannot be taken) is written and left dirty, and a flush
+ * takes only the pages dirty when it began, so it ends. Growing the file
+ * zeroes the cached tail of its last page first (ext2fs_zerotail), so
+ * the bytes a mapping left there never become the file's.
  *
  * A freed directory or indirect block may still sit in the buffer cache
  * when it is reallocated as file data; the write path discards it
@@ -284,6 +295,83 @@ ext2fs_getpage(struct ext2inode *ip, uint64_t idx, int overwrite,
         return 0;
 }
 
+/*
+ * Zero the cached tail of ip's last page, past the end of the file,
+ * before the file grows over it. i_rwlock is held for update.
+ */
+void
+ext2fs_zerotail(struct ext2inode *ip)
+{
+        size_t off = (size_t)(ip->i_size % PAGESIZE);
+        struct page *pp;
+
+        if (off == 0 ||
+            (pp = page_lookup(ITOV(ip), ip->i_size / PAGESIZE)) == NULL)
+                return;
+        memset((char *)page_to_kva(pp) + off, 0, PAGESIZE - off);
+        page_rele(pp);
+}
+
+/* Whether the n bytes at p are all zero. */
+static int
+all_zero(const char *p, size_t n)
+{
+        for (size_t i = 0; i < n; i++)
+                if (p[i] != 0)
+                        return 0;
+        return 1;
+}
+
+/*
+ * Ready dirty page pp for writing back (see the top of the file): take
+ * it from every mapping (*kept if some mapping keeps it), zero it past
+ * the end of the file, and give its holes holding data disk blocks
+ * (*grew if any). i_rwlock is held for update.
+ */
+static int
+page_prepare(struct ext2inode *ip, struct page *pp, int *kept, int *grew)
+{
+        struct ext2mount *em = ip->i_mnt;
+        uint32_t bpp = PAGESIZE / em->em_bsize;
+        uint64_t lbn0 = pp->p_index * bpp;
+        uint64_t eofblk = (ip->i_size + em->em_bsize - 1) / em->em_bsize;
+        char *va = page_to_kva(pp);
+        int error = 0;
+
+        *kept = pvn_unmap(pp) != 0;
+        if (pp->p_index == ip->i_size / PAGESIZE)
+                memset(va + ip->i_size % PAGESIZE, 0,
+                    PAGESIZE - ip->i_size % PAGESIZE);
+        for (uint32_t i = 0; i < bpp && lbn0 + i < eofblk; i++) {
+                uint32_t pbn;
+                int isnew;
+
+                if ((error = ext2fs_bmap(ip, lbn0 + i, &pbn, 0, NULL)) != 0)
+                        break;
+                if (pbn != 0 ||
+                    all_zero(va + (size_t)i * em->em_bsize, em->em_bsize))
+                        continue;
+                mutex_lock(&em->em_lock);
+                error = ext2fs_bmap(ip, lbn0 + i, &pbn, 1, &isnew);
+                mutex_unlock(&em->em_lock);
+                if (error != 0)
+                        break;
+                if (isnew)
+                        binvalblk(em->em_dev, (daddr_t)pbn * em->em_devsects);
+                *grew = 1;
+        }
+        return error;
+}
+
+/* A written page is done; one some mapping keeps stays dirty. */
+static void
+page_done(struct page *pp, int kept, int error)
+{
+        if (error == 0 && kept)
+                page_setdirty(pp);
+        page_write_done(pp, error);
+}
+
 #define WB_BYTES        (256u * 1024)
 #define WB_PAGES        (WB_BYTES / PAGESIZE)
 #define WB_INFLIGHT     4
@@ -296,6 +384,7 @@ struct wbatch {
         uint32_t        npages;
         int             started;
         struct page     *pages[WB_PAGES];
+        uint8_t         kept[WB_PAGES];
         struct buf      b;
 };
 
@@ -364,7 +453,7 @@ wb_finish(struct wbatch *w)
                 return 0;
         error = biowait(&w->b);
         for (uint32_t i = 0; i < w->npages; i++)
-                page_write_done(w->pages[i], error);
+                page_done(w->pages[i], w->kept[i], error);
         w->nblk = w->npages = 0;
         w->started = 0;
         return error;
@@ -372,15 +461,28 @@ wb_finish(struct wbatch *w)
 
 /* Write pp back by itself; it is dirty again if that fails. */
 static int
-flush_one(struct ext2inode *ip, struct page *pp)
+flush_one(struct ext2inode *ip, struct page *pp, int kept)
 {
         int error = page_transfer(ip, pp, 1);
 
-        page_write_done(pp, error);
+        page_done(pp, kept, error);
         return error;
 }
 
-/* Write every dirty page of ip back. i_rwlock is held. */
+/* The next of the left pages dirty when the flush began, or NULL. */
+static struct page *
+next_dirty(struct vnode *vp, uint32_t *left)
+{
+        if (*left == 0)
+                return NULL;
+        (*left)--;
+        return pvn_getdirty(vp);
+}
+
+/*
+ * Write every page of ip dirty now back. i_rwlock is held for update;
+ * em_lock is not.
+ */
 int
 ext2fs_flushpages(struct ext2inode *ip)
 {
@@ -388,14 +490,14 @@ ext2fs_flushpages(struct ext2inode *ip)
         struct vnode *vp = ITOV(ip);
         struct wbatch *wb = NULL;
         struct page *pp;
-        uint32_t cur = 0;
-        int error = 0;
+        uint32_t cur = 0, left = pvn_ndirty(vp);
+        int error = 0, grew = 0, kept;
 
         if (em->em_ronly)
                 return 0;
-        if ((pp = pvn_getdirty(vp)) == NULL)
+        if ((pp = next_dirty(vp, &left)) == NULL)
                 return 0;
-        if (pvn_ndirty(vp) != 0 &&
+        if (left != 0 &&
             (wb = kmem_zalloc(WB_INFLIGHT * sizeof(*wb), KM_NOSLEEP)) != NULL)
                 for (int i = 0; i < WB_INFLIGHT; i++)
                         if ((wb[i].stage = kmem_alloc(WB_BYTES,
@@ -409,27 +511,33 @@ ext2fs_flushpages(struct ext2inode *ip)
         if (wb == NULL) {
                 /* A page at a time; a failed page is left for a later pass. */
                 do {
-                        if ((error = flush_one(ip, pp)) != 0)
+                        if ((error = page_prepare(ip, pp, &kept,
+                            &grew)) != 0) {
+                                page_write_done(pp, error);
                                 break;
-                } while ((pp = pvn_getdirty(vp)) != NULL);
-                return error;
+                        }
+                        if ((error = flush_one(ip, pp, kept)) != 0)
+                                break;
+                } while ((pp = next_dirty(vp, &left)) != NULL);
+                goto out;
         }
-        for (; pp != NULL; pp = error == 0 ? pvn_getdirty(vp) : NULL) {
+        for (; pp != NULL; pp = error == 0 ? next_dirty(vp, &left) : NULL) {
                 struct wbatch *w = &wb[cur];
                 uint32_t first, n, pbn;
                 int kind, e;
 
-                if ((e = page_run(ip, pp, &kind, &first, &n, &pbn)) != 0) {
+                if ((e = page_prepare(ip, pp, &kept, &grew)) != 0 ||
+                    (e = page_run(ip, pp, &kind, &first, &n, &pbn)) != 0) {
                         page_write_done(pp, e);
                         error = e;
                         break;
                 }
                 if (kind == RUN_NONE) {
-                        page_write_done(pp, 0);
+                        page_done(pp, kept, 0);
                         continue;
                 }
                 if (kind == RUN_MANY) {
-                        error = flush_one(ip, pp);
+                        error = flush_one(ip, pp, kept);
                         continue;
                 }
                 if (w->nblk != 0 && (pbn != w->pbn + w->nblk ||
@@ -447,6 +555,7 @@ ext2fs_flushpages(struct ext2inode *ip)
                     (char *)page_to_kva(pp) + (size_t)first * em->em_bsize,
                     (size_t)n * em->em_bsize);
                 w->nblk += n;
+                w->kept[w->npages] = (uint8_t)kept;
                 w->pages[w->npages++] = pp;
         }
         wb_start(em, &wb[cur]);
@@ -458,5 +567,13 @@ ext2fs_flushpages(struct ext2inode *ip)
                 kmem_free(wb[i].stage, WB_BYTES);
         }
         kmem_free(wb, WB_INFLIGHT * sizeof(*wb));
+out:
+        if (grew) {
+                /* The new blocks are the inode's: record them. */
+                mutex_lock(&em->em_lock);
+                if (ext2fs_iupdate(ip) != 0 && error == 0)
+                        error = EIO;
+                mutex_unlock(&em->em_lock);
+        }
         return error;
 }

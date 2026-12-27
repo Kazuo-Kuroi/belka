@@ -233,6 +233,8 @@ ext2fs_truncate(struct ext2inode *ip, uint64_t length)
                             PAGESIZE - off);
                         page_setdirty(pp);
                         page_rele(pp);
+                } else if (length > ip->i_size) {
+                        ext2fs_zerotail(ip);
                 }
                 (void)pvn_trunc(ITOV(ip), (length + PAGESIZE - 1) / PAGESIZE);
         } else if (length < ip->i_size && length % em->em_bsize != 0) {
