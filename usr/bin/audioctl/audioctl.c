@@ -51,12 +51,16 @@ list(const struct ap_devices *d)
         for (uint32_t i = 0; i < d->n && i < AP_MAXDEVICES; i++) {
                 const struct ap_device *e = &d->dev[i];
 
-                printf("%u %s %.2f dB%s (%.2f to %.2f dB%s)%s%s\n", e->unit,
+                int in = (e->flags & AP_DEV_CAPTURE) != 0;
+
+                printf("%u %s %.2f dB%s (%.2f to %.2f dB%s)%s%s%s\n", e->unit,
                     e->name[0] != '\0' ? e->name : "?",
                     e->volume.level / 100.0, e->volume.mute ? " muted" : "",
                     e->volmin / 100.0, e->volmax / 100.0,
                     (e->flags & AP_DEV_HWVOL) != 0 ? "" : ", in the mix",
-                    (e->flags & AP_DEV_CURRENT) != 0 ? " playing" : "",
+                    in ? " input" : "",
+                    (e->flags & AP_DEV_CURRENT) != 0 ?
+                    (in ? " recording" : " playing") : "",
                     (e->flags & AP_DEV_BUSY) != 0 ? " busy" : "");
         }
 }
@@ -128,16 +132,19 @@ main(int argc, char **argv)
                 ap_close(ap);
                 return 0;
         }
-        /* The unit: as given, else the one playing, else the first. */
+        /* The unit: as given, else the one playing, else the first output. */
         {
                 const struct ap_device *e = NULL;
 
                 for (uint32_t i = 0; i < d.n && i < AP_MAXDEVICES; i++)
                         if (unit >= 0 ? d.dev[i].unit == (uint32_t)unit :
-                            (d.dev[i].flags & AP_DEV_CURRENT) != 0)
+                            (d.dev[i].flags & (AP_DEV_CURRENT |
+                            AP_DEV_CAPTURE)) == AP_DEV_CURRENT)
                                 e = &d.dev[i];
-                if (e == NULL && unit < 0 && d.n > 0)
-                        e = &d.dev[0];
+                for (uint32_t i = 0; e == NULL && unit < 0 && i < d.n &&
+                    i < AP_MAXDEVICES; i++)
+                        if ((d.dev[i].flags & AP_DEV_CAPTURE) == 0)
+                                e = &d.dev[i];
                 if (e == NULL) {
                         fprintf(stderr, unit >= 0 ? "audioctl: unit %ld: "
                             "no such device\n" : "audioctl: no devices\n",

@@ -198,15 +198,17 @@ int usb_bulk_done(struct usb_bulk *);
 int usb_bulk_clear(struct usb_bulk *);
 
 /*
- * A full-speed OUT endpoint with one transaction per 1 ms frame, one
- * per device. usb_iso_start keeps depth packets of len bytes queued:
- * fill(arg, buf, len) gives each one's data, first at the start and
- * then each time one completes (from the controller's interrupt
- * thread, never two at once), until usb_iso_close, which waits for a
- * fill running to end. The host owns its DMA memory through endpoint
- * removal; after an unplug, close is USB_ERR_GONE and the controller
- * frees it. usb_iso_errors gives how many packets failed, and the last
- * completion code.
+ * A full-speed isochronous endpoint with one transaction per 1 ms frame,
+ * one OUT and one IN per device. usb_iso_start keeps depth packets of
+ * len bytes queued: for OUT, fill(arg, buf, len) gives each one's data,
+ * first at the start and then each time one completes; for IN (an
+ * endpoint address with UE_DIR_IN), fill(arg, buf, n) is given the n
+ * bytes each brought (0 for one lost), up to len. Either is called from
+ * the controller's interrupt thread, never two at once, until
+ * usb_iso_close, which waits for a fill running to end. The host owns
+ * its DMA memory through endpoint removal; after an unplug, close is
+ * USB_ERR_GONE and the controller frees it. usb_iso_errors gives how
+ * many packets failed, and the last completion code.
  */
 struct usb_iso;
 struct usb_iso *usb_iso_open(struct usb_dev *, uint8_t, uint16_t);

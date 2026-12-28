@@ -5,9 +5,11 @@
  */
 
 /*
- * Audio devices, /dev/audio/N: a playback device's DMA ring and its
- * position, for one owner (the sound server). The kernel does no
- * mixing or conversion: the owner writes the device's own format.
+ * Audio devices, /dev/audio/N: a playback or capture device's DMA ring
+ * and its position, for one owner (the sound server). The kernel does
+ * no mixing or conversion: the owner writes (or reads) the device's own
+ * format. A capture device has AUDIO_CAPTURE in ai_flags; a card that
+ * both plays and records has a unit for each.
  *
  * One open at a time (EBUSY otherwise). The owner:
  *
@@ -20,21 +22,25 @@
  *   mmap                the ring, offset 0, up to ai_maxring bytes; it
  *                       is taken back when the open ends or the device
  *                       goes (a touch then faults).
- *   AUDIO_START, _STOP  the device plays the ring over and over, from
- *                       its start; the position starts from 0.
+ *   AUDIO_START, _STOP  the device plays (or fills) the ring over and
+ *                       over, from its start; the position starts from 0.
  *   AUDIO_GETPOS        ap_frames, how many frames the device has taken
  *                       from the ring since the start (the next is at
  *                       ap_frames % ring frames), at ap_time (gethrtime,
  *                       nanoseconds), and ap_delay of those not yet
  *                       heard: frame ap_frames - ap_delay is playing at
  *                       ap_time. The owner writes ahead of ap_frames.
- *   AUDIO_GETVOL, _SETVOL the output level, in hundredths of a dB
+ *                       Capturing, ap_frames is how many the device has
+ *                       put in the ring, which the owner reads behind,
+ *                       and ap_delay how many more it has taken in but
+ *                       not yet put there.
+ *   AUDIO_GETVOL, _SETVOL the output (or input) level, in hundredths of a dB
  *                       (0: full), between ai_volmin and ai_volmax in
  *                       steps of ai_volstep, and mute; if AUDIO_HASVOL.
  *
- * poll gives POLLOUT once a period has ended since the last
- * AUDIO_GETPOS (while started), and POLLHUP once the device has gone;
- * then everything but close is ENODEV.
+ * poll gives POLLOUT (POLLIN, capturing) once a period has ended since
+ * the last AUDIO_GETPOS (while started), and POLLHUP once the device has
+ * gone; then everything but close is ENODEV.
  */
 
 #ifndef _SYS_AUDIOIO_H_
@@ -57,6 +63,7 @@ struct audio_format {
 /* ai_flags */
 #define AUDIO_HASVOL    0x0001          /* an output level */
 #define AUDIO_HASMUTE   0x0002
+#define AUDIO_CAPTURE   0x0004          /* it records */
 
 struct audio_info {
         char            ai_name[32];    /* "hda", "ac97", "uaudio" */

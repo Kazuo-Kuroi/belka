@@ -120,6 +120,7 @@ install_prog skld usr/sbin/skld
 install_prog ukdm usr/sbin/ukdm
 install_prog audiod usr/sbin/audiod
 install_prog audioplay usr/bin/audioplay
+install_prog audiorecord usr/bin/audiorecord
 install_prog audioctl usr/bin/audioctl
 # Ukiyo-e (contrib/ukiyoe): the server and desktop, its C programs, the
 # fonts compiled for it (build/ukiyoe-fonts), with their licences, and
@@ -518,7 +519,8 @@ for name in usermod userdel groupadd groupmod groupdel acctrecover; do
 done
 cp usr/bin/chsh/chsh.1 usr/bin/getopt/getopt.1 usr/bin/nproc/nproc.1 usr/bin/ipcs/ipcs.1 usr/bin/ipcrm/ipcrm.1 usr/bin/priocntl/priocntl.1 usr/bin/w/w.1 contrib/netbsd/usr.bin/gzip/gzip.1 \
     contrib/openbsd/usr.bin/signify/signify.1 \
-    usr/bin/audioplay/audioplay.1 usr/bin/audioctl/audioctl.1 \
+    usr/bin/audioplay/audioplay.1 usr/bin/audiorecord/audiorecord.1 \
+    usr/bin/audioctl/audioctl.1 \
     contrib/netbsd/usr.bin/diff/diff.1 contrib/netbsd/usr.bin/patch/patch.1 \
     "$src/usr/share/man/man1/"
 ln "$src/usr/share/man/man1/w.1" "$src/usr/share/man/man1/uptime.1"
@@ -642,6 +644,7 @@ if [ $test -eq 1 ]; then
         install_prog mixtest usr/tests/mixtest
         install_prog audiodtest usr/tests/audiodtest
         install_prog aporttest usr/tests/aporttest
+        install_prog rectest usr/tests/rectest
         install_prog wavgen usr/tests/wavgen
         cp usr/tests/mixscene.sh "$src/usr/tests/mixscene.sh"
         cp usr/tests/audiostate.sh "$src/usr/tests/audiostate.sh"

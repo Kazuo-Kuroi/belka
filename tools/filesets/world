@@ -64,6 +64,7 @@ usr/bin/apropos
 usr/bin/ar
 usr/bin/audioctl
 usr/bin/audioplay
+usr/bin/audiorecord
 usr/bin/awk
 usr/bin/basename
 usr/bin/bc

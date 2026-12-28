@@ -1057,6 +1057,12 @@ check "audiodtest" "audiodtest: 0 failures" /usr/tests/audiodtest
 # a poll loop's wakes, a dropout, the devices, and a server that goes.
 check "aporttest" "aporttest: 0 failures" /usr/tests/aporttest
 
+# Recording: through libaport at 48 and 44.1 kHz, an overrun, the
+# capture device listed, and who may record; then audiorecord's file.
+check "rectest" "rectest: 0 failures" /usr/tests/rectest
+status "audiorecord" 0 audiorecord -d 1 /tmp/rec.wav
+check "audiorecord length" "192044" sh -c 'wc -c < /tmp/rec.wav | tr -d " "'
+
 # audioplay: each sample format it converts, played whole; and what it
 # refuses. audioctl: the list, the device chosen, and its errors.
 for fmt in "8:" "24:" "32:" "32:-F" "64:-F"; do

@@ -13,6 +13,11 @@
  * together (SSYNC). The first's descriptors each raise an interrupt at
  * their end, and its link position in buffer (LPIB) is the position.
  *
+ * Recording is a second audio device, hda-in: the first input stream
+ * fills its ring from one converter (ADC) on the first codec that has
+ * inputs, through the microphone or line in chosen when it starts (one
+ * a jack senses plugged in, else the first).
+ *
  * The level is set on each output's amplifier nearest its converter,
  * in decibels. Speakers go quiet while headphones are in a jack that
  * senses them: a thread looks at the jacks twice a second.
@@ -107,12 +112,16 @@
 #define HDA_W_TYPE(c)   (((c) >> 20) & 0x0f)
 
 #define HDA_W_DAC       0
+#define HDA_W_ADC       1
 #define HDA_W_MIXER     2
 #define HDA_W_SELECTOR  3
 #define HDA_W_PIN       4
 #define HDA_PIN_TRIGGER (1u << 1)       /* sensing must be asked for */
 #define HDA_PIN_SENSE   (1u << 2)       /* presence is sensed */
 #define HDA_PIN_OUT     (1u << 4)
+#define HDA_PIN_IN      (1u << 5)
+#define HDA_PIN_VREF50  (1u << 9)
+#define HDA_PIN_VREF80  (1u << 12)
 #define HDA_PIN_HP      (1u << 3)
 #define HDA_PIN_EAPD    (1u << 16)
 #define HDA_PCM_48K     (1u << 6)
@@ -131,6 +140,9 @@
 #define HDA_NODES       128
 #define HDA_ROUTE_MAX   8
 #define HDA_OUTS        8
+#define HDA_INS         4
+#define HDA_DEV_LINEIN  0x8             /* pin devices */
+#define HDA_DEV_MIC     0xa
 #define HDA_REG8(s, r)  (*(volatile uint8_t *)((s)->h_regs + (r)))
 #define HDA_REG16(s, r) (*(volatile uint16_t *)((s)->h_regs + (r)))
 #define HDA_REG32(s, r) (*(volatile uint32_t *)((s)->h_regs + (r)))
@@ -161,6 +173,39 @@ struct hda_out {
         int             ho_ampmute;     /* the amplifier mutes */
 };
 
+/* An input: a pin, its route from the converter, and its amplifier. */
+struct hda_input {
+        struct hda_route hn_route;      /* converter to pin */
+        unsigned int    hn_mic;
+        uint32_t        hn_pincap;
+        int             hn_jack;        /* its jack senses */
+        unsigned int    hn_volnode;     /* its amplifier, or 0 */
+        int             hn_volin;       /* an input amplifier, */
+        unsigned int    hn_volidx;      /* and which input */
+        int32_t         hn_volmin;
+        int32_t         hn_volstep;
+        unsigned int    hn_steps;
+        int             hn_ampmute;
+};
+
+struct hda;
+
+/* The recording device. */
+struct hda_in {
+        struct audio_device hi_audio;
+        struct hda      *hi_sc;
+        unsigned int    hi_codec, hi_fg;
+        struct hda_input hi_in[HDA_INS];
+        unsigned int    hi_nin;
+        unsigned int    hi_cur;         /* the input started */
+        uint32_t        hi_pcm;
+        unsigned int    hi_sd;          /* the first input stream's */
+        uint8_t         hi_tag;
+        struct page     *hi_bdl;
+        uint32_t        *hi_bdlva;
+        paddr_t         hi_bdlpa;
+};
+
 struct hda {
         struct audio_device h_audio;
         struct pci_dev *h_pci;
@@ -174,6 +219,8 @@ struct hda {
         struct mutex h_verb;            /* the immediate command registers */
         struct mutex h_lock;            /* the outputs' pins and levels */
         int h_routed;                   /* the routes enabled once */
+        struct hda_in *h_in;            /* recording, or NULL */
+        uint32_t h_running;             /* the streams' interrupt bits */
         struct page *h_bdl;             /* the buffer descriptor list */
         uint32_t *h_bdlva;
         paddr_t h_bdlpa;
@@ -490,25 +537,26 @@ hda_find_outputs(struct hda *sc, unsigned int codec)
 }
 
 static int
-hda_set(struct hda *sc, const struct hda_out *o, unsigned int node,
+hda_set(struct hda *sc, unsigned int codec, unsigned int node,
     unsigned int verb, unsigned int data)
 {
-        return hda_verb(sc, o->ho_codec, node, (verb << 8) | data, NULL);
+        return hda_verb(sc, codec, node, (verb << 8) | data, NULL);
 }
 
+/* An amplifier (an input's, by index, or the output) at its 0 dB step. */
 static int
-hda_amp(struct hda *sc, const struct hda_out *o, unsigned int node,
-    unsigned int index, int out, uint32_t cap)
+hda_amp(struct hda *sc, unsigned int codec, unsigned int fg,
+    unsigned int node, unsigned int index, int out, uint32_t cap)
 {
-        unsigned int source = (cap & HDA_W_AMPOV) != 0 ? node : o->ho_fg;
-        uint32_t amp = hda_param(sc, o->ho_codec, source,
+        unsigned int source = (cap & HDA_W_AMPOV) != 0 ? node : fg;
+        uint32_t amp = hda_param(sc, codec, source,
             out ? HDA_PAR_OUTAMP : HDA_PAR_INAMP);
         unsigned int value = (out ? 0xb000 : 0x7000 | (index << 8)) |
             (amp & 0x7f);
 
         if (amp == UINT32_MAX)
                 return EIO;
-        return hda_verb(sc, o->ho_codec, node, HDA_SET_AMP | value, NULL);
+        return hda_verb(sc, codec, node, HDA_SET_AMP | value, NULL);
 }
 
 /*
@@ -523,7 +571,7 @@ hda_pin(struct hda *sc, const struct hda_out *o)
 
         if (!o->ho_quiet && !(dev->au_vol.av_mute && !o->ho_ampmute))
                 ctl = (o->ho_pincap & HDA_PIN_HP) != 0 ? 0xc0 : 0x40;
-        return hda_set(sc, o, pin, HDA_SET_PIN, ctl);
+        return hda_set(sc, o->ho_codec, pin, HDA_SET_PIN, ctl);
 }
 
 /* The output's level as au_vol says, its nearest step. h_lock. */
@@ -554,7 +602,7 @@ hda_sense(struct hda *sc, const struct hda_out *o)
         uint32_t sense;
 
         if ((o->ho_pincap & HDA_PIN_TRIGGER) != 0) {
-                (void)hda_set(sc, o, pin, HDA_SET_SENSE, 0);
+                (void)hda_set(sc, o->ho_codec, pin, HDA_SET_SENSE, 0);
                 drv_usecwait(100);
         }
         sense = hda_get(sc, o->ho_codec, pin, HDA_GET_SENSE << 8);
@@ -610,7 +658,7 @@ hda_out_enable(struct hda *sc, const struct hda_out *o, uint16_t fmt)
 {
         const struct hda_route *r = &o->ho_route;
         unsigned int pin = r->hr_nodes[0], dac = r->hr_nodes[r->hr_len - 1];
-        int error = hda_set(sc, o, o->ho_fg, HDA_SET_POWER, 0);
+        int error = hda_set(sc, o->ho_codec, o->ho_fg, HDA_SET_POWER, 0);
 
         if (error != 0)
                 return EIO;
@@ -623,25 +671,26 @@ hda_out_enable(struct hda *sc, const struct hda_out *o, uint16_t fmt)
                 if (cap == UINT32_MAX)
                         return EIO;
                 if ((cap & HDA_W_POWER) != 0 &&
-                    hda_set(sc, o, node, HDA_SET_POWER, 0) != 0)
+                    hda_set(sc, o->ho_codec, node, HDA_SET_POWER, 0) != 0)
                         return EIO;
                 if ((cap & HDA_W_CONNS) != 0 &&
                     HDA_W_TYPE(cap) != HDA_W_MIXER &&
-                    hda_set(sc, o, node, HDA_SET_SELECT, sel) != 0)
+                    hda_set(sc, o->ho_codec, node, HDA_SET_SELECT, sel) != 0)
                         return EIO;
                 if ((cap & HDA_W_INAMP) != 0 &&
-                    hda_amp(sc, o, node, sel, 0, cap) != 0)
+                    hda_amp(sc, o->ho_codec, o->ho_fg, node, sel, 0, cap) != 0)
                         return EIO;
                 if ((cap & HDA_W_OUTAMP) != 0 &&
-                    hda_amp(sc, o, node, 0, 1, cap) != 0)
+                    hda_amp(sc, o->ho_codec, o->ho_fg, node, 0, 1, cap) != 0)
                         return EIO;
         }
         if (hda_pin(sc, o) != 0 ||
             ((o->ho_pincap & HDA_PIN_EAPD) != 0 &&
-            hda_set(sc, o, pin, HDA_SET_EAPD, 2) != 0) ||
+            hda_set(sc, o->ho_codec, pin, HDA_SET_EAPD, 2) != 0) ||
             hda_verb(sc, o->ho_codec, dac, HDA_SET_FORMAT | fmt, NULL) != 0)
                 return EIO;
-        return hda_set(sc, o, dac, HDA_SET_STREAM, (o->ho_stream + 1) << 4);
+        return hda_set(sc, o->ho_codec, dac, HDA_SET_STREAM,
+            (o->ho_stream + 1) << 4);
 }
 
 static int
@@ -675,6 +724,21 @@ hda_sd_reset(struct hda *sc, unsigned int sd)
                 return ETIMEDOUT;
         HDA_REG8(sc, ctl) = 0;
         return hda_wait8(sc, ctl, HDA_CTL_RESET, 0);
+}
+
+/* A stream's interrupt on or off, and bus mastering while any runs. */
+static void
+hda_run(struct hda *sc, uint32_t bit, int on)
+{
+        mutex_lock(&sc->h_lock);
+        if (on)
+                sc->h_running |= bit;
+        else
+                sc->h_running &= ~bit;
+        HDA_REG32(sc, HDA_INTCTL) = sc->h_running != 0 ?
+            HDA_INT_GIE | sc->h_running : 0;
+        audio_busmaster(sc->h_pci, sc->h_running != 0);
+        mutex_unlock(&sc->h_lock);
 }
 
 static int
@@ -742,8 +806,7 @@ hda_start(struct audio_device *dev)
         mutex_unlock(&sc->h_lock);
         if (error != 0)
                 return error;
-        audio_busmaster(sc->h_pci, 1);
-        HDA_REG32(sc, HDA_INTCTL) = HDA_INT_GIE | (1u << sc->h_sdidx);
+        hda_run(sc, 1u << sc->h_sdidx, 1);
         /* Held by SSYNC until every stream runs, then let go together. */
         HDA_REG32(sc, HDA_SSYNC) = streams;
         for (unsigned int i = sc->h_nsd; i-- > 0;)
@@ -762,12 +825,11 @@ hda_stop(struct audio_device *dev)
         for (unsigned int i = 0; i < sc->h_nsd; i++)
                 if (hda_sd_reset(sc, hda_sdreg(sc, i)) != 0)
                         error = ETIMEDOUT;
-        HDA_REG32(sc, HDA_INTCTL) = 0;
-        audio_busmaster(sc->h_pci, 0);
+        hda_run(sc, 1u << sc->h_sdidx, 0);
         for (unsigned int i = 0; i < sc->h_nout; i++) {
                 const struct hda_out *o = &sc->h_out[i];
 
-                (void)hda_set(sc, o, o->ho_route.hr_nodes[
+                (void)hda_set(sc, o->ho_codec, o->ho_route.hr_nodes[
                     o->ho_route.hr_len - 1], HDA_SET_STREAM, 0);
         }
         return error;
@@ -793,22 +855,451 @@ static const struct audio_ops hda_ops = {
         hda_start, hda_stop, hda_pos, hda_setvol, hda_release
 };
 
-/* The output stream's buffer completions (and errors). */
+/* A stream's buffer completions (and errors). */
+static void
+hda_sd_intr(struct hda *sc, unsigned int sd, struct audio_device *dev)
+{
+        uint8_t status = HDA_REG8(sc, sd + HDA_SD_STS);
+
+        HDA_REG8(sc, sd + HDA_SD_STS) = status;
+        if ((status & HDA_STS_ERROR) != 0)
+                printf("%s: stream error %#x\n", dev->au_name, status);
+        if ((status & HDA_STS_BCIS) != 0)
+                audio_period(dev);
+}
+
 static int
 hda_intr(void *arg)
 {
         struct hda *sc = arg;
-        uint8_t status;
+        uint32_t status = HDA_REG32(sc, HDA_INTSTS);
+        int ours = 0;
 
-        if ((HDA_REG32(sc, HDA_INTSTS) & (1u << sc->h_sdidx)) == 0)
+        if ((status & (1u << sc->h_sdidx)) != 0) {
+                hda_sd_intr(sc, sc->h_sd, &sc->h_audio);
+                ours = 1;
+        }
+        if (sc->h_in != NULL && (status & 1u) != 0) {
+                hda_sd_intr(sc, sc->h_in->hi_sd, &sc->h_in->hi_audio);
+                ours = 1;
+        }
+        return ours;
+}
+
+/* --- Recording. --- */
+
+/*
+ * Breadth first from the converter adc to the pin, through selectors
+ * and mixers: the route, converter first.
+ */
+static int
+hda_inpath(struct hda *sc, const struct hda_widgets *w,
+    struct hda_route *route, unsigned int adc, unsigned int pin)
+{
+        uint8_t queue[HDA_NODES], parent[HDA_NODES], input[HDA_NODES];
+        uint8_t depth[HDA_NODES];
+        unsigned int tail = 1;
+
+        memset(parent, UINT8_MAX, sizeof(parent));
+        parent[adc] = queue[0] = (uint8_t)adc;
+        depth[adc] = 0;
+        for (unsigned int head = 0; head < tail; head++) {
+                unsigned int node = queue[head], count;
+                uint32_t cap = w->hw_caps[node];
+                unsigned int type = HDA_W_TYPE(cap);
+                uint8_t conns[HDA_NODES];
+
+                if (node == pin) {
+                        route->hr_len = depth[node] + 1;
+                        for (unsigned int i = route->hr_len - 1; i > 0; i--) {
+                                route->hr_nodes[i] = (uint8_t)node;
+                                route->hr_select[i - 1] = input[node];
+                                node = parent[node];
+                        }
+                        route->hr_nodes[0] = (uint8_t)adc;
+                        route->hr_select[route->hr_len - 1] = 0;
+                        return 1;
+                }
+                if (cap == UINT32_MAX || (cap & HDA_W_DIGITAL) != 0 ||
+                    depth[node] + 1 == HDA_ROUTE_MAX ||
+                    (cap & HDA_W_CONNS) == 0 ||
+                    (type != HDA_W_MIXER && type != HDA_W_SELECTOR &&
+                    node != adc))
+                        continue;
+                count = hda_connections(sc, w, node, conns);
+                if ((cap & HDA_W_INAMP) != 0 && count > 16)
+                        count = 16;
+                for (unsigned int i = 0; i < count; i++) {
+                        unsigned int next = conns[i];
+
+                        if (parent[next] != UINT8_MAX)
+                                continue;
+                        parent[next] = (uint8_t)node;
+                        input[next] = (uint8_t)i;
+                        depth[next] = depth[node] + 1;
+                        queue[tail++] = (uint8_t)next;
+                }
+        }
+        return 0;
+}
+
+/*
+ * The input's amplifier: the first with steps from the converter on,
+ * an input amplifier (on its route's input) before an output one.
+ */
+static void
+hda_input_amp(struct hda *sc, unsigned int codec, unsigned int fg,
+    struct hda_input *in)
+{
+        const struct hda_route *r = &in->hn_route;
+
+        for (unsigned int i = 0; i < r->hr_len; i++) {
+                unsigned int node = r->hr_nodes[i];
+                uint32_t cap = hda_param(sc, codec, node, HDA_PAR_WIDGET);
+
+                if (cap == UINT32_MAX)
+                        return;
+                for (int out = 0; out < 2; out++) {
+                        uint32_t amp;
+                        int32_t steps, offset, size;
+
+                        if ((cap & (out ? HDA_W_OUTAMP : HDA_W_INAMP)) == 0)
+                                continue;
+                        amp = hda_param(sc, codec,
+                            (cap & HDA_W_AMPOV) != 0 ? node : fg,
+                            out ? HDA_PAR_OUTAMP : HDA_PAR_INAMP);
+                        if (amp == UINT32_MAX)
+                                continue;
+                        offset = (int32_t)(amp & 0x7f);
+                        steps = (int32_t)((amp >> 8) & 0x7f);
+                        size = (int32_t)(((amp >> 16) & 0x7f) + 1) * 25;
+                        if (steps == 0 || offset > steps)
+                                continue;
+                        in->hn_volnode = node;
+                        in->hn_volin = !out;
+                        in->hn_volidx = r->hr_select[i];
+                        in->hn_volmin = -offset * size;
+                        in->hn_volstep = size;
+                        in->hn_steps = (unsigned int)steps;
+                        in->hn_ampmute = (amp & (1u << 31)) != 0;
+                        return;
+                }
+        }
+}
+
+/*
+ * The codec's inputs, microphones first, then line ins, each connected
+ * and reaching one converter: the stereo 48 kHz one that reaches the
+ * most.
+ */
+static void
+hda_find_inputs(struct hda *sc, unsigned int codec)
+{
+        uint32_t groups = hda_param(sc, codec, 0, HDA_PAR_NODES);
+        unsigned int start = (groups >> 16) & 0xff, count = groups & 0xff;
+
+        for (unsigned int fg = start; fg < start + count && fg < HDA_NODES;
+            fg++) {
+                struct hda_widgets w = { .hw_codec = codec, .hw_fg = fg };
+                struct hda_input best[HDA_INS], in[HDA_INS];
+                unsigned int first, last, nbest = 0, bestadc = 0;
+                uint32_t range;
+
+                if ((hda_param(sc, codec, fg, HDA_PAR_FG) & 0xff) != 1)
+                        continue;
+                range = hda_param(sc, codec, fg, HDA_PAR_NODES);
+                first = (range >> 16) & 0xff;
+                last = first + (range & 0xff);
+                if (first == 0 || last > HDA_NODES)
+                        continue;
+                memset(w.hw_caps, 0xff, sizeof(w.hw_caps));
+                for (unsigned int n = first; n < last; n++)
+                        w.hw_caps[n] = hda_param(sc, codec, n, HDA_PAR_WIDGET);
+                for (unsigned int adc = first; adc < last; adc++) {
+                        unsigned int nin = 0;
+
+                        if (HDA_W_TYPE(w.hw_caps[adc]) != HDA_W_ADC ||
+                            (w.hw_caps[adc] & HDA_W_DIGITAL) != 0 ||
+                            hda_pcm_dac(sc, &w, adc) == 0)
+                                continue;
+                        for (int mic = 1; mic >= 0; mic--) {
+                                for (unsigned int n = first; n < last &&
+                                    nin < HDA_INS; n++) {
+                                        uint32_t c, pin;
+
+                                        if (HDA_W_TYPE(w.hw_caps[n]) !=
+                                            HDA_W_PIN ||
+                                            (w.hw_caps[n] &
+                                            HDA_W_DIGITAL) != 0)
+                                                continue;
+                                        c = hda_get(sc, codec, n,
+                                            HDA_GET_CONFIG << 8);
+                                        pin = hda_param(sc, codec, n,
+                                            HDA_PAR_PIN);
+                                        if (c == UINT32_MAX ||
+                                            pin == UINT32_MAX ||
+                                            HDA_CFG_PORT(c) ==
+                                            HDA_PORT_NONE ||
+                                            HDA_CFG_DEV(c) != (mic ?
+                                            HDA_DEV_MIC : HDA_DEV_LINEIN) ||
+                                            (pin & HDA_PIN_IN) == 0)
+                                                continue;
+                                        memset(&in[nin], 0, sizeof(in[nin]));
+                                        if (!hda_inpath(sc, &w,
+                                            &in[nin].hn_route, adc, n))
+                                                continue;
+                                        in[nin].hn_mic = (unsigned int)mic;
+                                        in[nin].hn_pincap = pin;
+                                        in[nin].hn_jack =
+                                            (pin & HDA_PIN_SENSE) != 0 &&
+                                            HDA_CFG_PORT(c) == 0;
+                                        hda_input_amp(sc, codec, fg,
+                                            &in[nin]);
+                                        nin++;
+                                }
+                        }
+                        if (nin > nbest) {
+                                memcpy(best, in, sizeof(best));
+                                nbest = nin;
+                                bestadc = adc;
+                        }
+                }
+                if (nbest > 0) {
+                        struct hda_in *hi = kmem_zalloc(sizeof(*hi),
+                            KM_SLEEP);
+
+                        hi->hi_sc = sc;
+                        hi->hi_codec = codec;
+                        hi->hi_fg = fg;
+                        memcpy(hi->hi_in, best, sizeof(best));
+                        hi->hi_nin = nbest;
+                        hi->hi_pcm = hda_pcm_dac(sc, &w, bestadc);
+                        sc->h_in = hi;
+                        return;
+                }
+        }
+}
+
+/* Input in's level, at its nearest step. */
+static int
+hda_in_level(struct hda_in *hi, const struct hda_input *in)
+{
+        const struct audio_device *dev = &hi->hi_audio;
+        int32_t step;
+        unsigned int mute;
+
+        if (in->hn_volnode == 0)
                 return 0;
-        status = HDA_REG8(sc, sc->h_sd + HDA_SD_STS);
-        HDA_REG8(sc, sc->h_sd + HDA_SD_STS) = status;
-        if ((status & HDA_STS_ERROR) != 0)
-                printf("hda: stream error %#x\n", status);
-        if ((status & HDA_STS_BCIS) != 0)
-                audio_period(&sc->h_audio);
-        return 1;
+        step = (dev->au_vol.av_level - in->hn_volmin + in->hn_volstep / 2) /
+            in->hn_volstep;
+        if (step < 0 || dev->au_vol.av_level < in->hn_volmin)
+                step = 0;
+        if (step > (int32_t)in->hn_steps)
+                step = (int32_t)in->hn_steps;
+        mute = dev->au_vol.av_mute && in->hn_ampmute ? 0x80u : 0;
+        return hda_verb(hi->hi_sc, hi->hi_codec, in->hn_volnode,
+            HDA_SET_AMP | (in->hn_volin ? 0x7000u | in->hn_volidx << 8 :
+            0xb000u) | mute | (unsigned int)step, NULL);
+}
+
+/* A microphone or line in a jack senses, else the first not in one. */
+static unsigned int
+hda_in_choose(struct hda_in *hi)
+{
+        unsigned int fixed = HDA_INS;
+
+        for (unsigned int i = 0; i < hi->hi_nin; i++) {
+                const struct hda_input *in = &hi->hi_in[i];
+                struct hda_out probe;
+
+                if (!in->hn_jack) {
+                        if (fixed == HDA_INS)
+                                fixed = i;
+                        continue;
+                }
+                memset(&probe, 0, sizeof(probe));
+                probe.ho_codec = hi->hi_codec;
+                probe.ho_pincap = in->hn_pincap;
+                probe.ho_route.hr_nodes[0] =
+                    in->hn_route.hr_nodes[in->hn_route.hr_len - 1];
+                if (hda_sense(hi->hi_sc, &probe))
+                        return i;
+        }
+        return fixed != HDA_INS ? fixed : 0;
+}
+
+static int
+hda_in_start(struct audio_device *dev)
+{
+        struct hda_in *hi = (struct hda_in *)dev;
+        struct hda *sc = hi->hi_sc;
+        unsigned int codec = hi->hi_codec, fg = hi->hi_fg, sd = hi->hi_sd;
+        uint16_t fmt = dev->au_params.ap_format.af_encoding == AUDIO_S32LE ?
+            ((hi->hi_pcm & HDA_PCM_32) != 0 ? HDA_FMT_S32LE : HDA_FMT_S24LE) :
+            HDA_FMT_S16LE;
+        const struct hda_input *in;
+        const struct hda_route *r;
+        unsigned int pin, ctl;
+        int error;
+
+        if ((error = hda_sd_reset(sc, sd)) != 0)
+                return error;
+        hi->hi_cur = hda_in_choose(hi);
+        in = &hi->hi_in[hi->hi_cur];
+        r = &in->hn_route;
+        pin = r->hr_nodes[r->hr_len - 1];
+        if (hda_set(sc, codec, fg, HDA_SET_POWER, 0) != 0)
+                return EIO;
+        delay(1);
+        for (unsigned int i = 0; i < r->hr_len; i++) {
+                unsigned int node = r->hr_nodes[i], sel = r->hr_select[i];
+                uint32_t cap = hda_param(sc, codec, node, HDA_PAR_WIDGET);
+
+                if (cap == UINT32_MAX)
+                        return EIO;
+                if ((cap & HDA_W_POWER) != 0 &&
+                    hda_set(sc, codec, node, HDA_SET_POWER, 0) != 0)
+                        return EIO;
+                if (i + 1 < r->hr_len && (cap & HDA_W_CONNS) != 0 &&
+                    HDA_W_TYPE(cap) != HDA_W_MIXER &&
+                    hda_set(sc, codec, node, HDA_SET_SELECT, sel) != 0)
+                        return EIO;
+                if ((cap & HDA_W_INAMP) != 0 &&
+                    hda_amp(sc, codec, fg, node, sel, 0, cap) != 0)
+                        return EIO;
+                if ((cap & HDA_W_OUTAMP) != 0 &&
+                    hda_amp(sc, codec, fg, node, 0, 1, cap) != 0)
+                        return EIO;
+        }
+        ctl = 0x20;                     /* input on */
+        if (in->hn_mic)
+                ctl |= (in->hn_pincap & HDA_PIN_VREF80) != 0 ? 4 :
+                    (in->hn_pincap & HDA_PIN_VREF50) != 0 ? 1 : 0;
+        if (hda_set(sc, codec, pin, HDA_SET_PIN, ctl) != 0 ||
+            hda_in_level(hi, in) != 0 ||
+            hda_verb(sc, codec, r->hr_nodes[0], HDA_SET_FORMAT | fmt,
+            NULL) != 0 ||
+            hda_set(sc, codec, r->hr_nodes[0], HDA_SET_STREAM,
+            (unsigned int)hi->hi_tag << 4) != 0)
+                return EIO;
+        memset(hi->hi_bdlva, 0, PAGESIZE);
+        for (unsigned int i = 0; i < dev->au_params.ap_periods; i++) {
+                hi->hi_bdlva[4 * i] = (uint32_t)(dev->au_ringpa +
+                    (paddr_t)i * dev->au_periodbytes);
+                hi->hi_bdlva[4 * i + 2] = dev->au_periodbytes;
+                hi->hi_bdlva[4 * i + 3] = 1;
+        }
+        membar_producer();
+        HDA_REG32(sc, sd + HDA_SD_BDPL) = (uint32_t)hi->hi_bdlpa;
+        HDA_REG32(sc, sd + HDA_SD_BDPU) = 0;
+        HDA_REG32(sc, sd + HDA_SD_CBL) = dev->au_ringbytes;
+        HDA_REG16(sc, sd + HDA_SD_LVI) =
+            (uint16_t)(dev->au_params.ap_periods - 1);
+        HDA_REG16(sc, sd + HDA_SD_FMT) = fmt;
+        HDA_REG8(sc, sd + HDA_SD_TAG) = (uint8_t)(hi->hi_tag << 4);
+        HDA_REG8(sc, sd + HDA_SD_STS) = HDA_STS_BCIS | HDA_STS_ERROR;
+        hda_run(sc, 1u, 1);
+        HDA_REG8(sc, sd + HDA_SD_CTL) = HDA_CTL_RUN | HDA_CTL_IOCE |
+            HDA_CTL_DEIE;
+        return 0;
+}
+
+static int
+hda_in_stop(struct audio_device *dev)
+{
+        struct hda_in *hi = (struct hda_in *)dev;
+        struct hda *sc = hi->hi_sc;
+        const struct hda_route *r = &hi->hi_in[hi->hi_cur].hn_route;
+        int error = hda_sd_reset(sc, hi->hi_sd);
+
+        hda_run(sc, 1u, 0);
+        (void)hda_set(sc, hi->hi_codec, r->hr_nodes[0], HDA_SET_STREAM, 0);
+        (void)hda_set(sc, hi->hi_codec, r->hr_nodes[r->hr_len - 1],
+            HDA_SET_PIN, 0);
+        return error;
+}
+
+static uint32_t
+hda_in_pos(struct audio_device *dev, uint32_t *delay)
+{
+        struct hda_in *hi = (struct hda_in *)dev;
+        struct hda *sc = hi->hi_sc;
+        uint32_t fifo = HDA_REG16(sc, hi->hi_sd + HDA_SD_FIFOS);
+
+        *delay = (fifo + 1) / dev->au_framebytes;
+        return HDA_REG32(sc, hi->hi_sd + HDA_SD_LPIB);
+}
+
+static int
+hda_in_setvol(struct audio_device *dev)
+{
+        struct hda_in *hi = (struct hda_in *)dev;
+
+        if ((dev->au_flags & AUDIO_HASVOL) == 0)
+                return ENOTSUP;
+        return hda_in_level(hi, &hi->hi_in[hi->hi_cur]) != 0 ? EIO : 0;
+}
+
+static const struct audio_ops hda_in_ops = {
+        hda_in_start, hda_in_stop, hda_in_pos, hda_in_setvol, hda_release
+};
+
+/* The recording device's ring, descriptor list and limits. */
+static int
+hda_in_init(struct hda *sc, unsigned int iss, unsigned int tag)
+{
+        struct hda_in *hi = sc->h_in;
+        struct audio_device *dev = &hi->hi_audio;
+        struct pci_dev *pd = sc->h_pci;
+        const struct hda_input *first = &hi->hi_in[0];
+        int error;
+
+        if (iss == 0)
+                return ENXIO;
+        hi->hi_sd = HDA_SD_BASE;        /* the first input stream */
+        hi->hi_tag = (uint8_t)tag;
+        dev->au_name = "hda-in";
+        dev->au_ops = &hda_in_ops;
+        dev->au_flags = AUDIO_CAPTURE;
+        dev->au_formats[0].af_encoding = AUDIO_S16LE;
+        dev->au_formats[0].af_rate = 48000;
+        dev->au_formats[0].af_channels = 2;
+        dev->au_nformats = 1;
+        if ((hi->hi_pcm & (HDA_PCM_24 | HDA_PCM_32)) != 0) {
+                dev->au_formats[1] = dev->au_formats[0];
+                dev->au_formats[1].af_encoding = AUDIO_S32LE;
+                dev->au_nformats = 2;
+        }
+        dev->au_align = 128 / 4;
+        dev->au_minperiods = 2;
+        dev->au_maxperiods = 32;
+        if (first->hn_volnode != 0) {
+                dev->au_flags |= AUDIO_HASVOL |
+                    (first->hn_ampmute ? AUDIO_HASMUTE : 0);
+                dev->au_volmin = first->hn_volmin;
+                dev->au_volmax = first->hn_volmin +
+                    (int32_t)first->hn_steps * first->hn_volstep;
+                dev->au_volstep = first->hn_volstep;
+                dev->au_vol.av_level = dev->au_volmax < 0 ?
+                    dev->au_volmax : 0;
+        }
+        if ((error = audio_ring_alloc(dev)) != 0)
+                return error;
+        hi->hi_bdl = page_alloc(0, PA_ZERO | PA_DMA32);
+        if (hi->hi_bdl == NULL) {
+                page_free(dev->au_ring, AUDIO_RING_ORDER);
+                return ENOMEM;
+        }
+        hi->hi_bdlva = page_to_kva(hi->hi_bdl);
+        hi->hi_bdlpa = page_to_pa(hi->hi_bdl);
+        if ((error = pci_dma_load(pd, hi->hi_bdlpa, PAGESIZE)) == 0 &&
+            (error = pci_dma_load(pd, dev->au_ringpa, AUDIO_RING_BYTES)) != 0)
+                pci_dma_unload(pd, hi->hi_bdlpa, PAGESIZE);
+        if (error != 0) {
+                page_free(hi->hi_bdl, 0);
+                page_free(dev->au_ring, AUDIO_RING_ORDER);
+        }
+        return error;
 }
 
 static int
@@ -986,6 +1477,8 @@ hda_attach(struct pci_dev *pd)
                 printf("hda: %04x:%04x, codec %u %08x\n", pd->pd_vendor,
                     pd->pd_device, codec, vendor);
                 hda_find_outputs(sc, codec);
+                if (sc->h_in == NULL)
+                        hda_find_inputs(sc, codec);
         }
         hda_streams(sc, cap >> 12);
         if (sc->h_nout == 0)
@@ -1023,6 +1516,31 @@ hda_attach(struct pci_dev *pd)
         }
         if (audio_register(&sc->h_audio) != 0)
                 printf("hda: not registered\n");
+        if (sc->h_in != NULL) {
+                struct hda_in *hi = sc->h_in;
+
+                /* Not a tag an output stream has. */
+                error = hda_in_init(sc, (cap >> 8) & 0xf,
+                    sc->h_nsd < 15 ? 15 : 1);
+                if (error != 0) {
+                        printf("hda-in: not set up (%d)\n", error);
+                        sc->h_in = NULL;
+                        kmem_free(hi, sizeof(*hi));
+                        return 0;
+                }
+                for (unsigned int i = 0; i < hi->hi_nin; i++) {
+                        const struct hda_route *r = &hi->hi_in[i].hn_route;
+
+                        printf("hda-in: codec %u pin %u (%s%s) from "
+                            "converter %u\n", hi->hi_codec,
+                            r->hr_nodes[r->hr_len - 1],
+                            hi->hi_in[i].hn_mic ? "microphone" : "line in",
+                            hi->hi_in[i].hn_jack ? ", sensed" : "",
+                            r->hr_nodes[0]);
+                }
+                if (audio_register(&hi->hi_audio) != 0)
+                        printf("hda-in: not registered\n");
+        }
         return 0;
 
 fail:

@@ -8,16 +8,17 @@
  * The ports protocol: what audiod(8) and its clients say on its socket,
  * and the ring a port shares. Clients use libaport, not this.
  *
- * The transport is a local stream socket, AP_SOCKET, open to all. Each
+ * The transport is a local stream socket, AP_SOCKET, open to all;
+ * recording is for root and the group AP_GROUP only (EACCES). Each
  * message is a header and a body of h_len bytes (at most AP_MAXBODY). A
  * request carries a sequence number, which its reply echoes with an
  * error (0, or an errno value) and a body if 0. Events (AP_EV_*) have
  * sequence 0 and come between replies. A port's ring comes as a
  * descriptor (SCM_RIGHTS) riding with AP_OPEN's reply.
  *
- * A connection first says AP_HELLO. Then it may open one port (AP_OPEN)
- * and drive it, and ask about and set the devices (AP_DEVICES,
- * AP_SETDEVICE, AP_DEVVOL).
+ * A connection first says AP_HELLO. Then it may open one port (AP_OPEN
+ * to play, AP_OPENREC to record) and drive it, and ask about and set
+ * the devices (AP_DEVICES, AP_SETDEVICE, AP_DEVVOL).
  *
  * A port: the client's frames, in its format, into a ring the client
  * and the server share (struct ap_ring, then the frames from
@@ -38,6 +39,16 @@
  * AP_STOP stops it where it is, keeping the frames; AP_FLUSH, stopped,
  * drops them (r_read becomes r_write).
  *
+ * A recording port: the same ring, the other way. The server writes
+ * frames at r_read % r_frames and advances r_read; the client reads at
+ * r_write % r_frames and advances r_write. Between them are the frames
+ * recorded and not yet read. While it records, the server sends
+ * AP_EV_WAKE when they reach r_fillpoint, and then not again until the
+ * client has read. When the ring is full, frames are lost and counted
+ * (r_dropped, AP_EV_DROPOUT): an overrun. AP_START and AP_STOP start
+ * and stop it; AP_DRAIN and AP_FLUSH are EINVAL (a client drops frames
+ * by reading past them). Frame r_tframe was heard at r_ttime.
+ *
  * Timing: frame r_tframe of the stream is (or was) heard at r_ttime
  * (CLOCK_MONOTONIC, nanoseconds), as the server last knew. It updates
  * the pair under r_seq, odd while it writes: read r_seq, the pair, and
@@ -55,6 +66,7 @@
 
 #define AP_VERSION      1
 #define AP_SOCKET       "/var/run/audiod.sock"
+#define AP_GROUP        "audio"         /* who may record */
 
 #define AP_NAMELEN      32
 #define AP_MAXDEVICES   8
@@ -72,6 +84,7 @@
 #define AP_DEVICES      8       /* -: ap_devices */
 #define AP_SETDEVICE    9       /* ap_unit: - */
 #define AP_DEVVOL       10      /* ap_devvol: - */
+#define AP_OPENREC      11      /* ap_open: ap_opened, and the ring's fd */
 #define AP_EV_WAKE      0x100   /* - */
 #define AP_EV_DROPOUT   0x101   /* ap_dropout */
 #define AP_EV_DRAINED   0x102   /* - */
@@ -126,9 +139,10 @@ struct ap_devvol {
         struct ap_volume volume;
 };
 
-#define AP_DEV_CURRENT  0x1             /* the one playing the ports */
+#define AP_DEV_CURRENT  0x1             /* the one playing (or recording) */
 #define AP_DEV_HWVOL    0x2             /* its level is the hardware's */
 #define AP_DEV_BUSY     0x4             /* another has it open */
+#define AP_DEV_CAPTURE  0x8             /* it records */
 
 struct ap_device {
         uint32_t        unit;           /* /dev/audio/N */

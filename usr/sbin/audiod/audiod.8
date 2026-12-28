@@ -18,7 +18,7 @@ plays its clients' sound, mixed, on one of the audio devices,
 .Pa /dev/audio/0
 to
 .Pa /dev/audio/7 ,
-and sets the devices' output levels.
+records for them from another, and sets the devices' levels.
 Any local user may connect to its socket,
 .Pa /var/run/audiod.sock ,
 and open a port: a ring of frames shared with the server, in
@@ -44,7 +44,18 @@ program.
 A device's level is set on its hardware if it has a control, and
 otherwise in the mix.
 .Pp
-The device chosen and each device's level, as clients last set them,
+A client may instead open a port that records, in the same formats:
+the server fills its ring from an input device (a microphone or line
+in), resampled to 44.1 kHz if the port is, and counts what is lost
+when the client does not read in time (an overrun).
+Recording is for the superuser and the members of the group
+.Sy audio
+only, known by the credentials of the client's connection.
+The input is the one a client chose, by its name, else the first; it
+is opened when a recording starts and closed two seconds after the
+last stops.
+.Pp
+The devices chosen and each device's level, as clients last set them,
 are kept in
 .Pa /var/db/audiod/state
 across restarts, by the devices' names: a device takes its level
@@ -90,10 +101,19 @@ the clients' socket
 .It Pa /var/run/audiod.pid
 its process ID
 .It Pa /var/db/audiod/state
-the device chosen and the levels
+the devices chosen and the levels
+.It Pa /etc/group
+the group
+.Sy audio ,
+who may record
 .El
 .Sh DIAGNOSTICS
 It logs to
 .Xr syslogd 8
-as a daemon: the device it plays and closes, a device gone, the
-device chosen come back, and errors.
+as a daemon: the devices it plays, records from and closes, a device
+gone, the device chosen come back, and errors.
+.Sh SEE ALSO
+.Xr audioctl 1 ,
+.Xr audioplay 1 ,
+.Xr audiorecord 1 ,
+.Xr group 5

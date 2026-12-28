@@ -8,7 +8,8 @@
 # mixing scene: a device's level and mute kept across a restart of the
 # server, and the device chosen taken up when it is plugged in while
 # another plays. QEMU plugs and unplugs a USB audio device when this
-# says so on the console (test-boot's QEMU_MONITOR); the HDA is unit 0.
+# says so on the console (test-boot's QEMU_MONITOR); the HDA is unit 0,
+# its recording side 1, so the USB device is 2.
 
 state=/var/db/audiod/state
 
@@ -45,26 +46,26 @@ audioctl -u 0 -l 0 -M || fail "the level back"
 
 # The USB device, chosen with a level of its own on its hardware.
 say "plug the USB audio device"
-until_true 'audioctl | grep -q "^1 uaudio "' || fail "no uaudio"
-audioctl | grep -q '^1 uaudio .* dB ([^,]*)$' || fail "no hardware level"
-audioctl -u 1 -l -20 || fail "the uaudio level"
-uaudio=$(audioctl | grep '^1 uaudio ')
-audioctl -d 1 || fail "choosing uaudio"
+until_true 'audioctl | grep -q "^2 uaudio "' || fail "no uaudio"
+audioctl | grep -q '^2 uaudio .* dB ([^,]*)$' || fail "no hardware level"
+audioctl -u 2 -l -20 || fail "the uaudio level"
+uaudio=$(audioctl | grep '^2 uaudio ')
+audioctl -d 2 || fail "choosing uaudio"
 grep -q '^device uaudio$' $state || fail "the choice: $(cat $state)"
 
 # Gone, the HDA plays; back, it is taken up while the player plays on.
 say "unplug the USB audio device"
-until_true '! audioctl | grep -q "^1 uaudio "' || fail "uaudio not gone"
+until_true '! audioctl | grep -q "^2 uaudio "' || fail "uaudio not gone"
 /usr/tests/wavgen -t 20000 /tmp/audiostate.wav
 audioplay -l -90 /tmp/audiostate.wav &
 player=$!
 until_true 'audioctl | grep -q "^0 hda .* playing$"' ||
     fail "the HDA not playing"
 say "plug it again"
-until_true 'audioctl | grep -q "^1 uaudio .* playing$"' ||
+until_true 'audioctl | grep -q "^2 uaudio .* playing$"' ||
     fail "uaudio not taken up"
 kill -0 $player 2>/dev/null || fail "the player stopped"
-[ "$(audioctl | grep '^1 uaudio ' | sed 's/ playing$//')" = "$uaudio" ] ||
+[ "$(audioctl | grep '^2 uaudio ' | sed 's/ playing$//')" = "$uaudio" ] ||
     fail "the uaudio level not kept"
 kill $player
 wait $player >/dev/null 2>&1

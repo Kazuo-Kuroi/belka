@@ -1,0 +1,61 @@
+.\" Copyright (c) 2026 Setsuna Software L.C.
+.\" Created: 2026-12-27
+.\" SPDX-License-Identifier: MIT
+.Dd December 27, 2026
+.Dt AUDIORECORD 1
+.Os Belka
+.Sh NAME
+.Nm audiorecord
+.Nd record a WAV file
+.Sh SYNOPSIS
+.Nm
+.Op Fl v
+.Op Fl b Ar bits
+.Op Fl c Ar channels
+.Op Fl d Ar seconds
+.Op Fl l Ar dB
+.Op Fl r Ar rate
+.Ar file
+.Sh DESCRIPTION
+.Nm
+records through
+.Xr audiod 8
+into
+.Ar file ,
+a WAV file, until an interrupt or for the time given.
+A
+.Ar file
+of
+.Sq -
+is the standard output; there the header gives no length.
+.Pp
+Recording is for the superuser and the members of the group
+.Sy audio .
+.Pp
+The options:
+.Bl -tag -width Ds
+.It Fl b Ar bits
+16 (the default) or 32-bit samples.
+.It Fl c Ar channels
+1 or 2 (the default).
+A mono recording is the mean of the two channels.
+.It Fl d Ar seconds
+Stop after this long.
+.It Fl l Ar dB
+Record at this level, in decibels, 0 or less.
+.It Fl r Ar rate
+44100 or 48000 (the default) frames a second.
+.It Fl v
+At the end, say how many frames were recorded and how many were lost
+because they were not read in time.
+.El
+.Pp
+The device recorded from, and its input level, are set with
+.Xr audioctl 1 .
+.Sh EXIT STATUS
+0 if the file was recorded; 1 if it could not be written or the server
+could not be reached, or refused; 2 for a usage error.
+.Sh SEE ALSO
+.Xr audioctl 1 ,
+.Xr audioplay 1 ,
+.Xr audiod 8

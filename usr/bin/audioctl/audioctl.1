@@ -19,14 +19,14 @@
 .Nm
 asks
 .Xr audiod 8
-about the audio devices, chooses the one it plays on, and sets their
-levels.
+about the audio devices, chooses the ones it plays on and records
+from, and sets their levels.
 With no options it lists the devices, one to a line: the unit (the
 N of
 .Pa /dev/audio/N ) ,
 the device's name, its level and whether it is muted, the range of
-levels, and whether the device is playing or is busy with another
-program.
+levels, whether it is an input (one that records), and whether it is
+playing or recording, or is busy with another program.
 A level the device cannot set on its hardware is set in the mix,
 which the list says.
 .Pp
@@ -34,7 +34,8 @@ The options:
 .Bl -tag -width Ds
 .It Fl d Ar unit
 Play on this device from now on, and whenever it is plugged in again,
-even while another plays.
+even while another plays; or, for an input, record from it from now
+on.
 .It Fl l Ar dB
 Set the device's level, in decibels; one beyond its range is taken
 as the nearest end.
@@ -48,7 +49,7 @@ The device for
 .Fl m
 and
 .Fl M :
-by default the one playing, else the first.
+by default the one playing, else the first that plays.
 .El
 .Pp
 Any local user may change the devices.
@@ -66,4 +67,5 @@ $ audioctl
 .Ed
 .Sh SEE ALSO
 .Xr audioplay 1 ,
+.Xr audiorecord 1 ,
 .Xr audiod 8

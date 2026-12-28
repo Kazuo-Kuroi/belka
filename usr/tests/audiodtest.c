@@ -332,8 +332,12 @@ test_requests(struct conn *c)
         CHECK(req(c, AP_OPEN, &o, 4, NULL, 0, NULL) == EINVAL);
 
         CHECK(devices(c) == 0);
-        CHECK(devs.n == 1 && devs.dev[0].unit == 0);
+        CHECK(devs.n == 2 && devs.dev[0].unit == 0);
         CHECK(strcmp(devs.dev[0].name, "hda") == 0);
+        CHECK(devs.dev[1].unit == 1 &&
+            strcmp(devs.dev[1].name, "hda-in") == 0 &&
+            (devs.dev[1].flags & AP_DEV_CAPTURE) != 0);
+        CHECK((devs.dev[0].flags & AP_DEV_CAPTURE) == 0);
         CHECK((devs.dev[0].flags & (AP_DEV_CURRENT | AP_DEV_BUSY)) == 0);
         CHECK(devs.dev[0].volmin < devs.dev[0].volmax);
 }
@@ -410,7 +414,7 @@ test_play(struct conn *a, struct conn *b)
                 CHECK(s1 > 0 && f <= rd(a) && f > 0);
                 CHECK(t > now_ns() - 200000000 && t < now_ns() + 200000000);
         }
-        CHECK(devices(a) == 0 && devs.n == 1 &&
+        CHECK(devices(a) == 0 && devs.n == 2 &&
             (devs.dev[0].flags & AP_DEV_CURRENT) != 0);
         fd = open("/dev/audio/0", O_RDWR);
         CHECK(fd < 0 && errno == EBUSY);
@@ -493,7 +497,7 @@ test_devices(struct conn *c)
         CHECK(req(c, AP_SETDEVICE, &u, sizeof(u), NULL, 0, NULL) == ENODEV);
         u.unit = 0;
         CHECK(req(c, AP_SETDEVICE, &u, sizeof(u), NULL, 0, NULL) == 0);
-        CHECK(devices(c) == 0 && devs.n == 1);
+        CHECK(devices(c) == 0 && devs.n == 2);
         old = devs.dev[0].volume;
         memset(&dv, 0, sizeof(dv));
         dv.unit = 9;
@@ -502,7 +506,7 @@ test_devices(struct conn *c)
         dv.volume.level = -1000000;
         dv.volume.mute = 1;
         CHECK(req(c, AP_DEVVOL, &dv, sizeof(dv), NULL, 0, NULL) == 0);
-        CHECK(devices(c) == 0 && devs.n == 1);
+        CHECK(devices(c) == 0 && devs.n == 2);
         CHECK(devs.dev[0].volume.level == devs.dev[0].volmin);
         CHECK(devs.dev[0].volume.mute == 1);
         dv.volume = old;

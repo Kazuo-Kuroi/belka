@@ -41,6 +41,7 @@ struct aport {
         uint32_t        frames, framebytes;
         uint64_t        written;        /* r_write: ours */
         int             started;
+        int             rec;            /* a recording port */
         uint8_t         buf[AP_MAXBODY];        /* a message's body */
 };
 
@@ -198,9 +199,9 @@ request(struct aport *ap, uint32_t type, const void *body, size_t len,
         }
 }
 
-int
-ap_open(struct aport *ap, const struct ap_format *f, uint32_t frames,
-    uint32_t fillpoint)
+static int
+port_open(struct aport *ap, uint32_t type, const struct ap_format *f,
+    uint32_t frames, uint32_t fillpoint)
 {
         struct ap_open o;
         struct ap_opened op;
@@ -216,7 +217,7 @@ ap_open(struct aport *ap, const struct ap_format *f, uint32_t frames,
         o.frames = frames;
         o.fillpoint = fillpoint;
         memset(&op, 0, sizeof(op));
-        if (request(ap, AP_OPEN, &o, sizeof(o), &op, sizeof(op), &fd) != 0)
+        if (request(ap, type, &o, sizeof(o), &op, sizeof(op), &fd) != 0)
                 return -1;
         if (fd < 0) {
                 errno = EPROTO;
@@ -245,7 +246,83 @@ ap_open(struct aport *ap, const struct ap_format *f, uint32_t frames,
         ap->data = (uint8_t *)m + ap->ring->r_dataoff;
         ap->written = 0;
         ap->started = 0;
+        ap->rec = type == AP_OPENREC;
         return 0;
+}
+
+int
+ap_open(struct aport *ap, const struct ap_format *f, uint32_t frames,
+    uint32_t fillpoint)
+{
+        return port_open(ap, AP_OPEN, f, frames, fillpoint);
+}
+
+int
+ap_record_open(struct aport *ap, const struct ap_format *f, uint32_t frames,
+    uint32_t fillpoint)
+{
+        return port_open(ap, AP_OPENREC, f, frames, fillpoint);
+}
+
+uint32_t
+ap_readable(struct aport *ap)
+{
+        uint64_t r;
+
+        if (ap->ring == NULL || !ap->rec)
+                return 0;
+        r = __atomic_load_n(&ap->ring->r_read, __ATOMIC_ACQUIRE);
+        if (r < ap->written || r - ap->written > ap->frames)
+                return 0;               /* not the server's: none */
+        return (uint32_t)(r - ap->written);
+}
+
+uint32_t
+ap_read(struct aport *ap, void *dst, uint32_t n)
+{
+        uint8_t *p = dst;
+        uint32_t have = ap_readable(ap), done = 0;
+
+        if (n > have)
+                n = have;
+        while (done < n) {
+                uint32_t off = (uint32_t)((ap->written + done) % ap->frames);
+                uint32_t k = ap->frames - off;
+
+                if (k > n - done)
+                        k = n - done;
+                memcpy(p + (size_t)done * ap->framebytes,
+                    ap->data + (size_t)off * ap->framebytes,
+                    (size_t)k * ap->framebytes);
+                done += k;
+        }
+        ap->written += done;
+        __atomic_store_n(&ap->ring->r_write, ap->written, __ATOMIC_RELEASE);
+        return done;
+}
+
+int
+ap_record(struct aport *ap, void *dst, uint32_t n)
+{
+        uint8_t *p = dst;
+        struct ap_event ev;
+
+        if (ap->ring == NULL || !ap->rec) {
+                errno = EBADF;
+                return -1;
+        }
+        for (;;) {
+                uint32_t k = ap_read(ap, p, n);
+
+                p += (size_t)k * ap->framebytes;
+                n -= k;
+                if (n == 0)
+                        return 0;
+                if (!ap->started && ap_start(ap) != 0)
+                        return -1;
+                if (ap_readable(ap) == 0 && ap_event(ap, &ev, -1) < 0)
+                        return -1;
+        }
 }
 
 uint32_t
@@ -266,6 +343,8 @@ ap_fillable(struct aport *ap)
         uint64_t r;
 
         if (ap->ring == NULL)
+                return 0;
+        if (ap->rec)
                 return 0;
         r = __atomic_load_n(&ap->ring->r_read, __ATOMIC_ACQUIRE);
         if (r > ap->written || ap->written - r > ap->frames)

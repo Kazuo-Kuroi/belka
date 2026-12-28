@@ -170,6 +170,7 @@ struct xhci_erst {
 #define XHCI_EP_AVG_LEN         4       /* average TRB length, max ESIT */
 #define XHCI_SCT_PRIMARY        (1u << 1)       /* a stream context: a ring */
 #define XHCI_EP_ISOCH_OUT       1
+#define XHCI_EP_ISOCH_IN        5
 #define XHCI_EP_BULK_OUT        2       /* endpoint types */
 #define XHCI_EP_CONTROL         4
 #define XHCI_EP_BULK_IN         6

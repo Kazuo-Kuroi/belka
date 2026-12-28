@@ -16,6 +16,13 @@
  * allows, ap_start, and poll ap_fd: when it is readable, ap_event
  * gives what the server said (AP_EV_WAKE: there is room again).
  *
+ * Recording (root and the group AP_GROUP only, else EACCES):
+ * ap_record_open; then ap_record, which starts the port and waits for
+ * all the frames it is asked for; or ap_start, and ap_read what
+ * ap_readable has, at each AP_EV_WAKE (frames to read). Frames the
+ * client is too slow for are lost and counted (ap_dropped, and
+ * AP_EV_DROPOUT): an overrun. ap_stop stops it.
+ *
  * The calls return -1 with errno (the server's error, or EPIPE once
  * it has gone) unless they say otherwise. A connection is for one
  * thread at a time.
@@ -50,6 +57,9 @@ int ap_fd(const struct aport *);        /* to poll for events */
  */
 int ap_open(struct aport *, const struct ap_format *, uint32_t,
     uint32_t);
+/* A recording port, the same way. */
+int ap_record_open(struct aport *, const struct ap_format *, uint32_t,
+    uint32_t);
 uint32_t ap_frames(const struct aport *);
 uint32_t ap_framebytes(const struct aport *);
 
@@ -60,6 +70,12 @@ uint32_t ap_write(struct aport *, const void *, uint32_t);
 /* All n frames, waiting for room; the port started when it fills. */
 int ap_play(struct aport *, const void *, uint32_t);
 
+/* Recording: frames that may be read now; at most n read: how many. */
+uint32_t ap_readable(struct aport *);
+uint32_t ap_read(struct aport *, void *, uint32_t);
+/* All n frames, waiting for them; the port started if it is not. */
+int ap_record(struct aport *, void *, uint32_t);
+
 int ap_start(struct aport *);
 int ap_stop(struct aport *);            /* where it is; frames kept */
 int ap_flush(struct aport *);           /* stopped: frames dropped */
@@ -68,7 +84,10 @@ int ap_drain(struct aport *);
 /* The port's level, hundredths of a dB (at most 0), and mute. */
 int ap_setvol(struct aport *, int32_t, int);
 
-/* Frames written, and played as silence for want of them. */
+/*
+ * Frames written (recording: read), and played as silence for want of
+ * them (recording: lost to overruns).
+ */
 uint64_t ap_written(const struct aport *);
 uint64_t ap_dropped(const struct aport *);
 /*

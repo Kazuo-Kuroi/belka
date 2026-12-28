@@ -759,7 +759,8 @@ $(MIXCHECK): tools/check-mix.c
 # The system as booted: init, /etc/rc, getty, login and the shell, with
 # A USB keyboard, mouse and tablet, for usr/tests/inputtest.c's /dev/input;
 # an HDA controller and codec playing to nothing, for usr/tests/pcmtest.c
-# and, through audiod, usr/tests/audiodtest.c and aporttest.c; its output
+# and, through audiod, usr/tests/audiodtest.c and aporttest.c, and a
+# second codec recording QEMU's silence for usr/tests/rectest.c; its output
 # is kept (test-boot.wav), and tools/check-mix.c finds and measures the
 # scene usr/tests/mixscene.sh played into it; and a USB audio device
 # that QEMU's monitor plugs in, unplugs and plugs in again when
@@ -780,7 +781,8 @@ test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
                 $(SYS_DIR)/swaptest $(SYS_DIR)/waittest $(SYS_DIR)/proctest $(SYS_DIR)/ipctest $(SYS_DIR)/timertest $(SYS_DIR)/priotest $(SYS_DIR)/mlocktest $(SYS_DIR)/misctest \
                 $(SYS_DIR)/tmpfsrace $(SYS_DIR)/pcitest $(SYS_DIR)/inputtest $(SYS_DIR)/shmtest \
                 $(SYS_DIR)/pcmtest $(SYS_DIR)/mixtest $(SYS_DIR)/audiodtest \
-                $(SYS_DIR)/aporttest $(SYS_DIR)/wavgen usr/tests/mixscene.sh \
+                $(SYS_DIR)/aporttest $(SYS_DIR)/rectest $(SYS_DIR)/wavgen \
+                usr/tests/mixscene.sh \
                 usr/tests/audiostate.sh \
                 $(MIXCHECK) \
                 $(SYS_DIR)/disptest $(SYS_DIR)/dmtest $(SYS_DIR)/uktest \
@@ -831,6 +833,7 @@ test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
 	    -audiodev wav,id=pcmaudio,path=$(BUILD)/test-boot.wav,out.frequency=48000 \
 	    -device ich9-intel-hda,id=hda \
 	    -device hda-output,bus=hda.0,audiodev=pcmaudio \
+	    -audiodev none,id=hdain -device hda-duplex,bus=hda.0,audiodev=hdain \
 	    -audiodev none,id=usbnone
 	$(MIXCHECK) $(BUILD)/test-boot.wav
 	$(FSCK_FAT) -n $(FAT_TEST_IMG)
@@ -1105,7 +1108,9 @@ $(AUDIOCHECK): tools/check-audio.c
 	$(HOSTCC) -std=c99 -O2 -Wall -Wextra -o $@ $<
 
 # Exercise both audio controllers without depending on a host sound server.
-# The HDA has two codecs, a line out and a speaker, which both play.
+# The HDA has three codecs: a line out and a speaker, which both play,
+# and between them a line out and line in on a backend that can record
+# (silence), for the recording device.
 test-audio: $(AUDIO_ISO) $(AUDIOCHECK)
 	rm -f $(BUILD)/test-ac97.wav $(BUILD)/test-hda.wav \
 	    $(BUILD)/test-hda2.wav $(BUILD)/test-usbaudio.wav
@@ -1118,6 +1123,7 @@ test-audio: $(AUDIO_ISO) $(AUDIOCHECK)
 	    -audiodev wav,id=hdaudio,path=$(BUILD)/test-hda.wav,out.frequency=48000 \
 	    -device $(QEMU_HDA),id=hda \
 	    -device hda-output,bus=hda.0,audiodev=hdaudio \
+	    -audiodev none,id=hdain -device hda-duplex,bus=hda.0,audiodev=hdain \
 	    -audiodev wav,id=hdaudio2,path=$(BUILD)/test-hda2.wav,out.frequency=48000 \
 	    -device hda-micro,bus=hda.0,audiodev=hdaudio2 \
 	    -audiodev wav,id=usbaudio,path=$(BUILD)/test-usbaudio.wav,out.frequency=48000 \

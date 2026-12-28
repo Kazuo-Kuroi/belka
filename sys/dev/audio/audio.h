@@ -20,11 +20,14 @@
  *   ao_start    play the ring as au_params says (au_ringbytes, in
  *               au_periodbytes periods), from its start, with a call of
  *               audio_period() at the end of each period; the output
- *               level as au_vol says.
+ *               level as au_vol says. A capture device (AUDIO_CAPTURE in
+ *               au_flags) fills the ring instead, and the level is its
+ *               input's.
  *   ao_stop     stop; 0 once the device no longer reads the ring, or an
  *               error, after which the ring is never freed.
  *   ao_pos      the byte offset in the ring the device reads next, and
- *               (*delay) the frames it has read but not yet played.
+ *               (*delay) the frames it has read but not yet played; or,
+ *               capturing, writes next, and the frames it holds yet.
  *   ao_setvol   the output level and mute (AUDIO_HASVOL), started or not.
  *   ao_release  the device has gone and the last open has closed: let go
  *               of the ring's DMA and free the softc.

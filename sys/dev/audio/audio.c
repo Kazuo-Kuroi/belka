@@ -486,7 +486,8 @@ audio_poll(struct audio_device *dev, short events, short *reventsp,
         if (dev->au_gone)
                 *reventsp = POLLHUP;
         else if (dev->au_started && dev->au_periods != dev->au_seen)
-                *reventsp = events & (POLLOUT | POLLWRNORM);
+                *reventsp = events & ((dev->au_flags & AUDIO_CAPTURE) != 0 ?
+                    POLLIN | POLLRDNORM : POLLOUT | POLLWRNORM);
         else
                 *reventsp = 0;
         spin_unlock(&dev->au_spin, s);
@@ -686,22 +687,99 @@ audio_test_one(unsigned int unit)
         return failures != 0 ? EIO : 0;
 }
 
+/*
+ * A capture device for a quarter of a second: its position moving on,
+ * at about real time, with its periods' interrupts, and still once it
+ * is stopped.
+ */
+static int
+audio_capture_one(unsigned int unit)
+{
+        struct audio_device *dev, *again;
+        struct audio_params ap;
+        struct audio_pos pos, last;
+        const char *name = "audio";
+        int failures = 0, error;
+        int64_t t0;
+
+        if ((error = audio_open(unit, &dev)) != 0)
+                return error;
+        name = dev->au_name;
+        TCHECK(audio_open(unit, &again) == EBUSY, "a second open");
+        memset(&ap, 0, sizeof(ap));
+        ap.ap_format.af_encoding = AUDIO_S16LE;
+        ap.ap_format.af_rate = AUDIO_RATE;
+        ap.ap_format.af_channels = 2;
+        ap.ap_period = TONE_PERIOD;
+        ap.ap_periods = TONE_PERIODS;
+        if ((error = audio_setparams(dev, &ap)) != 0 ||
+            (error = audio_start(dev)) != 0) {
+                audio_close(dev);
+                return error;
+        }
+        t0 = (int64_t)gethrtime();
+        memset(&last, 0, sizeof(last));
+        for (int ticks = 0; ticks <= 3 * HZ; ticks++) {
+                short rev;
+                struct pollhead *ph;
+
+                (void)audio_poll(dev, POLLIN, &rev, &ph);
+                (void)audio_getpos(dev, &pos);
+                TCHECK(pos.ap_frames >= last.ap_frames &&
+                    pos.ap_time >= last.ap_time, "the position went back");
+                last = pos;
+                if (pos.ap_frames >= TONE_FRAMES)
+                        break;
+                delay(1);
+        }
+        TCHECK(last.ap_frames >= TONE_FRAMES, "the ring did not go round");
+        {
+                int s = spin_lock(&dev->au_spin);
+                uint64_t periods = dev->au_periods;
+
+                spin_unlock(&dev->au_spin, s);
+                TCHECK(periods + 2 >= last.ap_frames / ap.ap_period,
+                    "the periods' interrupts did not keep up");
+        }
+        if (last.ap_time > t0 && last.ap_frames > 0) {
+                uint64_t rate = last.ap_frames * 1000000000ULL /
+                    (uint64_t)(last.ap_time - t0);
+
+                if (rate < AUDIO_RATE / 2 || rate > AUDIO_RATE * 2) {
+                        printf("%s: %ju frames a second\n", name,
+                            (uintmax_t)rate);
+                        failures++;
+                }
+        }
+        TCHECK(audio_stop(dev) == 0, "it did not stop");
+        (void)audio_getpos(dev, &last);
+        delay(HZ / 20);
+        (void)audio_getpos(dev, &pos);
+        TCHECK(pos.ap_frames == last.ap_frames, "it went on after a stop");
+        audio_close(dev);
+        return failures != 0 ? EIO : 0;
+}
+
 int
 audio_test(void)
 {
         for (unsigned int n = 0; n < AUDIO_MAX; n++) {
                 struct audio_device *dev = audio_unit(n);
-                int error;
+                int error, capture;
 
                 if (dev == NULL)
                         continue;
-                audio_tested++;
-                error = audio_test_one(n);
+                capture = (dev->au_flags & AUDIO_CAPTURE) != 0;
+                if (!capture)
+                        audio_tested++;
+                error = capture ? audio_capture_one(n) : audio_test_one(n);
                 if (error != 0) {
-                        printf("%s: tone failed (%d)\n", dev->au_name, error);
+                        printf("%s: %s failed (%d)\n", dev->au_name,
+                            capture ? "capture" : "tone", error);
                         audio_failures++;
                 } else {
-                        printf("%s: tone complete\n", dev->au_name);
+                        printf("%s: %s complete\n", dev->au_name,
+                            capture ? "capture" : "tone");
                 }
         }
         if (audio_tested == 0) {

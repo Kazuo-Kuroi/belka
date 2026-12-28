@@ -133,6 +133,7 @@ struct usb_iso {
         void            (*i_fill)(void *, uint8_t *, size_t);
         void            *i_arg;
         size_t          i_len;          /* a packet's bytes */
+        int             i_in;           /* an IN endpoint's */
         unsigned int    i_depth;        /* packets queued */
         int             i_running;      /* xh_lock: */
         int             i_stopping;     /* no more fills */
@@ -168,7 +169,7 @@ struct usb_dev {
         unsigned int    ud_npipes;
         struct usb_bulk *ud_bulk[XHCI_MAXBULK];
         unsigned int    ud_nbulk;
-        struct usb_iso  *ud_iso;
+        struct usb_iso  *ud_iso[2];     /* OUT, IN */
         struct usb_dev  *ud_parent;     /* its hub, or NULL: a root port */
         unsigned int    ud_rootport;    /* the root port it is under */
         unsigned int    ud_depth;       /* hubs between it and the root */
@@ -453,11 +454,16 @@ xhci_transfer_event(struct xhci_softc *sc, volatile struct xhci_trb *ev)
                 spin_unlock(&sc->xh_lock, s);
                 return;
         }
-        if (ud->ud_iso != NULL && ud->ud_iso->i_dci == dci) {
-                struct usb_iso *iso = ud->ud_iso;
-                paddr_t base = iso->i_ring.r_pa, bufpa = base + PAGESIZE;
-                size_t idx = (size_t)(trb - base) / sizeof(struct xhci_trb);
-                size_t at;
+        for (unsigned int dir = 0; dir < 2; dir++) {
+                struct usb_iso *iso = ud->ud_iso[dir];
+                paddr_t base, bufpa;
+                size_t idx, at, got;
+
+                if (iso == NULL || iso->i_dci != dci)
+                        continue;
+                base = iso->i_ring.r_pa;
+                bufpa = base + PAGESIZE;
+                idx = (size_t)(trb - base) / sizeof(struct xhci_trb);
 
                 /* Which packet: the completed TRB says where it pointed. */
                 if (!iso->i_running || iso->i_stopping || trb < base ||
@@ -471,14 +477,19 @@ xhci_transfer_event(struct xhci_softc *sc, volatile struct xhci_trb *ev)
                         spin_unlock(&sc->xh_lock, s);
                         return;
                 }
-                if (code != XHCI_CC_SUCCESS) {
+                /* IN: what came, short of the packet (residue) or none. */
+                got = iso->i_len;
+                if (code != XHCI_CC_SUCCESS &&
+                    !(iso->i_in && code == XHCI_CC_SHORT_PACKET)) {
                         iso->i_errors++;
                         iso->i_lastcode = code;
-                }
+                        got = 0;
+                } else if (iso->i_in)
+                        got = residue < iso->i_len ? iso->i_len - residue : 0;
                 iso->i_calls++;
                 spin_unlock(&sc->xh_lock, s);
                 iso->i_fill(iso->i_arg, iso->i_buf + at * iso->i_len,
-                    iso->i_len);
+                    iso->i_in ? got : iso->i_len);
                 s = spin_lock(&sc->xh_lock);
                 if (!iso->i_stopping && !ud->ud_gone)
                         (void)xhci_ring_put(&iso->i_ring,
@@ -757,14 +768,16 @@ xhci_config_ep(struct usb_dev *ud, uint8_t ep, uint32_t type,
         if (maxpstreams != 0)
                 epctx[XHCI_EP_STATE_INTERVAL] |=
                     XHCI_EP_MAXPSTREAMS(maxpstreams) | XHCI_EP_LSA;
-        epctx[XHCI_EP_TYPE_MPS] = (type == XHCI_EP_ISOCH_OUT ? 0 : 3u << 1) |
+        epctx[XHCI_EP_TYPE_MPS] = (type == XHCI_EP_ISOCH_OUT ||
+            type == XHCI_EP_ISOCH_IN ? 0 : 3u << 1) |
             type << 3 | (uint32_t)maxburst << 8 | (uint32_t)maxpacket << 16;
         /* A stream array's pointer has no cycle bit: its contexts do. */
         epctx[XHCI_EP_DEQ_LO] = (uint32_t)ring | (maxpstreams != 0 ? 0 : 1);
         epctx[XHCI_EP_DEQ_HI] = (uint32_t)(ring >> 32);
         /* Periodic endpoints have one packet of payload per interval. */
         epctx[XHCI_EP_AVG_LEN] =
-            type == XHCI_EP_INTR_IN || type == XHCI_EP_ISOCH_OUT ?
+            type == XHCI_EP_INTR_IN || type == XHCI_EP_ISOCH_OUT ||
+            type == XHCI_EP_ISOCH_IN ?
             (uint32_t)maxpacket | (uint32_t)maxpacket << 16 : 3072;
         code = xhci_command(sc, ud->ud_inpa, XHCI_TRB_TYPE(XHCI_TRB_CONFIG_EP) |
             XHCI_TRB_SLOT(ud->ud_slot), NULL);
@@ -1037,7 +1050,7 @@ usb_string(struct usb_dev *ud, uint8_t index, char *buf, size_t size)
 
 /* DMA may be freed only after the controller removed the endpoint or slot. */
 static void
-xhci_iso_free(struct usb_dev *ud)
+xhci_iso_free(struct usb_dev *ud, unsigned int dir)
 {
         struct xhci_softc *sc = ud->ud_sc;
         struct usb_iso *iso;
@@ -1046,13 +1059,13 @@ xhci_iso_free(struct usb_dev *ud)
         /* Gone or stopping: no fill starts; those running end first. */
         for (;;) {
                 s = spin_lock(&sc->xh_lock);
-                iso = ud->ud_iso;
+                iso = ud->ud_iso[dir];
                 if (iso == NULL || iso->i_calls == 0)
                         break;
                 spin_unlock(&sc->xh_lock, s);
                 delay(1);
         }
-        ud->ud_iso = NULL;
+        ud->ud_iso[dir] = NULL;
         spin_unlock(&sc->xh_lock, s);
         if (iso == NULL)
                 return;                 /* a close and an unplug raced */
@@ -1072,13 +1085,14 @@ struct usb_iso *
 usb_iso_open(struct usb_dev *ud, uint8_t ep, uint16_t maxpacket)
 {
         struct xhci_softc *sc = ud->ud_sc;
-        unsigned int dci = (ep & 0x0f) * 2u;
+        unsigned int in = (ep & UE_DIR_IN) != 0;
+        unsigned int dci = (ep & 0x0f) * 2u + in;
         struct usb_iso *iso;
         struct page *pg;
         int s, error;
 
-        if (!usb_fullspeed(ud) || ep == 0 || ep > 15 || maxpacket == 0 ||
-            maxpacket > 1023 || ud->ud_iso != NULL ||
+        if (!usb_fullspeed(ud) || (ep & 0x0f) == 0 || (ep & 0x70) != 0 ||
+            maxpacket == 0 || maxpacket > 1023 || ud->ud_iso[in] != NULL ||
             (*(volatile uint32_t *)(volatile void *)(ud->ud_out +
             dci * sc->xh_ctxsize) & 7) != 0)
                 return NULL;
@@ -1093,20 +1107,21 @@ usb_iso_open(struct usb_dev *ud, uint8_t ep, uint16_t maxpacket)
         iso = kmem_zalloc(sizeof(*iso), KM_SLEEP);
         iso->i_dev = ud;
         iso->i_dci = dci;
+        iso->i_in = (int)in;
         iso->i_mps = maxpacket;
         iso->i_ring.r_trb = page_to_kva(pg);
         iso->i_ring.r_pa = page_to_pa(pg);
         iso->i_buf = (uint8_t *)page_to_kva(pg) + PAGESIZE;
         xhci_ring_link(&iso->i_ring);
         s = spin_lock(&sc->xh_lock);
-        ud->ud_iso = iso;
+        ud->ud_iso[in] = iso;
         spin_unlock(&sc->xh_lock, s);
-        error = xhci_config_ep(ud, ep, XHCI_EP_ISOCH_OUT, maxpacket, 0, 3,
-            iso->i_ring.r_pa, 0);       /* 2^3 microframes per USB frame */
-        if (error == 0)
+        error = xhci_config_ep(ud, ep, in ? XHCI_EP_ISOCH_IN :
+            XHCI_EP_ISOCH_OUT, maxpacket, 0, 3, iso->i_ring.r_pa, 0);
+        if (error == 0)                 /* 2^3 microframes per USB frame */
                 return iso;
         if (error != USB_ERR_TIMEOUT)
-                xhci_iso_free(ud);
+                xhci_iso_free(ud, in);
         return NULL;
 }
 
@@ -1127,7 +1142,7 @@ usb_iso_start(struct usb_iso *iso, size_t len, unsigned int depth,
         iso->i_arg = arg;
         iso->i_len = len;
         iso->i_depth = depth;
-        for (unsigned int i = 0; i < depth; i++)
+        for (unsigned int i = 0; i < depth && !iso->i_in; i++)
                 fill(arg, iso->i_buf + i * len, len);
         s = spin_lock(&sc->xh_lock);
         if (ud->ud_gone) {
@@ -1206,7 +1221,7 @@ usb_iso_close(struct usb_iso *iso)
             XHCI_TRB_SLOT(ud->ud_slot), NULL);
         if (code != XHCI_CC_SUCCESS)
                 return USB_ERR_IO;
-        xhci_iso_free(ud);
+        xhci_iso_free(ud, (unsigned int)iso->i_in);
         return 0;
 }
 
@@ -1575,8 +1590,10 @@ xhci_detach(struct xhci_softc *sc, struct usb_dev *ud)
                         break;
                 delay(1);
         }
-        if (disabled)
-                xhci_iso_free(ud);
+        if (disabled) {
+                xhci_iso_free(ud, 0);
+                xhci_iso_free(ud, 1);
+        }
         for (unsigned int i = 0; i < ud->ud_nondetach; i++)
                 ud->ud_ondetach[i].fn(ud->ud_ondetach[i].arg);
         ud->ud_nondetach = 0;

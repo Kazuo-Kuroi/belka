@@ -23,8 +23,16 @@
  * play. While another plays, the chosen one is looked for each second,
  * and taken up when it comes (plugged in, or let go by another).
  *
- * The state, kept across restarts in STATEFILE: the device chosen, and
- * each device's level as last set, both by the device's name.
+ * Recording: a capture device (AUDIO_CAPTURE), chosen apart from the
+ * playing one, else the first, opened when a recording port starts and
+ * closed once none has recorded for IDLE_MS. At each of its periods
+ * the frames it has put in its ring go, as floats, to each recording
+ * port: resampled to 44.1 kHz if the port is, into the port's encoding,
+ * into its ring as far as there is room. Opening a recording port is
+ * for root and the group AP_GROUP, by the peer's credentials.
+ *
+ * The state, kept across restarts in STATEFILE: the devices chosen, and
+ * each device's level as last set, all by the device's name.
  *
  * A port's ring is the client's to write as it likes, but not to
  * shrink: tmpfs refuses to cut a file that is mapped (ETXTBSY), so the
@@ -32,6 +40,7 @@
  */
 
 #define _DEFAULT_SOURCE
+#define _GNU_SOURCE                     /* struct ucred */
 
 #include <sys/types.h>
 #include <sys/ioctl.h>
@@ -65,6 +74,7 @@
 #define PERIOD          480             /* frames: 10 ms */
 #define PERIODS         4
 #define CHUNK           PERIOD          /* frames mixed at a time */
+#define CPERIODS        8               /* a capture ring's: 80 ms */
 #define IDLE_MS         2000
 #define RETRY_MS        1000
 #define SOFT_VOLMIN     (-9600)         /* a level done by the mix */
@@ -102,7 +112,9 @@ struct port {
         int             woken;
         uint64_t        wakewrite;      /* r_write at the wake */
         float           gain;
+        int             rec;            /* it records */
         struct rs       rs;
+        struct rd       dn;             /* a recording's, to 44.1 kHz */
 };
 
 struct client {
@@ -119,6 +131,7 @@ static struct client *clients[MAXCLIENTS];
 static int helper = -1;                 /* the root helper's socket */
 static int lsock = -1;
 static char prefer[NAMELEN];            /* AP_SETDEVICE's; "": none */
+static char recprefer[NAMELEN];         /* a capture device's */
 static const char *statepath = STATEFILE;
 static unsigned int present;            /* units whose node was there */
 static int64_t watchat;                 /* ms; when to look for prefer */
@@ -149,6 +162,23 @@ static unsigned int shmseq;
 
 static float mixbuf[2 * CHUNK];
 static float inbuf[2 * (CHUNK + 2)];
+
+/* The capture device open, if cfd >= 0. */
+static int cfd = -1;
+static int cunit = -1;
+static uint8_t *cring;
+static size_t cringbytes;
+static uint32_t cframes;
+static uint32_t cbpf;
+static int cs32;
+static uint64_t crpos;                  /* frames taken from its ring */
+static struct audio_pos cpos;
+static float cgain = 1;
+static int64_t cidlesince;
+static int64_t cretryat;
+
+static float capbuf[2 * CHUNK];
+static float recbuf[2 * (CHUNK * RD_L / RD_M + 2)];
 
 
 static int64_t
@@ -263,6 +293,9 @@ state_load(void)
         while (fgets(line, sizeof(line), f) != NULL) {
                 if (sscanf(line, "device %31s", name) == 1 && name_ok(name))
                         memcpy(prefer, name, sizeof(prefer));
+                else if (sscanf(line, "record %31s", name) == 1 &&
+                    name_ok(name))
+                        memcpy(recprefer, name, sizeof(recprefer));
                 else if (sscanf(line, "level %31s %d %d", name, &level,
                     &mute) == 3 && name_ok(name) && nsaved < NSAVED &&
                     saved_find(name) == NULL) {
@@ -289,10 +322,12 @@ state_save(void)
                 syslog(LOG_WARNING, "%s: %m", statepath);
                 return;
         }
-        fprintf(f, "# audiod's state: the device chosen, and the levels "
+        fprintf(f, "# audiod's state: the devices chosen, and the levels "
             "(hundredths of a dB, muted).\n");
         if (prefer[0] != '\0')
                 fprintf(f, "device %s\n", prefer);
+        if (recprefer[0] != '\0')
+                fprintf(f, "record %s\n", recprefer);
         for (unsigned int i = 0; i < nsaved; i++)
                 fprintf(f, "level %s %d %d\n", saved[i].name,
                     (int)saved[i].vol.av_level, (int)saved[i].vol.av_mute);
@@ -365,7 +400,7 @@ unit_probe(unsigned int u)
 {
         int fd, err;
 
-        if ((int)u == dunit)
+        if ((int)u == dunit || (int)u == cunit)
                 return 0;
         if ((fd = unit_open(u)) < 0) {
                 err = errno;
@@ -541,7 +576,18 @@ ports_active(void)
 {
         for (int i = 0; i < MAXCLIENTS; i++)
                 if (clients[i] != NULL && !clients[i]->dead &&
-                    clients[i]->port != NULL &&
+                    clients[i]->port != NULL && !clients[i]->port->rec &&
+                    clients[i]->port->state != P_STOPPED)
+                        return 1;
+        return 0;
+}
+
+static int
+recs_active(void)
+{
+        for (int i = 0; i < MAXCLIENTS; i++)
+                if (clients[i] != NULL && !clients[i]->dead &&
+                    clients[i]->port != NULL && clients[i]->port->rec &&
                     clients[i]->port->state != P_STOPPED)
                         return 1;
         return 0;
@@ -566,7 +612,7 @@ dev_mix_to(uint64_t target)
                         struct client *c = clients[i];
 
                         if (c != NULL && !c->dead && c->port != NULL &&
-                            c->port->state != P_STOPPED)
+                            !c->port->rec && c->port->state != P_STOPPED)
                                 port_mix(c->port, (uint32_t)n);
                 }
                 if (ds32)
@@ -607,6 +653,8 @@ dev_open(unsigned int u)
         int fd, err;
         void *ring;
 
+        if ((int)u == cunit)
+                return ENOTSUP;         /* recording from it */
         if ((fd = unit_open(u)) < 0) {
                 err = errno;
                 if (err == EBUSY)
@@ -616,6 +664,9 @@ dev_open(unsigned int u)
                 return err;
         }
         if ((err = unit_learn(u, fd)) != 0)
+                goto fail;
+        err = ENOTSUP;
+        if ((un->info.ai_flags & AUDIO_CAPTURE) != 0)
                 goto fail;
         for (uint32_t i = 0; i < un->info.ai_nformats && i < 8; i++) {
                 const struct audio_format *f = &un->info.ai_formats[i];
@@ -753,7 +804,7 @@ dev_watch(void)
                         units[u].known = 0;
                         continue;
                 }
-                if ((int)u == dunit ||
+                if ((int)u == dunit || (int)u == cunit ||
                     ((present & bit) != 0 && !is_prefer(u)))
                         continue;
                 if ((fd = unit_open(u)) < 0) {
@@ -795,6 +846,276 @@ dev_period(short rev)
         dev_mix_to(dpos.ap_frames + dframes);
 }
 
+/* --- Recording. --- */
+
+/* When capture frame f was heard, CLOCK_MONOTONIC ns. */
+static int64_t
+captured(uint64_t f)
+{
+        int64_t d = (int64_t)(cpos.ap_frames - f) + cpos.ap_delay;
+
+        return cpos.ap_time - d * 1000000000 / MIX_RATE;
+}
+
+/* n frames from the device, first frame f, into the port's ring. */
+static void
+port_record(struct port *p, const float *in, uint32_t n, uint64_t f)
+{
+        const float *src = in;
+        uint32_t m = n, space = 0, put, fp, filled;
+        uint64_t w;
+        int64_t when;
+
+        if (p->rate != MIX_RATE) {
+                m = rd_run(&p->dn, in, n, recbuf);
+                src = recbuf;
+        }
+        w = __atomic_load_n(&p->ring->r_write, __ATOMIC_ACQUIRE);
+        fp = p->ring->r_fillpoint;
+        if (p->rd >= w && p->rd - w <= p->frames)
+                space = p->frames - (uint32_t)(p->rd - w);
+        put = m < space ? m : space;
+        for (uint32_t i = 0; i < put; i++)
+                mix_put(p->data + ((p->rd + i) % p->frames) * p->framebytes,
+                    p->encoding, p->channels, src[2 * i] * p->gain,
+                    src[2 * i + 1] * p->gain);
+        p->rd += put;
+        when = captured(f + n - (p->rate != MIX_RATE ? RD_TAPS / 2 : 0));
+        if (put < m) {
+                p->dropped += m - put;
+                if (!p->indrop) {
+                        struct ap_dropout d;
+
+                        p->indrop = 1;
+                        d.total = p->dropped;
+                        d.frame = p->rd;
+                        d.time = when;
+                        port_publish(p, p->rd, when);
+                        if (port_send(p, AP_EV_DROPOUT, &d, sizeof(d)) != 0)
+                                return;
+                }
+        } else
+                p->indrop = 0;
+        port_publish(p, p->rd, when);
+        if (p->c->dead || p->state != P_PLAYING)
+                return;
+        if (fp == 0 || fp > p->frames)
+                fp = p->frames / 2;
+        filled = p->rd >= w && p->rd - w <= p->frames ?
+            (uint32_t)(p->rd - w) : 0;
+        if (filled >= fp && (!p->woken || w != p->wakewrite)) {
+                p->woken = 1;
+                p->wakewrite = w;
+                (void)port_send(p, AP_EV_WAKE, NULL, 0);
+        }
+}
+
+static void
+cap_close(int gone)
+{
+        if (cfd < 0)
+                return;
+        if (!gone)
+                (void)ioctl(cfd, AUDIO_STOP);
+        munmap(cring, cringbytes);
+        close(cfd);
+        syslog(gone ? LOG_NOTICE : LOG_INFO, "/dev/audio/%d %s", cunit,
+            gone ? "gone" : "closed");
+        cfd = -1;
+        cunit = -1;
+        cring = NULL;
+}
+
+/* The unit recorded from now: 0, or an errno value. */
+static int
+cap_open(unsigned int u)
+{
+        struct unit *un = &units[u];
+        struct audio_params ap;
+        uint32_t enc = 0;
+        int fd, err;
+        void *ring;
+
+        if ((int)u == dunit)
+                return ENOTSUP;
+        if ((fd = unit_open(u)) < 0) {
+                err = errno;
+                if (err == EBUSY)
+                        un->busy = 1;
+                else
+                        un->known = 0;
+                return err;
+        }
+        if ((err = unit_learn(u, fd)) != 0)
+                goto fail;
+        err = ENOTSUP;
+        if ((un->info.ai_flags & AUDIO_CAPTURE) == 0)
+                goto fail;
+        for (uint32_t i = 0; i < un->info.ai_nformats && i < 8; i++) {
+                const struct audio_format *af = &un->info.ai_formats[i];
+
+                if (af->af_rate != MIX_RATE || af->af_channels != 2)
+                        continue;
+                if (af->af_encoding == AUDIO_S32LE)
+                        enc = AUDIO_S32LE;
+                else if (af->af_encoding == AUDIO_S16LE && enc == 0)
+                        enc = AUDIO_S16LE;
+        }
+        if (enc == 0)
+                goto fail;
+        memset(&ap, 0, sizeof(ap));
+        ap.ap_format.af_encoding = enc;
+        ap.ap_format.af_rate = MIX_RATE;
+        ap.ap_format.af_channels = 2;
+        ap.ap_period = PERIOD;
+        ap.ap_periods = CPERIODS;
+        if (ap.ap_periods < un->info.ai_minperiods)
+                ap.ap_periods = un->info.ai_minperiods;
+        if (ap.ap_periods > un->info.ai_maxperiods)
+                ap.ap_periods = un->info.ai_maxperiods;
+        if (ioctl(fd, AUDIO_SETPARAMS, &ap) != 0) {
+                err = errno;
+                goto fail;
+        }
+        cbpf = enc == AUDIO_S32LE ? 8 : 4;
+        cframes = ap.ap_period * ap.ap_periods;
+        cringbytes = (size_t)cframes * cbpf;
+        ring = mmap(NULL, cringbytes, PROT_READ, MAP_SHARED, fd, 0);
+        if (ring == MAP_FAILED) {
+                err = errno;
+                goto fail;
+        }
+        if ((err = unit_setvol(un, fd)) != 0)
+                syslog(LOG_WARNING, "/dev/audio/%u: its level: %s", u,
+                    strerror(err));
+        cfd = fd;
+        cunit = (int)u;
+        cring = ring;
+        cs32 = enc == AUDIO_S32LE;
+        cgain = unit_softgain(un);
+        crpos = 0;
+        memset(&cpos, 0, sizeof(cpos));
+        if (ioctl(fd, AUDIO_START) != 0) {
+                err = errno;
+                cap_close(0);
+                return err;
+        }
+        syslog(LOG_INFO, "/dev/audio/%u: %s, %u-bit, recording", u,
+            un->info.ai_name, cs32 ? 32 : 16);
+        return 0;
+fail:
+        close(fd);
+        return err;
+}
+
+static int
+is_recprefer(unsigned int u)
+{
+        return recprefer[0] != '\0' && units[u].known &&
+            strcmp(units[u].info.ai_name, recprefer) == 0;
+}
+
+/* A capture device for the ports that record: the chosen, else the first. */
+static int
+cap_need(void)
+{
+        if (cfd >= 0)
+                return 0;
+        if (recprefer[0] != '\0')
+                for (unsigned int u = 0; u < NUNITS; u++)
+                        if ((int)u != dunit && unit_probe(u) == 0 &&
+                            is_recprefer(u) && cap_open(u) == 0)
+                                return 0;
+        for (unsigned int u = 0; u < NUNITS; u++)
+                if (cap_open(u) == 0)
+                        return 0;
+        cretryat = now_ms() + RETRY_MS;
+        return ENODEV;
+}
+
+/* A capture period ended (or the device went): its frames to the ports. */
+static void
+cap_period(short rev)
+{
+        uint64_t avail;
+
+        if ((rev & (POLLHUP | POLLERR | POLLNVAL)) != 0 ||
+            ioctl(cfd, AUDIO_GETPOS, &cpos) != 0) {
+                cap_close(1);
+                if (recs_active())
+                        (void)cap_need();
+                return;
+        }
+        avail = cpos.ap_frames - crpos;
+        if (avail > cframes - PERIOD) {
+                /* Late: what the device has written over is lost. */
+                if (debug)
+                        syslog(LOG_DEBUG, "recording late by %llu frames",
+                            (unsigned long long)avail);
+                crpos = cpos.ap_frames - (cframes - PERIOD);
+        }
+        while (crpos < cpos.ap_frames) {
+                uint32_t off = (uint32_t)(crpos % cframes);
+                uint64_t n = cpos.ap_frames - crpos;
+
+                if (n > CHUNK)
+                        n = CHUNK;
+                if (n > cframes - off)
+                        n = cframes - off;
+                for (uint32_t i = 0; i < 2 * n; i++) {
+                        const uint8_t *s = cring + (size_t)off * cbpf;
+
+                        if (cs32) {
+                                int32_t v;
+
+                                memcpy(&v, s + 4 * i, sizeof(v));
+                                capbuf[i] = (float)v / 2147483648.0f * cgain;
+                        } else {
+                                int16_t v;
+
+                                memcpy(&v, s + 2 * i, sizeof(v));
+                                capbuf[i] = v / 32768.0f * cgain;
+                        }
+                }
+                for (int i = 0; i < MAXCLIENTS; i++) {
+                        struct client *c = clients[i];
+
+                        if (c != NULL && !c->dead && c->port != NULL &&
+                            c->port->rec && c->port->state == P_PLAYING)
+                                port_record(c->port, capbuf, (uint32_t)n,
+                                    crpos);
+                }
+                crpos += n;
+        }
+}
+
+/* May the client record: root, or in the group AP_GROUP. */
+static int
+may_record(const struct client *c)
+{
+        struct ucred uc;
+        socklen_t len = sizeof(uc);
+        struct passwd *pw;
+        struct group *gr;
+        char name[64] = "";
+
+        if (getsockopt(c->fd, SOL_SOCKET, SO_PEERCRED, &uc, &len) != 0)
+                return 0;
+        if (uc.uid == 0)
+                return 1;
+        if ((pw = getpwuid(uc.uid)) != NULL && pw->pw_name != NULL)
+                snprintf(name, sizeof(name), "%s", pw->pw_name);
+        if ((gr = getgrnam(AP_GROUP)) == NULL)
+                return 0;
+        if (uc.gid == gr->gr_gid)
+                return 1;
+        for (char **m = gr->gr_mem; name[0] != '\0' && m != NULL &&
+            *m != NULL; m++)
+                if (strcmp(*m, name) == 0)
+                        return 1;
+        return 0;
+}
+
 /* --- Clients. --- */
 
 static void
@@ -824,7 +1145,7 @@ client_free(int i)
 
 static int
 port_open(struct client *c, const struct ap_open *o, struct ap_opened *out,
-    int *fdp)
+    int *fdp, int rec)
 {
         const struct ap_format *f = &o->format;
         struct port *p;
@@ -836,6 +1157,8 @@ port_open(struct client *c, const struct ap_open *o, struct ap_opened *out,
 
         if (c->port != NULL)
                 return EBUSY;
+        if (rec && !may_record(c))
+                return EACCES;
         if ((f->encoding != AP_S16 && f->encoding != AP_S32 &&
             f->encoding != AP_F32) ||
             (f->rate != 44100 && f->rate != MIX_RATE) ||
@@ -875,7 +1198,9 @@ port_open(struct client *c, const struct ap_open *o, struct ap_opened *out,
         p->channels = f->channels;
         p->state = P_STOPPED;
         p->gain = 1;
+        p->rec = rec;
         rs_reset(&p->rs);
+        rd_reset(&p->dn);
         p->ring->r_magic = AP_RING_MAGIC;
         p->ring->r_version = AP_VERSION;
         p->ring->r_frames = o->frames;
@@ -906,8 +1231,10 @@ devices_list(struct ap_devices *d)
                 e->unit = u;
                 memcpy(e->name, un->info.ai_name, sizeof(e->name));
                 e->name[sizeof(e->name) - 1] = '\0';
-                if ((int)u == dunit)
+                if ((int)u == dunit || (int)u == cunit)
                         e->flags |= AP_DEV_CURRENT;
+                if ((un->info.ai_flags & AUDIO_CAPTURE) != 0)
+                        e->flags |= AP_DEV_CAPTURE;
                 if (err == EBUSY)
                         e->flags |= AP_DEV_BUSY;
                 if ((un->info.ai_flags & AUDIO_HASVOL) != 0) {
@@ -934,6 +1261,25 @@ device_set(uint32_t u)
                 return ENODEV;
         if ((err = unit_probe(u)) != 0)
                 return err == ENOENT ? ENODEV : err;
+        if ((units[u].info.ai_flags & AUDIO_CAPTURE) != 0) {
+                if (name_ok(units[u].info.ai_name)) {
+                        memcpy(recprefer, units[u].info.ai_name,
+                            sizeof(recprefer));
+                        state_save();
+                }
+                if (cfd < 0 || cunit == (int)u)
+                        return 0;
+                /* Recording: over to it now, if it opens; else stay. */
+                {
+                        int old = cunit;
+
+                        cap_close(0);
+                        if ((err = cap_open(u)) != 0 &&
+                            cap_open((unsigned int)old) != 0)
+                                (void)cap_need();
+                        return err;
+                }
+        }
         if (name_ok(units[u].info.ai_name)) {
                 memcpy(prefer, units[u].info.ai_name, sizeof(prefer));
                 state_save();
@@ -977,6 +1323,10 @@ device_vol(const struct ap_devvol *dv)
                 dgain = unit_softgain(un);
                 return unit_setvol(un, dfd);
         }
+        if ((int)dv->unit == cunit) {
+                cgain = unit_softgain(un);
+                return unit_setvol(un, cfd);
+        }
         return 0;
 }
 
@@ -996,7 +1346,8 @@ client_request(struct client *c, const struct ap_hdr *h, const void *body)
 
         switch (h->h_type) {
         case AP_HELLO: want = sizeof(struct ap_hello); break;
-        case AP_OPEN: want = sizeof(struct ap_open); break;
+        case AP_OPEN:
+        case AP_OPENREC: want = sizeof(struct ap_open); break;
         case AP_SETVOL: want = sizeof(struct ap_volume); break;
         case AP_SETDEVICE: want = sizeof(struct ap_unit); break;
         case AP_DEVVOL: want = sizeof(struct ap_devvol); break;
@@ -1026,7 +1377,9 @@ client_request(struct client *c, const struct ap_hdr *h, const void *body)
                 break;
         }
         case AP_OPEN:
-                if ((err = port_open(c, body, &out.opened, &fd)) == 0) {
+        case AP_OPENREC:
+                if ((err = port_open(c, body, &out.opened, &fd,
+                    h->h_type == AP_OPENREC)) == 0) {
                         rbody = &out.opened;
                         rlen = sizeof(out.opened);
                 }
@@ -1038,6 +1391,21 @@ client_request(struct client *c, const struct ap_hdr *h, const void *body)
 
                 if (p == NULL) {
                         err = EBADF;
+                        break;
+                }
+                if (p->rec) {
+                        if (h->h_type == AP_DRAIN) {
+                                err = EINVAL;
+                                break;
+                        }
+                        was = p->state;
+                        if (was == P_STOPPED) {
+                                p->indrop = 0;
+                                p->woken = 0;
+                                p->state = P_PLAYING;
+                        }
+                        if ((err = cap_need()) != 0)
+                                p->state = was;
                         break;
                 }
                 /* Playing before the device opens: its first fill. */
@@ -1065,6 +1433,10 @@ client_request(struct client *c, const struct ap_hdr *h, const void *body)
 
                 if (p == NULL) {
                         err = EBADF;
+                        break;
+                }
+                if (p->rec) {
+                        err = EINVAL;
                         break;
                 }
                 if (p->state != P_STOPPED) {
@@ -1227,6 +1599,13 @@ listen_on(const char *path)
         return s;
 }
 
+/* The sooner of two poll timeouts (-1: none). */
+static int
+soonest(int a, int b)
+{
+        return a < 0 || (b >= 0 && b < a) ? b : a;
+}
+
 static void
 usage(void)
 {
@@ -1300,8 +1679,8 @@ main(int argc, char **argv)
         syslog(LOG_INFO, "serving %s", path);
 
         for (;;) {
-                struct pollfd pfd[2 + MAXCLIENTS];
-                int map[MAXCLIENTS], np = 0, timeout = -1, active;
+                struct pollfd pfd[3 + MAXCLIENTS];
+                int map[MAXCLIENTS], np = 0, timeout = -1, active, recording;
                 int64_t t = now_ms();
 
                 active = ports_active();
@@ -1330,15 +1709,36 @@ main(int argc, char **argv)
                                 timeout = (int)(retryat > t ?
                                     retryat - t : RETRY_MS);
                 }
+                recording = recs_active();
+                if (cfd >= 0 && !recording) {
+                        if (cidlesince == 0)
+                                cidlesince = t;
+                        if (t - cidlesince >= IDLE_MS) {
+                                cap_close(0);
+                                cidlesince = 0;
+                        } else
+                                timeout = soonest(timeout,
+                                    (int)(cidlesince + IDLE_MS - t));
+                } else
+                        cidlesince = 0;
+                if (cfd < 0 && recording) {
+                        if (t >= cretryat)
+                                (void)cap_need();
+                        if (cfd < 0)
+                                timeout = soonest(timeout, (int)(cretryat > t ?
+                                    cretryat - t : RETRY_MS));
+                }
 
                 pfd[np].fd = lsock;
                 pfd[np++].events = POLLIN;
                 pfd[np].fd = dfd;               /* -1: not polled */
                 pfd[np++].events = POLLOUT;
+                pfd[np].fd = cfd;
+                pfd[np++].events = POLLIN;
                 for (int i = 0; i < MAXCLIENTS; i++) {
                         if (clients[i] == NULL)
                                 continue;
-                        map[np - 2] = i;
+                        map[np - 3] = i;
                         pfd[np].fd = clients[i]->fd;
                         pfd[np++].events = POLLIN;
                 }
@@ -1350,10 +1750,12 @@ main(int argc, char **argv)
                 }
                 if (dfd >= 0 && pfd[1].fd == dfd && pfd[1].revents != 0)
                         dev_period(pfd[1].revents);
+                if (cfd >= 0 && pfd[2].fd == cfd && pfd[2].revents != 0)
+                        cap_period(pfd[2].revents);
                 if ((pfd[0].revents & POLLIN) != 0)
                         client_accept();
-                for (int k = 2; k < np; k++) {
-                        struct client *c = clients[map[k - 2]];
+                for (int k = 3; k < np; k++) {
+                        struct client *c = clients[map[k - 3]];
 
                         if (c != NULL && !c->dead && pfd[k].revents != 0)
                                 client_input(c);

@@ -5,11 +5,14 @@
  */
 
 /*
- * USB Audio Class 1 stereo PCM playback: an audio device (audio.h)
- * whose ring the driver copies into isochronous packets, one a 1 ms
- * frame, keeping UAC_DEPTH of them queued. The output level is the
+ * USB Audio Class 1 PCM: an audio device (audio.h) for each stream,
+ * playing or recording. Playing, the driver copies the ring into
+ * isochronous packets, one a 1 ms frame, keeping UAC_DEPTH of them
+ * queued; recording, it copies each packet that comes into the ring,
+ * a mono microphone's samples to both channels. The level is the
  * control interface's: the first feature unit with a volume control on
- * the way from the stream's terminal to an output terminal, its master
+ * the way from the stream's terminal to an output terminal (playing),
+ * or back from it toward an input terminal (recording), its master
  * channel's, or else its first two channels' together.
  */
 
@@ -38,6 +41,7 @@
 #define UAC_GET_MAX            0x83
 #define UAC_GET_RES            0x84
 /* The control interface's descriptors (subtypes) and controls. */
+#define UAC_AC_INPUT           2
 #define UAC_AC_OUTPUT          3
 #define UAC_AC_MIXER           4
 #define UAC_AC_SELECTOR        5
@@ -55,7 +59,8 @@
 struct uaudio_stream {
         uint8_t         as_link;        /* its terminal */
         uint8_t         as_alt;
-        uint8_t         as_ep;
+        uint8_t         as_ep;          /* its address: UE_DIR_IN, records */
+        uint8_t         as_channels;    /* 2, or 1 (recording only) */
         uint16_t        as_maxpacket;
         int             as_set_rate;
 };
@@ -74,6 +79,7 @@ struct uaudio {
         struct usb_iso  *ua_iso;        /* while started */
         uint32_t        ua_rdoff;       /* the next packet's; au_spin */
         uint32_t        ua_left;        /* bytes to the period's end */
+        int             ua_in;          /* it records */
 };
 
 static int uaudio_stop(struct audio_device *);
@@ -84,15 +90,19 @@ uaudio_freq(const uint8_t *s)
         return (uint32_t)s[0] | (uint32_t)s[1] << 8 | (uint32_t)s[2] << 16;
 }
 
-/* 0 for unsupported, 1 for fixed 48 kHz, or 2 if the rate must be set. */
+/*
+ * 0 for unsupported, 1 for fixed 48 kHz, or 2 if the rate must be set;
+ * 16-bit, two channels or (if mono may be) one.
+ */
 static int
-uaudio_format(const uint8_t *d, size_t len)
+uaudio_format(const uint8_t *d, size_t len, int mono, uint8_t *channels)
 {
         unsigned int n;
 
-        if (len < 8 || d[3] != UAC_TYPE_I || d[4] != 2 || d[5] != 2 ||
-            d[6] != 16)
+        if (len < 8 || d[3] != UAC_TYPE_I ||
+            (d[4] != 2 && !(mono && d[4] == 1)) || d[5] != 2 || d[6] != 16)
                 return 0;
+        *channels = d[4];
         n = d[7];
         if (n == 0)
                 return len >= 14 && uaudio_freq(d + 8) <= AUDIO_RATE &&
@@ -110,11 +120,14 @@ uaudio_stream(const uint8_t *d, size_t len, struct uaudio_stream *stream)
 {
         unsigned int endpoints = 0;
         int pcm = 0, format = 0, rate_control = 0;
+        const uint8_t *fmt = NULL;
+        size_t fmtlen = 0;
 
         if (d[UID_NENDPOINTS] != 1)
                 return 0;
         stream->as_alt = d[UID_ALTSETTING];
         stream->as_ep = 0;
+        stream->as_channels = 2;
         for (size_t off = d[0]; len - off >= 2;) {
                 const uint8_t *sub = d + off;
                 size_t size = sub[0];
@@ -128,18 +141,26 @@ uaudio_stream(const uint8_t *d, size_t len, struct uaudio_stream *stream)
                                 pcm = size >= 7 && sub[5] == 1 && sub[6] == 0;
                                 stream->as_link = sub[3];
                         }
-                        if (sub[2] == UAC_FORMAT_TYPE)
-                                format = uaudio_format(sub, size);
+                        if (sub[2] == UAC_FORMAT_TYPE) {
+                                fmt = sub;
+                                fmtlen = size;
+                        }
                 } else if (sub[1] == UDESC_ENDPOINT) {
-                        unsigned int attr;
+                        unsigned int attr, addr, sync;
 
                         if (size < 7 || ++endpoints != 1)
                                 return 0;
                         attr = sub[UED_ATTRIBUTES] & 0x3f;
-                        /* Adaptive or synchronous data with no feedback pipe. */
-                        if ((attr != (UE_ISOCHRONOUS | (2u << 2)) &&
-                            attr != (UE_ISOCHRONOUS | (3u << 2))) ||
-                            sub[UED_ADDRESS] == 0 || sub[UED_ADDRESS] > 15 ||
+                        addr = sub[UED_ADDRESS];
+                        sync = (attr >> 2) & 3;
+                        /*
+                         * Playing: adaptive or synchronous, with no
+                         * feedback pipe; recording, asynchronous too.
+                         */
+                        if ((attr & 3) != UE_ISOCHRONOUS ||
+                            (sync != 2 && sync != 3 &&
+                            !((addr & UE_DIR_IN) != 0 && sync == 1)) ||
+                            (addr & 0x0f) == 0 || (addr & 0x70) != 0 ||
                             sub[UED_INTERVAL] != 1 ||
                             (size >= 9 && sub[8] != 0))
                                 return 0;
@@ -152,9 +173,13 @@ uaudio_stream(const uint8_t *d, size_t len, struct uaudio_stream *stream)
                 }
                 off += size;
         }
+        if (fmt != NULL)
+                format = uaudio_format(fmt, fmtlen,
+                    (stream->as_ep & UE_DIR_IN) != 0, &stream->as_channels);
         stream->as_set_rate = format == 2;
         return pcm && format != 0 && (!stream->as_set_rate || rate_control) &&
-            stream->as_ep != 0 && stream->as_maxpacket >= UAC_PACKET_BYTES &&
+            stream->as_ep != 0 && stream->as_maxpacket >=
+            UAC_PACKET_FRAMES * 2u * stream->as_channels &&
             stream->as_maxpacket <= 1023;
 }
 
@@ -179,7 +204,37 @@ uaudio_fill(void *arg, uint8_t *buf, size_t len)
                 audio_period(dev);
 }
 
-/* --- The output level. --- */
+/*
+ * A packet that came, into the ring (stereo, a mono sample twice); a
+ * period's end, as it passes. Packets come of whole frames.
+ */
+static void
+uaudio_take(void *arg, uint8_t *buf, size_t len)
+{
+        struct uaudio *sc = arg;
+        struct audio_device *dev = &sc->ua_audio;
+        size_t bpf = 2u * sc->ua_stream.as_channels;
+        unsigned int ended = 0;
+        int s;
+
+        s = spin_lock(&dev->au_spin);
+        for (size_t i = 0; i + bpf <= len; i += bpf) {
+                uint8_t *to = dev->au_ringva + sc->ua_rdoff;
+
+                memcpy(to, buf + i, 2);
+                memcpy(to + 2, buf + i + (bpf == 4 ? 2 : 0), 2);
+                sc->ua_rdoff = (sc->ua_rdoff + 4) % dev->au_ringbytes;
+                if ((sc->ua_left -= 4) == 0) {
+                        sc->ua_left = dev->au_periodbytes;
+                        ended++;
+                }
+        }
+        spin_unlock(&dev->au_spin, s);
+        while (ended-- > 0)
+                audio_period(dev);
+}
+
+/* --- The level. --- */
 
 static int
 uaudio_volreq(struct uaudio *sc, uint8_t req, uint8_t sel, uint8_t ch,
@@ -325,6 +380,72 @@ uaudio_find_fu(struct uaudio *sc, const uint8_t *cfg, size_t len,
         }
 }
 
+/*
+ * Recording: the first feature unit with a volume control on the way
+ * back from the stream's terminal (an output terminal) toward an input
+ * terminal, each unit by its source (a mixer's or selector's first).
+ */
+static void
+uaudio_find_fu_in(struct uaudio *sc, const uint8_t *cfg, size_t len,
+    size_t acoff)
+{
+        uint8_t id = sc->ua_stream.as_link;
+        size_t start = acoff + cfg[acoff];
+
+        for (unsigned int hop = 0; hop < 16 && id != 0; hop++) {
+                const uint8_t *unit = NULL;
+
+                for (size_t off = start; len - off >= 4 && cfg[off] >= 4 &&
+                    cfg[off] <= len - off; off += cfg[off]) {
+                        const uint8_t *d = cfg + off;
+
+                        if (d[1] == UDESC_INTERFACE)
+                                break;
+                        if (d[1] == UAC_CS_INTERFACE && d[3] == id &&
+                            d[2] >= UAC_AC_INPUT && d[2] <= UAC_AC_FEATURE) {
+                                unit = d;
+                                break;
+                        }
+                }
+                if (unit == NULL || unit[2] == UAC_AC_INPUT)
+                        return;
+                if (unit[2] == UAC_AC_FEATURE && unit[0] >= 7) {
+                        uint32_t master = uaudio_fu_controls(unit, unit[0], 0);
+                        uint32_t left = uaudio_fu_controls(unit, unit[0], 1);
+                        uint32_t right = uaudio_fu_controls(unit, unit[0], 2);
+
+                        if ((master & UAC_FU_VOLUME) != 0) {
+                                sc->ua_volch[0] = sc->ua_volch[1] = 0;
+                                sc->ua_hasmute = (master & UAC_FU_MUTE) != 0;
+                        } else if ((left & right & UAC_FU_VOLUME) != 0) {
+                                sc->ua_volch[0] = 1;
+                                sc->ua_volch[1] = 2;
+                                sc->ua_hasmute =
+                                    (left & right & UAC_FU_MUTE) != 0;
+                        } else if ((left & UAC_FU_VOLUME) != 0 &&
+                            sc->ua_stream.as_channels == 1) {
+                                sc->ua_volch[0] = 1;
+                                sc->ua_volch[1] = 0;
+                                sc->ua_hasmute = (left & UAC_FU_MUTE) != 0;
+                        } else {
+                                id = unit[4];
+                                continue;
+                        }
+                        sc->ua_fu = unit[3];
+                        sc->ua_ac = cfg[acoff + UID_NUMBER];
+                        return;
+                }
+                if (unit[2] == UAC_AC_OUTPUT && unit[0] >= 9)
+                        id = unit[7];
+                else if (unit[2] == UAC_AC_FEATURE)
+                        id = unit[4];
+                else if (unit[0] >= 6 && unit[4] >= 1)
+                        id = unit[5];   /* a mixer's or selector's first */
+                else
+                        return;
+        }
+}
+
 /* The level's range and where it is now, from the unit; else none. */
 static void
 uaudio_volume_setup(struct uaudio *sc)
@@ -400,7 +521,9 @@ uaudio_start(struct audio_device *dev)
                 goto fail;
         sc->ua_rdoff = 0;
         sc->ua_left = dev->au_periodbytes;
-        if (usb_iso_start(sc->ua_iso, UAC_PACKET_BYTES, UAC_DEPTH,
+        /* Recording, room for the most a packet may bring. */
+        if (usb_iso_start(sc->ua_iso, sc->ua_in ? stream->as_maxpacket :
+            UAC_PACKET_BYTES, UAC_DEPTH, sc->ua_in ? uaudio_take :
             uaudio_fill, sc) == 0) {
                 usb_leave(ud);
                 return 0;
@@ -446,13 +569,16 @@ uaudio_stop(struct audio_device *dev)
         return error;
 }
 
-/* The packets queued are taken but not yet heard. */
+/*
+ * Playing, the packets queued are taken but not yet heard; recording,
+ * a packet comes whole, so nothing is held.
+ */
 static uint32_t
 uaudio_pos(struct audio_device *dev, uint32_t *delay)
 {
         struct uaudio *sc = (struct uaudio *)dev;
 
-        *delay = UAC_DEPTH * UAC_PACKET_FRAMES;
+        *delay = sc->ua_in ? 0 : UAC_DEPTH * UAC_PACKET_FRAMES;
         return sc->ua_rdoff;
 }
 
@@ -499,7 +625,8 @@ uaudio_attach(struct usb_dev *ud, unsigned int interface,
         sc->ua_dev = ud;
         sc->ua_interface = interface;
         sc->ua_stream = *stream;
-        dev->au_name = "uaudio";
+        sc->ua_in = (stream->as_ep & UE_DIR_IN) != 0;
+        dev->au_name = sc->ua_in ? "uaudio-in" : "uaudio";
         dev->au_ops = &uaudio_ops;
         dev->au_formats[0].af_encoding = AUDIO_S16LE;
         dev->au_formats[0].af_rate = AUDIO_RATE;
@@ -509,9 +636,14 @@ uaudio_attach(struct usb_dev *ud, unsigned int interface,
         dev->au_minperiods = 2;
         dev->au_maxperiods = 32;
         if (acoff < len) {
-                uaudio_find_fu(sc, cfg, len, acoff);
+                if (sc->ua_in)
+                        uaudio_find_fu_in(sc, cfg, len, acoff);
+                else
+                        uaudio_find_fu(sc, cfg, len, acoff);
                 uaudio_volume_setup(sc);
         }
+        if (sc->ua_in)
+                dev->au_flags |= AUDIO_CAPTURE;
         if (sc->ua_fu != 0)
                 printf("%s: level %d to %d dB in steps of %d.%02d%s\n",
                     usb_name(ud), dev->au_volmin / 100, dev->au_volmax / 100,
@@ -568,8 +700,11 @@ uaudio_probe(struct usb_dev *ud, const uint8_t *cfg, size_t cfglen,
                             alt[UID_PROTOCOL] == 0 &&
                             uaudio_stream(alt, len - off, &stream)) {
                                 printf("%s: USB Audio 1, interface %u alt %u, "
-                                    "48 kHz stereo PCM out\n", usb_name(ud),
-                                    interface, stream.as_alt);
+                                    "48 kHz %s PCM %s\n", usb_name(ud),
+                                    interface, stream.as_alt,
+                                    stream.as_channels == 1 ? "mono" :
+                                    "stereo", (stream.as_ep & UE_DIR_IN) !=
+                                    0 ? "in" : "out");
                                 uaudio_attach(ud, interface, &stream, cfg,
                                     cfglen, acoff);
                                 return 0;

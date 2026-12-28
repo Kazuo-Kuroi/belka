@@ -12094,3 +12094,68 @@ the boot test's level checks run across both. Not covered by QEMU,
 whose codecs are 16-bit and have no headphone jack: the 24 and 32-bit
 formats, jack sensing and auto-mute, and real codecs' quirks. None of
 it has run on real hardware.
+
+## Audio recording (2026-12-28)
+
+The playback stack of 2026-12-17 records too: in the kernel, HDA and
+USB Audio drivers that fill a ring; in audiod, ports that record; and
+`audiorecord(1)`.
+
+- **Kernel: a capture device is a unit of its own,** as decided with
+  the user: `AUDIO_CAPTURE` in `ai_flags`, the same one-open, mapped
+  ring, position and poll (POLLIN) as playback, the position the
+  frames put in the ring. A card that plays and records has two units,
+  so audiod can hold one without the other. The boot tone's check
+  (`audiotest`) times a capture device's position instead of playing.
+- **HDA:** a second device, `hda-in`, on the first input stream, from
+  one converter (ADC) on the first codec that has inputs: the stereo
+  48 kHz one that reaches the most microphone and line-in pins. At
+  each start it takes the input a jack senses plugged in, else the
+  first not in a jack, else the first; microphones get the pin's bias
+  (80%, else 50%). The level is the first amplifier with steps from
+  the converter on. Its stream tag is one no output stream has. The
+  two devices share the controller's interrupt mask and bus mastering
+  (`hda_run`), which a stop used to clear outright.
+- **USB Audio:** the xHCI driver's isochronous streams now go both
+  ways, one of each per device (`ud_iso[2]`); an IN packet's callback
+  is given the bytes it brought (short packets are normal). `uaudio`
+  attaches a recording stream as `uaudio-in`: 16-bit, stereo or mono
+  (a mono sample goes to both channels), asynchronous, adaptive or
+  synchronous, its level the first feature unit back from the stream's
+  terminal toward an input terminal.
+- **audiod:** `AP_OPENREC` opens a recording port: the same ring, the
+  other way (the server advances `r_read` as it writes, the client
+  `r_write` as it reads), woken at the fill point, and an overrun
+  counted (`r_dropped`, `AP_EV_DROPOUT`) when the ring is full.
+  `AP_DRAIN` and `AP_FLUSH` are refused. The capture device is chosen
+  apart from the playing one (`AP_SETDEVICE` on an input; `record
+  NAME` in the state file), opened when a recording starts and closed
+  two seconds after the last stops. At each of its periods its frames
+  go, as floats with the device's level, to each recording port.
+- **44.1 kHz recording:** a 48 to 44.1 kHz polyphase resampler (147
+  phases of 52 taps), the playback resampler's filter at the same
+  7.056 MHz rate split the other way, pushed a frame at a time.
+- **Who may record:** as decided with the user, root and the group
+  `audio` (gid 71, new, empty), by the connection's `SO_PEERCRED`:
+  its uid 0, its gid the group's, or its user in the group's member
+  list. Playback stays open to every local user.
+- **libaport:** `ap_record_open`, `ap_readable`, `ap_read`, and
+  `ap_record` (all the frames asked, starting the port).
+  **audioctl** lists inputs and says which is recording; `-d` on one
+  chooses it for recording. **audiorecord** writes a WAV file of
+  16 or 32 bits, mono or stereo, at 44.1 or 48 kHz, for a time or
+  until interrupted.
+
+**Tests.** test-audio's HDA gained a third codec, QEMU's `hda-duplex`
+on its `none` backend, the only one that records (the WAV backend does
+not), and the boot check times `hda-in`. test-boot has the same codec,
+and `rectest` records through audiod: a second at 48 kHz (S16), at
+44.1 kHz (S32, mono) and as floats, each taking about a second, the
+position moving at the rate, the samples silence; an overrun seen as
+an event and a count; drain and flush refused; the input listed and
+in use; and a user outside the group refused while one in its gid may.
+`audiorecord -d 1` writes exactly a second. QEMU's recording is
+silence, so no test checks that sound comes through, and its USB audio
+device has no input, so USB recording, the xHCI IN streams, mono
+microphones and the input feature-unit walk have not run. AC'97
+recording was not asked for and is not done.

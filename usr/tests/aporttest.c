@@ -209,7 +209,7 @@ test_devices(void)
         CHECK(ap != NULL);
         if (ap == NULL)
                 return;
-        CHECK(ap_devices(ap, &d) == 0 && d.n == 1);
+        CHECK(ap_devices(ap, &d) == 0 && d.n == 2);
         CHECK(strcmp(d.dev[0].name, "hda") == 0);
         CHECK(ap_setdevice(ap, 5) == -1 && errno == ENODEV);
         CHECK(ap_setdevice(ap, 0) == 0);

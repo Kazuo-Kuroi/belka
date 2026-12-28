@@ -1141,7 +1141,7 @@ TERM_PROGS      := $(addprefix $(SYS_DIR)/,tic infocmp tput ed) \
 CURSES_SHARED   := $(TI_SO) $(CU_SO) $(CURSES_HDRS)
 SYS_PROGS       := $(addprefix $(SYS_DIR)/,init login getty reboot uadmin dmesg gpt mount chroot bindroot rcorder \
                    netcfg spfctl newfs_msdos fsck_msdos mksh tcsh zsh pkgconf bsdtar xz zstd accounts nologin syslogd swap \
-                   uvnetd rv100d skld disptest ukdm audiod audioplay audioctl signify sysinstall) $(XBPS_PROGS)
+                   uvnetd rv100d skld disptest ukdm audiod audioplay audiorecord audioctl signify sysinstall) $(XBPS_PROGS)
 
 sys-progs: $(SYS_PROGS) $(STAGE3_TOOLS)
 
@@ -1536,7 +1536,7 @@ ROOT_DEPS       := $(STAGE2_TOOLS) $(STAGE3_TOOLS) $(STAGE3_DOCS) \
                    usr/sbin/uvnetd/uvnetd.8 \
                    usr/sbin/rv100d/rv100d.8 usr/sbin/skld/skld.8 \
                    usr/sbin/audiod/audiod.8 usr/bin/audioplay/audioplay.1 \
-                   usr/bin/audioctl/audioctl.1 \
+                   usr/bin/audiorecord/audiorecord.1 usr/bin/audioctl/audioctl.1 \
                    etc/rc.d/ukdm \
                    usr/sbin/mount/mount.8 usr/sbin/chroot/chroot.8 \
                    usr/sbin/bindroot/bindroot.8 \
@@ -1708,12 +1708,19 @@ $(SYS_OBJ)/audiod/%.o: usr/sbin/audiod/%.c usr/sbin/audiod/audiod.h \
 $(SYS_DIR)/audiod: $(AUDIOD_OBJS) $(APORT_LIB) $(SYS_DYNDEPS)
 	$(call SYS_DYNLINK,$(AUDIOD_OBJS) $(APORT_LIB))
 
-# audioplay and audioctl (usr/bin), audiod's clients, on libaport.
+# audioplay, audiorecord and audioctl (usr/bin), audiod's clients.
 $(SYS_OBJ)/audioplay.o: usr/bin/audioplay/audioplay.c \
                 usr/lib/libaport/aport.h usr/lib/libaport/aport_proto.h $(MLIBC)
 	@mkdir -p $(dir $@)
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
 $(SYS_DIR)/audioplay: $(SYS_OBJ)/audioplay.o $(APORT_LIB) $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$< $(APORT_LIB))
+
+$(SYS_OBJ)/audiorecord.o: usr/bin/audiorecord/audiorecord.c \
+                usr/lib/libaport/aport.h usr/lib/libaport/aport_proto.h $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/audiorecord: $(SYS_OBJ)/audiorecord.o $(APORT_LIB) $(SYS_DYNDEPS)
 	$(call SYS_DYNLINK,$< $(APORT_LIB))
 
 $(SYS_OBJ)/audioctl.o: usr/bin/audioctl/audioctl.c \
@@ -1748,6 +1755,13 @@ $(SYS_OBJ)/aporttest.o: usr/tests/aporttest.c usr/lib/libaport/aport.h \
 	@mkdir -p $(dir $@)
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
 $(SYS_DIR)/aporttest: $(SYS_OBJ)/aporttest.o $(APORT_LIB) $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$< $(APORT_LIB))
+
+$(SYS_OBJ)/rectest.o: usr/tests/rectest.c usr/lib/libaport/aport.h \
+                usr/lib/libaport/aport_proto.h $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_DIR)/rectest: $(SYS_OBJ)/rectest.o $(APORT_LIB) $(SYS_DYNDEPS)
 	$(call SYS_DYNLINK,$< $(APORT_LIB))
 
 $(SYS_OBJ)/mlocktest.o: usr/tests/mlocktest.c $(MLIBC)
