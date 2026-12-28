@@ -31,7 +31,7 @@ static void draw(lk_ctx *ctx, int32_t w, int32_t h, uint32_t frame,
     lk_ctx_reset(ctx);
     lk_clear(ctx, LK_RGB(232, 228, 216));
 
-    /* A band of colour swatches. */
+    /* A band of color swatches. */
     static const lk_color sw[] = {
         LK_RGB(192, 48, 48), LK_RGB(224, 160, 32), LK_RGB(64, 144, 64),
         LK_RGB(48, 112, 176), LK_RGB(112, 64, 160), LK_RGB(40, 40, 40),

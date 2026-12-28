@@ -1,0 +1,224 @@
+.\" SPDX-License-Identifier: MIT
+.TH UKIYOE-TERM 1 "December 2026" "Ukiyo-e" "User Commands"
+.SH NAME
+ukiyoe-term \- the Ukiyo-e terminal
+.SH SYNOPSIS
+.B ukiyoe\-term
+[\fB\-\-display\fR \fIname\fR]
+[\fB\-\-config\fR \fIpath\fR]
+[\fB\-fg\fR \fIcolor\fR]
+[\fB\-bg\fR \fIcolor\fR]
+[\fB\-cr\fR \fIcolor\fR]
+[\fB\-\-geometry\fR \fIcols\fBx\fIrows\fR]
+[\fB\-\-title\fR \fItitle\fR]
+[\fB\-\-login\fR]
+[\fB\-e\fR \fIprogram\fR [\fIargument\fR...]]
+.br
+.B ukiyoe\-term \-\-check
+.I path
+.SH DESCRIPTION
+.B ukiyoe\-term
+opens a terminal window and runs a program in it on a pseudo\-terminal:
+the user's shell, unless
+.B \-e
+names another program.
+The window closes when the program ends.
+.PP
+It emulates the parts of the VT100, VT220 and xterm that programs
+expect of
+.BR TERM=xterm\-256color :
+cursor movement and editing, scrolling regions, the alternate screen
+that full\-screen programs use, 16, 256 and 24\-bit colors, bold,
+underlined, reverse, struck\-through and invisible text, the DEC line
+drawing characters, wide (two\-column) characters and combining marks,
+window titles and bracketed paste.
+Mouse reporting is not supported: the mouse selects text.
+.PP
+Text is drawn in the server's monospace face, GNU Unifont unless the
+server was given another with
+.BR \-\-mono\-font .
+Colors, the size, the scrollback and the program come from
+.BR ukiyoe\-termrc (5).
+.PP
+One process holds all the windows it opens; New Window opens another
+with the shell.
+.SH OPTIONS
+.TP
+\fB\-\-display\fR \fIname\fR
+The server to connect to; the default is
+.BR UKIYOE_DISPLAY .
+.TP
+\fB\-\-config\fR \fIpath\fR
+Read
+.I path
+in place of the user's termrc (the installed one is still read first).
+.TP
+\fB\-fg\fR \fIcolor\fR, \fB\-\-foreground\fR \fIcolor\fR
+The text color, over what the termrc says.
+Colors are written as in
+.BR ukiyoe\-termrc (5):
+.BR #RRGGBB ,
+.BR #RGB ,
+.BI rgb: RR / GG / BB
+or a name.
+.TP
+\fB\-bg\fR \fIcolor\fR, \fB\-\-background\fR \fIcolor\fR
+The background color.
+.TP
+\fB\-cr\fR \fIcolor\fR, \fB\-\-cursor\fR \fIcolor\fR
+The cursor's color.
+.TP
+\fB\-\-geometry\fR \fIcols\fBx\fIrows\fR
+The window's size in characters (for example
+.BR 100x40 ).
+.TP
+\fB\-\-title\fR \fItitle\fR
+The window's title, until the program sets one.
+Without it, the title is the program's name, or
+.B Terminal
+for the shell.
+.TP
+.B \-\-login
+Start the shell as a login shell, which reads
+.IR ~/.profile .
+.TP
+\fB\-e\fR \fIprogram\fR [\fIargument\fR...]
+Run
+.I program
+instead of the shell.
+It is found on
+.B PATH
+and must be the last option: everything after it is its arguments.
+.TP
+\fB\-\-check\fR \fIpath\fR
+Report the errors and warnings in a termrc file and exit: 0 if it has no
+errors, 1 if it has any or cannot be read.
+.SH USING IT
+.SS Keys
+Every key goes to the program, Tab, F10 and Alt with any letter
+included, so the menu bar opens only with the mouse.
+The exceptions are the desktop's own
+.BR Alt+Space ,
+.B Alt+F4
+and
+.BR Alt+F1 ,
+and these:
+.TP
+.B Shift+Page Up\fR, \fBShift+Page Down
+Scroll back through the lines that went off the top, a page at a time.
+.TP
+.B Shift+Home\fR, \fBShift+End
+To the oldest line kept, and back to the bottom.
+.TP
+.B Ctrl+Shift+C\fR, \fBCtrl+Shift+V
+Copy the selection, and paste.
+.TP
+.B Ctrl+Shift+A
+Select everything, the scrollback included.
+.TP
+.B Ctrl+Shift+N\fR, \fBCtrl+Shift+W
+Open a new window, and close this one.
+.PP
+Typing goes to the bottom of the screen again.
+Alt with a key sends Escape before it; Ctrl with a letter sends that
+control character.
+Backspace sends DEL (or Ctrl+H, as the termrc says), and Ctrl+Backspace
+the other one.
+.SS The mouse
+Drag to select text; double\-click selects a word and triple\-click a
+line.
+What is selected is copied to the clipboard at once, as in X terminals.
+The middle button pastes, the wheel scrolls back three lines a notch,
+and the right button opens the Edit menu.
+.SS Menus
+.TP
+.B Shell
+New Window, Close.
+.TP
+.B Edit
+Copy, Paste, Select All, Clear Scrollback.
+.TP
+.B Options
+Reload Settings reads the termrc files again and applies their colors
+and scrollback to every window at once.
+Reset Terminal puts the screen back to its first state, as after
+.BR reset (1).
+.SH ENVIRONMENT
+The program gets the terminal's environment, with:
+.TP
+.B TERM
+As the termrc says;
+.B xterm\-256color
+by default.
+.TP
+.B COLORTERM
+.BR truecolor ,
+for programs that look for 24\-bit color.
+.TP
+.B UKIYOE_DISPLAY
+The server's socket, so programs started from the shell open their
+windows on the same desktop.
+.PP
+.B ukiyoe\-term
+itself reads
+.BR SHELL ,
+the password file's shell if that is unset, and
+.BR XDG_CONFIG_HOME .
+.SH FILES
+.TP
+.I share/ukiyoe/termrc
+The installed settings, read first.
+.TP
+.IR $XDG_CONFIG_HOME/ukiyoe/termrc ", by default " ~/.config/ukiyoe/termrc
+The user's settings, read after it.
+.SH EXIT STATUS
+0 once the last window has closed; 1 if the server cannot be reached
+(or the connection is lost) or a checked file has errors; 2 for a bad
+command line.
+.SH EXAMPLES
+A window of 100 by 40 characters with light text on the desktop's indigo:
+.PP
+.RS
+.nf
+ukiyoe\-term \-\-geometry 100x40 \-bg indigo \-fg cream
+.fi
+.RE
+.PP
+A program in a window of its own:
+.PP
+.RS
+.nf
+ukiyoe\-term \-\-title Top \-e top \-d 2
+.fi
+.RE
+.SH PORTABILITY
+The pseudo\-terminal is opened in the first way the system offers, as
+the build found them:
+.BR posix_openpt (3)
+with
+.BR grantpt (3),
+.BR unlockpt (3)
+and
+.BR ptsname (3);
+the System V clone device
+.IR /dev/ptmx ;
+BSD
+.BR openpty (3);
+or the old BSD
+.I /dev/pty??
+pairs.
+On a STREAMS system the
+.BR ptem ,
+.B ldterm
+and
+.B ttcompat
+modules are pushed.
+Programs are started with
+.BR fork (2)
+and
+.BR execve (2);
+nothing newer than POSIX.1\-2001 is needed.
+.SH SEE ALSO
+.BR ukiyoe\-termrc (5),
+.BR ukiyoe (1),
+.BR ukiyoe\-files (1)

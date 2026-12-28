@@ -1,8 +1,12 @@
 # Using the Ukiyo-e desktop
 
 This guide covers the desktop: starting a session, the toolchest, windows,
-the file manager, and the two files that shape it, `chestrc` (the
-toolchest's menus) and `filetypes` (how files are shown and opened).
+the file manager, the terminal, and the files that shape them: `chestrc`
+(the toolchest's menus), `filetypes` (how files are shown and opened) and
+`termrc` (the terminal's colors and shell). Each program and file also
+has a manual page, installed for `man`: ukiyoe(1), ukiyoe-files(1),
+ukiyoe-open(1), ukiyoe-term(1), ukiyoe-chestrc(5), ukiyoe-filetypes(5)
+and ukiyoe-termrc(5).
 Building and the server's options are in the [README](../README.md); writing
 programs is in [the widget library guide](WIDGETS.md).
 
@@ -30,27 +34,43 @@ The session ends with **Log Out** in the toolchest (it asks first), with
 SIGTERM, or with **Ctrl+Alt+Backspace** on the console. Programs are not
 stopped when the server ends; they lose their connection and exit.
 
-### Logging in on Belka
+### Logging in with ukdm
 
-On Belka, `ukdm` is the display manager: run by root (at boot, or
-`ukdm -f` to watch it), it starts the display driver, shows a login
-panel, and starts your session once your password is checked. The
-session is your `~/.session` if it is executable (a program, or a
-script for `/bin/sh`), else the `session` command in `ukdm.conf`,
-`exec ukiyoe` by default. It runs as you, in your home folder, with its
-output in `~/.session-errors`, and is handed the display as descriptor
-3, named by `DSP_FD`. When it ends, the login panel shows again. The
-`ukdm(8)` manual page has the details and the settings.
+`ukdm` is the display manager, on Belka and on Linux. Run by root (at
+boot, or `ukdm -f` to watch it), it shows a login panel and starts your
+session once your password is checked. The session is your `~/.session`
+if it is executable (a program, or a script for `/bin/sh`), else the
+`session` command in `ukdm.conf`, `exec ukiyoe` by default. It runs as
+you, in your home folder, with its output in `~/.session-errors` and a
+runtime folder in `XDG_RUNTIME_DIR`. When it ends, the login panel shows
+again.
+
+- **On Belka** `ukdm` starts the display driver and hands your session
+  its connection as descriptor 3, named by `DSP_FD`. The input devices
+  are yours while the session runs, for `ukiyoe` to open; when it ends
+  they are root's again, and whatever still has them open loses them
+  before the login shows.
+- **On Linux** it shows the login on its own VT (7 by default), drawing
+  through KMS, and lets the GPU go when your session starts, for
+  `ukiyoe` to take. Built with PAM, it checks the password and opens the
+  session through the `ukdm` PAM service; with `pam_systemd` there (the
+  installed `/etc/pam.d/ukdm` uses the same modules as `login`), the
+  session is a logind session, so `ukiyoe` takes the GPU and input
+  through logind and can switch VTs. Without PAM you need to be in the
+  `video` and `input` groups.
+
+`ukdm -n` checks `ukdm.conf` and `ukdm -p` shows the display it would
+use. The ukdm(8) manual page has the details and the settings.
 
 ## The toolchest
 
 The panel at the top-left of the desktop is the toolchest. Each of its
 buttons opens a menu; the default one has two:
 
-- **Desktop:** Home Folder, Trash, Root Folder, Reload Toolchest and
-  Log Out.
-- **Applications:** Files, Notes and Sketch (`ukiyoe-demo`), Widget Gallery
-  and Hello.
+- **Desktop:** Home Folder, Trash, Root Folder, Open Unix Shell (a
+  terminal), Reload Toolchest and Log Out.
+- **Applications:** Files, Terminal, Notes and Sketch (`ukiyoe-demo`),
+  Widget Gallery and Hello.
 
 Click a button to post its menu, or press on it and release on an item.
 **Alt+F1** opens the first menu from the keyboard, whatever has the focus;
@@ -182,6 +202,56 @@ manager does. `ukiyoe-open --type FILE...` prints each file's type instead,
 and `ukiyoe-open --check PATH` reports a filetypes file's errors.
 `--filetypes PATH` reads that file in place of your own filetypes file.
 It exits with 1 if any file could not be opened.
+
+## The terminal
+
+`ukiyoe-term` opens a terminal window running your shell; **Open Unix
+Shell** in the toolchest does the same. The window closes when the shell
+ends. One process holds all its windows.
+
+```sh
+ukiyoe-term                                   # your shell
+ukiyoe-term --geometry 100x40 -bg indigo -fg cream
+ukiyoe-term --title Top -e top -d 2           # a program instead
+```
+
+| Option | |
+|---|---|
+| `-fg`, `-bg`, `-cr COLOR` | the text, background and cursor colors, over the termrc |
+| `--geometry COLSxROWS` | the size in characters |
+| `--title TITLE` | the title, until the program sets one |
+| `--login` | start the shell as a login shell |
+| `-e PROGRAM ARGS...` | run a program instead of the shell; must come last |
+| `--config PATH` | read this in place of your own termrc |
+| `--check PATH` | report a termrc file's errors and exit |
+
+It emulates what programs expect of `TERM=xterm-256color`: cursor
+movement, scrolling regions, the alternate screen of full-screen
+programs, 16, 256 and 24-bit colors, bold, underline, reverse and
+strike-through, line drawing, wide characters and combining marks,
+titles and bracketed paste. Text is drawn in the server's monospace face,
+GNU Unifont, 8 by 16 pixels a character. Mouse reporting is not supported:
+the mouse always selects.
+
+| Keys | |
+|---|---|
+| Shift+Page Up, Shift+Page Down | scroll back a page, and forward |
+| Shift+Home, Shift+End | the oldest line kept, and the bottom |
+| Ctrl+Shift+C, Ctrl+Shift+V | copy, paste |
+| Ctrl+Shift+A | select everything, the scrollback included |
+| Ctrl+Shift+N, Ctrl+Shift+W | a new window, close this one |
+
+Every other key goes to the program, Tab, F10 and Alt with any letter
+included (so the menu bar opens only with the mouse), apart from the
+desktop's own Alt+Space, Alt+F4 and Alt+F1. Alt with a key sends Escape
+first; Backspace sends DEL (or Ctrl+H, as the termrc says)
+and Ctrl+Backspace the other.
+
+Drag to select, double-click for a word and triple-click for a line. A
+selection is copied to the clipboard at once, as in X terminals; the
+middle button pastes, the wheel scrolls back and the right button opens
+the Edit menu. **Options > Reload Settings** reads the termrc again and
+recolors every window; **Reset Terminal** clears a confused screen.
 
 ## chestrc reference
 
@@ -349,23 +419,71 @@ Type PDF
 
 The default types are in [`data/filetypes`](../data/filetypes): folders
 open in `ukiyoe-files`, programs run, text and source files open in Notes
-(`ukiyoe-demo`), and images, archives and special files are recognised
+(`ukiyoe-demo`), and images, archives and special files are recognized
 but have no command yet.
+
+## termrc reference
+
+The terminal starts from built-in settings, then reads the installed
+`share/ukiyoe/termrc`, then `$XDG_CONFIG_HOME/ukiyoe/termrc` (by default
+`~/.config/ukiyoe/termrc`) or the file `--config` names. Each file changes
+only the settings it names, so yours needs only what differs; `-fg`,
+`-bg` and `-cr` win over all of them. The installed file,
+[`data/termrc`](../data/termrc), lists every setting with its default
+and has other color schemes to copy.
+
+```
+# Light text on the desktop's indigo.
+background      #1D2B5C
+foreground      cream
+cursor          #F0C000       # a yellow block
+cursor-text     indigo
+selection       #4A5A8C
+selection-text  white
+scrollback      5000
+```
+
+Each line is a setting and its value. `#` at the start of a line, or after
+a blank following the value, begins a comment. A line with an unknown
+setting is a warning and one with a bad value an error; both are reported
+with the line number and skipped. `ukiyoe-term --check PATH` checks a file.
+
+| Setting | Default | |
+|---|---|---|
+| `background`, `foreground` | `#E8E4D8`, `#000000` | the screen and its text |
+| `cursor`, `cursor-text` | `#1D2B5C`, `#E8E4D8` | the cursor's block and the character in it |
+| `selection`, `selection-text` | `#98A6C6`, `#000000` | selected text |
+| `bold` | `none` | a color for bold text in the default color, or `none` |
+| `bold-bright` | `no` | draw bold text in colors 0-7 with the bright 8-15 |
+| `color0` ... `color15` | darkened a little for a light background | the 16 colors programs choose from |
+| `columns`, `rows` | 80, 24 | a new window's size, 2 to 500 |
+| `scrollback` | 1000 | lines kept, 0 to 100000 |
+| `shell` | `default` | an absolute path, or `default`: `$SHELL`, else the password file's |
+| `login-shell` | `no` | start the shell as a login shell |
+| `term` | `xterm-256color` | the `TERM` programs see |
+| `backspace` | `del` | what Backspace sends: `del` or `bs` (Ctrl+H) |
+| `bell` | `visible` | flash the window, or `none` |
+
+A color is `#RGB`, `#RRGGBB`, `rgb:R/G/B` (one to four hex digits a
+channel), or a name: `black`, `red`, `green`, `yellow`, `blue`, `magenta`,
+`cyan`, `white`, `gray`, each also with `bright` in front, and the
+desktop's own `indigo` and `cream`. Reload Settings applies colors and
+the scrollback to open windows; the other settings apply to new ones.
 
 ## Environment
 
 | Variable | Used for |
 |---|---|
 | `UKIYOE_DISPLAY` | the socket programs connect to; set by the server for everything it starts. `--display NAME` overrides it |
-| `XDG_RUNTIME_DIR` | where the server's socket lives (`$XDG_RUNTIME_DIR/ukiyoe-0`; without it, `/tmp/ukiyoe-UID/ukiyoe-0`) |
-| `XDG_CONFIG_HOME` | your `ukiyoe/chestrc` and `ukiyoe/filetypes` (default `~/.config`) |
+| `XDG_RUNTIME_DIR` | where the server's socket lives (`$XDG_RUNTIME_DIR/ukiyoe-0`) |
+| `XDG_CONFIG_HOME` | your `ukiyoe/chestrc`, `ukiyoe/filetypes` and `ukiyoe/termrc` (default `~/.config`) |
+| `SHELL` | the terminal's shell, unless the termrc names one |
 | `XDG_DATA_HOME` | the Trash (default `~/.local/share`) |
 | `HOME` | where programs start, and `~` |
 | `PATH` | where commands are found; the server puts its own folder first |
 | `XKB_DEFAULT_LAYOUT` | the keyboard layout on the console (or `--kb-layout`) |
 | `DSP_FD` | on Belka, the display connection `ukdm` hands the session |
-| `DSP_SOCKET` | on Belka without `DSP_FD`, the display driver's socket (default `/var/run/display`) |
-| `UKIYOE_EVDEV` | on Belka, the evdev devices to read (colon-separated) instead of all of `/dev/input`, not grabbed; for tests |
+| `XDG_SEAT`, `XDG_VTNR` | on Linux, the seat and VT `ukdm` gives the session |
 
 ## Installed files
 
@@ -375,9 +493,11 @@ but have no command yet.
 |---|---|
 | `bin/ukiyoe` | the server and desktop |
 | `bin/ukiyoe-files`, `bin/ukiyoe-open` | the file manager and the opener |
+| `bin/ukiyoe-term` | the terminal |
 | `bin/ukiyoe-demo`, `bin/ukiyoe-gallery`, `bin/ukiyoe-hello` | the demonstration programs |
-| `share/ukiyoe/chestrc`, `share/ukiyoe/filetypes` | the defaults |
-| `share/ukiyoe/fonts` | the compiled fonts and their licences |
+| `share/ukiyoe/chestrc`, `share/ukiyoe/filetypes`, `share/ukiyoe/termrc` | the defaults |
+| `share/man/man1`, `man3`, `man5` | the manual pages |
+| `share/ukiyoe/fonts` | the compiled fonts and their licenses |
 | `lib`, `include/ukiyoe` | the libraries and headers, for writing programs |
 | `share/doc/ukiyoe/html` | these guides as HTML, when built from a release tarball |
-| `sbin/ukdm`, `etc/ukdm.conf`, `share/man/man8/ukdm.8` | the display manager, on Belka only |
+| `sbin/ukdm`, `etc/ukdm.conf`, `share/man/man8/ukdm.8` | the display manager, on Belka and Linux (and `etc/pam.d/ukdm` with PAM) |

@@ -1,0 +1,11 @@
+#%PAM-1.0
+# /etc/pam.d/ukdm: ukdm(8), Ukiyo-e's display manager, on Linux.
+#
+# The same checks and session setup as a console login. The session
+# modules must include pam_systemd (most distributions' "login" does), so
+# that the session is registered with logind and its display server can
+# take the GPU and input devices and switch VTs.
+auth       include      login
+account    include      login
+password   include      login
+session    include      login

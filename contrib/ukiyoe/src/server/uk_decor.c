@@ -12,7 +12,7 @@ static uk_chrome metrics(const uk_chrome *c)
     return c ? *c : uk_chrome_for_line(0);
 }
 
-/* Palette: Indigo Magic-like greys, the focused window slightly blue. */
+/* Palette: Indigo Magic-like grays, the focused window slightly blue. */
 #define C_OUTLINE      0x1E1E1Eu
 #define C_HIGHLIGHT    0xE6E6E6u
 #define C_SHADOW       0x5A5A5Au
@@ -158,7 +158,7 @@ static void bevel(const uk_surface *s, uk_box b, uint32_t light,
     fill(s, b.x1 - 1, b.y0 + 1, b.x1, b.y1, dark);
 }
 
-/* Lighten (d > 0) or darken a colour, per channel, clamped. */
+/* Lighten (d > 0) or darken a color, per channel, clamped. */
 static uint32_t shade(uint32_t c, int d)
 {
     uint32_t r = 0;

@@ -1,0 +1,54 @@
+.\" SPDX-License-Identifier: MIT
+.TH UKIYOE-DEMO 1 "December 2026" "Ukiyo-e" "User Commands"
+.SH NAME
+ukiyoe-demo, ukiyoe-gallery, ukiyoe-hello \- Ukiyo-e demonstration programs
+.SH SYNOPSIS
+.B ukiyoe\-demo
+[\fB\-\-display\fR \fIname\fR]
+[\fIfile\fR]
+.br
+.B ukiyoe\-gallery
+[\fB\-\-display\fR \fIname\fR]
+.br
+.B ukiyoe\-hello
+[\fB\-\-display\fR \fIname\fR]
+[\fB\-\-animate\fR]
+[\fB\-\-frames\fR \fIn\fR]
+.SH DESCRIPTION
+These programs show what Ukiyo\-e's libraries do, and serve as examples
+of writing for it; their sources come with Ukiyo\-e.
+.TP
+.B ukiyoe\-demo
+Opens Sketch, for drawing with the mouse (pens from the toolbar or the
+right button's menu), and Notes, a text editor that opens and saves
+files.
+A
+.I file
+given opens in Notes.
+Written in C with the widget library.
+.TP
+.B ukiyoe\-gallery
+Shows every widget of the widget library, all usable from the keyboard
+alone.
+Written in C++ with its C++ binding.
+.TP
+.B ukiyoe\-hello
+A small program that draws its window itself, without the widget
+library: it shows the pointer, clicks and typed text, and closes on
+Escape.
+.B \-\-animate
+redraws it every frame, and
+.B \-\-frames
+.I n
+ends it after
+.I n
+frames.
+.SH OPTIONS
+.TP
+\fB\-\-display\fR \fIname\fR
+The server to connect to; the default is
+.BR UKIYOE_DISPLAY .
+.SH SEE ALSO
+.BR ukiyoe (1),
+.BR libukiyoe (3),
+.BR libukiyoe\-widgets (3)

@@ -180,6 +180,7 @@ void uk_fontset_bold(uk_fontset *out, const uk_font *const *bold,
                      uint32_t nbold, const uk_fontset *regular)
 {
     out->count = 0;
+    out->embolden = false;
     for (uint32_t i = 0; i < nbold && out->count < UK_FONTSET_MAX; i++)
         out->fonts[out->count++] = bold[i];
     for (uint32_t i = 0; regular && i < regular->count &&
@@ -198,7 +199,7 @@ int64_t uk_text_layout(const uk_fontset *fs, const uint8_t *utf8,
                        uint32_t len, int64_t x, int64_t top,
                        uk_text_emit_fn emit, void *ud)
 {
-    static const uk_fontset empty = { { NULL }, 0 };
+    static const uk_fontset empty = { { NULL }, 0, false };
     if (!fs)
         fs = &empty;
     int64_t baseline = top + (fs->count ? uk_font_ascent(fs->fonts[0]) : 10);

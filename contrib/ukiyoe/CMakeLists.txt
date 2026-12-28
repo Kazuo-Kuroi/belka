@@ -1,11 +1,12 @@
 cmake_minimum_required(VERSION 3.16)
-project(ukiyoe VERSION 0.1.0 LANGUAGES C CXX)
+project(ukiyoe VERSION 0.1.2 LANGUAGES C CXX)
 
 option(UKIYOE_BUILD_TESTS "Build tests" ON)
 option(UKIYOE_SANITIZE "Build with AddressSanitizer and UBSan" OFF)
 option(UKIYOE_WERROR "Treat warnings as errors" OFF)
 set(UKIYOE_SDL "AUTO" CACHE STRING "Build the SDL2 nested backend: AUTO, ON or OFF")
-set(UKIYOE_UKDM "AUTO" CACHE STRING "Build ukdm, the display manager on Belka: AUTO, ON or OFF")
+set(UKIYOE_BELKA "AUTO" CACHE STRING "Build the Belka backend (libdisplay): AUTO, ON or OFF")
+set(UKIYOE_UKDM "AUTO" CACHE STRING "Build ukdm, the display manager on Belka and Linux: AUTO, ON or OFF")
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -316,6 +317,76 @@ target_include_directories(ukiyoe_desktop PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src/desktop)
 target_link_libraries(ukiyoe_desktop PUBLIC ukiyoe_common)
 
+# The terminal's core: ptys, the screen and termrc. How this system opens
+# a pty is found here; src/term/ukt_pty.h says what another platform's
+# implementation must provide (UKIYOE_PTY_SOURCE names it).
+include(CheckSymbolExists)
+include(CheckIncludeFile)
+set(UKIYOE_PTY_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/src/term/ukt_pty_unix.c"
+    CACHE FILEPATH "The ukt_pty.h implementation for this platform")
+set(PTY_DEFS)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  set(CMAKE_REQUIRED_DEFINITIONS -D_GNU_SOURCE)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "SunOS")
+  set(CMAKE_REQUIRED_DEFINITIONS -D__EXTENSIONS__)
+elseif(APPLE)
+  set(CMAKE_REQUIRED_DEFINITIONS -D_DARWIN_C_SOURCE)
+endif()
+check_symbol_exists(posix_openpt "stdlib.h;fcntl.h" UKT_HAVE_POSIX_OPENPT)
+check_symbol_exists(grantpt "stdlib.h" UKT_HAVE_GRANTPT_)
+check_symbol_exists(ptsname "stdlib.h" UKT_HAVE_PTSNAME)
+check_include_file(stropts.h UKT_HAVE_STROPTS)
+set(PTY_LIBS)
+set(UKT_OPENPTY_HEADER "")
+foreach(h pty.h util.h libutil.h)
+  if(NOT UKT_OPENPTY_HEADER)
+    check_include_file(${h} HAVE_${h})
+    string(MAKE_C_IDENTIFIER "UKT_OPENPTY_IN_${h}" var)
+    if(HAVE_${h})
+      check_symbol_exists(openpty "sys/types.h;${h}" ${var})
+      if(NOT ${var})
+        set(CMAKE_REQUIRED_LIBRARIES util)
+        check_symbol_exists(openpty "sys/types.h;${h}" ${var}_UTIL)
+        unset(CMAKE_REQUIRED_LIBRARIES)
+        if(${var}_UTIL)
+          set(${var} 1)
+          set(PTY_LIBS util)
+        endif()
+      endif()
+      if(${var})
+        set(UKT_OPENPTY_HEADER "<${h}>")
+      endif()
+    endif()
+  endif()
+endforeach()
+unset(CMAKE_REQUIRED_DEFINITIONS)
+foreach(v UKT_HAVE_POSIX_OPENPT UKT_HAVE_STROPTS)
+  if(${v})
+    list(APPEND PTY_DEFS ${v}=1)
+  else()
+    list(APPEND PTY_DEFS ${v}=0)
+  endif()
+endforeach()
+if(UKT_HAVE_GRANTPT_ AND UKT_HAVE_PTSNAME)
+  list(APPEND PTY_DEFS UKT_HAVE_GRANTPT=1)
+else()
+  list(APPEND PTY_DEFS UKT_HAVE_GRANTPT=0)
+endif()
+if(UKT_OPENPTY_HEADER)
+  list(APPEND PTY_DEFS UKT_HAVE_OPENPTY=1 "UKT_OPENPTY_HEADER=${UKT_OPENPTY_HEADER}")
+else()
+  list(APPEND PTY_DEFS UKT_HAVE_OPENPTY=0)
+endif()
+message(STATUS "Ukiyo-e: pty methods: ${PTY_DEFS}")
+add_library(ukiyoe_term STATIC
+  ${UKIYOE_PTY_SOURCE}
+  src/term/ukt_screen.c
+  src/term/ukt_config.c)
+target_include_directories(ukiyoe_term PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/term)
+target_compile_definitions(ukiyoe_term PRIVATE ${PTY_DEFS})
+target_link_libraries(ukiyoe_term PUBLIC ukiyoe_common ${PTY_LIBS})
+
 # Nested backend through SDL2 (development only).
 set(UKIYOE_HAVE_SDL 0)
 if(NOT UKIYOE_SDL STREQUAL "OFF")
@@ -383,27 +454,23 @@ if(NOT UKIYOE_HAVE_KMS)
   target_sources(ukiyoe_server_core PRIVATE src/server/uk_backend_kms_none.c)
 endif()
 
-# Belka backend: Belka's display driver through libdisplay, evdev input,
-# and the built-in US keymap where xkbcommon is not. Built where Belka's
-# libdisplay and <sys/input.h> are found (they are also ukdm's).
-set(UKIYOE_BELKA "AUTO" CACHE STRING "Build the Belka backend: AUTO, ON or OFF")
+# Belka backend: its display driver through libdisplay, evdev input from
+# <sys/input.h>, and the built-in US keymap where xkbcommon is not found.
 set(UKIYOE_HAVE_BELKA 0)
-set(UKIYOE_LIBDISPLAY_FOUND 0)
-if(NOT UKIYOE_BELKA STREQUAL "OFF" OR NOT UKIYOE_UKDM STREQUAL "OFF")
+if(NOT UKIYOE_BELKA STREQUAL "OFF")
   find_path(BELKA_DISPLAY_INCLUDE display.h)
   find_path(BELKA_EVDEV_INCLUDE sys/input.h)
   find_library(BELKA_DISPLAY_LIB display)
   if(BELKA_DISPLAY_INCLUDE AND BELKA_EVDEV_INCLUDE AND BELKA_DISPLAY_LIB)
     set(CMAKE_REQUIRED_INCLUDES ${BELKA_DISPLAY_INCLUDE})
-    check_symbol_exists(DSP_FD_ENV display.h UKIYOE_HAVE_LIBDISPLAY)
+    check_symbol_exists(DSP_FD_ENV display.h UKIYOE_BELKA_LIBDISPLAY)
     unset(CMAKE_REQUIRED_INCLUDES)
-    if(UKIYOE_HAVE_LIBDISPLAY)
-      set(UKIYOE_LIBDISPLAY_FOUND 1)
+    if(UKIYOE_BELKA_LIBDISPLAY)
+      set(UKIYOE_HAVE_BELKA 1)
     endif()
   endif()
 endif()
-if(NOT UKIYOE_BELKA STREQUAL "OFF" AND UKIYOE_LIBDISPLAY_FOUND)
-  set(UKIYOE_HAVE_BELKA 1)
+if(UKIYOE_HAVE_BELKA)
   target_sources(ukiyoe_server_core PRIVATE src/server/uk_backend_belka.c)
   if(NOT UKIYOE_HAVE_XKB)
     target_sources(ukiyoe_server_core PRIVATE
@@ -413,10 +480,10 @@ if(NOT UKIYOE_BELKA STREQUAL "OFF" AND UKIYOE_LIBDISPLAY_FOUND)
   target_include_directories(ukiyoe_server_core PRIVATE
     ${BELKA_DISPLAY_INCLUDE} ${BELKA_EVDEV_INCLUDE})
   target_link_libraries(ukiyoe_server_core PUBLIC ${BELKA_DISPLAY_LIB})
-  message(STATUS "Ukiyo-e: Belka backend enabled")
+  message(STATUS "Ukiyo-e: Belka backend enabled (keymap: ${UKIYOE_HAVE_XKB})")
 else()
   if(UKIYOE_BELKA STREQUAL "ON")
-    message(FATAL_ERROR "UKIYOE_BELKA=ON but Belka's libdisplay or <sys/input.h> were not found")
+    message(FATAL_ERROR "UKIYOE_BELKA=ON but Belka's libdisplay (display.h with DSP_FD_ENV) or <sys/input.h> was not found")
   endif()
   target_sources(ukiyoe_server_core PRIVATE src/server/uk_backend_belka_none.c)
 endif()
@@ -460,46 +527,139 @@ target_link_libraries(ukiyoe_files PRIVATE ukiyoe_desktop ukiyoe_widgets)
 target_compile_definitions(ukiyoe_files PRIVATE
   UKIYOE_INSTALLED_FILETYPES="${CMAKE_INSTALL_FULL_DATADIR}/ukiyoe/filetypes")
 
-# ukdm, the display manager on Belka: built where the Belka backend's
-# libdisplay and evdev header are, with crypt.
+add_executable(ukiyoe_term_app src/term/ukiyoe_term.c)
+set_target_properties(ukiyoe_term_app PROPERTIES OUTPUT_NAME ukiyoe-term)
+target_link_libraries(ukiyoe_term_app PRIVATE ukiyoe_term ukiyoe_widgets)
+target_compile_definitions(ukiyoe_term_app PRIVATE
+  UKIYOE_INSTALLED_TERMRC="${CMAKE_INSTALL_FULL_DATADIR}/ukiyoe/termrc")
+
+# ukdm, the display manager: on Belka, over its libdisplay; on Linux,
+# over KMS (libdrm) on a VT, with PAM when it is found.
+set(UKIYOE_UKDM_PAM "AUTO" CACHE STRING "ukdm on Linux: check logins with PAM: AUTO, ON or OFF")
 set(UKIYOE_HAVE_UKDM 0)
+set(UKDM_PLATFORM "")
 if(NOT UKIYOE_UKDM STREQUAL "OFF")
+  find_path(UKDM_DISPLAY_INCLUDE display.h)
+  find_path(UKDM_EVDEV_INCLUDE sys/input.h)
+  find_library(UKDM_DISPLAY_LIB display)
   find_library(UKDM_CRYPT_LIB NAMES crypt compat)
-  if(UKIYOE_LIBDISPLAY_FOUND AND UKDM_CRYPT_LIB)
+  if(UKDM_DISPLAY_INCLUDE AND UKDM_EVDEV_INCLUDE AND UKDM_DISPLAY_LIB
+     AND UKDM_CRYPT_LIB)
+    set(CMAKE_REQUIRED_INCLUDES ${UKDM_DISPLAY_INCLUDE})
+    check_symbol_exists(DSP_FD_ENV display.h UKIYOE_HAVE_LIBDISPLAY)
+    unset(CMAKE_REQUIRED_INCLUDES)
+    if(UKIYOE_HAVE_LIBDISPLAY)
+      set(UKDM_PLATFORM belka)
+    endif()
+  endif()
+  if(NOT UKDM_PLATFORM AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(PkgConfig_FOUND)
+      pkg_check_modules(UKDM_DRM QUIET IMPORTED_TARGET libdrm)
+    endif()
+    check_include_file(linux/vt.h UKDM_HAVE_LINUX_VT)
+    check_include_file(linux/input.h UKDM_HAVE_LINUX_INPUT)
+    check_include_file(crypt.h UKDM_HAVE_CRYPT_H)
+    if(UKDM_DRM_FOUND AND UKDM_HAVE_LINUX_VT AND UKDM_HAVE_LINUX_INPUT
+       AND UKDM_CRYPT_LIB)
+      set(UKDM_PLATFORM linux)
+    endif()
+  endif()
+  if(UKDM_PLATFORM)
     set(UKIYOE_HAVE_UKDM 1)
   elseif(UKIYOE_UKDM STREQUAL "ON")
-    message(FATAL_ERROR "UKIYOE_UKDM=ON but Belka's libdisplay, <sys/input.h> or crypt were not found")
+    message(FATAL_ERROR "UKIYOE_UKDM=ON but neither Belka's libdisplay nor, on Linux, libdrm, <linux/vt.h>, <linux/input.h> and crypt were found")
   endif()
 endif()
+set(UKDM_PAM 0)
+if(UKDM_PLATFORM STREQUAL "linux" AND NOT UKIYOE_UKDM_PAM STREQUAL "OFF")
+  find_path(UKDM_PAM_INCLUDE security/pam_appl.h)
+  find_library(UKDM_PAM_LIB pam)
+  if(UKDM_PAM_INCLUDE AND UKDM_PAM_LIB)
+    set(UKDM_PAM 1)
+  elseif(UKIYOE_UKDM_PAM STREQUAL "ON")
+    message(FATAL_ERROR "UKIYOE_UKDM_PAM=ON but <security/pam_appl.h> or libpam were not found")
+  endif()
+endif()
+# The parts every platform shares, as a library the tests link too.
 if(UKIYOE_HAVE_UKDM)
-  add_executable(ukdm src/dm/ukdm.c src/dm/ukdm_greet.c src/dm/ukdm_input.c)
-  target_include_directories(ukdm PRIVATE
-    ${BELKA_DISPLAY_INCLUDE} ${BELKA_EVDEV_INCLUDE}
+  add_library(ukdm_core STATIC src/dm/ukdm_greet.c src/dm/ukdm_input.c
+    src/dm/ukdm_devices.c)
+  # revoke(2), to close what a session left open on the devices; on
+  # Belka only, where ukdm hands them over (glibc's is a stub).
+  if(UKDM_PLATFORM STREQUAL "belka")
+    set(CMAKE_REQUIRED_DEFINITIONS -D_DEFAULT_SOURCE)
+    check_symbol_exists(revoke unistd.h UKDM_HAVE_REVOKE)
+    unset(CMAKE_REQUIRED_DEFINITIONS)
+  endif()
+  if(UKDM_HAVE_REVOKE)
+    target_compile_definitions(ukdm_core PRIVATE UKDM_HAVE_REVOKE=1)
+  endif()
+  target_include_directories(ukdm_core PUBLIC src/dm
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/misc-fixed)
-  target_link_libraries(ukdm PRIVATE ${BELKA_DISPLAY_LIB} ${UKDM_CRYPT_LIB})
+  if(UKDM_PLATFORM STREQUAL "belka")
+    target_include_directories(ukdm_core PUBLIC
+      ${UKDM_DISPLAY_INCLUDE} ${UKDM_EVDEV_INCLUDE})
+    add_executable(ukdm src/dm/ukdm.c src/dm/ukdm_belka.c
+      src/dm/ukdm_auth_shadow.c)
+    target_link_libraries(ukdm PRIVATE ukdm_core ${UKDM_DISPLAY_LIB}
+      ${UKDM_CRYPT_LIB})
+  else()
+    target_include_directories(ukdm_core PUBLIC src/dm/linux)
+    if(UKDM_PAM)
+      set(UKDM_AUTH src/dm/ukdm_auth_pam.c)
+    else()
+      set(UKDM_AUTH src/dm/ukdm_auth_shadow.c)
+    endif()
+    add_executable(ukdm src/dm/ukdm.c src/dm/ukdm_linux.c src/dm/ukdm_kms.c
+      ${UKDM_AUTH})
+    target_link_libraries(ukdm PRIVATE ukdm_core PkgConfig::UKDM_DRM)
+    if(UKDM_PAM)
+      target_include_directories(ukdm PRIVATE ${UKDM_PAM_INCLUDE})
+      target_link_libraries(ukdm PRIVATE ${UKDM_PAM_LIB})
+      install(FILES data/ukdm.pam DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/pam.d
+              RENAME ukdm)
+    else()
+      target_link_libraries(ukdm PRIVATE ${UKDM_CRYPT_LIB})
+      if(UKDM_HAVE_CRYPT_H)
+        target_compile_definitions(ukdm PRIVATE UKDM_HAVE_CRYPT_H=1)
+      endif()
+    endif()
+  endif()
   target_compile_definitions(ukdm PRIVATE
     UKDM_CONFIG="${CMAKE_INSTALL_FULL_SYSCONFDIR}/ukdm.conf"
     UKDM_PIDFILE="${CMAKE_INSTALL_FULL_LOCALSTATEDIR}/run/ukdm.pid")
   install(TARGETS ukdm RUNTIME DESTINATION ${CMAKE_INSTALL_SBINDIR})
   install(FILES data/ukdm.conf DESTINATION ${CMAKE_INSTALL_SYSCONFDIR})
-  install(FILES docs/ukdm.8 DESTINATION ${CMAKE_INSTALL_MANDIR}/man8)
+  install(FILES man/ukdm.8 DESTINATION ${CMAKE_INSTALL_MANDIR}/man8)
+  message(STATUS "Ukiyo-e: ukdm for ${UKDM_PLATFORM} (PAM: ${UKDM_PAM})")
 endif()
 
 install(TARGETS ukiyoe_server ukiyoe_hello ukiyoe_demo ukiyoe_gallery
-                ukiyoe_open ukiyoe_files
+                ukiyoe_open ukiyoe_files ukiyoe_term_app
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 install(TARGETS ukiyoe LIBRARY DESTINATION lib ARCHIVE DESTINATION lib)
 install(DIRECTORY include/ukiyoe DESTINATION include)
-install(FILES data/chestrc data/filetypes
+install(FILES data/chestrc data/filetypes data/termrc
         DESTINATION ${CMAKE_INSTALL_DATADIR}/ukiyoe)
 install(FILES README.md CHANGES LICENSE DESTINATION ${CMAKE_INSTALL_DOCDIR})
+# Manual pages; ukiyoe-gallery(1) and ukiyoe-hello(1) are ukiyoe-demo(1).
+file(GLOB UKIYOE_MAN1 ${CMAKE_CURRENT_SOURCE_DIR}/man/*.1)
+file(GLOB UKIYOE_MAN3 ${CMAKE_CURRENT_SOURCE_DIR}/man/*.3)
+file(GLOB UKIYOE_MAN5 ${CMAKE_CURRENT_SOURCE_DIR}/man/*.5)
+foreach(alias ukiyoe-gallery ukiyoe-hello)
+  file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/man/${alias}.1 ".so man1/ukiyoe-demo.1\n")
+  list(APPEND UKIYOE_MAN1 ${CMAKE_CURRENT_BINARY_DIR}/man/${alias}.1)
+endforeach()
+install(FILES ${UKIYOE_MAN1} DESTINATION ${CMAKE_INSTALL_MANDIR}/man1)
+install(FILES ${UKIYOE_MAN3} DESTINATION ${CMAKE_INSTALL_MANDIR}/man3)
+install(FILES ${UKIYOE_MAN5} DESTINATION ${CMAKE_INSTALL_MANDIR}/man5)
 # A release tarball carries the HTML documentation, built by
 # tools/release.sh; a git checkout does not.
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/docs/html/index.html)
   install(DIRECTORY docs/html/ DESTINATION ${CMAKE_INSTALL_DOCDIR}/html)
 endif()
 # The compiled fonts are modified versions of Unifont, Noto Sans and Noto
-# Sans CJK under the OFL; ship the licences.
+# Sans CJK under the OFL; ship the licenses.
 install(FILES ${UNIFONT_UKF} ${UNIFONT_UPPER_UKF} ${UI_FONTS}
               ${UNIFONT_DIR}/OFL-1.1.txt
         DESTINATION share/ukiyoe/fonts)

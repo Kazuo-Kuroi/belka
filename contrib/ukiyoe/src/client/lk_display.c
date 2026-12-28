@@ -52,6 +52,7 @@ typedef struct {
 struct lk_display {
     uk_conn    conn;
     int        err;           /* sticky LK_EIO / LK_EPROTO */
+    uint16_t   minor;         /* the server's protocol minor version */
     uint32_t   serial;
     uint32_t   next_window;
     uint32_t   next_bitmap;
@@ -68,9 +69,17 @@ struct lk_display {
     lk_size    sizes[UK_FONT_SIZES_MAX];
     uint32_t   nsizes;
     uint32_t   def_size;      /* index of the default size */
+    /* The monospace chain (since 0.15; offline, always): none stands for
+     * the default size's regular chain. Loaded when first used. */
+    bool       has_mono;
+    int        mono_line_height; /* as the server says; offline, measured */
+    char      *mono_paths[UK_FONTSET_MAX];
+    uint32_t   nmono;
+    uk_fontset mono;
+    int        mono_state;    /* 0 not loaded, 1 loaded, -1 failed */
     /* Every font file loaded, once each, whatever sizes use it. */
-    char      *loaded_path[UK_FONT_SIZES_MAX * 2 * UK_FONTSET_MAX];
-    uk_font   *loaded[UK_FONT_SIZES_MAX * 2 * UK_FONTSET_MAX];
+    char      *loaded_path[(UK_FONT_SIZES_MAX * 2 + 1) * UK_FONTSET_MAX];
+    uk_font   *loaded[(UK_FONT_SIZES_MAX * 2 + 1) * UK_FONTSET_MAX];
     uint32_t   nloaded;
 
     /* Reply tracking for blocking calls. */
@@ -220,6 +229,7 @@ static int handle_event(lk_display *d, const uk_msg *m)
     case UK_EV_WELCOME: {
         uint16_t major = uk_rd_get_u16(&r);
         uint16_t minor = uk_rd_get_u16(&r);
+        d->minor = minor;
         d->client_id = uk_rd_get_u32(&r);
         d->screen_w = uk_rd_get_i32(&r);
         d->screen_h = uk_rd_get_i32(&r);
@@ -261,6 +271,13 @@ static int handle_event(lk_display *d, const uk_msg *m)
             }
             if (!have_def)
                 r.err = 1;
+            /* Since 0.15: the monospace chain. */
+            if (minor >= 15 && !r.err) {
+                d->mono_line_height = (int)uk_rd_get_u32(&r);
+                if ((e = get_chain(&r, d->mono_paths, &d->nmono)))
+                    return fail(d, e);
+                d->has_mono = !r.err;
+            }
         } else {
             d->sizes[0] = legacy;
             d->nsizes = 1;
@@ -598,6 +615,8 @@ void lk_disconnect(lk_display *d)
     free(d->clip_text);
     for (uint32_t i = 0; i < d->nsizes; i++)
         free_size(&d->sizes[i]);
+    for (uint32_t i = 0; i < d->nmono; i++)
+        free(d->mono_paths[i]);
     for (uint32_t i = 0; i < d->nloaded; i++) {
         free(d->loaded_path[i]);
         uk_font_free(d->loaded[i]);
@@ -649,6 +668,61 @@ static lk_size *use_size(lk_display *d, uint32_t px)
     return z;
 }
 
+/* The monospace chain loaded, or NULL. */
+static const uk_fontset *use_mono(lk_display *d)
+{
+    if (!d->has_mono)
+        return NULL;
+    if (!d->nmono) {
+        lk_size *z = use_size(d, lk_default_font_size(d));
+        return z ? &z->regular : NULL;
+    }
+    if (d->mono_state == 0) {
+        d->mono_state = -1;
+        d->mono.count = 0;
+        for (uint32_t i = 0; i < d->nmono; i++)
+            if (!(d->mono.fonts[d->mono.count++] =
+                      load_font(d, d->mono_paths[i])))
+                return NULL;
+        d->mono_state = 1;
+    }
+    return d->mono_state > 0 ? &d->mono : NULL;
+}
+
+int lk_mono_cell(lk_display *d, int32_t *w, int32_t *h)
+{
+    const uk_fontset *fs = d ? use_mono(d) : NULL;
+    if (!fs)
+        return -1;
+    if (d->mono_line_height <= 0)
+        d->mono_line_height = uk_text_line_height(fs);
+    int64_t cw = uk_text_layout(fs, (const uint8_t *)"M", 1, 0, 0, NULL,
+                                NULL);
+    if (cw <= 0)
+        return -1;
+    if (w)
+        *w = (int32_t)cw;
+    if (h)
+        *h = d->mono_line_height;
+    return 0;
+}
+
+int lk_display_offline_mono(lk_display *d, const char *const *paths,
+                            uint32_t n)
+{
+    if (!d || d->conn.fd >= 0 || n > UK_FONTSET_MAX || (n && !paths))
+        return LK_EINVAL;
+    for (uint32_t i = 0; i < d->nmono; i++)
+        free(d->mono_paths[i]);
+    d->nmono = 0;
+    d->mono_state = 0;
+    d->mono_line_height = 0;
+    for (uint32_t i = 0; i < n; i++)
+        if (!paths[i] || !(d->mono_paths[d->nmono++] = strdup(paths[i])))
+            return LK_ENOMEM;
+    return use_mono(d) ? LK_OK : LK_EIO;
+}
+
 int32_t lk_text_width(lk_display *d, const char *utf8, size_t len)
 {
     return lk_text_width_face(d, LK_FACE_REGULAR, utf8, len);
@@ -663,8 +737,14 @@ int32_t lk_text_width_face(lk_display *d, uint32_t face, const char *utf8,
 int32_t lk_text_width_sized(lk_display *d, uint32_t face, uint32_t px,
                             const char *utf8, size_t len)
 {
-    if (!utf8 || len > LK_TEXT_MAX || face > LK_FACE_BOLD)
+    if (!utf8 || len > LK_TEXT_MAX || face > LK_FACE_MONO_BOLD)
         return -1;
+    if (face >= LK_FACE_MONO) {
+        const uk_fontset *fs = use_mono(d);
+        return fs ? (int32_t)uk_text_layout(fs, (const uint8_t *)utf8,
+                                            (uint32_t)len, 0, 0, NULL, NULL)
+                  : -1;
+    }
     lk_size *z = use_size(d, px);
     if (!z)
         return -1;
@@ -1328,6 +1408,24 @@ int lk_window_set_modal(lk_window *w, int modal)
     return LK_OK;
 }
 
+int lk_window_set_menu_keys_to_client(lk_window *w, int on)
+{
+    lk_display *d = w->d;
+    if (d->err)
+        return d->err;
+    if (w->dead)
+        return LK_EINVAL;
+    if (d->minor < 16)
+        return LK_OK; /* an older server would drop us for the request */
+    size_t s = uk_conn_begin_msg(&d->conn, UK_REQ_SET_KEYS, next_serial(d));
+    uk_buf_put_u32(&d->conn.out, w->id);
+    uk_buf_put_u32(&d->conn.out, on ? UK_KEYS_MENU_KEYS_TO_CLIENT : 0u);
+    uk_conn_end_msg(&d->conn, s);
+    if (uk_conn_flush(&d->conn) < 0)
+        return fail(d, LK_EIO);
+    return LK_OK;
+}
+
 _Static_assert(LK_TOOLTIPS_MAX == UK_TOOLTIPS_MAX &&
                    LK_TOOLTIP_TEXT_MAX == UK_TOOLTIP_TEXT_MAX,
                "tooltip limits");
@@ -1393,6 +1491,7 @@ lk_display *lk_display_offline_sizes(const lk_offline_size *sizes, uint32_t n,
     uk_conn_init(&d->conn, -1, UK_EVENT_MAX);
     d->err = LK_EIO; /* nothing can be sent or received */
     d->welcomed = true;
+    d->has_mono = true;
     bool ok = true, have_def = false;
     for (uint32_t i = 0; i < n && ok; i++) {
         const lk_offline_size *f = &sizes[i];

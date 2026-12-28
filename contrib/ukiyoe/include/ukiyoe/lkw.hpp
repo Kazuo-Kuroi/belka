@@ -1033,7 +1033,7 @@ inline widget message_box_button(const window &box, uint32_t button)
 }
 
 // A file selection box (see lkw_file_box): fn(true, path) when a file
-// is chosen, fn(false, "") when cancelled. filter "": the current
+// is chosen, fn(false, "") when canceled. filter "": the current
 // directory.
 inline window file_box(const window &parent, const std::string &title,
                        const std::string &filter,

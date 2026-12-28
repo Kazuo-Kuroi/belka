@@ -24,7 +24,7 @@
 #include <stdint.h>
 
 #define UK_PROTO_MAJOR       0
-#define UK_PROTO_MINOR       14 /* 0.14: display list format 4 */
+#define UK_PROTO_MINOR       16 /* 0.16: SET_KEYS */
 
 #define UK_MSG_HEADER        12u
 #define UK_MSG_MAX_FDS       4u
@@ -122,7 +122,14 @@ enum {
      * tooltip; movement, a click, a key or the wheel hides it. Bad
      * rectangles or text are BAD_VALUE. */
     UK_REQ_SET_TOOLTIPS = 16,
+    /* Since 0.16. u32 window, u32 flags (bit 0: UK_KEYS_MENU_KEYS_TO_CLIENT;
+     * others BAD_VALUE). With bit 0, F10 and Alt with a menu bar mnemonic
+     * go to the window as key events instead of opening its menu bar;
+     * the items' accelerators still work. For terminals, whose programs
+     * use those keys themselves. */
+    UK_REQ_SET_KEYS = 17,
 };
+#define UK_KEYS_MENU_KEYS_TO_CLIENT 1u
 #define UK_TOOLTIPS_MAX      1024
 #define UK_TOOLTIP_TEXT_MAX  256
 
@@ -162,7 +169,9 @@ enum {
      * size's): u32 default_px, u32 size_count (1..UK_FONT_SIZES_MAX), then
      * per size, smallest first: u32 px, u32 line_height, u32 font_count,
      * string font_path * font_count, u32 bold_count,
-     * string bold_path * bold_count. */
+     * string bold_path * bold_count.
+     * Since 0.15, the monospace chain (LK_FACE_MONO; one size): u32
+     * line_height, u32 mono_count, string mono_path * mono_count. */
     UK_EV_WELCOME = 0x8001,
     /* u32 request_opcode, u32 code (UK_ERR_*), u32 detail, u32 window */
     UK_EV_ERROR = 0x8002,

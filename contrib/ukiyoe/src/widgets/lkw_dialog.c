@@ -118,7 +118,7 @@ static void draw_mask(lk_ctx *ctx, int32_t x0, int32_t y0, const char *const *ro
         }
 }
 
-/* A disc of radius r (in half pixels, around the centre of a 32 x 32
+/* A disc of radius r (in half pixels, around the center of a 32 x 32
  * square), one span per row. */
 static void draw_disc(lk_ctx *ctx, int32_t x0, int32_t y0, int32_t r2, uint32_t color)
 {

@@ -1,0 +1,103 @@
+.\" SPDX-License-Identifier: MIT
+.TH LIBUKIYOE-WIDGETS 3 "December 2026" "Ukiyo-e" "Library Functions"
+.SH NAME
+libukiyoe-widgets \- the Ukiyo-e widget library
+.SH SYNOPSIS
+.nf
+.B #include <ukiyoe/lkw.h>
+.B #include <ukiyoe/lkw.hpp>      \fR/* C++11 */\fP
+.sp
+.B cc ... \-lukiyoe\-widgets \-lukiyoe
+.fi
+.SH DESCRIPTION
+.B libukiyoe\-widgets
+(the
+.B lkw_
+functions) is a retained widget toolkit in the Motif and Xt tradition,
+built only on the public API of
+.BR libukiyoe (3).
+A program makes its widgets once, in a tree under each window's root,
+attaches callbacks, and runs the application's loop; the library routes
+events to the widgets and rebuilds a window's display list when
+something in it changes.
+Widgets draw on the program's side; menus, option menus' pop\-ups and
+tooltips are drawn by the server.
+.SS The application and windows
+.B lkw_app_create
+connects;
+.B lkw_app_run
+runs until
+.B lkw_app_quit
+or the last window closes, and
+.B lkw_app_step
+does one round for programs with a loop of their own.
+.B lkw_timer_add
+runs a function later, or repeatedly, and
+.B lkw_watch_add
+when a descriptor (a pipe, a socket, a pty) is ready.
+.B lkw_window_create
+makes a window, at its content's natural size when given none.
+.SS Widgets
+Containers: boxes, grids, fixed placement, group boxes and scrolled
+views.
+Controls: labels, push buttons, check boxes, radio groups, sliders,
+progress bars, option menus, separators and scrollbars.
+Text: one\-line text fields and a multi\-line editor with undo.
+Collections: lists, icon views and tables.
+Dialogs: message boxes and a Motif file selection box.
+.PP
+Every widget can be used from the keyboard: Tab and Shift+Tab move the
+focus, Return presses a window's default button and Escape its cancel
+button.
+Programs can write widget classes of their own: a struct beginning with
+.B lkw_widget
+and a table of functions
+.RB ( lkw_class )
+to measure, lay out, draw and handle events.
+.SS Testing
+.B lkw_app_create_offline
+makes an application with no server: events are fed with
+.B lkw_window_dispatch
+and windows drawn with
+.BR lkw_window_render ,
+for tests that compare what is drawn.
+.SH EXAMPLE
+.RS
+.nf
+#include <ukiyoe/lkw.h>
+
+static void quit(lkw_widget *w, void *ud)
+{
+    (void)w;
+    lkw_app_quit(ud);
+}
+
+int main(void)
+{
+    lkw_app *app = lkw_app_create(NULL, "hello");
+    if (!app)
+        return 1;
+    lkw_window *win = lkw_window_create(app, "Hello", 0, 0, NULL);
+    lkw_widget *root = lkw_window_root(win);
+    lkw_container_set_padding(root, 12);
+    lkw_label_new(root, "Hello, world");
+    lkw_button_new(root, "Quit", quit, app);
+    lkw_app_run(app);
+    lkw_app_destroy(app);
+    return 0;
+}
+.fi
+.RE
+.SH FILES
+.TP
+.I include/ukiyoe/lkw.h
+Every function, described where it is declared.
+.TP
+.I include/ukiyoe/lkw.hpp
+The header\-only C++11 binding.
+.TP
+.I share/doc/ukiyoe/html/widgets.html
+The guide to the widget library.
+.SH SEE ALSO
+.BR libukiyoe (3),
+.BR ukiyoe\-demo (1)

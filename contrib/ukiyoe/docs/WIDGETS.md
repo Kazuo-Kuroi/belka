@@ -70,6 +70,22 @@ library tells the server the content's minimum size, so the user cannot make
 the window too small. Closing a window destroys it by default, and the
 application quits when its last window is gone.
 
+## Timers and descriptors
+
+`lkw_timer_add(app, ms, repeat, fn, ud)` calls `fn` after `ms`
+milliseconds, once or repeatedly, until `lkw_timer_remove`.
+
+`lkw_watch_add(app, fd, events, fn, ud)` calls `fn(fd, revents, ud)`
+from the loop when a descriptor is ready, so a program can read a pipe, a
+socket or a pty without a thread of its own. `events` is
+`LKW_WATCH_READ`, `LKW_WATCH_WRITE` or both; a hang-up or error comes as
+`LKW_WATCH_READ | LKW_WATCH_HUP`, so the read that follows sees it.
+`lkw_watch_set_events` changes what is watched (0 pauses it, as a terminal
+does for writing once its output is sent), and `lkw_watch_remove` ends it;
+`fn` may remove its own watch. The library never closes the descriptor:
+remove the watch before closing it.
+`ukiyoe-term` watches each window's pty this way.
+
 ## Ownership and lifetimes
 
 - The app owns its windows; a window owns its widget tree. Destroying a
@@ -208,6 +224,17 @@ alone.
 The server's own title bars, menus, taskbar and tooltips use its default
 size, and grow with it from 16 px up.
 
+### The monospace faces
+
+`LK_FACE_MONO` and `LK_FACE_MONO_BOLD` (set with `lk_font` in a custom
+widget's draw function) are a fixed-width face in one size, GNU Unifont
+unless the server was started with `--mono-font`; `lk_font_size` does not
+change them. `lk_mono_cell(display, &w, &h)` gives the cell: 8 by 16
+pixels with Unifont, and wide (East Asian) characters take two cells.
+The bold face is the regular one drawn twice, a pixel apart, so it keeps
+the same cells. A server with no monospace fonts draws them in the regular
+face of its default size. `ukiyoe-term` draws its screen this way.
+
 ## The keyboard
 
 - Tab and Shift+Tab move the focus through the focusable widgets in tree
@@ -220,6 +247,12 @@ size, and grow with it from 16 px up.
   the server. An accelerator's key does not reach the focused widget, so an
   Edit menu with Ctrl+C must copy itself: the editor has
   `lkw_text_editor_cut` / `_copy` / `_paste` for that.
+  `lkw_window_set_menu_keys_to_client(win, true)` gives F10 and
+  Alt+letter to the widgets instead (the accelerators still work), for a
+  terminal whose programs use those keys.
+- `lkw_window_has_focus` says whether the window has the keyboard focus,
+  for widgets that draw differently without it (the terminal's cursor
+  becomes an outline).
 - Text arrives already composed by the server's input method; editing
   widgets show a composition in progress at the caret.
 
@@ -256,7 +289,7 @@ lkw_message_box(win, LKW_MSG_QUESTION, "Notes", "Save the changes?",
 ```
 
 The file selection box calls back with the chosen path, or NULL when
-cancelled. `lkw_file_box_get` reaches its parts: the demo's Save As relabels
+canceled. `lkw_file_box_get` reaches its parts: the demo's Save As relabels
 OK to "Save" and puts a suggested name in the selection field.
 
 Your own dialogs are windows with a parent: `lkw_window_set_modal` blocks the

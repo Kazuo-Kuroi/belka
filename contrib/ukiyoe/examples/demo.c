@@ -7,7 +7,7 @@
  * Opens two windows:
  *   Sketch  draw on the canvas with the left button; pick a pen from the
  *           swatches (Space picks the focused one), Thick lines, Clear.
- *           Menus: File, Pen (radio colours, a check item), Help; the
+ *           Menus: File, Pen (radio colors, a check item), Help; the
  *           right button opens the Pen menu as a pop-up over the canvas.
  *           The canvas and the swatches are application-defined widget
  *           classes.

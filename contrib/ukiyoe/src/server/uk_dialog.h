@@ -2,7 +2,7 @@
 /*
  * uk_dialog.h - the server's own questions ("not responding", "log
  * out?"): layout, hit testing and drawing (pure functions; the server
- * owns the behaviour). Sizes follow the chrome font (uk_chrome.h).
+ * owns the behavior). Sizes follow the chrome font (uk_chrome.h).
  *
  *   +--------------------------------------------+
  *   | Not Responding                             |
@@ -39,7 +39,7 @@ typedef struct uk_dialog_text {
 uk_dialog_text uk_dialog_unresponsive(const char *title, char *buf,
                                       size_t cap);
 
-/* The dialog's box: centred on anchor (a window's frame, or the
+/* The dialog's box: centered on anchor (a window's frame, or the
  * desktop), kept on the desktop. fonts: the chrome fonts (NULL: the
  * design sizes). */
 uk_box uk_dialog_box(const uk_fontset *fonts, uk_box anchor, uk_box desktop);

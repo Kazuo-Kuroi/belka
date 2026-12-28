@@ -8,7 +8,8 @@
  *   Header (16 bytes):
  *     u32 magic        UK_DL_MAGIC
  *     u16 version      1; 2 if the list uses CLIP or FILL_RECT_VGRADIENT;
- *                      3 if it uses FONT; 4 if it uses FONT_SIZE
+ *                      3 if it uses FONT; 4 if it uses FONT_SIZE; 5 if
+ *                      it uses a monospace face
  *     u16 flags        must be 0
  *     u32 cmd_count
  *     u32 total_size   size of the whole list in bytes, including header
@@ -36,7 +37,7 @@
  *                 client area). One rectangle, no stack; a new CLIP
  *                 replaces the old one.
  *   FILL_RECT_VGRADIENT x y w h top bottom                size 28
- *                 Rows from top colour to bottom colour, interpolated per
+ *                 Rows from top color to bottom color, interpolated per
  *                 channel with rounding (as uk_raster_vgradient).
  *
  *   Version 3 adds:
@@ -52,6 +53,13 @@
  *                 is 0. Every list starts at the default size. Face and
  *                 size are independent: FONT keeps the size, FONT_SIZE
  *                 keeps the face.
+ *
+ *   Version 5 adds two faces to FONT:
+ *                 UK_DL_FACE_MONO, the server's monospace chain (announced
+ *                 in WELCOME since protocol 0.15), and UK_DL_FACE_MONO_BOLD,
+ *                 the same chain drawn emboldened (each glyph twice, one
+ *                 pixel apart, so the advance is unchanged). The monospace
+ *                 faces have one size: FONT_SIZE does not change them.
  */
 #ifndef UKIYOE_UK_DL_FORMAT_H
 #define UKIYOE_UK_DL_FORMAT_H
@@ -62,7 +70,7 @@
 #include "ukiyoe/lk.h"
 
 #define UK_DL_MAGIC        0x4C444B55u /* "UKDL" in little-endian memory */
-#define UK_DL_VERSION      4u   /* newest; 1 to 3 are still accepted */
+#define UK_DL_VERSION      5u   /* newest; 1 to 4 are still accepted */
 #define UK_DL_HEADER_SIZE  16u
 #define UK_DL_CMD_HEADER   4u
 #define UK_DL_CMD_MAX      0xFFFCu
@@ -92,7 +100,10 @@ typedef enum uk_dl_op {
 /* FONT faces. */
 #define UK_DL_FACE_REGULAR 0u
 #define UK_DL_FACE_BOLD    1u
-#define UK_DL_FACE_COUNT   2u
+#define UK_DL_FACE_MONO      2u /* version 5 */
+#define UK_DL_FACE_MONO_BOLD 3u /* version 5 */
+#define UK_DL_FACE_COUNT_V4  2u
+#define UK_DL_FACE_COUNT     4u
 
 /* FONT_SIZE: the default size. */
 #define UK_DL_SIZE_DEFAULT 0u

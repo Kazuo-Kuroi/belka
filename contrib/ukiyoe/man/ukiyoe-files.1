@@ -1,0 +1,144 @@
+.\" SPDX-License-Identifier: MIT
+.TH UKIYOE-FILES 1 "December 2026" "Ukiyo-e" "User Commands"
+.SH NAME
+ukiyoe-files \- the Ukiyo-e file manager
+.SH SYNOPSIS
+.B ukiyoe\-files
+[\fB\-\-display\fR \fIname\fR]
+[\fB\-\-filetypes\fR \fIpath\fR]
+[\fIfolder\fR...]
+.br
+.B ukiyoe\-files
+[\fB\-\-display\fR \fIname\fR]
+.B \-\-trash
+.SH DESCRIPTION
+.B ukiyoe\-files
+opens a window for each
+.IR folder ,
+or for the home folder when none is given.
+A file given instead of a folder opens its folder with the file
+selected.
+One process holds all its windows and ends when the last one closes.
+.PP
+A window shows its folder as large icons or as a list of name, size,
+modification time and type, with Back and Up buttons, a path field and
+a status line.
+Folders come first, and names with numbers sort by value
+.RB ( file2
+before
+.BR file10 ).
+Windows notice changes to their folder within about two seconds.
+.PP
+Opening a folder shows it in the same window.
+Opening a file runs the command its type gives; see
+.BR ukiyoe\-filetypes (5).
+.SH OPTIONS
+.TP
+\fB\-\-display\fR \fIname\fR
+The server to connect to; the default is
+.BR UKIYOE_DISPLAY .
+.TP
+\fB\-\-filetypes\fR \fIpath\fR
+Read file types from
+.I path
+in place of the user's filetypes file.
+.TP
+.B \-\-trash
+Open the Trash.
+.SH KEYS
+.TP
+.BR Return ", double\-click"
+Open the selection.
+.TP
+.B Ctrl+Shift+O
+Open in a new window.
+.TP
+.BR Alt+Left ", " Alt+Up ", " Alt+Home
+Back, up to the folder holding this one, and the home folder.
+.TP
+.B Ctrl+L
+Type a path
+.RB ( ~
+is the home folder).
+.TP
+.BR Ctrl+1 ", " Ctrl+2
+View as icons, or as a list.
+.TP
+.B Ctrl+H
+Show hidden files, whose names start with a dot.
+.TP
+.BR Ctrl+N ", " Ctrl+R
+A new window on this folder; read the folder again.
+.TP
+.BR Ctrl+W ", " Ctrl+Q
+Close the window; close them all.
+.TP
+.B Ctrl+Shift+N
+A new folder, named at once.
+.TP
+.BR Ctrl+X ", " Ctrl+C ", " Ctrl+V
+Cut, copy and paste.
+.TP
+.B Ctrl+D
+Duplicate.
+.TP
+.B F2
+Rename.
+.TP
+.BR Delete ", " Shift+Delete
+Move to the Trash; delete permanently (after asking).
+.TP
+.B Ctrl+A
+Select all.
+.PP
+The right mouse button opens a menu of what fits where it is pressed.
+.SH CUT AND PASTE
+The clipboard holds the selection as
+.B file://
+lines, so copied files paste as text into any text field, and text
+naming files pastes as those files.
+Paste moves the files when the clipboard still holds what this program
+last cut, and copies them otherwise.
+.PP
+When a pasted item's name is taken, a dialog offers Replace, Skip, Keep
+Both (the default: the new one is named
+.IR "notes copy.txt" )
+and Cancel.
+Long operations show their progress after half a second and can be
+canceled; errors are listed when they end.
+.SH THE TRASH
+Move to Trash uses the freedesktop.org Trash in
+.IR $XDG_DATA_HOME/Trash ,
+by default
+.IR ~/.local/share/Trash ,
+which other desktops share.
+Files on other file systems cannot go there; the file manager offers to
+delete them instead.
+The Trash window restores items to where they were, deletes them, or
+empties the Trash.
+.SH ENVIRONMENT
+.TP
+.B UKIYOE_DISPLAY
+The server to connect to.
+.TP
+.B XDG_CONFIG_HOME
+Where the user's filetypes file is (default
+.IR ~/.config ).
+.TP
+.B XDG_DATA_HOME
+Where the Trash is (default
+.IR ~/.local/share ).
+.SH FILES
+.TP
+.I ~/.config/ukiyoe/filetypes
+The user's file types.
+.TP
+.I share/ukiyoe/filetypes
+The installed default types.
+.SH EXIT STATUS
+0 once the last window has closed; 1 if the server cannot be reached or
+no window could be opened; 2 for a bad command line.
+.SH SEE ALSO
+.BR ukiyoe\-open (1),
+.BR ukiyoe\-filetypes (5),
+.BR ukiyoe (1)

@@ -1,0 +1,136 @@
+.\" SPDX-License-Identifier: MIT
+.TH UKIYOE-FILETYPES 5 "December 2026" "Ukiyo-e" "File Formats"
+.SH NAME
+ukiyoe-filetypes \- how Ukiyo-e shows and opens files
+.SH SYNOPSIS
+.I ~/.config/ukiyoe/filetypes
+.br
+.I share/ukiyoe/filetypes
+.SH DESCRIPTION
+A file's type gives the name the file manager shows for it, its icon and
+the command that opens it.
+.BR ukiyoe\-files (1)
+and
+.BR ukiyoe\-open (1)
+read types from:
+.IP 1. 4
+the user's file,
+.IR $XDG_CONFIG_HOME/ukiyoe/filetypes ,
+by default
+.IR ~/.config/ukiyoe/filetypes ,
+or instead the file named by
+.BR \-\-filetypes ;
+.IP 2. 4
+the installed default,
+.IR share/ukiyoe/filetypes ,
+else a copy built in.
+.PP
+All are read, in that order, and a file's type is the
+.I first
+that matches it, so the user's own types come before the default ones;
+the user's file needs only the types to add or change.
+A file with errors is skipped as a whole and reported;
+.B "ukiyoe\-open \-\-check"
+.I path
+checks one.
+.SH FORMAT
+.RS
+.nf
+# Open my notes with Notes, and PDFs with a viewer.
+Type Notes
+{
+    Label   "Notes"
+    Icon    text
+    Name    "*.notes" "TODO"
+    Open    "ukiyoe\-demo %f"
+}
+
+Type PDF
+{
+    Label   "PDF document"
+    Icon    document
+    Name    "*.pdf"
+    Open    "my\-pdf\-viewer \-\-page 1 %f"
+}
+.fi
+.RE
+.TP
+.B Label
+The name the file manager shows, quoted; the type's name if not given.
+.TP
+.B Icon
+.BR folder ,
+.BR document
+(the default),
+.BR text ,
+.BR image ,
+.BR program ,
+.BR archive ,
+.B trash\-empty
+or
+.BR trash\-full .
+.TP
+.B Kind
+.B file
+(the default),
+.B program
+(an executable file),
+.BR folder ,
+.B special
+(a device, socket, fifo or broken link) or
+.BR any .
+Links are followed.
+A program is also a file, so
+.B Kind file
+types match executables that no
+.B Kind program
+type took first.
+.TP
+.B Name
+One or more quoted patterns, matching the file's name in either case;
+may be repeated.
+Without it, a type matches any name.
+.B *
+matches any run of characters,
+.B ?
+one character,
+.B [a\-z]
+one from a set or range,
+.B [!a]
+one not in it, and
+.B \e
+makes the next character plain.
+.TP
+.B Open
+The command that opens a file, quoted.
+It runs through
+.B /bin/sh \-c
+in the home folder.
+.B %f
+is the file's absolute path, already quoted for the shell (never put
+quotes around it), and
+.B %%
+is a
+.BR % .
+A command without
+.B %f
+gets the path at its end.
+A type without
+.B Open
+shows its label and icon, and opening the file says that nothing opens
+it.
+.PP
+When nothing matches, a file is a "Document", a folder a "Folder" and
+anything else a "Special file", with no command.
+.PP
+.B #
+starts a comment, a
+.B \e
+at the end of a line joins the next, and in quoted strings
+.B \e"
+is a quote and
+.B \e\e
+a backslash.
+.SH SEE ALSO
+.BR ukiyoe\-files (1),
+.BR ukiyoe\-open (1)

@@ -1266,9 +1266,9 @@ static void op_finish(op *o)
         update_menus(o->origin);
     }
     size_t nerr = ukd_job_error_count(j);
-    if (ukd_job_cancelled(j)) {
+    if (ukd_job_canceled(j)) {
         if (w)
-            say(w, "Cancelled");
+            say(w, "Canceled");
     } else if (nerr && w) {
         char text[3000];
         int len = snprintf(text, sizeof text, "%s: %zu problem%s:\n",
@@ -1289,7 +1289,7 @@ static void op_finish(op *o)
      * take). */
     char **then = o->then;
     size_t nthen = o->nthen;
-    bool go_on = then && !ukd_job_cancelled(j) && w;
+    bool go_on = then && !ukd_job_canceled(j) && w;
     o->then = NULL;
     o->nthen = 0;
     op_free(o);
@@ -1494,7 +1494,7 @@ static void op_pump(op *o)
         }
         if (s == UKD_JOB_CLASH) {
             ask_clash(o);
-            if (!o->waiting) { /* could not ask: cancelled */
+            if (!o->waiting) { /* could not ask: canceled */
                 op_pump(o);
                 return;
             }

@@ -597,7 +597,7 @@ lkw_widget *lkw_message_box_button(lkw_window *box, uint32_t button);
  * double-clicked chooses it. Filter (or Return in the filter field)
  * reads the directory again. OK with a directory selected opens it.
  * Names starting with '.' show only when the pattern does. fn gets the
- * chosen path, or NULL when cancelled. filter: a filter, a directory, or
+ * chosen path, or NULL when canceled. filter: a filter, a directory, or
  * NULL for the current directory. */
 lkw_window *lkw_file_box(lkw_window *parent, const char *title,
                          const char *filter,
@@ -627,7 +627,7 @@ lkw_widget *lkw_file_box_get(lkw_window *box, lkw_file_box_part part);
 #define LKW_COLOR_OUTLINE     0x1E1E1Eu
 #define LKW_COLOR_TEXT        0x000000u
 #define LKW_COLOR_TEXT_DIM    0x7A7A7Au
-#define LKW_COLOR_SELECT      0x98A6C6u /* selection, focus colour */
+#define LKW_COLOR_SELECT      0x98A6C6u /* selection, focus color */
 #define LKW_COLOR_SELECT_LIGHT 0xD6DEEEu
 #define LKW_COLOR_FIELD       0xE8E4D8u /* text field, list background */
 
@@ -654,7 +654,7 @@ void lkw_draw_focus(lkw_painter *p, lkw_rect r);
 /* UTF-8 text with its top-left at (x, y); disabled text is etched. */
 void lkw_draw_text(lkw_painter *p, int32_t x, int32_t y, const char *text,
                    uint32_t color, bool disabled);
-/* Text centred in r. */
+/* Text centered in r. */
 void lkw_draw_text_centered(lkw_painter *p, lkw_rect r, const char *text,
                             uint32_t color, bool disabled);
 /* Text width / line height with the server's fonts, at its default
@@ -697,6 +697,10 @@ void        lkw_window_set_resizable(lkw_window *win, bool resizable);
  * while open: the server raises and focuses it when the parent is
  * clicked, and the parent's widgets get no input. */
 void        lkw_window_set_modal(lkw_window *win, bool modal);
+/* F10 and Alt with the menu bar's mnemonics go to the widgets as keys
+ * instead of opening the menu bar (accelerators still work): for a
+ * terminal, whose programs want those keys. */
+void        lkw_window_set_menu_keys_to_client(lkw_window *win, bool on);
 /* Further hints for the server: maximum size and resize steps (0 =
  * none). The minimum always comes from the content. */
 void        lkw_window_set_limits(lkw_window *win, int32_t max_w,
@@ -705,6 +709,9 @@ void        lkw_window_set_limits(lkw_window *win, int32_t max_w,
 /* The size hints last computed: min w, h, max w, h, step w, h. */
 void        lkw_window_hints(const lkw_window *win, int32_t hints[6]);
 lkw_widget *lkw_window_focus(const lkw_window *win);
+/* Whether the server has given the window the keyboard focus (offline:
+ * false until a FOCUS event is dispatched). */
+bool        lkw_window_has_focus(const lkw_window *win);
 /* Return activates the default button, Escape the cancel button. */
 void        lkw_window_set_default(lkw_window *win, lkw_widget *w);
 void        lkw_window_set_cancel(lkw_window *win, lkw_widget *w);
@@ -770,6 +777,24 @@ typedef uint32_t lkw_timer;
 lkw_timer   lkw_timer_add(lkw_app *app, uint32_t ms, bool repeat,
                           void (*fn)(void *ud), void *ud);
 void        lkw_timer_remove(lkw_app *app, lkw_timer t);
+
+/* Descriptors to wait on with the server (a pipe, a socket, a pty):
+ * fn runs from lkw_app_step when fd is ready for what `events` asks
+ * (LKW_WATCH_READ, LKW_WATCH_WRITE). revents says which; hang-ups and
+ * errors come as LKW_WATCH_READ | LKW_WATCH_HUP, so a read finds them.
+ * fn may add and remove watches, its own included. The app does not
+ * own fd: remove the watch before closing it. 0 on failure. Offline
+ * apps never wait, so their watches never run. */
+typedef uint32_t lkw_watch;
+#define LKW_WATCH_READ  1u
+#define LKW_WATCH_WRITE 2u
+#define LKW_WATCH_HUP   4u
+lkw_watch   lkw_watch_add(lkw_app *app, int fd, uint32_t events,
+                          void (*fn)(int fd, uint32_t revents, void *ud),
+                          void *ud);
+/* Change what a watch waits for (0: nothing, for now). */
+void        lkw_watch_set_events(lkw_app *app, lkw_watch w, uint32_t events);
+void        lkw_watch_remove(lkw_app *app, lkw_watch w);
 
 /* ---- Offline use (tests) -------------------------------------------------------- */
 

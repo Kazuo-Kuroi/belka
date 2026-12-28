@@ -18,7 +18,7 @@
  *
  * Errors do not stop a job: they are collected and the item is left as
  * it was. A move between file systems copies and then deletes the
- * original, only if all of it was copied. Cancelling removes the file
+ * original, only if all of it was copied. Canceling removes the file
  * being copied; what was finished stays.
  *
  * The Trash is the freedesktop.org one in the home folder
@@ -45,7 +45,7 @@ typedef enum ukd_op {
 typedef enum ukd_job_state {
     UKD_JOB_RUNNING,  /* call ukd_job_step again */
     UKD_JOB_CLASH,    /* call ukd_job_resolve */
-    UKD_JOB_DONE      /* finished or cancelled */
+    UKD_JOB_DONE      /* finished or canceled */
 } ukd_job_state;
 
 typedef enum ukd_clash {
@@ -73,7 +73,7 @@ const char   *ukd_job_clash_target(const ukd_job *j);
 /* how: REPLACE, SKIP or KEEP_BOTH; for_all: for later clashes too. */
 void          ukd_job_resolve(ukd_job *j, ukd_clash how, bool for_all);
 void          ukd_job_cancel(ukd_job *j);
-bool          ukd_job_cancelled(const ukd_job *j);
+bool          ukd_job_canceled(const ukd_job *j);
 /* 0..1, and the path being worked on ("" when none). */
 double        ukd_job_progress(const ukd_job *j);
 const char   *ukd_job_current(const ukd_job *j);

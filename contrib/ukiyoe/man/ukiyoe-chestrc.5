@@ -1,0 +1,170 @@
+.\" SPDX-License-Identifier: MIT
+.TH UKIYOE-CHESTRC 5 "December 2026" "Ukiyo-e" "File Formats"
+.SH NAME
+ukiyoe-chestrc \- the Ukiyo-e toolchest's menus
+.SH SYNOPSIS
+.I ~/.config/ukiyoe/chestrc
+.br
+.I share/ukiyoe/chestrc
+.SH DESCRIPTION
+The toolchest, the panel at the top\-left of the
+.BR ukiyoe (1)
+desktop, takes its menus from the first of:
+.IP 1. 4
+the file named by
+.BR "ukiyoe \-\-chestrc" ,
+if given (a missing file is an error);
+.IP 2. 4
+.IR $XDG_CONFIG_HOME/ukiyoe/chestrc ,
+by default
+.IR ~/.config/ukiyoe/chestrc ;
+.IP 3. 4
+the installed default,
+.IR share/ukiyoe/chestrc ;
+.IP 4. 4
+a copy of the default built into the server.
+.PP
+To make your own, copy the default and edit it.
+.B Reload Toolchest
+reads it again; a file with errors is reported in the session's log
+with line numbers, and the menus stay as they were.
+.B "ukiyoe \-\-check\-chestrc"
+.I path
+checks a file without a server.
+.PP
+The format is the one IRIX 4Dwm and mwm use for menus, so most old
+.I .4Dwmrc
+menu sections load unchanged.
+.SH MENUS
+.RS
+.nf
+Menu ToolChest
+{
+    "&Desktop"          f.menu Desktop
+    "&Applications"     f.menu Applications
+}
+
+Menu Applications
+{
+    "Programs"          f.title
+    "&Files"            f.checkexec "ukiyoe\-files"
+    "&Editor"           f.exec "ukiyoe\-demo ~/notes.txt"
+    no\-label            f.separator
+    "&More"             f.menu More
+}
+.fi
+.RE
+.PP
+A file must have a menu named
+.BR ToolChest :
+its items are the panel's buttons.
+.B Menu
+.I name
+is followed by
+.BR { ,
+on the same line or the next, and the menu ends with
+.B }
+alone on a line.
+Each line in a menu is one item: a label, a function and its argument.
+Menus open other menus up to 4 levels below the panel, and a menu may not
+contain itself.
+.SH LABELS
+A label is a quoted string, a single bare word, or
+.B no\-label
+for a separator.
+.B &
+marks the letter that chooses the item from the keyboard, shown
+underlined;
+.B &&
+is a plain
+.BR & .
+An mwm mnemonic,
+.BI _ X
+after the label, is used when there is no
+.BR & .
+In quoted strings,
+.B \e"
+is a quote and
+.B \e\e
+a backslash.
+An mwm accelerator after the label is ignored, with a warning.
+.SH FUNCTIONS
+.TP
+.B f.exec \fIcommand
+Run
+.I command
+with
+.BR "/bin/sh \-c" .
+.TP
+.B f.checkexec \fIcommand
+The same, but the item is disabled while the program is not installed.
+It looks at the command's first word, after
+.IB NAME = value
+assignments and
+.BR exec :
+a word with a
+.B /
+must be an executable file, and any other is looked up on
+.BR PATH ,
+each time the menu opens.
+.TP
+.B f.menu \fIname
+Open that menu.
+.TP
+.B f.separator
+A line between items.
+.TP
+.B f.title
+A heading that cannot be chosen.
+.TP
+.B f.quit
+Log out, after asking.
+.TP
+.B f.restart
+Read the chestrc again.
+.TP
+.B f.nop
+A disabled item.
+.PP
+A command is one quoted string or the rest of the line.
+.B !
+.I command
+is short for
+.B f.exec
+.IR command ,
+and
+.BR f.exec.sh ,
+.B f.checkexec.sh
+and
+.B f.quit_mwm
+are the same functions.
+Commands run in the home folder with
+.B UKIYOE_DISPLAY
+set.
+Other 4Dwm functions
+.RB ( f.raise ,
+.B f.beep
+and so on) show as disabled items, with a warning.
+.SH LINES
+.B #
+or
+.B !
+at the start of a line begins a comment, and
+.B #
+after a word ends the line.
+A
+.B \e
+at the end of a line joins the next to it.
+.B Keys
+and
+.B Buttons
+sections, from a
+.IR .4Dwmrc ,
+are skipped with a warning.
+.SH LIMITS
+64 menus, 1024 items in all, 4 levels of menus below the panel, labels
+of 255 bytes, commands of 4096 bytes, lines of 8192 bytes and files of
+1 MiB.
+Labels must be valid UTF\-8 without control characters.
+.SH SEE ALSO
+.BR ukiyoe (1)

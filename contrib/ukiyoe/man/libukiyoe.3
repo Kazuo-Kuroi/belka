@@ -1,0 +1,140 @@
+.\" SPDX-License-Identifier: MIT
+.TH LIBUKIYOE 3 "December 2026" "Ukiyo-e" "Library Functions"
+.SH NAME
+libukiyoe \- the Ukiyo-e client library: connections, windows and display lists
+.SH SYNOPSIS
+.nf
+.B #include <ukiyoe/lk.h>
+.B #include <ukiyoe/lk_display.h>
+.sp
+.B cc ... \-lukiyoe
+.fi
+.SH DESCRIPTION
+.B libukiyoe
+connects a program to the
+.BR ukiyoe (1)
+server, makes windows, sends what they show, and reads events.
+Most programs use the widget library built on it instead,
+.BR libukiyoe\-widgets (3);
+this one is for programs that draw everything themselves.
+.SS Display lists
+A window's contents are a display list: commands the program builds
+with the
+.B lk_
+functions of
+.I lk.h
+on an
+.B lk_ctx
+and submits as a whole, replacing what the window showed before.
+The server draws the list whenever the window needs it.
+.PP
+The commands are
+.BR lk_clear ,
+.BR lk_pixel ,
+.BR lk_line ,
+.BR lk_rect ,
+.BR lk_fill_rect ,
+.BR lk_fill_rect_gradient ,
+.BR lk_ellipse ,
+.BR lk_fill_ellipse ,
+.BR lk_polygon ,
+.BR lk_fill_polygon ,
+.B lk_bitmap
+(an image uploaded before),
+.B lk_text
+(UTF\-8),
+.B lk_clip
+and
+.BR lk_unclip ,
+and
+.B lk_font
+and
+.B lk_font_size
+for the text after them.
+Coordinates are pixels from the window's top\-left; colors are
+.BR 0x00RRGGBB .
+Errors are sticky: after the first, every call on the context returns
+it until
+.BR lk_ctx_reset .
+.SS Fonts
+Text is drawn by the server in its own fonts:
+.B LK_FACE_REGULAR
+and
+.B LK_FACE_BOLD
+in a few sizes
+.RB ( lk_font_sizes ),
+and the monospace faces
+.B LK_FACE_MONO
+and
+.BR LK_FACE_MONO_BOLD ,
+one size of fixed cells
+.RB ( lk_mono_cell ).
+.BR lk_text_width ,
+.B lk_text_width_sized
+and
+.B lk_line_height
+measure text exactly as the server will draw it, reading the same font
+files.
+.SS Connections and events
+.B lk_connect
+opens a connection (to
+.B UKIYOE_DISPLAY
+when given no name) and
+.B lk_disconnect
+closes it.
+.B lk_window_create
+makes a window and
+.B lk_window_submit
+gives it a display list.
+.B lk_next_event
+waits for an event: the window's size
+.RB ( LK_EVENT_CONFIGURE ),
+the pointer, keys, typed text and input method composition, focus,
+menu choices, a request to close, and a frame shown.
+.B lk_display_fd
+gives the descriptor to wait on with other ones.
+.PP
+Windows may also have menu bars and pop\-up menus
+.RB ( lk_menus_create ,
+.BR lk_window_set_menus ),
+tooltips, size hints, and child windows; the clipboard holds UTF\-8
+text.
+.SS Without a server
+.B lk_display_offline
+and its relatives make a display with no server, which measures text
+with the font files given, for tests and layout.
+.SH EXAMPLE
+.RS
+.nf
+lk_display *d = lk_connect(NULL, "myapp");
+lk_window *w = lk_window_create(d, 320, 200, "Hello", NULL);
+lk_ctx *ctx = lk_ctx_create();
+for (;;) {
+    lk_event ev;
+    if (lk_next_event(d, &ev, \-1) <= 0)
+        break;
+    if (ev.type == LK_EVENT_CONFIGURE) {
+        lk_ctx_reset(ctx);
+        lk_clear(ctx, 0xE8E4D8);
+        lk_text(ctx, 10, 10, 0x000000, "Hello", 5);
+        lk_window_submit(ev.window, ctx, 0);
+    }
+    if (ev.type == LK_EVENT_CLOSE_REQUEST)
+        break;
+}
+lk_disconnect(d);
+.fi
+.RE
+.SH THREADS
+A display is not thread\-safe; use it from one thread.
+.SH FILES
+.TP
+.I include/ukiyoe/lk.h
+The display list builder; each function is described there.
+.TP
+.I include/ukiyoe/lk_display.h
+Connections, windows, events, menus and fonts.
+.SH SEE ALSO
+.BR libukiyoe\-widgets (3),
+.BR ukiyoe (1),
+.BR ukiyoe\-demo (1)

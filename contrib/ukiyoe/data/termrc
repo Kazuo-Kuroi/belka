@@ -1,0 +1,74 @@
+# termrc - settings for ukiyoe-term, the terminal.
+#
+# This is the installed default. Put your own settings in
+# ~/.config/ukiyoe/termrc (or $XDG_CONFIG_HOME/ukiyoe/termrc): it is read
+# after this file, and only needs the lines you want to change. Choose
+# Reload Settings from a terminal's Options menu to see a change at once.
+#
+# Each line is a setting and its value; '#' starts a comment. Colors are
+# #RGB, #RRGGBB, rgb:RR/GG/BB, or a name: black, red, green, yellow,
+# blue, magenta, cyan, white, gray, each also with "bright" in front, and
+# indigo and cream (the desktop's own). See ukiyoe-termrc(5).
+
+# Colors: dark text on the desktop's cream.
+background      #E8E4D8
+foreground      #000000
+cursor          #1D2B5C
+cursor-text     #E8E4D8
+selection       #98A6C6
+selection-text  #000000
+# Bold text in the default color: a color of its own, or none.
+bold            none
+# Draw bold text in colors 0-7 with the bright colors 8-15.
+bold-bright     no
+
+# The 16 colors programs choose from, darkened a little to read well on
+# a light background.
+color0          #000000
+color1          #B21818
+color2          #1A8A1A
+color3          #A07000
+color4          #1D2B9C
+color5          #9A1A9A
+color6          #138A8A
+color7          #BFBFBF
+color8          #686868
+color9          #E03030
+color10         #30B030
+color11         #D0A000
+color12         #4060E0
+color13         #C040C0
+color14         #20B0B0
+color15         #FFFFFF
+
+# The window's size in characters, and the lines kept when they scroll
+# off the top.
+columns         80
+rows            24
+scrollback      1000
+
+# The program: your login shell ($SHELL) unless a path is given here, and
+# whether it starts as a login shell (reading your .profile).
+shell           default
+login-shell     no
+term            xterm-256color
+# What Backspace sends: del (0x7F) or bs (Ctrl+H).
+backspace       del
+# On a bell: flash the window (visible) or do nothing (none).
+bell            visible
+
+# Other schemes to copy into your own termrc:
+#
+# Light text on the desktop's indigo:
+#   background #1D2B5C
+#   foreground #E8E4D8
+#   cursor     #F0C000
+#   cursor-text #1D2B5C
+#   selection  #4A5A8C
+#   selection-text #FFFFFF
+#
+# Green on black, like an old terminal:
+#   background black
+#   foreground #33FF66
+#   cursor     #33FF66
+#   cursor-text black

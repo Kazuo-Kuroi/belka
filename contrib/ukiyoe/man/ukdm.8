@@ -1,0 +1,295 @@
+.\" SPDX-License-Identifier: MIT
+.TH UKDM 8 "December 2026" "Ukiyo-e" "System Administration"
+.SH NAME
+ukdm \- Ukiyo-e's display manager
+.SH SYNOPSIS
+.B ukdm
+[\fB\-f\fR]
+[\fB\-c\fR \fIconfig\fR]
+[\fB\-i\fR \fIdevice\fR]...
+.br
+.B ukdm
+[\fB\-c\fR \fIconfig\fR]
+.B \-n
+.br
+.B ukdm
+[\fB\-c\fR \fIconfig\fR]
+.B \-p
+.SH DESCRIPTION
+.B ukdm
+shows a graphical login on the display: a panel with the host's name, a
+login and a password field, and a line for a message.
+Once a password is checked it starts the user's session, by default the
+Ukiyo-e desktop,
+.BR ukiyoe (1),
+and hands it the display; when the session ends, the login shows again.
+It runs as root, on Belka and on Linux.
+.PP
+It grabs every keyboard and mouse in
+.I /dev/input
+while the login shows, so that their keys do not also reach the
+console; keys are a US keyboard's.
+Tab, Enter or a click moves between the fields, Escape or Control-U
+clears one, and Enter on the password logs in.
+.SS On Belka
+.B ukdm
+starts the display driver,
+.BR skld (8)
+in its serving mode, on a socket only root may use, and draws through
+libdisplay.
+The session is handed
+.BR ukdm 's
+connection to the driver as descriptor 3, which
+.B DSP_FD
+names (libdisplay's
+.B dsp_open(NULL)
+takes it).
+As the driver takes one client, no other process can take the display
+while the session runs.
+Should the driver end,
+.B ukdm
+ends the session and starts the driver again, no sooner than five
+seconds after it last did.
+.PP
+The devices in
+.I /dev/input
+are the user's (their owner, mode 0600) while the session runs, so that
+its display server can open them; those plugged in during the session
+are given within two seconds.
+When the session ends they are root's again, mode 0600, and before the
+login reads them every open of them is revoked
+.RB ( revoke (2)),
+so that no program left from the session can read the login or hold a
+device.
+.B ukdm
+also does this when it starts, mending devices a
+.B ukdm
+that ended in a session left with its user.
+Where the system cannot revoke,
+.B ukdm
+says so once.
+.SS On Linux
+.B ukdm
+brings its own VT to the front
+.RB ( vt ,
+7 by default), puts it in graphics mode so the console does not draw
+over the login, and draws through KMS as the DRM master of the first
+card with a connected output.
+It keeps the mode the output has.
+For the session it lets the card go, and the session's display server
+(\fBukiyoe \-\-backend kms\fR) takes it.
+.PP
+Built with PAM,
+.B ukdm
+checks logins through the
+.B ukdm
+PAM service and opens the session through it, as root, in a process
+that stays to close it.
+With
+.B pam_systemd
+among the service's session modules (the installed
+.I /etc/pam.d/ukdm
+uses those of
+.BR login ),
+the session is registered with logind on the seat and VT
+.B ukdm
+names, so the session's server takes the GPU and the input devices
+through logind, can switch VTs, and its processes are ended at logout.
+Without PAM, logins are checked against
+.I /etc/shadow
+as on Belka, and the session's server opens the devices itself: the
+user must be in the
+.B video
+and
+.B input
+groups, and VT switching is not available.
+.SH LOGINS AND SESSIONS
+Without PAM, the login is checked against
+.I /etc/passwd
+and
+.IR /etc/shadow ;
+an account whose password has expired, or must be changed, is refused
+with a message to change it on a terminal.
+An unknown user's password is checked against a hash made as root's is,
+so the time a refusal takes does not tell whether the user exists.
+Logins, and logins refused, go to
+.BR syslogd (8)
+as
+.BR LOG_AUTH .
+.PP
+The user's session is their
+.IR ~/.session ,
+if it is executable (a program, or a script that
+.I /bin/sh
+runs), or else the configuration's
+.B session
+command, run by
+.BR "/bin/sh \-c" :
+as the user, in their home directory, in a session of its own, with its
+output in
+.IR ~/.session\-errors .
+Its environment has
+.BR HOME ,
+.BR USER ,
+.BR LOGNAME ,
+.BR SHELL ,
+.BR PATH ,
+and
+.BR XDG_RUNTIME_DIR :
+PAM's when it gives one, or else
+.IR runtime / uid ,
+made for the user (mode 0700) if need be; on Belka also
+.BR DSP_FD ,
+on Linux also
+.B XDG_SEAT
+and
+.BR XDG_VTNR ,
+and whatever PAM's session modules set.
+.PP
+When the session's first process ends, the rest of its process group
+is sent
+.BR SIGTERM ,
+then
+.BR SIGKILL ,
+and the login shows again.
+Programs that left the process group are not ended (on Linux, logind
+ends them when PAM registered the session; on Belka, they lose the
+input devices).
+A session with nothing to run shows "No session to start".
+.BR SIGTERM ,
+.B SIGINT
+or
+.B SIGHUP
+end the session and
+.BR ukdm .
+.SH OPTIONS
+.TP
+\fB\-c\fR \fIconfig\fR
+Read
+.I config
+instead of
+.IR /etc/ukdm.conf .
+.TP
+.B \-f
+Stay in the foreground, and say what is logged on standard error too.
+Otherwise
+.B ukdm
+goes into the background and writes its process ID to
+.IR /var/run/ukdm.pid .
+.TP
+\fB\-i\fR \fIdevice\fR
+Read the named device, a file or FIFO of evdev records, instead of
+.IR /dev/input ,
+without grabbing it; for testing.
+May be given more than once.
+.TP
+.B \-n
+Check the configuration, report its errors, and exit: 0 if it has none.
+.TP
+.B \-p
+Show the display
+.B ukdm
+would use (on Linux, the card, the output and its modes) and exit.
+.PP
+Neither
+.B \-n
+nor
+.B \-p
+needs root.
+.SH CONFIGURATION
+.I /etc/ukdm.conf
+has lines of
+.IB key " = " value\fR.
+A
+.B #
+at the start of a line, or after a blank, begins a comment.
+On every platform:
+.TP
+.B session
+The session for a user without an executable
+.IR ~/.session .
+Default:
+.BR "exec ukiyoe" .
+Set empty, there is none, and the login says there is no session to
+start.
+.TP
+.B path
+The session's
+.BR PATH .
+Default:
+.BR /usr/bin:/bin:/usr/local/bin .
+.TP
+.B runtime
+Where users' runtime folders are made when PAM gives none; empty, none
+are made.
+Default:
+.I /var/run/user
+on Belka,
+.I /run/user
+on Linux.
+.PP
+On Belka:
+.TP
+.B driver
+The driver's command, split at blanks, to which
+.B ukdm
+adds
+.B \-p
+.IR socket .
+Default:
+.BR "/usr/sbin/skld \-S" .
+.TP
+.B socket
+The driver's socket.
+Default:
+.IR /var/run/display .
+.TP
+.B log
+Where the driver's output goes without
+.BR \-f .
+Default:
+.IR /var/log/ukdm.log .
+.PP
+On Linux:
+.TP
+.B card
+The card, such as
+.IR /dev/dri/card0 .
+Default: the first with a connected output.
+.TP
+.B vt
+The VT the login and the session use; 0 leaves the VTs alone.
+Default: 7.
+.TP
+.B seat
+The seat the session is registered on.
+Default:
+.BR seat0 .
+.SH FILES
+.TP
+.I /etc/ukdm.conf
+The configuration.
+.TP
+.I /etc/pam.d/ukdm
+On Linux with PAM, the PAM service.
+.TP
+.I /var/run/ukdm.pid
+The process ID, without
+.BR \-f .
+.TP
+.IR ~/.session ", " ~/.session\-errors
+The user's session, and its output.
+.SH SEE ALSO
+.BR ukiyoe (1),
+.BR skld (8),
+.BR pam (8),
+.BR revoke (2),
+.BR logind.conf (5)
+.SH CAVEATS
+Only a US keyboard's layout is known.
+Logins are not recorded in
+.I utmpx
+or
+.IR wtmpx .
+The login shows on one output.
+On Linux, the login's VT cannot be switched away from while it shows.

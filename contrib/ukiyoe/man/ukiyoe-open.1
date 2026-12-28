@@ -1,0 +1,73 @@
+.\" SPDX-License-Identifier: MIT
+.TH UKIYOE-OPEN 1 "December 2026" "Ukiyo-e" "User Commands"
+.SH NAME
+ukiyoe-open \- open files by their type
+.SH SYNOPSIS
+.B ukiyoe\-open
+[\fB\-\-filetypes\fR \fIpath\fR]
+[\fB\-\-\fR]
+.IR file ...
+.br
+.B ukiyoe\-open
+[\fB\-\-filetypes\fR \fIpath\fR]
+.B \-\-type
+.IR file ...
+.br
+.B ukiyoe\-open \-\-check
+.I path
+.SH DESCRIPTION
+.B ukiyoe\-open
+opens each
+.I file
+with the command its type gives, exactly as
+.BR ukiyoe\-files (1)
+does when a file is opened there.
+Types come from the user's filetypes file, then the installed default;
+see
+.BR ukiyoe\-filetypes (5).
+.PP
+Commands run through
+.B /bin/sh \-c
+in the home folder, and
+.B ukiyoe\-open
+does not wait for them to finish.
+.SH OPTIONS
+.TP
+\fB\-\-filetypes\fR \fIpath\fR
+Read
+.I path
+in place of the user's filetypes file.
+.TP
+.B \-\-type
+Print each file's type instead of opening it: a line of tab\-separated
+fields, the file as given, the type's name, its label, its icon, the
+file's kind
+.RB ( file ,
+.BR program ,
+.B folder
+or
+.BR special ,
+with
+.B +link
+for a symbolic link) and the command that would open it (empty if none).
+.TP
+\fB\-\-check\fR \fIpath\fR
+Report the errors in a filetypes file and exit.
+.TP
+.B \-\-
+The names after it are files, even if they start with
+.BR \- .
+.SH EXIT STATUS
+0 if every file was opened (or printed, or the checked file has no
+errors); 1 if any could not be, or no type gives it a command; 2 for a
+bad command line.
+.SH EXAMPLES
+.RS
+.nf
+ukiyoe\-open notes.txt ~/Pictures
+ukiyoe\-open \-\-type /bin/ls
+.fi
+.RE
+.SH SEE ALSO
+.BR ukiyoe\-filetypes (5),
+.BR ukiyoe\-files (1)

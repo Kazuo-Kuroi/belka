@@ -50,7 +50,7 @@ typedef struct uk_raster_hooks {
     void *(*font)(void *ud, uint32_t face, uint32_t px);
 } uk_raster_hooks;
 
-/* Fill box (clipped to the surface) with a colour. */
+/* Fill box (clipped to the surface) with a color. */
 void uk_raster_fill(const uk_surface *s, uk_box box, uint32_t color);
 
 /* Fill box with a vertical gradient: row y0 is `top`, row y1-1 is

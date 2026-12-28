@@ -200,13 +200,22 @@ LK_API int         lk_line_height_sized(lk_display *d, uint32_t px);
  * (same fonts, same layout rules). The fonts are loaded on first use.
  * Returns -1 if they cannot be loaded or len exceeds LK_TEXT_MAX. */
 LK_API int32_t     lk_text_width(lk_display *d, const char *utf8, size_t len);
-/* The same in a face (LK_FACE_REGULAR or LK_FACE_BOLD, see lk_font). */
+/* The same in a face (LK_FACE_*, see lk_font). */
 LK_API int32_t     lk_text_width_face(lk_display *d, uint32_t face,
                                       const char *utf8, size_t len);
 /* The same at size px; -1 if there is no such size. */
 LK_API int32_t     lk_text_width_sized(lk_display *d, uint32_t face,
                                        uint32_t px, const char *utf8,
                                        size_t len);
+/* The monospace faces' cell: the width of a narrow character and the
+ * line height. Returns 0, or -1 if the server has no monospace faces
+ * (before protocol 0.15) or their fonts cannot be loaded. */
+LK_API int         lk_mono_cell(lk_display *d, int32_t *w, int32_t *h);
+/* Offline displays measure the monospace faces with the default size's
+ * regular chain unless given one here. LK_OK, or an error. */
+LK_API int         lk_display_offline_mono(lk_display *d,
+                                           const char *const *paths,
+                                           uint32_t n);
 /* Send everything queued. Returns LK_OK or LK_EIO. Requests are flushed
  * automatically by lk_next_event and blocking calls. */
 LK_API int         lk_flush(lk_display *d);
@@ -330,6 +339,13 @@ LK_API int lk_window_set_size_hints(lk_window *w, int32_t min_w, int32_t min_h,
  * wheel events (it can still be moved, resized and minimized). LK_EINVAL
  * for a top-level window. Protocol 0.10. */
 LK_API int lk_window_set_modal(lk_window *w, int modal);
+
+/* Let the window have F10 and Alt with its menu bar's mnemonics as key
+ * events, instead of the server opening the menu bar with them (the
+ * items' accelerators still work, and the menus open with the mouse).
+ * For terminals, whose programs use those keys. Protocol 0.16; with an
+ * older server it does nothing and returns LK_OK. */
+LK_API int lk_window_set_menu_keys_to_client(lk_window *w, int on);
 
 /* A tooltip region: a client-area rectangle and one line of UTF-8 text
  * (at most LK_TOOLTIP_TEXT_MAX bytes). */

@@ -2,7 +2,7 @@
 /*
  * ukd_icons.c - the desktop's icons, drawn for Ukiyo-e (nothing is copied
  * from another desktop). Each is a character bitmap: one character per
- * pixel, '.' clear and the rest colours from the palette below, so the
+ * pixel, '.' clear and the rest colors from the palette below, so the
  * pictures can be read and changed here as they are.
  */
 #include "ukd_icons.h"
@@ -12,7 +12,7 @@
 static const struct { char c; uint32_t rgb; } palette[] = {
     { 'k', 0x1E1E28 }, /* outline */
     { 'w', 0xFFFFFF }, { 'l', 0xE6E6EA }, { 'g', 0xBCBCC4 },
-    { 'd', 0x7C7C86 }, { 'D', 0x50505A },             /* greys */
+    { 'd', 0x7C7C86 }, { 'D', 0x50505A },             /* grays */
     { 'y', 0xFAE9A8 }, { 'Y', 0xEACB62 }, { 'o', 0xB48C34 },
     { 'O', 0x7A5C1C },                                 /* folder */
     { 'b', 0xAFC8EA }, { 'B', 0x5A80BE }, { 'n', 0x2A3E72 }, /* blues */
@@ -509,7 +509,7 @@ int ukd_icon_find(const char *name)
     return -1;
 }
 
-static bool colour(char c, uint32_t *rgb)
+static bool color(char c, uint32_t *rgb)
 {
     for (size_t i = 0; i < sizeof palette / sizeof palette[0]; i++)
         if (palette[i].c == c) {
@@ -527,7 +527,7 @@ static void paint(const char *const *art, int n, int x0, int y0, int size,
     for (int y = 0; y < n; y++)
         for (int x = 0; x < n; x++) {
             uint32_t rgb;
-            if (!colour(art[y][x], &rgb))
+            if (!color(art[y][x], &rgb))
                 continue;
             int X = x0 + x, Y = y0 + y;
             px[Y * size + X] = rgb;

@@ -44,11 +44,6 @@
 #include "uk_keymap.h"
 #include "uk_server.h"
 
-/* The build says whether the Belka backend is in; without, it is not. */
-#ifndef UKIYOE_HAVE_BELKA
-#define UKIYOE_HAVE_BELKA 0
-#endif
-
 static uk_server *g_server;
 
 static void on_signal(int sig)
@@ -81,6 +76,7 @@ static void usage(void)
             "usage: ukiyoe [--backend belka|kms|sdl|headless] [--scale N] [--display NAME]\n"
             "              [--size WxH] [--ui-size PX]\n"
             "              [[--font-size PX] [--font PATH]... [--bold-font PATH]...]...\n"
+            "              [--mono-font PATH]...\n"
             "              [--focus click|pointer]\n"
             "              [--kb-layout L] [--kb-variant V] [--kb-options O]\n"
             "              [--exec COMMAND]... [--chestrc PATH] [--no-toolchest]\n"
@@ -209,6 +205,10 @@ int main(int argc, char **argv)
             else if (!z && cfg.bold_font_count < UK_FONTSET_MAX)
                 cfg.bold_font_paths[cfg.bold_font_count++] = v;
             i++;
+        } else if (!strcmp(a, "--mono-font") && v) {
+            if (cfg.mono_font_count < UK_FONTSET_MAX)
+                cfg.mono_font_paths[cfg.mono_font_count++] = v;
+            i++;
         } else if (!strcmp(a, "--focus") && v) {
             if (!strcmp(v, "pointer"))
                 cfg.focus_follows_pointer = true;
@@ -269,13 +269,19 @@ int main(int argc, char **argv)
     static char def_ui[NSIZES][512], def_bold[NSIZES][512], def_uni[512];
     static char def_upper[512];
     static char def_cjk[NSIZES][512], def_cjk_bold[NSIZES][512];
+    const char *dir = UKIYOE_INSTALLED_FONT_DIR;
+    snprintf(def_uni, sizeof def_uni, "%s/unifont.ukf", dir);
+    if (access(def_uni, R_OK) != 0)
+        dir = UKIYOE_BUILD_FONT_DIR;
+    snprintf(def_uni, sizeof def_uni, "%s/unifont.ukf", dir);
+    snprintf(def_upper, sizeof def_upper, "%s/unifont-upper.ukf", dir);
+    /* The monospace faces are Unifont, whatever the other fonts. */
+    if (cfg.mono_font_count == 0 && access(def_uni, R_OK) == 0) {
+        cfg.mono_font_paths[cfg.mono_font_count++] = def_uni;
+        if (access(def_upper, R_OK) == 0)
+            cfg.mono_font_paths[cfg.mono_font_count++] = def_upper;
+    }
     if (cfg.size_count == 0 && cfg.font_count == 0) {
-        const char *dir = UKIYOE_INSTALLED_FONT_DIR;
-        snprintf(def_uni, sizeof def_uni, "%s/unifont.ukf", dir);
-        if (access(def_uni, R_OK) != 0)
-            dir = UKIYOE_BUILD_FONT_DIR;
-        snprintf(def_uni, sizeof def_uni, "%s/unifont.ukf", dir);
-        snprintf(def_upper, sizeof def_upper, "%s/unifont-upper.ukf", dir);
         for (int i = 0; i < NSIZES && i < UK_FONT_SIZES_MAX; i++) {
             snprintf(def_ui[i], sizeof def_ui[i], "%s/notosans-regular-%d.ukf",
                      dir, ui_sizes[i]);
@@ -327,12 +333,7 @@ int main(int argc, char **argv)
     } else if (!strcmp(backend, "kms")) {
         b = uk_backend_kms_create(&kb);
     } else if (!strcmp(backend, "belka")) {
-#if UKIYOE_HAVE_BELKA
         b = uk_backend_belka_create(&kb);
-#else
-        fprintf(stderr, "ukiyoe: built without the belka backend\n");
-        b = NULL;
-#endif
     } else {
         usage();
         return 2;

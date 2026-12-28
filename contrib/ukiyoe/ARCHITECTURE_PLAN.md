@@ -159,12 +159,12 @@ In general, the paradigm is that 2D graphics and text should be capable of being
 Unicode bitmap glyph rendering with limited character composition and pair kerning, rather than a general-purpose text shaping engine.
 
 - Latin, Cyrillic, Greek and CJK left-to-right writing is supported as prerendered bitmaps in a lookup table.
-- Fonts are compiled at build time from BDF (or, later, prerendered offline from an outline font whose licence allows it) into an internal glyph table format. There is no runtime outline rasterizer.
+- Fonts are compiled at build time from BDF (or, later, prerendered offline from an outline font whose license allows it) into an internal glyph table format. There is no runtime outline rasterizer.
 - A limited composition table handles normalization such as n + ◌̃ = ñ.
 - Pair kerning is supported where the font provides it (proportional faces).
 - The replacement glyph � is used for unsupported writing systems (anything requiring shaping, RTL or vertical text) and for abusive combining sequences: more than 2 combining marks on one base character renders as �.
 - **Initial font: GNU Unifont** (under its OFL 1.1 option), the only face until Milestone 3. It is monospaced (8×16, 16×16 for wide characters), so pair kerning has no effect with it.
-- Font lookup is designed as a fallback chain from the start. More faces under favourable licences, or faces prerendered from TTFs where the licence allows, are added ahead of Unifont later, with Unifont remaining the wide-coverage fallback.
+- Font lookup is designed as a fallback chain from the start. More faces under favourable licenses, or faces prerendered from TTFs where the license allows, are added ahead of Unifont later, with Unifont remaining the wide-coverage fallback.
 - **Since Milestone 3, step 9:** the UI face is **Noto Sans at 13 px**, prerendered from the OFL outline font, kerned, regular and bold, ahead of Unifont (CJK and everything else). Display lists choose the regular or the bold chain with `FONT`.
 
 ### Text implementation
@@ -218,7 +218,7 @@ The server mediates a plain-text (UTF-8) clipboard. Richer types and drag-and-dr
   - A refused get gets a `CLIPBOARD` reply marked denied.
 - **Raised limits:** to fit a full clipboard, the largest event is now 1 MiB + 64 bytes, and a client's unsent-event limit is 3 MiB.
 - **Client API:** `lk_clipboard_set`, and `lk_clipboard_get`, which blocks and returns a malloc'd copy.
-- **Ordering caveat:** requests on different connections have no order relative to each other. A copy in one application followed immediately by a focus change caused by another can be refused. The tests synchronise explicitly for this reason.
+- **Ordering caveat:** requests on different connections have no order relative to each other. A copy in one application followed immediately by a focus change caused by another can be refused. The tests synchronize explicitly for this reason.
 
 # Technical Details: The Windowing System
 
@@ -250,7 +250,7 @@ The vblank/flip event is an ordinary event in the single threaded loop.
 
 ## Display list replay
 
-Before replaying a window's list, the server fills that window's client area with the window background colour. A list cannot leave pixels from windows below showing through.
+Before replaying a window's list, the server fills that window's client area with the window background color. A list cannot leave pixels from windows below showing through.
 
 # Display Lists
 
@@ -280,7 +280,7 @@ Proposed commands, built with `lk_` functions:
 
 **Format version 2** (Milestone 3) adds `CLIP` and `FILL_RECT_VGRADIENT`.
 - **`CLIP x y w h`** sets the single clip rectangle: every later command, `CLEAR`, text and bitmaps included, draws only inside it and the client area. A new `CLIP` replaces the old one; there is no stack. `lk_unclip` goes back to the whole client area. This is the "application's requested rectangle" of the clipping rule.
-- **`FILL_RECT_VGRADIENT x y w h top bottom`** uses the server's exact integer interpolation. Clipping never changes the colour of the rows it shows.
+- **`FILL_RECT_VGRADIENT x y w h top bottom`** uses the server's exact integer interpolation. Clipping never changes the color of the rows it shows.
 - **Versions:** the builder marks a list version 2 only when it uses one of these, so other lists stay version 1. Version-1 lists are still accepted, and the new commands in a version-1 list are rejected as unknown.
 - **Cost:** `CLIP` costs 1, a gradient its visible area.
 
@@ -321,7 +321,7 @@ Upper left corner is 0,0 on an x,y plane. Positive X is right, positive Y is dow
 
 No subpixel positioning, antialiasing or DPI scaling planned.
 
-RGB888 semantics for colour, with XRGB8888 for the internal framebuffer.
+RGB888 semantics for color, with XRGB8888 for the internal framebuffer.
 
 ## Rasterization rules
 
@@ -329,8 +329,8 @@ The rasterizer is specified pixel-exactly, so that replay is deterministic and c
 
 - **Lines:** Bresenham, both endpoints drawn. Stated as a formula: with major-axis length `d` and minor-axis length `m`, step `i` (0..d) is at `minor = start + sign * floor((2·i·m + d) / (2·d))`, i.e. nearest pixel, ties away from the start point. The formula lets the rasterizer begin at the first step inside the clip box.
 - **Rectangles:** half-open bounds; an outline is the 1-pixel border of the filled area. Zero width or height draws nothing.
-- **Ellipses:** defined by a bounding rectangle. A pixel is in the filled ellipse when its centre lies inside or on the inscribed ellipse; this is evaluated exactly in integers. The outline is the set of filled pixels at either end of their row, or with the pixel above or below outside the fill. (This replaces "midpoint algorithm", which has no single canonical form for even sizes.)
-- **Polygon fill:** even-odd rule, sampled at pixel centres, with the top-left rule for centres exactly on an edge. Polygons sharing an edge cover each pixel exactly once.
+- **Ellipses:** defined by a bounding rectangle. A pixel is in the filled ellipse when its center lies inside or on the inscribed ellipse; this is evaluated exactly in integers. The outline is the set of filled pixels at either end of their row, or with the pixel above or below outside the fill. (This replaces "midpoint algorithm", which has no single canonical form for even sizes.)
+- **Polygon fill:** even-odd rule, sampled at pixel centers, with the top-left rule for centers exactly on an edge. Polygons sharing an edge cover each pixel exactly once.
 - **Polygon outline:** closed; lines between consecutive points, last to first.
 
 All of these are clipped analytically, so the work per command is bounded by the clip area, not by the coordinates a client sends.
@@ -344,10 +344,10 @@ To keep all rasterizer arithmetic exact in 64-bit integers:
 - Ellipse width/height: 0..16384.
 - Polygon points: 2..4096 (outline), 3..4096 (fill).
 - TEXT: up to 4096 bytes of strict UTF-8 per command.
-- Colours: `0x00RRGGBB`; a non-zero high byte is rejected.
+- Colors: `0x00RRGGBB`; a non-zero high byte is rejected.
 - Per-list defaults (server configurable): 65536 commands, 4 MiB, and a drawing-cost budget of 16 screens of pixels (see "Display list cost budget").
 
-# Window behaviour
+# Window behavior
 
 Windows use outlines to resize. The outline is drawn as part of each frame, not by XOR. Non-resizable windows are not supported at first. The server specifies minimums and maximums, not applications.
 
@@ -362,7 +362,7 @@ Focus is click-to-focus by default, with focus-follows-pointer as an option (`--
 Close sends a close request to the application. If it does not respond within a timeout, the server offers to terminate it. Because lists are retained, a hung application's window keeps drawing.
 
 **The "Not Responding" dialog (`uk_dialog.c`):** closing a window whose client has missed a ping opens a server-drawn dialog instead of sending the close request.
-- **Look:** it's centred on the window and kept on the desktop. It shows a warning sign, "“Title” is not responding. Wait for it, or terminate it?", and **Terminate** and **Wait** buttons, with Wait as the default.
+- **Look:** it's centered on the window and kept on the desktop. It shows a warning sign, "“Title” is not responding. Wait for it, or terminate it?", and **Terminate** and **Wait** buttons, with Wait as the default.
 - **Modal:** while it's up, it takes the pointer and keyboard. Clicks elsewhere do nothing.
 - **Keys:** Return, Escape and W choose Wait; T chooses Terminate. Buttons act on release, as in Motif.
 - **Auto-close:** it closes by itself if the client answers a ping after all, or goes away.
@@ -383,14 +383,14 @@ Each window has a resize frame with corner handles.
 
 Geometry, hit testing and drawing are pure functions of the window state.
 
-- **Frame:** the border is 6 px. It is drawn as a dark outline, a raised bevel, the face colour, and a sunken bevel around the title bar and client area.
+- **Frame:** the border is 6 px. It is drawn as a dark outline, a raised bevel, the face color, and a sunken bevel around the title bar and client area.
 - **Corners:** each corner handle reaches 28 px along each edge and is marked by notches.
 - **Title bar:** 22 px high, with 19 px bevelled buttons:
   - menu: a raised bar;
   - minimize: a small raised square;
   - maximize: a large raised square;
   - close: an X.
-- **Colours:** Indigo Magic-like greys; the focused window's face is light blue-grey.
+- **Colors:** Indigo Magic-like grays; the focused window's face is light blue-gray.
 - **Minimum client size:** 104 × 16. The server enforces it, so the title bar always holds its four buttons.
 
 ### Window management
@@ -411,7 +411,7 @@ Geometry, hit testing and drawing are pure functions of the window state.
 
 ### Shading and shadow (Milestone 2, step 1)
 
-- **Gradients:** title bars have a vertical gradient: blue-grey when focused, grey otherwise. Title-bar buttons, taskbar buttons and the taskbar itself have soft gradients that reverse when pressed. Gradients are exact integer interpolation (`uk_raster_vgradient`), a server drawing tool only; there is no display-list command for them.
+- **Gradients:** title bars have a vertical gradient: blue-gray when focused, gray otherwise. Title-bar buttons, taskbar buttons and the taskbar itself have soft gradients that reverse when pressed. Gradients are exact integer interpolation (`uk_raster_vgradient`), a server drawing tool only; there is no display-list command for them.
 - **Shadow:** a 5 px stippled drop shadow to the right of and below each frame (not for maximized windows). Every other pixel is set to black in a checkerboard aligned to desktop coordinates (`uk_raster_stipple`), so it doesn't shimmer as a window moves, and what lies underneath shows through without blending. The shadow is not part of the window for clicks.
 - **Taskbar drawing order:** the taskbar is drawn after the windows, so their shadows never fall on it.
 
@@ -426,7 +426,7 @@ Pop-up context menus use the same mechanism: the application asks the server to 
 - **Data model:** a menu is a list of items. Each item has an id, a UTF-8 label, the byte offset of its mnemonic letter, optional accelerator text, flags (separator, disabled, check, radio, checked) and an optional submenu. Nesting goes up to 4 levels.
 - **Look:**
   - A bevelled panel with the same stippled shadow as windows.
-  - The highlighted item gets a raised blue-grey gradient.
+  - The highlighted item gets a raised blue-gray gradient.
   - Mnemonics are underlined and accelerators right-aligned. Disabled text is etched.
   - Check boxes are square; radio marks are SGI-style diamonds. Separators are etched lines, and submenus have an arrow.
 - **Placement:** submenus open to the right of their item and flip to the left at the screen edge. Any menu that would run off the bottom moves up.
@@ -502,14 +502,14 @@ The shell also draws the **toolchest** at the top-left of the root window and st
   - Buttons are at most 180 px wide and narrow down as windows are added. Buttons that don't fit are not shown yet.
   - A clock (`HH:MM`, local time) sits on the right. The server redraws it each minute.
 - **Button looks:**
-  - The focused window's button is sunken and blue-grey.
+  - The focused window's button is sunken and blue-gray.
   - A minimized window's button is darker and dimmed, with an outlined window glyph instead of a filled one.
 - **Clicking a button:**
   - a minimized window is restored, raised and focused;
   - the focused window is minimized;
   - any other window is raised and focused.
 - **Overflow:** task buttons shrink down to 64 px. With more windows than fit, as many as fit are shown, followed by a **window list button** (an up arrow).
-  - The button opens a menu of every top-level window in creation order: the focused one marked, minimized ones labelled "(minimized)".
+  - The button opens a menu of every top-level window in creation order: the focused one marked, minimized ones labeled "(minimized)".
   - Choosing one restores it if needed, raises it and focuses it.
   - The menu closes if any window goes away while it's open.
 - **Work area:** the desktop minus the bar. Placement, moving, resizing, size limits and maximizing all keep windows inside it.
@@ -562,16 +562,6 @@ The backends:
 4. **Other OSes** come later, reusing KMS and libinput where available (e.g. FreeBSD).
 5. **Belka**, the author's OS, once its graphics library (libgfx) and basic hardware graphics drivers exist. It is also the likely first target for the STREAMS transport.
    - Belka's display driver (`skld -S`) serves one client over libdisplay: modes, shared buffers presented with damage, a hardware cursor, and an event when a present is shown. `ukdm` (below) logs users in on it and hands the session its connection.
-   - **The Belka backend** (`uk_backend_belka.c`, `-DUKIYOE_BELKA=AUTO|ON|OFF`, the default backend where built):
-     - **Display:** the connection `$DSP_FD` names (ukdm's), else the driver's socket (`$DSP_SOCKET`, else libdisplay's `/var/run/display`, root's). Output 0 is set to its preferred mode, or if the driver refuses it, the mode it has; the desktop takes its size. `DSP_FD` is removed from the environment of the programs the server starts.
-     - **Output:** two of the driver's buffers. `present()` compares the desktop with the buffer not shown row by row, copies the rows that differ, and presents the buffer naming that band as its damage: the driver writes back only the damage's cache lines, so a small change stays cheap. While a present is not yet shown (`DSP_EV_PRESENTED`), `present()` refuses and the server retries. The buffers start all white so the first frame is copied whole.
-     - **Cursor:** the driver's 64 × 64 ARGB hardware cursor, with `uk_cursor`'s images.
-     - **Input:** every `/dev/input/eventN`, grabbed (`EVIOCGRAB`) so keys do not reach the console, scanned again every two seconds; or the devices `$UKIYOE_EVDEV` names, not grabbed (tests). Keys go through the keymap (`uk_keymap_builtin.c`, a US layout with Caps and Num Lock, where xkbcommon is not available) and repeat on the backend's own timer (500 ms, then 30/s); the device's own repeats are ignored. Relative motion, the wheels (120 a notch) and the left, middle and right buttons. Ctrl+Alt+Backspace quits; there are no VTs to switch.
-     - **Polling:** the server polls one descriptor, the driver's; the input devices are read in `dispatch()`, which `poll_ms()` asks for every 8 ms (sooner for a repeat). Belka has no epoll or kqueue yet.
-     - **The driver gone:** the server is asked to quit, which ends the session.
-   - **Without `XDG_RUNTIME_DIR`** (Belka, most BSDs) the socket goes in `/tmp/ukiyoe-UID`. The server makes it mode 0700; server and clients refuse it unless it is a real folder, the user's own and closed to others, so another user cannot make it first and catch connections.
-   - **Building:** `__belka__` (defined by Belka's toolchain) is taken as `__linux__` is for `_GNU_SOURCE` (mlibc follows glibc's feature macros) and `SO_PEERCRED`. Belka has no file seals, so bitmaps go inline. Belka's own build compiles Ukiyo-e from its make files, without the C++ binding.
-   - **Tests:** Belka's `uktest` runs the server on skld's made-up GPU with a FIFO for its keyboard: the private socket folder, `ukiyoe-hello --animate --frames 30` paced by the driver's presents, a second server refused the display, Ctrl+Alt+Backspace ending the server cleanly, and a `--dump` of the display's size that is not blank.
 
 ## Input events
 
@@ -587,7 +577,7 @@ Backends produce:
 ## Frame pacing
 
 A frame is drawn only when the desktop is dirty, and at most once per frame interval (60 Hz by default).
-- **Phase-locking:** the schedule is kept in microseconds. While frames keep coming, each deadline is the previous one plus the interval, so wake-up jitter doesn't accumulate. After an idle period the schedule resynchronises.
+- **Phase-locking:** the schedule is kept in microseconds. While frames keep coming, each deadline is the previous one plus the interval, so wake-up jitter doesn't accumulate. After an idle period the schedule resynchronizes.
 - **Missed frames:** if `present()` fails, the previous desktop stays on screen and the server retries at the next interval.
 
 # Build and bindings
@@ -621,7 +611,7 @@ New features shall not require weakening these architectural constraints.
 
 Done when a demo client opens two windows in the nested backend, and they can be moved, raised, resized, minimized to the taskbar and closed.
 
-1. ✅ Repository skeleton: CMake, directory layout, MIT licence, CI-able test target.
+1. ✅ Repository skeleton: CMake, directory layout, MIT license, CI-able test target.
 2. ✅ Display list format and validator, with the `lk_` builder in `libukiyoe`.
 3. ✅ Software rasterizer for all primitives, with golden-image tests.
 4. ✅ Bitmap font table compiler (BDF input, GNU Unifont) and TEXT rendering, with the fallback-chain lookup in place.
@@ -727,7 +717,7 @@ Steps 1–8 can be tested headless and in the nested backend. Steps 9–10 need 
 - **Separate library:** `libukiyoe-widgets` with the `lkw_` prefix, built only on libukiyoe's public API. Applications that draw for themselves don't carry it. C API with C++11 wrappers.
 - **Scope:** the core widgets, a multi-line text editor and a file selection box.
 - **Client-side drawing:** widgets are drawn by the client into its display list. Menus, including option menus, stay server-drawn through `SET_MENUS` and `POPUP_MENU`.
-- **Look:** the Indigo Magic look of the server's decorations (greys, bevels, gradients), from a shared palette in a public header.
+- **Look:** the Indigo Magic look of the server's decorations (grays, bevels, gradients), from a shared palette in a public header.
 
 **Steps:**
 
@@ -757,13 +747,13 @@ Steps 1–8 can be tested headless and in the nested backend. Steps 9–10 need 
 3. ✅ **Layout and size hints** (protocol 0.8):
    - **Server:** one set of size limits per window (decoration minimum, hints, work area) is used by window creation, border dragging, keyboard Size, Maximize and menu-bar changes.
      - Border dragging moves only the dragged edges and snaps the outline to the resize steps (the nearest step, never past the limits or the desktop).
-     - Limits are per axis: a window pinned on one axis keeps resizing on the other, and its borders show only the matching resize cursor. A window with both axes pinned by its hints is fixed-size: no resize cursor, no dragging, Maximize does nothing, and Size and Maximize are greyed in the window menu.
+     - Limits are per axis: a window pinned on one axis keeps resizing on the other, and its borders show only the matching resize cursor. A window with both axes pinned by its hints is fixed-size: no resize cursor, no dragging, Maximize does nothing, and Size and Maximize are grayed in the window menu.
      - A maximized window fills the work area within its maximum, from the work area's top-left corner. New hints while maximized refit it; hints that make it fixed-size restore it.
      - Keyboard Size moves at least one resize step per key.
    - **Client:** `lk_window_set_size_hints` (C++: `set_size_hints`).
    - **Widget library:**
      - `lkw_hbox_new`, `lkw_vbox_new`, `lkw_grid_new` (auto-flow plus `lkw_grid_attach` with spans), `lkw_fixed_new` with `lkw_fixed_put`, `lkw_spacer_new`.
-     - Per-widget `stretch_x`/`stretch_y`, `align_x`/`align_y` (fill, start, centre, end) and container padding and spacing.
+     - Per-widget `stretch_x`/`stretch_y`, `align_x`/`align_y` (fill, start, center, end) and container padding and spacing.
      - Space is shared deterministically: natural sizes first, extra space by stretch, shortfall taken from (natural − minimum) in proportion, remainder pixels to the first children.
      - Grid columns and rows take their size from single-cell children; spanning children then widen the tracks they cover.
      - The root is a vertical box. Layout runs lazily before drawing and before events are routed, so hit testing always sees current geometry.
@@ -781,7 +771,7 @@ Steps 1–8 can be tested headless and in the nested backend. Steps 9–10 need 
    - **Widget library:** sends its layout's minimum automatically after every layout, plus fixed size for message boxes. Applications can add a maximum or increments.
 4. ✅ **Basic widgets** (`src/widgets/lkw_basic.c`): label, push button, check box, radio group, separator, group box (a titled frame), slider, progress bar, and option menu (a button that opens a server pop-up menu).
    - **Callbacks** (`lkw_callback`) run on user changes only, never on `_set` calls. Strings are copied.
-   - **Label:** several lines, justified start, centre or end.
+   - **Label:** several lines, justified start, center or end.
    - **Push button:** activated by click (release inside), Space, or Return/Escape as the window's default or cancel button. The default button has an outline ring.
    - **Check box and radio group:** sunken indicators, a square with a check mark and a Motif diamond. The radio group is a box with one Tab stop (the selected button); the arrow keys move the selection and wrap.
    - **Separator:** an etched line. **Group box:** an etched frame with its title set into the top edge, laying its children out as a vertical box.
@@ -789,7 +779,7 @@ Steps 1–8 can be tested headless and in the nested backend. Steps 9–10 need 
    - **Option menu:** shows the chosen item and a Motif option indicator. A click or Space opens the items as a server pop-up below it, with the current item marked; Up and Down step through them without the pop-up.
    - **Window menus belong to the library now:** `lkw_window_set_menus` keeps a copy of the application's menus, and pop-ups are added to that set when they open. Item ids from `LKW_MENU_ID_BASE` (0xFF000000) up are the library's; choosing one goes to the widget that opened the pop-up as `LKW_EV_MENU`.
    - **Library and server additions:** `lk_menus_copy`. A menu set whose bar is empty shows no menu bar on the server, so windows without application menus can still have pop-ups. `lkw_container_set_spacing`.
-   - **Tests:** `test_basic` (behaviour of every widget offline and a golden of a small gallery) and `test_lkw_server`, where an option menu's pop-up runs on an in-process server with injected input next to a working application menu bar.
+   - **Tests:** `test_basic` (behavior of every widget offline and a golden of a small gallery) and `test_lkw_server`, where an option menu's pop-up runs on an in-process server with injected input next to a working application menu bar.
 5. ✅ **Text field** (`src/widgets/lkw_text.c`): single line, with:
    - caret and selection (mouse drag, double-click a word, Shift+arrows, Home and End);
    - Ctrl+C, X and V through the server clipboard;
@@ -805,14 +795,14 @@ Steps 1–8 can be tested headless and in the nested backend. Steps 9–10 need 
      - Text input belongs to the focused widget: the field turns it on with its caret when drawn, and the library turns it off when the focus moves or the widget goes. The preedit is drawn underlined at the caret and is not part of the text.
      - Return calls the field's activate callback if it has one, otherwise the window's default button.
      - Library additions: `lkw_painter_clip`/`lkw_painter_restore` (nested clipping), an offline stand-in clipboard, and the app clock for double-click timing (virtual offline).
-   - **Tests:** `test_text_field` (offline behaviour, golden, caret blink) and `test_lkw_text_server` (a toy input method composing into a field on a real server, text input following the focus, copy and paste through the server's clipboard).
+   - **Tests:** `test_text_field` (offline behavior, golden, caret blink) and `test_lkw_text_server` (a toy input method composing into a field on a real server, text input following the focus, copy and paste through the server's clipboard).
 6. ✅ **Scrolling and lists** (`src/widgets/lkw_scroll.c`): Motif-style scrollbar (arrows, trough, thumb), scrolled view (a `CLIP` viewport over a larger child), and list (single or multiple selection, keyboard navigation, scroll to keep the selection visible).
    - **Scrollbar:** 17 px, arrow buttons with triangles, a darker sunken trough and a raised thumb (at least 12 px). Arrows step a line; the trough pages toward the pointer and stops when the thumb reaches it; both repeat after 300 ms, every 50 ms. The thumb drags.
    - **Scrolled view:** children created with the view as parent go into an internal viewport, so they are clipped to it by the ordinary per-widget clipping. Scrollbars appear only when needed (each one shown can make the other necessary). The child gets at least the viewport's size. The natural viewport size is the child's, capped at 400 × 300, or set with `lkw_scrolled_set_natural_size`. `lkw_widget_scroll_into_view` scrolls the nearest scrolled view just enough to show a rectangle.
    - **List:** rows of line height + 4. Single selection: click, drag, arrows. Multiple: Ctrl+click toggles, Shift+click and Shift+arrows extend from the anchor, Ctrl+arrows move the cursor alone, Ctrl+Space toggles. Page Up/Down move by the viewport's rows; the view follows the cursor. Double-click or Return activates. Only rows inside the clip are drawn, so a list's display list stays small however long it is.
    - **Wheel and touchpad scrolling** (protocol 0.9, added after this step):
      - `SCROLL` event: window, client-area position, dx, dy in 1/120 of a wheel notch (dy > 0 toward the end), modifiers, time. It goes to the client area under the pointer, or the window holding the pointer, without changing the focus. Nothing is sent while the server has the pointer (menus, the Not Responding dialog, moving or resizing). Older clients ignore it, as they ignore every event from a newer minor version.
-     - **Backends:** SDL uses the precise wheel amounts (2.0.18 and later) and honours flipped wheels. KMS uses libinput's scroll events: wheels report 1/120 units directly; touchpad and on-button scrolling are scaled by 8 (about 15 units a notch) with remainders kept. The KMS backend now needs libinput 1.19 or later.
+     - **Backends:** SDL uses the precise wheel amounts (2.0.18 and later) and honors flipped wheels. KMS uses libinput's scroll events: wheels report 1/120 units directly; touchpad and on-button scrolling are scaled by 8 (about 15 units a notch) with remainders kept. The KMS backend now needs libinput 1.19 or later.
      - **Client:** `LK_EVENT_POINTER` with `LK_POINTER_SCROLL` and `scroll_x`, `scroll_y`.
      - **Widgets:** `LKW_EV_SCROLL` is offered to the widget under the pointer, then its parents, until one uses it. A scrolled view moves three lines a notch along each axis that has a scrollbar (Shift makes vertical turns horizontal) and otherwise lets an outer view have it; a scrollbar moves three steps a notch. Remainders are kept, so small touchpad amounts add up exactly.
      - **Tests:** wheel cases in `test_scroll` (amounts, remainders, clamping, Shift, scrollbars) and `test_lkw_server` (through the server: over the client area, not over the title bar).
@@ -868,21 +858,21 @@ Steps 1–8 can be tested headless and in the nested backend. Steps 9–10 need 
        - It opens on the given filter, on a directory's files, or on the current directory. `lkw_file_box_get` returns the parts, for example to relabel OK as "Save" or prefill a name.
    - **Tests:** `test_dialog` (offline):
      - message box answers, blocking, wrapping, and a golden of the four kinds;
-     - file box listing, patterns, hidden names, path cleanup, navigation, an unreadable directory, choosing and cancelling, and a golden.
+     - file box listing, patterns, hidden names, path cleanup, navigation, an unreadable directory, choosing and canceling, and a golden.
      - `test_lkw_server` adds a modal box on a real server: a click on the blocked parent focuses the box, and the parent works again once the box is answered.
 9. ✅ **Fonts:** a proportional UI face, prerendered from OFL outline fonts (Noto Sans and/or Roboto).
    - A build-time tool (`ukttfc`) uses FreeType's monochrome hinted rendering to produce 1-bit `.ukf` strikes at a few pixel sizes (e.g. 12, 13 and 16 px), regular and bold, with the fonts' kerning pairs.
    - FreeType is needed only by that tool, never at runtime.
-   - The fonts are vendored with their own `OFL.txt` (or, for an Apache-2.0 Roboto release, its licence) and distributed under it.
+   - The fonts are vendored with their own `OFL.txt` (or, for an Apache-2.0 Roboto release, its license) and distributed under it.
    - Each family is checked for a Reserved Font Name before vendoring. A bitmap rasterization is a Modified Version under the OFL, so if a name is reserved, the strikes must be renamed.
    - The fallback chain becomes UI face, then Unifont (CJK and everything else).
    - Widgets and decorations gain a bold style.
    - **As built:**
      - **The face:** Noto Sans 2.015 (hinted TrueType), regular and bold, at **13 px only**. 12, 13 and 14 px were compared, and 13 px reads best against the 22 px title bar and 20 px menu items. Other sizes are one `ukttfc -s` away, but nothing can select a size yet. Its hinted line metrics give an 18 px line (ascent 14, descent 4), which also holds Unifont's 16 px CJK glyphs. Roboto was not needed.
-     - **Licence check:** Noto Sans's `OFL.txt` declares no Reserved Font Name, so the strikes keep the name. They are a Modified Version under the OFL and ship with its `OFL.txt`. Provenance and hashes are in `third_party/README.md`.
+     - **License check:** Noto Sans's `OFL.txt` declares no Reserved Font Name, so the strikes keep the name. They are a Modified Version under the OFL and ship with its `OFL.txt`. Provenance and hashes are in `third_party/README.md`.
      - **`tools/ukttfc`** (optional; built only when CMake finds FreeType):
        - Renders every BMP character the font maps, private use excepted, to BDF, using FreeType's hinted monochrome rasterizer (2875 glyphs).
-       - Zero-advance glyphs (combining marks) are re-centred on the pen, so the layout centres them over the base.
+       - Zero-advance glyphs (combining marks) are re-centered on the pen, so the layout centers them over the base.
        - FreeType reads only the old `kern` table, so the tool reads the GPOS `kern` feature itself: pair adjustment formats 1 and 2, also behind extension lookups, summed over lookups in order. Pairs are limited to Latin, Greek and Cyrillic letters, digits and punctuation, scaled to the strike and rounded; about 7 000 pairs per face are non-zero at 13 px. Fonts without GPOS fall back to `FT_Get_Kerning`.
        - `ukfontc` compiles the BDF and kerning list as for Unifont.
      - **Kept in the tree:** the strikes live in `fonts/` (BDF and `.kern`), so building needs no FreeType. The `ukiyoe_regenerate_strikes` target rebuilds them, and with FreeType 2.13.3 it reproduces them byte for byte.
@@ -994,7 +984,7 @@ Steps 1–8 can be tested headless and in the nested backend. Steps 9–10 need 
       - `test_gallery` (C++, offline):
         - a golden of the whole gallery;
         - Tab visits every control once in order, Shift+Tab goes back, and the disabled button is skipped until enabled;
-        - each control operated from the keyboard alone, the File menu's Reset, a message box opened by Space that blocks the gallery and answers Cancel to Escape, a message box opened through the binding answered No, and a file box cancelled;
+        - each control operated from the keyboard alone, the File menu's Reset, a message box opened by Space that blocks the gallery and answers Cancel to Escape, a message box opened through the binding answered No, and a file box canceled;
         - the binding: replacing a callback, `on_destroy`, a callback destroying its own widget, one-shot, repeating and self-removing timers, and moving the app.
       - `test_demo` (offline):
         - goldens of Sketch and Notes;
@@ -1118,14 +1108,14 @@ Load time was never the problem; memory was, since the server and every client e
   - Replay: the font hook gets each text's face and size (20 regular, 20 bold, default bold, 16 bold); `FONT` keeps the size and `FONT_SIZE` the face; a NULL from the hook skips the text; without the hook, sizes are ignored.
   - Validator: version 3 rejects `FONT_SIZE`; offered sizes are checked (the error names the right command), 0 is always allowed, and without a list 1–255 pass and 256 fails; a bad command size fails.
   - Cost: size 11 costs as 16 px, 32 px four times as much, and default-size text follows the limits' `default_px`.
-- **`sizes`:** on a server offering 11, 13 and 20 (default 20), a list naming 16 is refused with `UK_DL_E_FONT_SIZE`. One list then draws text at the default, at 11, 13 and 20 by name, and bold at the default, each in its own colour; every line's ink matches the width the client measures for that face and size and fits its line height.
+- **`sizes`:** on a server offering 11, 13 and 20 (default 20), a list naming 16 is refused with `UK_DL_E_FONT_SIZE`. One list then draws text at the default, at 11, 13 and 20 by name, and bold at the default, each in its own color; every line's ink matches the width the client measures for that face and size and fits its line height.
 - **`fuzz`** builds random `FONT_SIZE` commands (any size, or 0) and replays with a hook offering 0, 13 and 20. **`protofuzz`** submits lists with sizes 0, 13, 16 and 200 to a real server.
 - All 36 tests pass in the normal, ASan and clang builds, and the server-backed tests passed 5 repeats in each.
 
 ## Step 4: the CJK face ✅
 
 **As built:**
-- **Source:** Noto Sans CJK JP 2.004, the static Regular and Bold OpenType fonts (Japanese default glyphs, for ideographs that differ by region). Not vendored: `tools/fetch_noto_cjk.cmake` downloads them, pinned by tag and SHA-256, only when regenerating. Their licence is in `third_party/noto-cjk/`.
+- **Source:** Noto Sans CJK JP 2.004, the static Regular and Bold OpenType fonts (Japanese default glyphs, for ideographs that differ by region). Not vendored: `tools/fetch_noto_cjk.cmake` downloads them, pinned by tag and SHA-256, only when regenerating. Their license is in `third_party/noto-cjk/`.
 - **Strikes:** prerendered by `ukttfc` at 11, 13, 16 and 20 px in both weights, with Noto Sans's ascent and descent at each size (read from its BDF), so the two faces share a baseline and line height. 42,220 BMP characters each, as decided: no subsetting.
 - **Storage:** the 16 BDF and kerning files in `fonts/notosanscjk-strikes.tar.xz` (6.0 MB). CMake unpacks it into the build tree and `ukfontc` compiles it, 16 MB of `.ukf` in all. `ukiyoe_regenerate_cjk_strikes` rebuilds the archive with fixed timestamps; run here, it reproduced the committed file byte for byte.
 - **Fallback order** in the server's defaults: Noto Sans, Noto Sans CJK, Unifont; bold Noto Sans and bold Noto Sans CJK first for the bold face. Besides CJK, the many symbols Noto Sans lacks (arrows, circled numbers, ☃) now come at the size from the CJK face, and so does U+FFFD, which stands in for unsupported scripts. Only what neither face has, such as braille, still comes from Unifont at 16 px.
@@ -1136,7 +1126,7 @@ Load time was never the problem; memory was, since the server and every client e
 **Tests:**
 - **`fonts`:** at every size both CJK strikes have 42,220 glyphs and Noto Sans's line metrics; ideographs, kana, the ideographic comma, a fullwidth letter and ☃ advance exactly one em in both weights, within the line height; Hangul is just under an em; braille is not in the face. Through the server's chains: two ideographs are two ems in regular and bold, braille is Unifont's 8 px, an Armenian letter becomes U+FFFD one em wide, and Latin text measures exactly as with Noto Sans alone. The `font_sizes` golden now shows kanji, kana, Hangul, ☃ and braille at each size and weight.
 - **`sizes`:** the real server binary's chains include the CJK face: two ideographs measure two ems at every size, regular and bold.
-- All 36 tests pass in the normal, ASan and clang builds, and the server-backed tests passed 5 repeats in each. An install puts the eight CJK strikes and their licence in `share/ukiyoe/fonts`.
+- All 36 tests pass in the normal, ASan and clang builds, and the server-backed tests passed 5 repeats in each. An install puts the eight CJK strikes and their license in `share/ukiyoe/fonts`.
 
 ## Step 5: widgets and the server's own UI ✅
 
@@ -1170,7 +1160,7 @@ Load time was never the problem; memory was, since the server and every client e
 - **The layout's allow-list** reaches beyond the BMP for scripts and symbols that need no shaping: Linear B, Aegean numbers and ancient symbols (with the Phaistos Disc's mark), Old Italic, Gothic, Deseret, Mathematical Alphanumeric Symbols, U+1F000–U+1FBFF (game symbols, enclosed forms, pictographs, emoji, arrows, legacy computing) and planes 2 and 3 (the CJK extensions). Before, every character outside the BMP became U+FFFD whatever the fonts had.
 - **Variation selectors are skipped** (U+FE00–FE0F, U+E0100–E01EF). As combining marks outside the allow-list, they used to turn their cluster into U+FFFD, so an emoji followed by U+FE0F was drawn as �. No font here has the variants they select.
 - **Emoji** are Unifont's monochrome glyphs, one per code point: ZWJ sequences, skin tone modifiers and flags are not joined.
-- **Documentation.** `fonts/README.md` now describes every face, the fallback chain, what the layout can draw and the licences; `third_party/README.md` records the upper planes' provenance; the README describes the fonts and both regeneration targets.
+- **Documentation.** `fonts/README.md` now describes every face, the fallback chain, what the layout can draw and the licenses; `third_party/README.md` records the upper planes' provenance; the README describes the fonts and both regeneration targets.
 
 **Tests:**
 - **`text`:** a hand-made `.hex` font (8 and 16 pixel cells, a combining mark) compiles to the right metrics, bitmaps and mark. `unifont-upper.ukf` has 65,115 glyphs: Linear B is 8 wide; an emoji, a CJK Extension B ideograph and a variation selector are 16 wide; a plane 1 mark has no advance; private use is absent. Chained after the BMP font, an emoji with U+FE0F and an ideograph with U+E0100 measure as the base alone, Phoenician (right-to-left) is U+FFFD, and Extension B plus a mathematical bold A measure 24.
@@ -1299,7 +1289,7 @@ Load time was never the problem; memory was, since the server and every client e
   - **Covering:** a window dragged over the panel takes the click there.
   - **End to end:** the gallery, started from the Applications menu, connects through `UKIYOE_DISPLAY` and passes its self-test.
   - **Reloading:** picks up a new button; a broken file keeps the menus.
-  - **Log Out:** cancelled with a click and with Escape, then confirmed with Return, which ends the server's loop. The `toolchest_quit_20` golden shows the dialog at 20 px.
+  - **Log Out:** canceled with a click and with Escape, then confirmed with Return, which ends the server's loop. The `toolchest_quit_20` golden shows the dialog at 20 px.
   - **Turned off:** nothing is drawn and Alt+F1 does nothing.
 - The existing goldens are unchanged. Servers built from `uk_server_config` have no toolchest unless they ask for one, so the window positions in earlier tests stay as they were.
 - All 40 tests pass in the normal, ASan and clang builds; the server-backed tests, `spawn`, `chestrc` and `toolchest` passed 5 repeats in each.
@@ -1357,7 +1347,7 @@ Load time was never the problem; memory was, since the server and every client e
   - `ukd_file_kind_of` follows links and also reports whether the path is a link, for the badge.
 - **The default types:** Folder (opened with `ukiyoe-files`), Program (any executable), Text (opened with `ukiyoe-demo`), Image, Archive, Special file and Document. The demo now takes a file to open in Notes.
 - **Icons (`ukd_icons`):** eight original pictures (folder, document, text, image, program, archive, empty and full trash) at 32 and 16 px, plus a link badge at 11 and 7 px.
-  - They are character bitmaps in the source, one character per pixel and a palette of named colours, so they can be read and changed in place.
+  - They are character bitmaps in the source, one character per pixel and a palette of named colors, so they can be read and changed in place.
   - `ukd_icon_paint` fills the pixels and mask that `lkw_image_new` takes.
 - **`ukiyoe-open`:**
   - `ukiyoe-open [--filetypes PATH] FILE...` makes each path absolute (the command runs in the home folder), finds its type and starts the command detached.
@@ -1442,7 +1432,7 @@ Load time was never the problem; memory was, since the server and every client e
     - An answer can hold for the rest. Copying an item onto itself keeps both without asking; moving it onto itself does nothing.
   - Copying or moving a folder into itself is refused.
   - **Errors** never stop a job: each is kept as "path: reason" (100 kept, all counted) and marks its item as not done.
-  - **Cancelling** removes the file being copied; what was finished stays.
+  - **Canceling** removes the file being copied; what was finished stays.
   - **Results:** each path's final place, so the caller can select what was pasted.
 - **The Trash** is the freedesktop.org one in the home folder: `$XDG_DATA_HOME/Trash` (`~/.local/share/Trash`), `files/` and `info/NAME.trashinfo`, made `0700` when needed.
   - Each item first reserves its `.trashinfo` with `O_EXCL`, under a free name ("notes.txt", "notes.txt.2"...). The file holds the path, escaped as a URL, and the local deletion time. Then the item is renamed into `files/`.
@@ -1481,7 +1471,7 @@ Load time was never the problem; memory was, since the server and every client e
   - **Copy names.**
   - **A tree copied faithfully in 16 KB steps,** with progress that never goes back: contents, modes, a read-only folder, a link, a fifo and times.
   - **Each clash answer,** for one item and for all; copying onto itself; Duplicate of a folder; replacing a folder with a file and the reverse; refusing to copy into itself or to replace the folder holding the item; a missing source; bad arguments.
-  - **Cancelling and errors:** cancelling or freeing mid-file removes the partial file; cancelling while a clash is asked; an unreadable file among readable ones.
+  - **Canceling and errors:** canceling or freeing mid-file removes the partial file; canceling while a clash is asked; an unreadable file among readable ones.
   - **Moving and deleting:** moving several items, onto itself, into itself, and replacing a non-empty folder; deleting with a read-only folder, and deleting a missing item.
   - **The Trash:** its path from `XDG_DATA_HOME` or `HOME`; free names; the `.trashinfo` contents; listing; restoring to the same place, to a taken name (Keep Both) and into a removed folder; an item without information; malformed information; refusing the Trash itself.
   - **A second file system** where one is found (`/dev/shm` here): the Trash refuses it; a tree moved there by copy and delete matches the original; a move back with an unreadable file keeps the original.
@@ -1500,7 +1490,7 @@ Load time was never the problem; memory was, since the server and every client e
     - the Trash made again after being removed.
   - **Delete Permanently** from a folder.
   - **On the second file system:** the question with No and with Yes, and a mixed selection.
-  - **Progress:** a copy finished on the first tick; another operation refused meanwhile; the progress window at 500 ms, cancelled with Escape; quitting during an operation (leaks checked under ASan).
+  - **Progress:** a copy finished on the first tick; another operation refused meanwhile; the progress window at 500 ms, canceled with Escape; quitting during an operation (leaks checked under ASan).
   - **Goldens:** `files_clash`, `files_rename`, `files_trash` and `files_progress`.
 - **`gallery`** checks the C++ clipboard binding.
 - All 46 tests pass in the normal, ASan and clang builds; the server-backed tests and the files, filetypes and fileops tests passed 5 repeats in each.
@@ -1518,13 +1508,13 @@ Load time was never the problem; memory was, since the server and every client e
   - the file manager: moving around, its keys, Cut and Paste, clashes, progress, the Trash and `ukiyoe-open`;
   - the full `chestrc` and `filetypes` references, with examples;
   - the environment and the installed files.
-- **The installed files** are unchanged: the six programs, `share/ukiyoe/chestrc` and `filetypes`, the fonts and their licences, the libraries and the headers. They are now checked by a test.
+- **The installed files** are unchanged: the six programs, `share/ukiyoe/chestrc` and `filetypes`, the fonts and their licenses, the libraries and the headers. They are now checked by a test.
 - The README points to the guide and mentions the new menus and `PATH`.
 
 **Tests:**
 - **`chestrc`:** the default file's new menus, items, commands and mnemonics, and that it has exactly 12 actions.
 - **`spawn`:** the real server, started by its build path, runs `command -v ukiyoe-gallery`, and it names the gallery in the build folder.
-- **`install`** (new, a CMake script) installs into a fresh prefix. It checks that the programs, defaults, fonts, licences and headers are there, that the installed defaults equal `data/`, and that the installed server accepts the installed `chestrc`.
+- **`install`** (new, a CMake script) installs into a fresh prefix. It checks that the programs, defaults, fonts, licenses and headers are there, that the installed defaults equal `data/`, and that the installed server accepts the installed `chestrc`.
 - All 47 tests pass in the normal, ASan and clang builds; the server-backed tests and the files, filetypes and fileops tests passed 5 repeats in each.
 
 # Release 0.1.0
@@ -1537,7 +1527,7 @@ Load time was never the problem; memory was, since the server and every client e
   - `site/` is the web site: the pages, with the tarball and its checksum beside them.
   - `--test` unpacks the tarball, builds it in a temporary folder and runs its tests.
 - **The HTML documentation** (`tools/site/mkdocs.py`), in the style of a small project's home page: one narrow column on warm white, the title in a bar of the desktop's indigo, dotted rules under sections, notes in lavender boxes, 16 px icons before entries, and a "See also" line at the foot.
-  - `index.html` comes from `docs/site/index.html.in`: what Ukiyo-e is, the download with its date, size and checksum, the build requirements, the documentation, screenshots and the licences.
+  - `index.html` comes from `docs/site/index.html.in`: what Ukiyo-e is, the download with its date, size and checksum, the build requirements, the documentation, screenshots and the licenses.
   - `desktop.html`, `widgets.html` and `building.html` are converted from `docs/DESKTOP.md`, `docs/WIDGETS.md` and the README. A small converter of its own (only Python's standard library) covers what the guides use: headings with GitHub's ids, paragraphs, nested lists, tables, fenced code, inline code, emphasis and links. Each page lists its sections at the top.
   - Links between the guides become links between the pages; links to other source files become plain text, since the pages are also installed without the sources. Every link between pages, anchor included, is checked, and a broken one fails the build of the pages.
   - `changes.txt` and `license.txt` are copies of `CHANGES` and `LICENSE`.
@@ -1553,26 +1543,210 @@ Load time was never the problem; memory was, since the server and every client e
 - `tools/release.sh --test` built the tarball from scratch, and all its tests passed there.
 - All 48 tests pass in the normal, ASan and clang builds.
 
+# Milestone 6: the terminal and manual pages
+
+**Done when:**
+- `ukiyoe-term`, a terminal in the spirit of IRIX's `winterm`, runs shells and full-screen programs well enough for daily use;
+- its colors, size and shell are set in a configuration file;
+- its pty layer builds on the Unixes Ukiyo-e aims at, old System V and BSD included;
+- every program and file format has a manual page.
+
+**Decisions:**
+- **The pty is an interface, `src/term/ukt_pty.h`**, holding everything the terminal needs from the system: spawn a program on a pty, the master descriptor, resize, reap, close.
+  - `ukt_pty_unix.c` is the Unix implementation. A system unlike Unix (Belka OS) can supply its own file through the CMake cache variable `UKIYOE_PTY_SOURCE`; nothing else in the terminal touches the system.
+  - It knows four ways of opening a pty and builds in those the system has, tried in order: XSI `posix_openpt`, the SVR4 clone device `/dev/ptmx`, BSD `openpty`, and the old `/dev/ptyXY` pairs. CMake finds `posix_openpt`, `grantpt`/`ptsname`, `openpty` (in `pty.h`, `util.h` or `libutil.h`, linking `-lutil` when needed) and `stropts.h`.
+  - On a STREAMS system the slave gets `ptem`, `ldterm` and `ttcompat` pushed when it has no line discipline yet.
+  - The controlling terminal is taken with `TIOCSCTTY` where it exists, otherwise by the System V rule of opening the tty after `setsid`.
+  - Programs start with `fork` and `execve` (no `posix_spawn`, which older systems lack). The program is found on `PATH` before the fork, and the child makes only async-signal-safe calls. An exec failure comes back to the parent over a close-on-exec pipe, so `ukt_pty_spawn` returns `ENOENT` or `EACCES` itself.
+- **The screen is separate from the window.** `ukt_screen` is a VT parser and cell grid with no drawing and no system calls: bytes in, cells and replies out. It is tested without a server or a pty.
+- **What is emulated** is what programs expect of `xterm-256color`, without the mouse protocols: the mouse always selects, as in `winterm`.
+- **Text uses a monospace face in the server** (`LK_FACE_MONO`, GNU Unifont by default), so the terminal sends text runs, not pixels. Bold is drawn twice a pixel apart, which keeps the cell width.
+- **`termrc` is a flat "name value" file**, read over the built-in defaults: the installed one first, then the user's. Each file names only what it changes.
+- **The manual pages use the classic `-man` macros** (not `mdoc`), so they format with IRIX, Solaris and BSD `man` as well as groff and mandoc.
+
+## Step 1: the terminal, termrc and manual pages ✅
+
+**As built:**
+- **Monospace faces:**
+  - `LK_FACE_MONO` and `LK_FACE_MONO_BOLD`, in display list format 5; a format-4 list with them is invalid.
+  - The server's `--mono-font PATH` (repeatable) gives the chain, by default `unifont.ukf` and `unifont-upper.ukf`. The welcome message (protocol 0.15) carries its line height and paths, so `lk_text_width` measures it like the server.
+  - `lk_mono_cell` gives the cell size. A server without mono fonts uses its default size's regular chain.
+- **`lkw_watch_add`, `lkw_watch_set_events`, `lkw_watch_remove`:** descriptors polled together with the server connection by `lkw_app_step`. **`lkw_window_has_focus`.**
+- **`lk_window_set_menu_keys_to_client`** (protocol 0.16, `UK_REQ_SET_KEYS`) and its `lkw_` form: F10 and Alt+mnemonic go to the window as keys instead of opening its menu bar; accelerators still work. The terminal uses it, so `mc` gets F10 and the shell gets Alt+E. With an older server the call does nothing.
+- **`src/term/ukt_pty_unix.c`:** as decided above. The child sets `IUTF8` where it exists and the erase character `termrc` asks for. Sizes go through `TIOCSWINSZ` on the master, or on a transient open of the slave where the master refuses it. A program that is still running when its window closes is reaped later, never waited on.
+- **`src/term/ukt_screen.c`:**
+  - C0 controls, ESC and CSI sequences: cursor movement, erase, insert and delete, scrolling regions, tab stops, save and restore, the DEC modes (origin, autowrap, cursor keys, keypad, bracketed paste, the alternate screens 47, 1047 and 1049, cursor visibility, reverse video), `DECSTR` and `RIS`.
+  - SGR with 16, 256 and RGB colors; the DEC line drawing set; OSC 0/1/2 titles; OSC 10/11 color queries; the DA, DA2 and DSR replies.
+  - Wide characters by a table of East Asian ranges, and combining marks stacked on the previous cell.
+  - The scrollback is a ring of the lines scrolled off the top of the main screen. A resize keeps the bottom lines, or on the alternate screen keeps the main screen's cursor.
+  - `ukt_screen_key` encodes keys as xterm does: cursor and keypad modes, modifiers, Alt as Escape, Ctrl+letters. `ukt_screen_paste` turns newlines into CR and, in bracketed mode, wraps the paste and drops any Escape in it, so a paste cannot end the brackets early.
+- **`src/term/ukt_config.c`** reads `termrc`: the colors (`#RGB`, `#RRGGBB`, `rgb:`, and names including `indigo` and `cream`), the 16-color palette, size, scrollback, shell, login shell, `TERM`, Backspace and bell. Errors and warnings carry line numbers and skip only their line. `data/termrc` is the installed default and spells out every default.
+- **`ukiyoe-term`:**
+  - It reads the settings, then the user's file or `--config`, then `-fg`, `-bg` and `-cr`; `--geometry`, `--title`, `--login` and `-e` set the rest.
+  - One process holds every window. A window draws runs of like cells in the mono faces, with a block cursor that becomes an outline without the focus, a scrollbar, and a 120 ms flash for the bell.
+  - Shift+Page Up/Down/Home/End and the wheel scroll back. Drag, double- and triple-click select, and the selection is copied on release; the middle button pastes and the right button opens Edit.
+  - Menus: Shell (New Window, Close), Edit (Copy, Paste, Select All, Clear Scrollback) and Options (Reload Settings, which recolors every window, and Reset Terminal), with Ctrl+Shift accelerators.
+  - A program that cannot start is reported on the screen, and the window closes when its program ends.
+- **The default `chestrc`** has "Open Unix Shell" in Desktop and "Terminal" in Applications.
+- **Manual pages** in `man/`: `ukiyoe(1)`, `ukiyoe-files(1)`, `ukiyoe-open(1)`, `ukiyoe-term(1)`, `ukiyoe-demo(1)` (with `ukiyoe-gallery` and `ukiyoe-hello` as `.so` links), `libukiyoe(3)`, `libukiyoe-widgets(3)`, `ukiyoe-chestrc(5)`, `ukiyoe-filetypes(5)` and `ukiyoe-termrc(5)`. They are installed into `share/man`.
+  - `tools/site/man2html.py` converts the macros the pages use into HTML pages. Their references become links, and the project page lists them by section.
+- **Docs:** the desktop guide has a terminal section and a `termrc` reference; the widget guide covers watches, focus, the mono faces and the menu keys; the README, `CHANGES` and the installed-files table list the terminal and the pages.
+
+**Tests:**
+- **`term`** (new): the screen (printing, wrapping, scrolling regions, erase, insert and delete, SGR, the 256-color and RGB forms, the alternate screen, scrollback and resize, wide characters, combining marks, line drawing, replies, titles), the key encodings, `termrc` parsing (and that `data/termrc` equals the built-in defaults), and real ptys by every method this build has. On those ptys it runs `cat` with the erase character, `SIGWINCH` on resize, hang-up and reaping, `ENOENT` and `EACCES` from spawn, and a login shell's `-sh`.
+- **`term_e2e`** (new): `ukiyoe-term --selftest` against a headless server. It covers the title; `stty size`, `TERM` and the display list (mono font, background, a red run); typing with Backspace; resizing; double-click selection; Reload Settings with a temporary `termrc`; the bell; and closing.
+- **`manpages`** (new, with mandoc or groff): every page formats without a warning and its `.TH` names its file.
+- **`appmenu`:** with the menu keys given to the client, F10, Alt+E and the following letter arrive as keys while accelerators still fire, and giving them back restores the menu bar. Bad `SET_KEYS` flags are `BAD_VALUE`, and the protocol fuzzer sends `SET_KEYS` too.
+- **`raster`, `sizes`, `text`:** the mono faces in format 5 and not in format 4, the 8 by 16 cell and wide characters at two cells, the fallback without mono fonts, and emboldening.
+- **`lkw_server`:** a pipe watch delivers data, pauses, sees the end of file and removes itself.
+- **`chestrc`:** the default file's new items (14 actions).
+- **`install`:** also `ukiyoe-term`, `termrc` (equal to `data/termrc` and accepted by the installed `ukiyoe-term --check`) and every manual page.
+- **`docs`:** the site now includes the manual pages, and their links are checked.
+- **The selftest's resize** goes through the server, with fixed size hints, and waits for the new size to arrive. A client-side `lkw_window_resize` was undone by the server's own CONFIGURE, which failed under ASan.
+- All 51 tests pass in the normal, ASan and clang builds; the 26 server-backed tests (`term`, `term_e2e` and `appmenu` among them) passed 5 repeats in each.
+
 ## Open items
 
 - **Non-Linux builds.** The transport and server use POSIX plus `flock`, `SCM_RIGHTS` and peer credentials. They should build on the BSDs and macOS, but have only been built and tested on Linux.
 - **Font sizes and a CJK face:** done in Milestone 4.
 - **Desktop shell: toolchest and file manager:** done in Milestone 5.
+- **The terminal's next steps:** mouse reporting for programs that ask, a font size choice (a second mono size), Find in the scrollback, and testing the pty methods on a System V and a BSD machine.
 - **Drag and drop** between windows needs a protocol of its own; the file manager would be its first user.
 - **Cross-compiling.** `ukfontc` and `ukunigen` must then be built for the build host.
 
-# ukdm: the display manager on Belka
+# ukdm: the display manager
+
+ukdm was written for Belka first; the Linux platform followed (below). Since then the greeter, input, settings and session code are shared, and each platform supplies the `plat_` functions of `src/dm/ukdm.h` (`ukdm_belka.c`, `ukdm_linux.c`), with the login check in `ukdm_auth_shadow.c` or `ukdm_auth_pam.c`.
+
+## On Belka
 
 **As built** (`src/dm/`, `-DUKIYOE_UKDM=AUTO|ON|OFF`, built when Belka's libdisplay, `<sys/input.h>` and `crypt` are found):
 - **The driver.** `ukdm` starts `skld -S -p SOCKET` (the `driver` and `socket` settings), on a socket only root may use, and connects with libdisplay. If the driver ends, the session is ended and the driver started again, no sooner than five seconds after its last start. A driver that does not answer for ten seconds is stopped and started again.
 - **The greeter** (`ukdm_greet.c`) draws through libdisplay alone, with no Ukiyo-e server: a bevelled panel with the host's name, a login and a password field (shown as stars) and a message line, on a slate-blue background. Text is misc-fixed 8x13 (`third_party/misc-fixed`), doubled on a screen 1400 lines or taller. It keeps the output's current mode, draws into the buffer not shown (whole the first time each buffer is used, then the panel alone as damage), and draws again only once the last present is shown. The hardware cursor is an arrow.
-- **Input** (`ukdm_input.c`): every `/dev/input/eventN`, grabbed (`EVIOCGRAB`) so keys do not reach the console, scanned again every two seconds for new devices. Before it grabs a device, ukdm revokes every other open of it (Belka's `EVIOCREVOKEALL`, the superuser's): Belka gives each open its own queue, so a process left from a session could otherwise read the next login. While a session runs the devices are its user's (owner, mode 0600), and new ones are given each second; after it they are root's again. Keys are a US keyboard's with Shift and Caps Lock; Tab, Enter or a click moves between fields, Escape or Control-U clears one, Enter on the password logs in. Relative motion moves the cursor. `-i DEVICE` reads FIFOs of evdev records instead, for tests.
+- **Input** (`ukdm_input.c`): every `/dev/input/eventN`, grabbed (`EVIOCGRAB`) so keys do not reach the console, scanned again every two seconds for new devices. Keys are a US keyboard's with Shift and Caps Lock; Tab, Enter or a click moves between fields, Escape or Control-U clears one, Enter on the password logs in. Relative motion moves the cursor. `-i DEVICE` reads FIFOs of evdev records instead, for tests.
 - **Logins** are checked with `getpwnam`, `getspnam` and `crypt`; an unknown user is checked against a dummy hash, so the time taken does not tell whether the user exists. Expired accounts and passwords that must be changed are refused with a message. Logins and failures go to syslog (`LOG_AUTH`), and to standard error with `-f`.
 - **The session** is the user's `~/.session` if executable (run through `/bin/sh` if `execve` says `ENOEXEC`, as Belka's kernel runs ELF only), else the `session` setting through `/bin/sh -c` (`exec ukiyoe` by default). It runs in a session of its own (`setsid`), with the user's groups, gid and uid (and a check that root cannot be regained), in the home folder, with `HOME`, `USER`, `LOGNAME`, `SHELL` and `PATH` set, output in `~/.session-errors`. The greeter's buffers are freed and the input let go first; ukdm's driver connection is handed over as descriptor 3, named by `DSP_FD` (libdisplay's `dsp_open(NULL)` takes it), and no other descriptor stays open. As the driver takes one client, no other process can take the display while the session runs.
 - **After the session:** when its first process ends, the rest of its process group gets `SIGTERM`, then `SIGKILL`, ukdm connects again and the greeter shows. A session with nothing to run (exit 126) brings the greeter back with "No session to start".
 - **Configuration:** `${sysconfdir}/ukdm.conf`, `key = value` lines: `driver`, `socket`, `session`, `path`, `log` (the driver's output). Without `-f`, ukdm goes into the background and writes `${localstatedir}/run/ukdm.pid`. `SIGTERM`, `SIGINT` or `SIGHUP` end the session, the driver and ukdm.
 
-**Tests:** Belka's `dmtest` runs `ukdm -f -i FIFO` with the fake driver (`skld -S -F`): a wrong password is refused and logged; the right one starts a `~/.session` script that checks it runs as the user, in their home, with descriptor 3 named by `DSP_FD` and nothing else open, in a session of its own, and presents a buffer on the display it was handed; a second connection to the driver is refused meanwhile; after the session the greeter refuses an unknown user; `SIGTERM` ends ukdm and the driver, whose socket goes. It passes on Belka in QEMU, and logins work on real hardware (an Intel Skylake NUC). A second login's session is `ukiyoe` itself: it takes the display, runs `ukiyoe-hello`'s frames, reads the keyboard after ukdm, and ends with Ctrl+Alt+Backspace, after which the greeter is back, and checks the keyboard is the user's during the session and root's after.
+**Tests:** Belka's `dmtest` runs `ukdm -f -i FIFO` with the fake driver (`skld -S -F`): a wrong password is refused and logged; the right one starts a `~/.session` script that checks it runs as the user, in their home, with descriptor 3 named by `DSP_FD` and nothing else open, in a session of its own, and presents a buffer on the display it was handed; a second connection to the driver is refused meanwhile; after the session the greeter refuses an unknown user; `SIGTERM` ends ukdm and the driver, whose socket goes. It passes on Belka in QEMU, and logins work on real hardware (an Intel Skylake NUC).
+
+## The Linux platform ✅
+
+**Decisions:**
+- **The greeter is unchanged on Linux.** `src/dm/linux/display.h` declares the part of Belka's libdisplay that `ukdm_greet.c` uses, with the same names and structures, and `ukdm_kms.c` implements it over KMS. The greeter, its pacing on "presented" events and its damage all work as they do on Belka.
+- **The display is handed over by letting it go**, not by passing a descriptor. There is no driver process to hold the connection: ukdm is the card's DRM master while the greeter shows, and closes the card before the session starts, so the session's `ukiyoe --backend kms` becomes master. With logind it does so through `TakeDevice`; directly, as the first opener.
+- **PAM where it is found.** `pam_systemd` is the only supported way to register a logind session, and logind is how a non-root `ukiyoe` gets the GPU and input, switches VTs, and has its processes ended at logout. The session is opened in the session's own process, still root, which then forks the user's program and stays to close the session. That way logind's session leader is that process, not ukdm. Without PAM, the shadow check is used and `ukiyoe` falls back to direct device access (the `video` and `input` groups).
+- **One VT, 7 by default.** ukdm activates it, sets `KD_GRAPHICS`, and gives the session the same VT and seat (`PAM_TTY`, `XDG_VTNR`, `XDG_SEAT`). It sets `KD_GRAPHICS` again each time the greeter returns, since logind restores text mode when a session releases the VT, and sets `KD_TEXT` when ukdm stops.
+
+**As built:**
+- **`ukdm_kms.c`:**
+  - It picks the card in `card`, or else the first `/dev/dri/cardN` with a connected output. It needs dumb buffers and takes DRM master, failing with `EBUSY` if someone else holds it.
+  - One output: the first connected connector, on its encoder's CRTC or a free one it allows. Its modes are listed, and the CRTC's mode is marked current (or the preferred mode when nothing is shown).
+  - Buffers are mapped XRGB8888 dumb buffers with framebuffers. The first present sets the mode; later ones flip with an event. Where a flip is refused, the mode is set again and the damage passed with `drmModeDirtyFB`.
+  - `dsp_fd` is an epoll descriptor holding the card and an eventfd. The eventfd stands in for the flip event when there was no flip, so the greeter always hears that its present is shown.
+  - The cursor is a 64 by 64 ARGB dumb buffer on the CRTC (`SetCursor2`, else `SetCursor`), applied once the mode is set.
+- **`ukdm_linux.c`:** the `card`, `vt` and `seat` settings; the VT taken; a connection retried every two seconds, logged once (with "another program has it" for `EBUSY`). In the session's child, the card's descriptors and the VT are closed without touching the card (`dsp_detach`), and `XDG_SEAT` and `XDG_VTNR` are set.
+- **`ukdm_auth_pam.c`:**
+  - The `ukdm` service. Its conversation answers a visible prompt with the login and a hidden one with the password, and shows PAM's messages in the greeter.
+  - `PAM_TTY` and the `XDG_SEAT`, `XDG_VTNR`, `XDG_SESSION_CLASS=user`, `XDG_SESSION_TYPE=unspecified` and `XDG_SESSION_DESKTOP=ukiyoe` variables go to `pam_systemd`.
+  - `pam_acct_mgmt` refuses expired accounts and passwords that must be changed, with the same messages as the shadow check.
+  - `pam_setcred` and `pam_open_session` run in the session's process; their environment (`XDG_SESSION_ID`, `XDG_RUNTIME_DIR`, ...) is added to the session's. ukdm drops its copy of the handle with `PAM_DATA_SILENT`.
+  - `data/ukdm.pam`, installed as `/etc/pam.d/ukdm`, includes `login`'s stacks.
+- **Build:** `UKDM_PLATFORM` is `belka` when Belka's libdisplay is found, else `linux` with libdrm, `<linux/vt.h>`, `<linux/input.h>` and crypt. `-DUKIYOE_UKDM_PAM=AUTO|ON|OFF` controls PAM. The shared greeter and input are a static library, `ukdm_core`, which the test links too. `ukdm_input.c` takes `<linux/input.h>` on Linux.
+- **The man page** moved to `man/ukdm.8` and is written in the `-man` macros like the others, so the lint test and the site cover it; it describes both platforms.
+
+**Review fixes, for both platforms:**
+- **`XDG_RUNTIME_DIR`:** the session had none, and Ukiyo-e's socket lives there, so `exec ukiyoe` could not have listened. It is now PAM's, or else `runtime/UID` (the `runtime` setting: `/var/run/user` on Belka, `/run/user` on Linux), made 0700 and owned by the user. A folder that is a link or someone else's is refused.
+- **The dummy hash** for unknown users was a fixed `$sha1$` hash. That method is Belka's; libxcrypt on Linux refuses it at once, which would tell whether a user exists. The dummy is now root's own hash, so it takes the method and cost real accounts take.
+- **Input:** `input_read` dropped keys beyond its limit while taking their records off the device. It now reads no more records than there is room for keys and leaves the rest.
+- **The session's descriptors:** they were closed only up to 63; now up to `_SC_OPEN_MAX`, and syslog's socket is closed too.
+- **Settings:** a `#` anywhere ended the line, so a value could not hold one. Now a comment starts at a `#` after a blank. Over-long lines are an error, where they used to be split into two. A bad value is reported as such rather than as "too long".
+- **The daemon** sets `umask(022)` and moves to `/`.
+- **`-n`** checks the settings and **`-p`** shows the display ukdm would use. Neither needs root.
+
+**Tests:**
+- **`ukdm`** (new, Linux builds): `ukdm_core` on a display made in memory behind `linux/display.h`, with evdev records written to a FIFO as `-i` reads them. It covers:
+  - the first present whole, no other until "presented", the other buffer whole, then the panel alone as damage;
+  - the desk, the panel, the host's name and the message drawn;
+  - keys typed with Shift, Caps Lock, Backspace, Ctrl+U, Escape, Tab, Shift+Tab and Enter;
+  - stars for the password, and the password limit;
+  - a click focusing a field, and the pointer kept on the screen;
+  - a burst of keys read in parts without loss, and the device's end;
+  - scale 2 at 1440 lines;
+  - closing (buffers freed, cursor hidden, password wiped).
+  It also runs `ukdm`: `-n` on `data/ukdm.conf` and on a file with errors (line numbers, a comment after a value), refusing to run without root, and usage.
+- **`manpages`** now covers section 8.
+- The PAM version was compiled and linked with `-Werror` against PAM's headers. Neither it nor the KMS path has been run: this machine has no root and no connected display, and `ukdm -p` reports that no card has a connected output.
+- All 52 tests pass in the normal, ASan and clang builds.
+
+## The Belka backend ✅
+
+**As built** (`src/server/uk_backend_belka.c`, `-DUKIYOE_BELKA=AUTO|ON|OFF`, built when Belka's libdisplay and `<sys/input.h>` are found; `uk_backend_belka_none.c` otherwise):
+- **Output:**
+  - libdisplay on the connection ukdm hands the session (`DSP_FD`), or else the driver's socket (`DSP_SOCKET`, else libdisplay's default).
+  - The first output in its preferred mode, or else its current one. `DSP_FD` is unset once taken; uk_spawn closes descriptor 3 in programs anyway.
+  - Two scanout buffers. A present copies only the rows that differ from that buffer's last frame and names that band as the damage, since the driver writes back only the damage's cache lines.
+  - One frame in flight until "presented". If the driver refuses a present (`EINVAL`/`EBUSY`), the rows copied stay in that buffer's damage for the next try (a review fix: before, they were lost, and the next present named a token row).
+  - The driver's hardware cursor.
+- **Input:**
+  - Every `/dev/input/eventN`, grabbed, looked for again every two seconds; or `UKIYOE_EVDEV`'s files, not grabbed.
+  - Keys repeat in the backend (500 ms, then 30 a second), ignoring the device's own repeats. The wheels give 120 per notch, down positive, as KMS's do. Ctrl+Alt+Backspace quits.
+  - The driver going away asks the server to quit.
+- **`uk_keymap_builtin.c`:** `uk_keymap.h` without xkbcommon: a US layout, Shift, Caps Lock, Num Lock and the keypad, with no text while Ctrl, Alt or Super is held, and no dead keys. Built with the Belka backend when xkbcommon is not found.
+- **The socket without `XDG_RUNTIME_DIR`:** `/tmp/ukiyoe-UID`. The server makes it with mode 0700, and server and clients refuse it unless it is a folder of the user's own, closed to others.
+- **Portability:**
+  - `__belka__` takes `_GNU_SOURCE` and `SO_PEERCRED` as `__linux__` does, and evdev codes come from `<sys/input-event-codes.h>`.
+  - lk_display builds without sealed memfds.
+  - `--backend belka` is the default where it is built.
+
+**Tests:**
+- **`keymap_builtin`** (new, Linux builds): the built-in keymap against Linux's evdev codes, which are Belka's. It covers text, HID usages, Shift on both sides, Caps Lock with and without Shift, no text for Enter, Tab, Backspace and Escape or with Ctrl, Alt or Super held, the keypad with and without Num Lock, reset, and another layout refused.
+- The Belka sources (`uk_backend_belka.c`, the keymap, `main.c`, the transport, lk_display, the server, lkw_app, the demo) compile with `-Werror` as `__belka__` against stand-in headers made from `src/dm/linux/display.h`. They have not been built or run on Belka.
+- The socket fallback was tried by hand: a headless server made `/tmp/ukiyoe-UID` with mode 0700 and `ukiyoe-term --selftest` connected through it; with the folder at 0755, the server refused to start.
+- All tests pass in the normal, ASan and clang builds.
+
+## ukdm hands over the input devices (Belka) ✅
+
+**Decisions:**
+- **Ownership, not descriptors.** The backend opens `/dev/input/event*` itself, as it does for devices plugged in later. So ukdm makes the devices the user's (mode 0600) for the session, rather than passing open descriptors.
+- **Stateless.** Taken back means root's, mode 0600, whatever they were. Nothing is remembered, so ukdm does the same when it starts, and mends devices that a ukdm that died mid-session left with a user.
+- **Revoke before reading.** Taking ownership back does not close what the session opened, and Ukiyo-e's programs leave the session's process group. Before the greeter opens the devices, every open of them is revoked with `revoke(2)`. Otherwise a program left behind could read the next login or keep a device grabbed, so that the greeter cannot grab it. Where there is no `revoke`, ukdm says so once.
+- **The platform decides.** `plat_devices()` gives the folder on Belka, and NULL on Linux, where logind (with PAM) or the `input` group does this. With `-i` (a test's devices) nothing is handed over.
+
+**As built:**
+- `src/dm/ukdm_devices.c`:
+  - `devs_give` and `devs_take` change each `eventN` character device by name, with `lchown` (never through a link) and `chmod`. `devs_revoke` revokes each.
+  - It is POSIX.1-2001 apart from `revoke`, which CMake looks for on Belka only (glibc's is a stub that always fails).
+- `ukdm.c`:
+  - The devices are given before the session's fork.
+  - While it runs, `SIGALRM` (every two seconds, without `SA_RESTART`) wakes the wait to give devices that came. The session's child resets `SIGALRM`.
+  - After the session, and at start, `take_devices()` takes them back and revokes, while ukdm itself holds none.
+
+**Tests:**
+- **`ukdm`** now also covers the device module on a folder of regular files (`any`, for tests):
+  - only `eventN` changes, and regular files only when allowed;
+  - links are not followed, and folders and other names are left alone;
+  - a device plugged in during the session is given on the next call;
+  - taking back makes them 0600 whatever the session did;
+  - `devs_revoke` reports `ENOSYS` where it is not built;
+  - a folder that cannot be read gives -1.
+- On Linux, ownership can only be tested as this user, and revoke not at all. `ukdm.c`, `ukdm_belka.c` and `ukdm_devices.c` compile with `-Werror` as `__belka__` with `UKDM_HAVE_REVOKE`. Not run on Belka.
 
 **Open items:**
-- Only a US keyboard's layout; no `utmpx`/`wtmpx` records; the login shows on the driver's one output.
+- Check on Belka that `revoke(2)` exists and ends a grab, and that the backend opens the devices as the user.
+- Linux: run on real hardware, with and without PAM; switching VTs away from the greeter; a free VT found with `VT_OPENQRY` rather than a fixed one.
+- Programs that leave the session's process group (Ukiyo-e starts each in a session of its own) are not ended at logout on Belka, or on Linux without logind.
+- Only a US keyboard's layout; no `utmpx`/`wtmpx` records; the login shows on one output.
+
+# Release 0.1.2
+
+**As built:**
+- **The version** is 0.1.2, in `project()`; the shared libraries' `SOVERSION` stays 0. There was no 0.1.1.
+- **`CHANGES`:** the "Unreleased" entries are now "0.1.2 (Dec 17 2026)". They cover the terminal, ukdm, the Belka backend, the built-in keymap and the manual pages.
+- **The download note** on the home page describes 0.1.2 and names 0.1.0 as the first release. The "Coming in the next release" note is gone.
+- **`tools/release.sh`** made `dist/ukiyoe-0.1.2.tar.xz`, its checksum and `dist/site`. The 0.1.0 files were removed from `dist/`.
+
+**Tests:**
+- All tests pass in the build tree.
+- `tools/release.sh --test` unpacked the tarball, built it in a temporary folder and passed its tests.

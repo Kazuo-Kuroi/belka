@@ -1,0 +1,170 @@
+.\" SPDX-License-Identifier: MIT
+.TH UKIYOE-TERMRC 5 "December 2026" "Ukiyo-e" "File Formats"
+.SH NAME
+ukiyoe-termrc \- settings for the Ukiyo-e terminal
+.SH SYNOPSIS
+.I share/ukiyoe/termrc
+.br
+.I ~/.config/ukiyoe/termrc
+.SH DESCRIPTION
+.BR ukiyoe\-term (1)
+starts from built\-in settings, then reads the installed
+.IR share/ukiyoe/termrc ,
+then the user's own:
+.IR $XDG_CONFIG_HOME/ukiyoe/termrc ,
+by default
+.IR ~/.config/ukiyoe/termrc ,
+or the file named by
+.BR \-\-config .
+Each file changes only the settings it names, so the user's file needs
+only the lines that differ.
+Colors given on the command line
+.RB ( \-fg ,
+.BR \-bg ,
+.BR \-cr )
+win over all of them.
+.PP
+.B Reload Settings
+in a terminal's Options menu reads the files again: colors and the
+scrollback change at once in every window; the size, shell, terminal
+type and Backspace apply to windows opened after.
+.SH FORMAT
+Each line is a setting's name, then blanks, then its value.
+A
+.B #
+at the start of a line, or after a blank following the value, begins a
+comment; a value itself may start with
+.B #
+(a color).
+Blank lines are ignored.
+.PP
+A line with an unknown setting is a warning, and one with a bad value an
+error; both are reported with the file's name and the line number and
+skipped, and the rest of the file still counts.
+.B ukiyoe\-term \-\-check
+.I path
+checks a file.
+.SH COLORS
+A color is
+.BI # RGB ,
+.BI # RRGGBB ,
+.BI rgb: R / G / B
+(one to four hex digits a channel, scaled, as in X11),
+or a name:
+.BR black ,
+.BR red ,
+.BR green ,
+.BR yellow ,
+.BR blue ,
+.BR magenta ,
+.BR cyan ,
+.BR white ,
+.B gray
+or
+.BR gray ,
+each of them also with
+.B bright
+in front
+.RB ( brightred ),
+and
+.B indigo
+and
+.BR cream ,
+the desktop's own.
+Case does not matter in names.
+.TP
+.B background
+The screen's color (default
+.BR #E8E4D8 ,
+cream).
+.TP
+.B foreground
+Text in the default color (default
+.BR #000000 ).
+.TP
+.BR cursor ", " cursor\-text
+The cursor's block, and the character under it (defaults
+.B #1D2B5C
+and
+.BR #E8E4D8 ).
+In a window without the focus the cursor is an outline.
+.TP
+.BR selection ", " selection\-text
+Selected text (defaults
+.B #98A6C6
+and
+.BR #000000 ).
+.TP
+.B bold
+Bold text in the default color is drawn in this color, or, with
+.B none
+(the default), in the foreground color.
+.TP
+.BR color0 " to " color15
+The 16 colors programs choose from: black, red, green, yellow, blue,
+magenta, cyan and white, then their bright forms.
+The defaults are darkened a little to read well on a light background.
+The 256\-color cube and gray ramp, and 24\-bit colors, are fixed.
+.TP
+.B bold\-bright
+.B yes
+draws bold text in colors 0 to 7 in the bright colors 8 to 15, as
+old terminals did; default
+.BR no .
+.SH OTHER SETTINGS
+.TP
+.BR columns ", " rows
+The size of a new window, in characters: 2 to 500 (defaults 80 and 24).
+.TP
+.B scrollback
+Lines kept after they go off the top: 0 to 100000 (default 1000).
+.TP
+.B shell
+The absolute path of the program to run, or
+.B default
+for the user's shell
+.RB ( SHELL ,
+else the password file's, else
+.IR /bin/sh ).
+.TP
+.B login\-shell
+.B yes
+starts the shell as a login shell; default
+.BR no .
+.TP
+.B term
+The
+.B TERM
+programs see (default
+.BR xterm\-256color ).
+.TP
+.B backspace
+.B del
+(the default) or
+.BR bs :
+what Backspace sends, DEL or Ctrl+H.
+The terminal's erase character is set to match.
+.TP
+.B bell
+.B visible
+(the default) flashes the window when a program rings the bell;
+.B none
+ignores it.
+.SH EXAMPLE
+.RS
+.nf
+# Light text on the desktop's indigo.
+background      #1D2B5C
+foreground      cream
+cursor          #F0C000   # a yellow block
+cursor\-text     indigo
+selection       #4A5A8C
+selection\-text  white
+columns         100
+rows            36
+scrollback      5000
+.fi
+.RE
+.SH SEE ALSO
+.BR ukiyoe\-term (1),
+.BR ukiyoe (1)

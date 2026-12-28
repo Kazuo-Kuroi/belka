@@ -1,20 +1,28 @@
 Ukiyo-e changes
 ===============
 
-Unreleased
-----------
+0.1.2 (Dec 17 2026)
+-------------------
 
-The display manager (ukdm)
-  * ukdm, a display manager for Belka: it starts Belka's display
-    driver (skld), shows a login panel on keyboards and mice it grabs,
-    checks the password against /etc/passwd and /etc/shadow, and starts
-    the user's ~/.session, or the configured session (`exec ukiyoe` by
-    default), handing it the display as descriptor 3 (DSP_FD). Built
-    with -DUKIYOE_UKDM when Belka's libdisplay is found; see ukdm(8).
-    The input devices are the user's while the session runs, and the
-    greeter revokes every other open of them before it reads a login.
+The terminal (ukiyoe-term)
+  * An xterm-compatible terminal: VT100/VT220/xterm controls, the
+    alternate screen, 16, 256 and 24-bit color, wide characters and
+    combining marks, line drawing, titles and bracketed paste.
+  * Scrollback (Shift+Page Up), selection by word and line copied at
+    once, middle-button paste, the Shell, Edit and Options menus, a
+    visible bell; F10 and Alt+letter reach the program.
+  * Colors, size, scrollback, shell, TERM, Backspace and the bell come
+    from termrc (~/.config/ukiyoe/termrc over share/ukiyoe/termrc);
+    -fg, -bg and -cr for one window; Reload Settings recolors every
+    open window; --check reports a file's errors.
+  * The pty layer opens terminals however the system offers them:
+    posix_openpt, the System V /dev/ptmx clone with STREAMS modules,
+    BSD openpty, or the old /dev/ptyXY pairs, found at build time;
+    programs start with fork and execve only. UKIYOE_PTY_SOURCE swaps
+    in another implementation for a system unlike Unix.
+  * "Open Unix Shell" and "Terminal" in the default toolchest.
 
-The display server (ukiyoe)
+The server and libraries
   * The Belka backend (--backend belka, the default where it is
     built): output through Belka's display driver with libdisplay, on
     the connection ukdm hands the session or the driver's socket, in
@@ -26,13 +34,47 @@ The display server (ukiyoe)
     /tmp/ukiyoe-UID, which the server makes mode 0700; server and
     clients refuse it unless it is the user's own and closed to others.
   * Builds without sealed memfds (bitmaps then go inline).
+  * Monospace faces LK_FACE_MONO and LK_FACE_MONO_BOLD (GNU Unifont by
+    default, --mono-font to change), lk_mono_cell; display list
+    format 5, protocol 0.15.
+  * lk_window_set_menu_keys_to_client and its lkw_ form: F10 and
+    Alt+mnemonic go to the window instead of its menu bar (0.16).
+  * lkw_watch_add and friends: descriptors waited on with the server.
+  * lkw_window_has_focus.
+
+The display manager (ukdm)
+  * ukdm shows a login panel on keyboards and mice it grabs, checks the
+    password, and starts the user's ~/.session, or the configured
+    session (`exec ukiyoe` by default), with a runtime folder
+    (XDG_RUNTIME_DIR); see ukdm(8).
+  * On Belka it starts the display driver (skld) and hands the session
+    the display as descriptor 3 (DSP_FD), for ukiyoe's Belka backend.
+    The input devices are the user's while the session runs; then
+    root's again, with every other open of them revoked (revoke(2))
+    before the greeter reads a login.
+  * On Linux it draws through KMS on its own VT and lets the GPU go for
+    the session's server. Built with PAM, it checks logins and opens
+    sessions through the "ukdm" service, so pam_systemd registers them
+    with logind; without, it checks /etc/shadow.
+  * ukdm -n checks the configuration and ukdm -p shows the display it
+    would use, without root.
+
+Documentation
+  * The web site's terminal and display manager sections, with
+    screenshots; American spelling throughout.
+  * Manual pages: ukiyoe(1), ukiyoe-files(1), ukiyoe-open(1),
+    ukiyoe-term(1), ukiyoe-demo(1), libukiyoe(3), libukiyoe-widgets(3),
+    ukiyoe-chestrc(5), ukiyoe-filetypes(5), ukiyoe-termrc(5) and
+    ukdm(8),
+    installed in share/man and on the web site as HTML.
+  * The desktop guide's terminal section and termrc reference.
 
 0.1.0 (Dec 12 2026)
 -------------------
 
 The first release: a display server, window manager, desktop shell and
 toolkit in the spirit of IRIX 4Dwm and Motif, in C11 with a C++11
-binding, under the MIT licence. Linux is the tested platform; the code
+binding, under the MIT license. Linux is the tested platform; the code
 assumes nothing newer than POSIX.1-2001 besides the backends.
 
 The display server (ukiyoe)

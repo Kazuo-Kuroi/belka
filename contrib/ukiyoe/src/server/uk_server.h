@@ -45,6 +45,10 @@ typedef struct uk_server_config {
     uint32_t    font_count;
     const char *bold_font_paths[UK_FONTSET_MAX];
     uint32_t    bold_font_count;
+    /* The monospace chain (LK_FACE_MONO), one size for all; with none,
+     * the default size's regular chain stands in. */
+    const char *mono_font_paths[UK_FONTSET_MAX];
+    uint32_t    mono_font_count;
     uint32_t    frame_interval_us;           /* 0 = default (60 Hz) */
     uint32_t    ping_interval_ms;            /* 0 = default (5 s) */
     uint32_t    max_clients;                 /* 0 = default (64) */

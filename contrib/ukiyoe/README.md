@@ -19,8 +19,8 @@ ctest --test-dir build --output-on-failure
 ```
 
 `cmake --install build --prefix ~/.local` installs the programs, the
-default `chestrc` and `filetypes`, the fonts, the libraries and the
-headers; [docs/DESKTOP.md](docs/DESKTOP.md#installed-files) lists them.
+default `chestrc`, `filetypes` and `termrc`, the fonts, the libraries,
+the headers and the manual pages; [docs/DESKTOP.md](docs/DESKTOP.md#installed-files) lists them.
 
 Options:
 
@@ -28,11 +28,15 @@ Options:
   GCC this needs `libasan`/`libubsan`; clang brings its own runtime:
   `CC=clang CXX=clang++ cmake -S . -B build-asan -DUKIYOE_SANITIZE=ON`.
 - `-DUKIYOE_WERROR=ON`: treat warnings as errors.
-- `-DUKIYOE_BELKA=AUTO|ON|OFF`: build the Belka backend. `AUTO` builds it
-  when Belka's libdisplay (`display.h`) and `<sys/input.h>` are found.
-- `-DUKIYOE_UKDM=AUTO|ON|OFF`: build `ukdm`, the display manager on
-  Belka. `AUTO` builds it when Belka's libdisplay (`display.h`),
-  `<sys/input.h>` and `crypt` are found.
+- `-DUKIYOE_UKDM=AUTO|ON|OFF`: build `ukdm`, the display manager.
+  `AUTO` builds it on Belka when its libdisplay (`display.h`),
+  `<sys/input.h>` and `crypt` are found, and on Linux when libdrm,
+  `<linux/vt.h>`, `<linux/input.h>` and `crypt` are.
+  `-DUKIYOE_UKDM_PAM=AUTO|ON|OFF` checks logins with PAM on Linux (and
+  so registers sessions with logind); without it, with `/etc/shadow`.
+- `-DUKIYOE_BELKA=AUTO|ON|OFF`: the Belka backend, built when Belka's
+  libdisplay (`display.h`) and `<sys/input.h>` are found; it brings its
+  own US keymap where xkbcommon is not found.
 
 ## Running
 
@@ -93,6 +97,12 @@ does. Types come from `~/.config/ukiyoe/filetypes`, then the default
 [`data/filetypes`](data/filetypes). `ukiyoe-open --type FILE` prints a
 file's type, and `--check PATH` reports a filetypes file's errors.
 `ukiyoe-demo FILE` opens a text file in Notes.
+`ukiyoe-term` is the terminal (Open Unix Shell in the toolchest): an
+xterm-compatible window on a pty, with its colors, size and shell set in
+`~/.config/ukiyoe/termrc` (the default is [`data/termrc`](data/termrc));
+`-fg`, `-bg` and `-cr` set colors for one window.
+Each program and file has a manual page in [`man/`](man/), installed for
+`man` (`man ukiyoe-term`, `man 5 ukiyoe-termrc`).
 [docs/DESKTOP.md](docs/DESKTOP.md) is the guide to using the desktop,
 with the `chestrc` and `filetypes` references.
 `--dump FILE` writes the last rendered desktop as a PPM image on exit.
@@ -128,8 +138,8 @@ It needs git, GNU tar, xz and Python 3; building from the tarball needs
 none of them.
 
 `tools/site/mkdocs.py OUTDIR` builds the HTML pages alone, from
-`docs/site/` (the project page, the stylesheet and the pictures) and the
-Markdown guides. `tools/site/screenshots.sh` remakes the pictures from a
+`docs/site/` (the project page, the stylesheet and the pictures), the
+Markdown guides and the manual pages (through `tools/site/man2html.py`). `tools/site/screenshots.sh` remakes the pictures from a
 built tree, with a headless server.
 
 ## Layout
@@ -144,10 +154,14 @@ built tree, with a headless server.
 | `src/client/` | `libukiyoe`, the library applications link |
 | `src/widgets/` | `libukiyoe-widgets`: the widget tree, layout, widgets and dialogs |
 | `src/server/` | Event loop, windows, validator, rasterizer, text drawing, backends |
+| `src/dm/` | `ukdm`, the display manager: the greeter and input, shared; the Belka and Linux (KMS, VT) platforms; logins by `/etc/shadow` or PAM |
+| `src/term/` | `ukiyoe-term`: the pty layer (`ukt_pty.h`, one implementation per system family), the VT screen and keys, and the termrc reader |
 | `src/desktop/` | The desktop's shared parts (file types, icons, file operations and the Trash), `ukiyoe-files` and `ukiyoe-open` |
 | `tools/` | Build-time tools: `ukfontc` (BDF or Unifont `.hex` to `.ukf`), `ukunigen` (Unicode tables), `ukttfc` (outline font to bitmap strike, optional); `release.sh`; `site/`, which builds the HTML documentation |
-| `third_party/` | Vendored Unifont (all planes), Noto Sans and Unicode data, and Noto Sans CJK's licence, with provenance |
+| `third_party/` | Vendored Unifont (all planes), Noto Sans and Unicode data, and Noto Sans CJK's license, with provenance |
 | `fonts/` | The Noto Sans and Noto Sans CJK strikes prerendered by `ukttfc`, compiled at build time; [the fonts README](fonts/README.md) describes every face |
+| `man/` | Manual pages for the programs (1), the libraries (3) and the files (5), in the classic `-man` macros |
+| `data/` | The default `chestrc`, `filetypes` and `termrc` |
 | `examples/` | `hello` (raw `lk_`), `demo` (widgets, C), `gallery` (widgets, C++) |
 | `docs/` | [Using the desktop](docs/DESKTOP.md) and [the widget library guide](docs/WIDGETS.md); `site/`, the project page, stylesheet and pictures of the HTML documentation |
 | `tests/` | Unit, golden-image, fuzz and install tests; `tests/fonts/` holds a tiny test font |

@@ -26,6 +26,7 @@ Menu Desktop
     "&Home Folder"      f.checkexec "ukiyoe-files"
     "&Trash"            f.checkexec "ukiyoe-files --trash"
     "&Root Folder"      f.checkexec "ukiyoe-files /"
+    "Open &Unix Shell"  f.checkexec "ukiyoe-term"
     no-label            f.separator
     "Re&load Toolchest" f.restart
     "&Log Out..."       f.quit
@@ -34,6 +35,7 @@ Menu Desktop
 Menu Applications
 {
     "&Files"            f.checkexec "ukiyoe-files"
+    "&Terminal"         f.checkexec "ukiyoe-term"
     "&Notes and Sketch" f.checkexec "ukiyoe-demo"
     "&Widget Gallery"   f.checkexec "ukiyoe-gallery"
     "H&ello"            f.checkexec "ukiyoe-hello"

@@ -11,6 +11,9 @@
 #include <string.h>
 #include <time.h>
 
+#include <errno.h>
+#include <poll.h>
+
 #include "lkw_internal.h"
 
 static uint64_t now_ms(lkw_app *app);
@@ -117,6 +120,8 @@ static bool realize(lkw_window *win)
             lk_window_set_menus(win->lk, win->menus);
         if (win->modal)
             lk_window_set_modal(win->lk, 1);
+        if (win->menu_keys)
+            lk_window_set_menu_keys_to_client(win->lk, 1);
         lk_window_size(win->lk, &w, &h);
         win->hints_sent = false;
         win->tips_sent = false;
@@ -160,6 +165,15 @@ void lkw_window_set_modal(lkw_window *win, bool modal)
     win->modal = modal;
     if (win->lk)
         lk_window_set_modal(win->lk, modal ? 1 : 0);
+}
+
+void lkw_window_set_menu_keys_to_client(lkw_window *win, bool on)
+{
+    if (win->menu_keys == on)
+        return;
+    win->menu_keys = on;
+    if (win->lk)
+        lk_window_set_menu_keys_to_client(win->lk, on ? 1 : 0);
 }
 
 /* A modal dialog of win is open: win takes no input. */
@@ -962,6 +976,7 @@ void lkw_app_destroy(lkw_app *app)
         window_free(app->windows);
     lkw__free_graveyard(app);
     free(app->timers);
+    free(app->watches);
     lkw__free_images(app);
     lk_disconnect(app->d);
     free(app->clipboard);
@@ -1003,6 +1018,111 @@ static void handle(lkw_app *app, const lk_event *e)
     reap_windows(app);
 }
 
+bool lkw_window_has_focus(const lkw_window *win)
+{
+    return win && win->has_focus;
+}
+
+/* ---- Watching descriptors ------------------------------------------------- */
+
+struct lkw_watch_rec {
+    lkw_watch id;
+    int       fd;
+    uint32_t  events;
+    void    (*fn)(int fd, uint32_t revents, void *ud);
+    void     *ud;
+};
+
+lkw_watch lkw_watch_add(lkw_app *app, int fd, uint32_t events,
+                        void (*fn)(int fd, uint32_t revents, void *ud),
+                        void *ud)
+{
+    if (!app || fd < 0 || !fn)
+        return 0;
+    if (app->nwatches == app->capwatches) {
+        uint32_t cap = app->capwatches ? app->capwatches * 2 : 4;
+        struct lkw_watch_rec *w = realloc(app->watches, cap * sizeof *w);
+        if (!w)
+            return 0;
+        app->watches = w;
+        app->capwatches = cap;
+    }
+    lkw_watch id = ++app->next_watch;
+    if (!id)
+        id = ++app->next_watch;
+    app->watches[app->nwatches++] =
+        (struct lkw_watch_rec){ id, fd, events, fn, ud };
+    return id;
+}
+
+static struct lkw_watch_rec *find_watch(lkw_app *app, lkw_watch id)
+{
+    for (uint32_t i = 0; app && i < app->nwatches; i++)
+        if (app->watches[i].id == id)
+            return &app->watches[i];
+    return NULL;
+}
+
+void lkw_watch_set_events(lkw_app *app, lkw_watch id, uint32_t events)
+{
+    struct lkw_watch_rec *w = find_watch(app, id);
+    if (w)
+        w->events = events;
+}
+
+void lkw_watch_remove(lkw_app *app, lkw_watch id)
+{
+    struct lkw_watch_rec *w = find_watch(app, id);
+    if (w)
+        *w = app->watches[--app->nwatches];
+}
+
+/* Wait up to `wait` ms for the server or a watched descriptor; run the
+ * watches that are ready. Returns what lk_next_event would: 1 with *e
+ * filled, 0 for nothing from the server, or a negative error. */
+static int wait_with_watches(lkw_app *app, lk_event *e, int wait)
+{
+    /* What is already queued (and flushing what is to send) first. */
+    int r = lk_next_event(app->d, e, 0);
+    if (r != 0)
+        return r;
+    enum { MAXW = 64 };
+    struct pollfd p[MAXW + 1];
+    lkw_watch ids[MAXW];
+    nfds_t n = 0;
+    p[n++] = (struct pollfd){ lk_display_fd(app->d), POLLIN, 0 };
+    for (uint32_t i = 0; i < app->nwatches && n <= MAXW; i++) {
+        short ev = 0;
+        if (app->watches[i].events & LKW_WATCH_READ)
+            ev |= POLLIN;
+        if (app->watches[i].events & LKW_WATCH_WRITE)
+            ev |= POLLOUT;
+        if (!ev)
+            continue;
+        ids[n - 1] = app->watches[i].id;
+        p[n++] = (struct pollfd){ app->watches[i].fd, ev, 0 };
+    }
+    if (poll(p, n, wait) < 0)
+        return errno == EINTR ? 0 : LK_EIO;
+    for (nfds_t i = 1; i < n; i++) {
+        if (!p[i].revents)
+            continue;
+        /* Look it up again: an earlier callback may have removed it. */
+        struct lkw_watch_rec *w = find_watch(app, ids[i - 1]);
+        if (!w)
+            continue;
+        uint32_t rev = 0;
+        if (p[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))
+            rev |= LKW_WATCH_READ;
+        if (p[i].revents & POLLOUT)
+            rev |= LKW_WATCH_WRITE;
+        if (p[i].revents & (POLLHUP | POLLERR | POLLNVAL))
+            rev |= LKW_WATCH_HUP;
+        w->fn(w->fd, rev, w->ud);
+    }
+    return p[0].revents ? lk_next_event(app->d, e, 0) : 0;
+}
+
 int lkw_app_step(lkw_app *app, int timeout_ms)
 {
     if (app->quit)
@@ -1024,7 +1144,8 @@ int lkw_app_step(lkw_app *app, int timeout_ms)
     }
 
     lk_event e;
-    int r = lk_next_event(app->d, &e, wait);
+    int r = app->nwatches ? wait_with_watches(app, &e, wait)
+                          : lk_next_event(app->d, &e, wait);
     if (r < 0)
         return r;
     if (r > 0) {

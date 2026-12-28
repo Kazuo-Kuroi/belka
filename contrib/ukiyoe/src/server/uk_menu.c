@@ -201,7 +201,7 @@ static void diamond(const uk_surface *s, int32_t cx, int32_t cy, bool set)
 }
 
 /* A label with its mnemonic underlined; disabled labels are etched (a
- * light copy one pixel down-right under grey text). */
+ * light copy one pixel down-right under gray text). */
 static void draw_label(const uk_surface *s, const uk_fontset *f, uk_box clip,
                        int32_t x, int32_t y, const char *label,
                        int32_t mnemonic, bool disabled)

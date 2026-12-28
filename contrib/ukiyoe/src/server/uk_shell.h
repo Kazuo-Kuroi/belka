@@ -6,7 +6,7 @@
  * window, in creation order, and an optional clock at the right. Windows
  * never overlap it: the work area is the desktop above the bar.
  *
- * Pure layout, hit testing and drawing; the server owns the behaviour.
+ * Pure layout, hit testing and drawing; the server owns the behavior.
  */
 #ifndef UKIYOE_UK_SHELL_H
 #define UKIYOE_UK_SHELL_H

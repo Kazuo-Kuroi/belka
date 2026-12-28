@@ -7,7 +7,7 @@
  * the window's previous list atomically.
  *
  * Coordinates are relative to the client area, signed 32-bit, with
- * half-open bounds for rectangles. Colours are 0x00RRGGBB.
+ * half-open bounds for rectangles. Colors are 0x00RRGGBB.
  */
 #ifndef UKIYOE_LK_H
 #define UKIYOE_LK_H
@@ -111,6 +111,12 @@ LK_API int lk_unclip(lk_ctx *ctx);
  * or entirely if the server has no bold font). */
 #define LK_FACE_REGULAR 0u
 #define LK_FACE_BOLD    1u
+/* Monospace (servers since protocol 0.15; check lk_mono_cell): every
+ * character is one cell wide, or two for wide ones (CJK). One size: the
+ * font size does not change it. The bold face is the same fonts drawn
+ * emboldened, so it keeps the cells. */
+#define LK_FACE_MONO      2u
+#define LK_FACE_MONO_BOLD 3u
 /* Later lk_text commands use this face. Every list starts regular. */
 LK_API int lk_font(lk_ctx *ctx, uint32_t face);
 /* Later lk_text commands use the font size named px: one the server

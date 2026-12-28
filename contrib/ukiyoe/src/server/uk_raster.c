@@ -98,7 +98,7 @@ void uk_raster_fill(const uk_surface *s, uk_box box, uint32_t color)
 }
 
 /* Gradient over rows [y0, y1) of [x0, x1), drawn only inside clip c (a
- * box within the surface). Row colours depend on the full rectangle, so
+ * box within the surface). Row colors depend on the full rectangle, so
  * clipping never changes them. */
 static void vgradient(const uk_surface *s, uk_box c, int64_t x0, int64_t y0,
                       int64_t x1, int64_t y1, uint32_t top, uint32_t bottom)
@@ -209,7 +209,7 @@ static void rect_outline(const uk_surface *s, uk_box c, int64_t x, int64_t y,
 
 /*
  * Ellipses. A pixel belongs to the filled ellipse inscribed in
- * [x, x+w) x [y, y+h) when its centre lies inside or on the ellipse.
+ * [x, x+w) x [y, y+h) when its center lies inside or on the ellipse.
  * In doubled coordinates, with u = 2px + 1 - (2x + w) and
  * v = 2py + 1 - (2y + h), the test is  u^2 h^2 + v^2 w^2 <= w^2 h^2.
  *
@@ -257,7 +257,7 @@ static void span_minus(const uk_surface *s, uk_box c, int64_t py, int64_t l,
 
 /*
  * Ellipse outline: the pixels of the filled ellipse that are at the end of
- * their row's span or have a 4-neighbour above or below outside the fill.
+ * their row's span or have a 4-neighbor above or below outside the fill.
  */
 static void ellipse_outline(const uk_surface *s, uk_box c, int64_t x,
                             int64_t y, int64_t w, int64_t h, uint32_t col)
@@ -283,11 +283,11 @@ static int cmp_i64(const void *a, const void *b)
 }
 
 /*
- * Polygon fill, even-odd rule, sampled at pixel centres. Row py samples
+ * Polygon fill, even-odd rule, sampled at pixel centers. Row py samples
  * the line y = py + 0.5. An edge from (xa, ya) to (xb, yb) with ya < yb
  * crosses it when ya <= py < yb (horizontal edges never do). A pixel is
- * filled when its centre lies in [left crossing, right crossing), which
- * gives the top-left rule for centres that fall exactly on an edge.
+ * filled when its center lies in [left crossing, right crossing), which
+ * gives the top-left rule for centers that fall exactly on an edge.
  *
  * The first pixel at or right of a crossing at X is ceil(X - 0.5); it is
  * computed exactly in integers, and spans are filled between sorted pairs.

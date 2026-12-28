@@ -1,0 +1,293 @@
+.\" SPDX-License-Identifier: MIT
+.TH UKIYOE 1 "December 2026" "Ukiyo-e" "User Commands"
+.SH NAME
+ukiyoe \- the Ukiyo-e display server and desktop
+.SH SYNOPSIS
+.B ukiyoe
+[\fB\-\-backend\fR \fBbelka\fR|\fBkms\fR|\fBsdl\fR|\fBheadless\fR]
+[\fB\-\-display\fR \fIname\fR]
+[\fB\-\-size\fR \fIW\fBx\fIH\fR]
+[\fB\-\-scale\fR \fIn\fR]
+[\fB\-\-ui\-size\fR \fIpx\fR]
+[[\fB\-\-font\-size\fR \fIpx\fR]
+[\fB\-\-font\fR \fIpath\fR]...
+[\fB\-\-bold\-font\fR \fIpath\fR]...]...
+[\fB\-\-mono\-font\fR \fIpath\fR]...
+[\fB\-\-focus\fR \fBclick\fR|\fBpointer\fR]
+[\fB\-\-kb\-layout\fR \fIlayout\fR]
+[\fB\-\-kb\-variant\fR \fIvariant\fR]
+[\fB\-\-kb\-options\fR \fIoptions\fR]
+[\fB\-\-exec\fR \fIcommand\fR]...
+[\fB\-\-chestrc\fR \fIpath\fR]
+[\fB\-\-no\-toolchest\fR]
+[\fB\-\-dump\fR \fIfile\fR]
+[\fB\-\-quiet\fR]
+.br
+.B ukiyoe \-\-probe
+.br
+.B ukiyoe \-\-check\-chestrc
+.I path
+.SH DESCRIPTION
+.B ukiyoe
+is the whole Ukiyo\-e desktop in one process: the display server that
+programs draw through, the window manager with its title bars and
+menus, the taskbar along the bottom of the screen and the toolchest at
+its top\-left.
+It draws everything itself into a framebuffer, with no compositing and
+no graphics card acceleration.
+.PP
+Programs connect to it through a Unix socket, by default
+.IR $XDG_RUNTIME_DIR/ukiyoe\-0 .
+Each window's contents are a display list the program sends; the server
+draws it, and the frame, menus and tooltips, and sends the program its
+input.
+.PP
+The server puts the folder it was started from first on
+.BR PATH ,
+so a build that was never installed still finds
+.BR ukiyoe\-files (1)
+and the other programs by name.
+.SH OPTIONS
+.TP
+\fB\-\-backend\fR \fBbelka\fR|\fBkms\fR|\fBsdl\fR|\fBheadless\fR
+Where to draw.
+.B belka
+drives the display on Belka, through its display driver: on the
+connection
+.BR ukdm (8)
+hands the session
+.RB ( DSP_FD ),
+else on the driver's socket
+.RB ( DSP_SOCKET ,
+else
+.IR /var/run/display ,
+which only root may use).
+It takes the display's preferred mode, reads every
+.IR /dev/input/event *
+device, and has a US keyboard layout of its own when built without
+xkbcommon.
+.B kms
+drives the display directly from a Linux text console, through KMS and
+libinput.
+.B sdl
+opens a window on an X11 or Wayland desktop, for development.
+.B headless
+draws into memory only, for tests and screenshots.
+The default is
+.B belka
+where it was built in, else
+.B sdl
+when
+.B DISPLAY
+or
+.B WAYLAND_DISPLAY
+is set and SDL was built in, else
+.B kms
+when it was built in, else
+.BR headless .
+.TP
+\fB\-\-display\fR \fIname\fR
+The socket to listen on: a name in
+.BR $XDG_RUNTIME_DIR ,
+or a path if it contains a slash.
+.TP
+\fB\-\-size\fR \fIW\fBx\fIH\fR
+The screen size for the
+.B sdl
+and
+.B headless
+backends (default 1280x1024).
+The
+.B belka
+and
+.B kms
+backends use the monitor's mode.
+.TP
+\fB\-\-scale\fR \fIn\fR
+With
+.BR sdl ,
+show each pixel as an
+.IR n \(mu n
+block, for large screens.
+.TP
+\fB\-\-ui\-size\fR \fIpx\fR
+The default font size, which the title bars, menus and most programs use:
+one of the sizes built (11, 13, 16 or 20 by default; 13 unless given).
+.TP
+\fB\-\-font\-size\fR \fIpx\fR
+Start a font size of your own: the
+.B \-\-font
+and
+.B \-\-bold\-font
+options after it give its fonts.
+Given without
+.BR \-\-font\-size ,
+those options make a single size.
+.TP
+\fB\-\-font\fR \fIpath\fR
+A compiled font file
+.RI ( .ukf )
+for the regular face; repeat it for a fallback chain, first font first.
+.TP
+\fB\-\-bold\-font\fR \fIpath\fR
+The same for the bold face, which falls back to the regular chain.
+.TP
+\fB\-\-mono\-font\fR \fIpath\fR
+The monospace face, one size for all, that
+.BR ukiyoe\-term (1)
+draws with.
+The default is GNU Unifont, 8 by 16 pixels a cell.
+.TP
+\fB\-\-focus\fR \fBclick\fR|\fBpointer\fR
+Give a window the keyboard focus when it is clicked (the default) or when
+the pointer moves onto it.
+.TP
+\fB\-\-kb\-layout\fR \fIlayout\fR, \fB\-\-kb\-variant\fR \fIvariant\fR, \fB\-\-kb\-options\fR \fIoptions\fR
+The keyboard layout on the console, as xkb names them (for example
+.BR "\-\-kb\-layout de" ).
+The default comes from
+.BR XKB_DEFAULT_LAYOUT ,
+else
+.BR us .
+.TP
+\fB\-\-exec\fR \fIcommand\fR
+Start
+.I command
+once the server is listening, with
+.BR "/bin/sh \-c" .
+May be given up to 32 times.
+.TP
+\fB\-\-chestrc\fR \fIpath\fR
+Read the toolchest's menus from
+.IR path ;
+see
+.BR ukiyoe\-chestrc (5).
+.TP
+.B \-\-no\-toolchest
+Show no toolchest.
+.TP
+\fB\-\-dump\fR \fIfile\fR
+On exit, write the last frame drawn to
+.I file
+as a PPM image.
+.TP
+.B \-\-quiet
+Log nothing.
+.TP
+.B \-\-probe
+Print what the
+.B kms
+backend would use (cards, connectors, modes and input devices) and exit,
+changing nothing.
+.TP
+\fB\-\-check\-chestrc\fR \fIpath\fR
+Report the errors in a chestrc file and exit: 0 if the server would load
+it, 1 if not.
+.SH THE DESKTOP
+Windows are moved by their title bar and resized from their edges.
+The button at the left of the title bar, or
+.BR Alt+Space ,
+opens the window menu (Restore, Move, Size, Minimize, Maximize, Raise,
+Lower and Close);
+.B Alt+F4
+closes a window and
+.B F10
+opens its menu bar.
+The taskbar has a button for each window.
+.B Alt+F1
+opens the toolchest's first menu from the keyboard.
+.PP
+On the console,
+.B Ctrl+Alt+Backspace
+ends the session and
+.BR Ctrl+Alt+F1 " to " F12
+switch virtual terminals.
+.SH PROGRAMS
+Programs the server starts (from
+.BR \-\-exec ,
+the toolchest and the file manager) run through
+.B /bin/sh \-c
+in the home folder, in a session of their own, with
+.B UKIYOE_DISPLAY
+set to the server's socket.
+Their output goes to the server's standard error, the session's log.
+They are not stopped when the server ends; they lose their connection
+and exit.
+.SH ENVIRONMENT
+.TP
+.B UKIYOE_DISPLAY
+Set for every program the server starts: the socket it listens on.
+.TP
+.B XDG_RUNTIME_DIR
+Where the socket is made; without it, in
+.IR /tmp/ukiyoe\-uid ,
+a folder the server makes (mode 0700), which server and clients refuse
+unless it is the user's own and closed to others.
+.TP
+.BR DSP_FD ", " DSP_SOCKET
+On Belka, the display connection
+.B ukdm
+hands the session, or else the display driver's socket.
+.TP
+.B UKIYOE_EVDEV
+With
+.BR belka ,
+colon-separated devices (files or FIFOs of evdev records) to read
+instead of
+.IR /dev/input ,
+without grabbing them; for tests.
+.TP
+.B XDG_CONFIG_HOME
+Where the user's chestrc is looked for (default
+.IR ~/.config ).
+.TP
+.BR DISPLAY ", " WAYLAND_DISPLAY
+When set, the default backend is
+.BR sdl .
+.TP
+.B XKB_DEFAULT_LAYOUT
+The console's keyboard layout when
+.B \-\-kb\-layout
+is not given.
+.SH FILES
+.TP
+.I ~/.config/ukiyoe/chestrc
+The user's toolchest menus.
+.TP
+.I share/ukiyoe/chestrc
+The installed default toolchest.
+.TP
+.I share/ukiyoe/fonts
+The compiled fonts and their licenses.
+.SH EXIT STATUS
+0 when the session ends normally (Log Out, SIGTERM or
+Ctrl+Alt+Backspace); 1 if the server cannot start; 2 for a bad command
+line.
+.SH EXAMPLES
+On an X11 or Wayland desktop, open the file manager at once:
+.PP
+.RS
+.nf
+ukiyoe \-\-size 1024x768 \-\-exec ukiyoe\-files
+.fi
+.RE
+.PP
+A screenshot of a terminal, drawn without a display:
+.PP
+.RS
+.nf
+ukiyoe \-\-backend headless \-\-dump shot.ppm \-\-exec ukiyoe\-term &
+sleep 3; kill $!
+.fi
+.RE
+.SH SEE ALSO
+.BR ukiyoe\-files (1),
+.BR ukiyoe\-open (1),
+.BR ukiyoe\-term (1),
+.BR ukiyoe\-demo (1),
+.BR ukiyoe\-chestrc (5),
+.BR libukiyoe (3),
+.BR libukiyoe\-widgets (3)
+.PP
+The guide to the desktop,
+.IR share/doc/ukiyoe/html/desktop.html .

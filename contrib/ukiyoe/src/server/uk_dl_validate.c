@@ -22,7 +22,8 @@ static bool color_ok(uint32_t c) { return (c & 0xFF000000u) == 0; }
 
 /* Check one command's payload. p points at the command header, size is
  * the declared command size (already bounds-checked against the buffer). */
-static uk_dl_status check_cmd(const uk_dl_limits *lim, const uint8_t *p,
+static uk_dl_status check_cmd(const uk_dl_limits *lim, uint16_t version,
+                              const uint8_t *p,
                               uint16_t op, uint32_t size,
                               uk_dl_handle_fn has_bitmap, void *ud)
 {
@@ -122,7 +123,10 @@ static uk_dl_status check_cmd(const uk_dl_limits *lim, const uint8_t *p,
     case UK_OP_FONT:
         if (size != 8)
             return UK_DL_E_CMD_SIZE;
-        return uk_rd_u32(a) < UK_DL_FACE_COUNT ? UK_DL_OK : UK_DL_E_FACE;
+        return uk_rd_u32(a) < (version >= 5 ? UK_DL_FACE_COUNT
+                                                 : UK_DL_FACE_COUNT_V4)
+                   ? UK_DL_OK
+                   : UK_DL_E_FACE;
 
     case UK_OP_FONT_SIZE: {
         if (size != 8)
@@ -373,7 +377,7 @@ uk_dl_status uk_dl_validate(const void *buf, size_t len,
             st = UK_DL_E_BAD_OP;
             goto out;
         }
-        st = check_cmd(&lim, b + off, op, size, has_bitmap, ud);
+        st = check_cmd(&lim, version, b + off, op, size, has_bitmap, ud);
         if (st != UK_DL_OK)
             goto out;
         if (op == UK_OP_FONT_SIZE) {
@@ -419,7 +423,7 @@ const char *uk_dl_status_str(uk_dl_status s)
     case UK_DL_E_BAD_OP:        return "unknown opcode";
     case UK_DL_E_COORD:         return "coordinate out of range";
     case UK_DL_E_DIMENSION:     return "dimension out of range";
-    case UK_DL_E_COLOR:         return "colour has non-zero high byte";
+    case UK_DL_E_COLOR:         return "color has non-zero high byte";
     case UK_DL_E_POINT_COUNT:   return "bad polygon point count";
     case UK_DL_E_TEXT:          return "bad text payload";
     case UK_DL_E_HANDLE:        return "unknown bitmap handle";

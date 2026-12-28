@@ -333,6 +333,6 @@ int lk_font(lk_ctx *ctx, uint32_t face)
     if (!p)
         return ctx->err;
     wr_u32(p, face);
-    need(ctx, 3);
+    need(ctx, face >= UK_DL_FACE_COUNT_V4 ? 5 : 3);
     return LK_OK;
 }

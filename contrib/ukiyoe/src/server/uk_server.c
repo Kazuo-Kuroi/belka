@@ -20,10 +20,6 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
-#if defined(__belka__)
-#include <sys/pidfd.h>
-#define UK_HAVE_PIDFD 1
-#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -120,6 +116,7 @@ struct uk_window {
     int32_t    hint_min_w, hint_min_h, hint_max_w, hint_max_h;
     int32_t    hint_inc_w, hint_inc_h;
     bool       modal;      /* a child that blocks its parent's input */
+    bool       menu_keys_to_client; /* F10, Alt+mnemonic are the client's */
     uk_tip    *tips;       /* SET_TOOLTIPS (one allocation), or NULL */
     uint32_t   ntips;
     bool       frame_pending;
@@ -155,15 +152,13 @@ struct uk_server {
      * their command for the log. */
     pid_t            children[UK_CHILDREN_MAX];
     char             child_cmd[UK_CHILDREN_MAX][64];
-    /* Each one's process descriptor, readable once it exits, or -1 if
-     * there is none: then it is looked for at least once a second. */
-    int              child_fd[UK_CHILDREN_MAX];
     uint32_t         nchildren;
     uk_chest        *chest;          /* the toolchest's menus */
 
     /* Every font file loaded, once each, whatever sizes use it. */
-    uk_font         *loaded[UK_FONT_SIZES_MAX * 2 * UK_FONTSET_MAX];
-    const char      *loaded_path[UK_FONT_SIZES_MAX * 2 * UK_FONTSET_MAX];
+    uk_font         *loaded[(UK_FONT_SIZES_MAX * 2 + 1) * UK_FONTSET_MAX];
+    const char      *loaded_path[(UK_FONT_SIZES_MAX * 2 + 1) *
+                                 UK_FONTSET_MAX];
     uint32_t         nloaded;
     /* The sizes, smallest first (cfg.sizes sorted alike). */
     struct {
@@ -178,6 +173,7 @@ struct uk_server {
     uk_chrome        chrome;       /* chrome sizes for fontset */
     uk_fontset       dl_fontset;
     uk_fontset       dl_boldset;
+    uk_fontset       mono, mono_bold; /* LK_FACE_MONO, _MONO_BOLD */
 
     uk_client       *clients;
     uint32_t         nclients;
@@ -1124,6 +1120,18 @@ static void handle_hello(uk_server *s, uk_client *c, const uk_msg *m,
                        (uint32_t)uk_text_line_height(&s->sizes[i].regular));
         put_font_chains(o, &s->cfg.sizes[i]);
     }
+    /* 0.15: the monospace chain and its line height. */
+    const uk_server_config *cf = &s->cfg;
+    const char *const *mono = cf->mono_font_paths;
+    uint32_t nmono = cf->mono_font_count;
+    if (!nmono) {
+        mono = cf->sizes[s->def_size].font_paths;
+        nmono = cf->sizes[s->def_size].font_count;
+    }
+    uk_buf_put_u32(o, (uint32_t)uk_text_line_height(&s->mono));
+    uk_buf_put_u32(o, nmono);
+    for (uint32_t i = 0; i < nmono; i++)
+        uk_buf_put_string(o, mono[i], strlen(mono[i]));
     uk_conn_end_msg(&c->conn, msg);
     logf_(s, "client %u connected (%s)", c->id, c->name);
 }
@@ -1750,6 +1758,26 @@ static void update_hover(uk_server *s, bool moved);
 
 static void tip_track(uk_server *s, bool moved, bool replaced);
 
+static void handle_set_keys(uk_server *s, uk_client *c, const uk_msg *m,
+                            uk_rd *r)
+{
+    (void)s;
+    uint32_t id = uk_rd_get_u32(r);
+    uint32_t flags = uk_rd_get_u32(r);
+    if (!uk_rd_done(r)) {
+        c->dead = true;
+        return;
+    }
+    uk_window *w = window_arg(c, m, id);
+    if (!w)
+        return;
+    if (flags & ~UK_KEYS_MENU_KEYS_TO_CLIENT) {
+        send_error(c, m->serial, m->opcode, UK_ERR_BAD_VALUE, 0, id);
+        return;
+    }
+    w->menu_keys_to_client = flags & UK_KEYS_MENU_KEYS_TO_CLIENT;
+}
+
 static void handle_set_modal(uk_server *s, uk_client *c, const uk_msg *m,
                              uk_rd *r)
 {
@@ -1960,6 +1988,7 @@ static void handle_message(uk_server *s, uk_client *c, const uk_msg *m)
     case UK_REQ_SET_SIZE_HINTS: handle_set_size_hints(s, c, m, &r); break;
     case UK_REQ_SET_MODAL:      handle_set_modal(s, c, m, &r); break;
     case UK_REQ_SET_TOOLTIPS:   handle_set_tooltips(s, c, m, &r); break;
+    case UK_REQ_SET_KEYS:       handle_set_keys(s, c, m, &r); break;
     default:                    c->dead = true; break;
     }
 }
@@ -2025,21 +2054,7 @@ int uk_server_spawn(uk_server *s, const char *command)
     uint32_t i = s->nchildren++;
     s->children[i] = pid;
     snprintf(s->child_cmd[i], sizeof s->child_cmd[i], "%s", command);
-#ifdef UK_HAVE_PIDFD
-    s->child_fd[i] = pidfd_open(pid, 0); /* close-on-exec */
-#else
-    s->child_fd[i] = -1;
-#endif
     return 0;
-}
-
-/* Whether a child has no process descriptor, so is looked for. */
-static bool children_looked_for(const uk_server *s)
-{
-    for (uint32_t i = 0; i < s->nchildren; i++)
-        if (s->child_fd[i] < 0)
-            return true;
-    return false;
 }
 
 /* Collect children that ended, without waiting. Only the server's own:
@@ -2063,10 +2078,7 @@ static void reap_children(uk_server *s)
                 logf_(s, "'%s' was killed by signal %d", c, WTERMSIG(st));
         }
         /* Reaped, or gone some other way (ECHILD: SIGCHLD ignored). */
-        if (s->child_fd[i] >= 0)
-            close(s->child_fd[i]);
-        s->child_fd[i] = s->child_fd[--s->nchildren];
-        s->children[i] = s->children[s->nchildren];
+        s->children[i] = s->children[--s->nchildren];
         memcpy(s->child_cmd[i], s->child_cmd[s->nchildren],
                sizeof s->child_cmd[i]);
     }
@@ -2178,11 +2190,14 @@ typedef struct {
     replay_ctx        def;
     const uk_server  *s;
     replay_ctx        sized[UK_FONT_SIZES_MAX][2];
+    replay_ctx        mono[2];
 } replay_fonts;
 
 static void *replay_font(void *ud, uint32_t face, uint32_t px)
 {
     replay_fonts *r = ud;
+    if (face == UK_DL_FACE_MONO || face == UK_DL_FACE_MONO_BOLD)
+        return &r->mono[face == UK_DL_FACE_MONO_BOLD];
     uint32_t i = r->s->def_size;
     if (px != UK_DL_SIZE_DEFAULT)
         for (i = 0; i < r->s->cfg.size_count; i++)
@@ -2202,6 +2217,8 @@ static void draw_window(uk_server *s, const uk_window *w)
         rf.sized[i][0] = (replay_ctx){ &s->sizes[i].regular, w->owner };
         rf.sized[i][1] = (replay_ctx){ &s->sizes[i].bold, w->owner };
     }
+    rf.mono[0] = (replay_ctx){ &s->mono, w->owner };
+    rf.mono[1] = (replay_ctx){ &s->mono_bold, w->owner };
     uk_raster_hooks hooks = { &rf, replay_bitmap, replay_text, NULL,
                               replay_font };
     uk_decor d;
@@ -2309,7 +2326,7 @@ static void produce_frame(uk_server *s, uint64_t now)
 {
     uint64_t us = now_us(), iv = s->cfg.frame_interval_us;
     /* Stay phase-locked to the frame interval while frames keep coming,
-     * so wake-up jitter does not add up; resynchronise after idling. */
+     * so wake-up jitter does not add up; resynchronize after idling. */
     uint64_t base = s->next_frame_us + iv > us ? s->next_frame_us : us;
     s->next_frame_us = base + iv;
 
@@ -3112,14 +3129,14 @@ static bool global_key(uk_server *s, const uk_input_event *ev)
     if (f->menus) {
         const uk_menu *bar = &f->menus->menus[0];
         uint32_t mods = ev->mods & 0xFu;
-        if (ev->key == HID_F10 && mods == 0) {
+        if (ev->key == HID_F10 && mods == 0 && !f->menu_keys_to_client) {
             int t = uk_menu_next(bar, -1, 1);
             if (t >= 0) {
                 open_bar_menu(s, f, t, true);
                 return true;
             }
         }
-        if (mods == UK_MOD_ALT) {
+        if (mods == UK_MOD_ALT && !f->menu_keys_to_client) {
             char ch = hid_char(ev->key);
             int t = ch ? uk_menu_mnemonic(bar, ch) : -1;
             if (t >= 0) {
@@ -3654,7 +3671,7 @@ static int update_clock(uk_server *s)
 int uk_server_dispatch(uk_server *s, int timeout_ms)
 {
     enum { FIXED = 3 };
-    struct pollfd pfd[FIXED + 256 + UK_CHILDREN_MAX];
+    struct pollfd pfd[FIXED + 256];
     uk_client *who[256];
     nfds_t n = 0;
     uint64_t now = now_ms();
@@ -3687,10 +3704,9 @@ int uk_server_dispatch(uk_server *s, int timeout_ms)
     int bpoll = s->backend->poll_ms(s->backend);
     if (bpoll >= 0 && (timeout_ms < 0 || bpoll < timeout_ms))
         timeout_ms = bpoll;
-    /* Children are reaped when their process descriptors say they have
-     * exited; one without is looked for at least once a second (no
-     * SIGCHLD handler, so nothing of the server's is async). */
-    if (children_looked_for(s) && (timeout_ms < 0 || timeout_ms > 1000))
+    /* Children are reaped by looking: at least once a second while any
+     * run (no SIGCHLD handler, so nothing of the server's is async). */
+    if (s->nchildren && (timeout_ms < 0 || timeout_ms > 1000))
         timeout_ms = 1000;
 
     pfd[n++] = (struct pollfd){ s->wake[0], POLLIN, 0 };
@@ -3705,10 +3721,6 @@ int uk_server_dispatch(uk_server *s, int timeout_ms)
         who[nc++] = c;
         pfd[n++] = (struct pollfd){ c->conn.fd, ev, 0 };
     }
-    /* After the clients: only to wake; reap_children() looks. */
-    for (uint32_t i = 0; i < s->nchildren; i++)
-        if (s->child_fd[i] >= 0)
-            pfd[n++] = (struct pollfd){ s->child_fd[i], POLLIN, 0 };
 
     int r = poll(pfd, n, timeout_ms);
     if (r < 0 && errno != EINTR) {
@@ -3893,6 +3905,20 @@ static int load_sizes(uk_server *s)
     s->fontset = s->sizes[def].regular;
     s->boldset = s->sizes[def].bold;
     s->chrome = uk_chrome_for(&s->fontset);
+
+    if (c->mono_font_count > UK_FONTSET_MAX) {
+        logf_(s, "at most %d monospace fonts", UK_FONTSET_MAX);
+        return -1;
+    }
+    s->mono = (uk_fontset){ { NULL }, 0, false };
+    for (uint32_t k = 0; k < c->mono_font_count; k++)
+        if (!(s->mono.fonts[s->mono.count++] =
+                  load_font(s, c->mono_font_paths[k])))
+            return -1;
+    if (!c->mono_font_count)
+        s->mono = s->sizes[def].regular;
+    s->mono_bold = s->mono;
+    s->mono_bold.embolden = true;
     return 0;
 }
 
@@ -4029,9 +4055,6 @@ void uk_server_destroy(uk_server *s)
         s->clients = c->next;
         client_free(s, c);
     }
-    for (uint32_t i = 0; i < s->nchildren; i++)
-        if (s->child_fd[i] >= 0)
-            close(s->child_fd[i]);
     if (s->listen_fd >= 0) {
         close(s->listen_fd);
         unlink(s->socket_path);

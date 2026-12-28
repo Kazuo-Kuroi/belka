@@ -519,7 +519,7 @@ struct ukd_job {
     top       *tops;
     size_t     ntops;
     ukd_clash  policy, once;
-    bool       cancelled, done, measured;
+    bool       canceled, done, measured;
     /* measuring */
     char     **scan;
     size_t    *scan_top, nscan, scap, scan_next_top;
@@ -702,7 +702,7 @@ const char *ukd_job_clash_target(const ukd_job *j)
 {
     return j->clash ? j->clash_dst : NULL;
 }
-bool ukd_job_cancelled(const ukd_job *j) { return j->cancelled; }
+bool ukd_job_canceled(const ukd_job *j) { return j->canceled; }
 const char *ukd_job_current(const ukd_job *j) { return j->current; }
 size_t ukd_job_count(const ukd_job *j) { return j->ntops; }
 const char *ukd_job_result(const ukd_job *j, size_t i)
@@ -740,7 +740,7 @@ void ukd_job_cancel(ukd_job *j)
 {
     if (j->done)
         return;
-    j->cancelled = true;
+    j->canceled = true;
     j->clash = false;
     close_copy(j, true);
     for (size_t i = 0; i < j->ntasks; i++)

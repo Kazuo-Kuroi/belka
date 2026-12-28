@@ -18,7 +18,7 @@
  *   6. Kerning is applied between consecutive bases from the same font.
  *   7. Remaining marks are drawn over the base: marks flagged as
  *      combining in the font use their own offset from the pen after the
- *      base; other glyphs are centred on the base. Marks never advance.
+ *      base; other glyphs are centered on the base. Marks never advance.
  */
 #ifndef UKIYOE_UK_TEXT_H
 #define UKIYOE_UK_TEXT_H
@@ -36,6 +36,9 @@
 typedef struct uk_fontset {
     const uk_font *fonts[UK_FONTSET_MAX]; /* fallback chain, in order */
     uint32_t       count;
+    /* Draw every glyph twice, one pixel apart (a synthetic bold that
+     * keeps the advances): the monospace bold face. Layout ignores it. */
+    bool           embolden;
 } uk_fontset;
 
 /* The bold face's chain: the bold fonts, then the regular chain, as far

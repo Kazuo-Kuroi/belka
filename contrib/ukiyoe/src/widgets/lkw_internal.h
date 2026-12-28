@@ -45,6 +45,7 @@ struct lkw_window {
     bool        natural;     /* open at the content's natural size */
     bool        fixed;       /* not resizable */
     bool        modal;       /* a dialog blocking its parent's input */
+    bool        menu_keys;   /* F10 and Alt+mnemonic are ours */
     char       *title;       /* kept until the server window exists */
     int32_t     limits[4];   /* max w, h, step w, h */
     int32_t     hints[6];    /* last computed size hints */
@@ -78,6 +79,9 @@ struct lkw_app {
     char          *clipboard;  /* offline: a local stand-in */
     lkw_image     *images;     /* every image made for the app */
     lk_handle      next_image; /* offline: the next handle */
+    struct lkw_watch_rec *watches; /* lkw_watch_add */
+    uint32_t       nwatches, capwatches;
+    lkw_watch      next_watch;
 };
 
 struct lkw_image {

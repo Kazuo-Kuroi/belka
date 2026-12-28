@@ -2,29 +2,18 @@
 /*
  * ukdm_input.c - the greeter's input: every /dev/input/eventN, each
  * grabbed (EVIOCGRAB) so that its keys do not also type on the console,
- * read as Belka's evdev records. Keys are typed as a US keyboard's, with
+ * read as evdev records (Belka's <sys/input.h>, Linux's <linux/input.h>,
+ * the same records and codes). Keys are typed as a US keyboard's, with
  * Shift and Caps Lock; Control-U clears a field. Relative motion moves
  * the pointer, and the left button's press is a click.
  *
- * Before it grabs a device, ukdm revokes every other open of it
- * (EVIOCREVOKEALL), so that nothing left from a session can read the
- * next login or hold the device.
- *
- * While a session runs, the devices are its user's (input_give): their
- * owner, mode 0600, so that the session's display server opens them;
- * those that come during the session are given as they come. After it,
- * they are root's again (input_take), and revoked as the greeter opens
- * them.
- *
  * ukdm -i names the devices instead (a FIFO of records, for the tests),
- * which are opened as they are, not revoked or grabbed, but given and
- * taken as the devices are.
+ * which are opened as they are and not grabbed.
  */
 
 #define _DEFAULT_SOURCE
 
 #include <sys/ioctl.h>
-#include <sys/stat.h>
 
 #include <dirent.h>
 #include <errno.h>
@@ -34,7 +23,11 @@
 #include <string.h>
 #include <unistd.h>
 
+#ifdef __linux__
+#include <linux/input.h>
+#else
 #include <sys/input.h>
+#endif
 
 #include "ukdm.h"
 
@@ -68,11 +61,6 @@ static void add(struct input *in, const char *path)
         return;
     if ((fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)) < 0)
         return;
-#ifdef EVIOCREVOKEALL
-    /* Every other open ended: a session's, and its grab. */
-    if (in->only == NULL)
-        (void)ioctl(fd, EVIOCREVOKEALL, 0);
-#endif
     if (in->only == NULL && ioctl(fd, EVIOCGRAB, 1) != 0) {
         close(fd);              /* another has it */
         return;
@@ -115,57 +103,6 @@ static void drop(struct input *in, int i)
     in->n--;
     in->fd[i] = in->fd[in->n];
     in->path[i] = in->path[in->n];
-}
-
-/* Each device's path: f(path, arg) for each, /dev/input's or -i's. */
-static void each_device(const struct input *in, void (*f)(const char *,
-                        const void *), const void *arg)
-{
-    char path[300];
-    struct dirent *e;
-    DIR *dir;
-
-    if (in->only != NULL) {
-        for (const char *const *p = in->only; *p != NULL; p++)
-            f(*p, arg);
-        return;
-    }
-    if ((dir = opendir("/dev/input")) == NULL)
-        return;
-    while ((e = readdir(dir)) != NULL)
-        if (strncmp(e->d_name, "event", 5) == 0) {
-            snprintf(path, sizeof(path), "/dev/input/%s",
-                     e->d_name);
-            f(path, arg);
-        }
-    closedir(dir);
-}
-
-static void own(const char *path, const void *arg)
-{
-    const uid_t *uid = arg;
-    struct stat sb;
-
-    /* Not again, nor through a link: only the nodes as they are. */
-    if (lstat(path, &sb) != 0 || (!S_ISCHR(sb.st_mode) &&
-        !S_ISFIFO(sb.st_mode)))
-        return;
-    if (sb.st_uid != *uid && chown(path, *uid, (gid_t)-1) != 0)
-        return;
-    if ((sb.st_mode & 07777) != 0600)
-        (void)chmod(path, 0600);
-}
-
-void input_give(const struct input *in, uid_t uid)
-{
-    each_device(in, own, &uid);
-}
-
-void input_take(const struct input *in)
-{
-    uid_t root = 0;
-
-    each_device(in, own, &root);
 }
 
 void input_release(struct input *in)
@@ -226,8 +163,12 @@ int input_read(struct input *in, int i, struct key *keys, int max)
     struct input_event ev[32];
     int nk = 0;
 
-    for (;;) {
-        ssize_t r = read(in->fd[i], ev, sizeof(ev));
+    /* A record gives at most one key: read no more records than there
+     * is room for keys, and leave the rest for next time. */
+    while (nk < max) {
+        size_t want = (size_t)(max - nk) < sizeof(ev) / sizeof(ev[0]) ?
+            (size_t)(max - nk) : sizeof(ev) / sizeof(ev[0]);
+        ssize_t r = read(in->fd[i], ev, want * sizeof(ev[0]));
 
         if (r < 0 && errno == EINTR)
             continue;
@@ -262,4 +203,5 @@ int input_read(struct input *in, int i, struct key *keys, int max)
             }
         }
     }
+    return nk;
 }

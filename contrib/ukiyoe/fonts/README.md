@@ -33,9 +33,9 @@ point: sequences (ZWJ, skin tones, flags) are not joined, and variation
 selectors are ignored. Everything else, including right-to-left and
 shaping scripts (Hebrew, Arabic, Indic, Thai), becomes U+FFFD.
 
-**Licences.** All faces are under the SIL Open Font License 1.1. The
+**Licenses.** All faces are under the SIL Open Font License 1.1. The
 compiled files are Modified Versions and are installed with their
-licences: `OFL-1.1.txt` (Unifont), `NotoSans-OFL.txt`,
+licenses: `OFL-1.1.txt` (Unifont), `NotoSans-OFL.txt`,
 `NotoSansCJK-OFL.txt`. Provenance and hashes are in
 `third_party/README.md`.
 
@@ -58,7 +58,7 @@ At build time `tools/ukfontc` compiles each pair into a `.ukf`.
 **How they are made.** FreeType's hinted monochrome rasterizer
 (`FT_LOAD_TARGET_MONO`) with the fonts' own TrueType hinting. Ascent and
 descent are the hinted line metrics: 12 + 4 at 11 px, 14 + 4 at 13 px,
-18 + 5 at 16 px and 22 + 6 at 20 px. Combining marks keep no advance and are centred on the pen, so the text layout centres them
+18 + 5 at 16 px and 22 + 6 at 20 px. Combining marks keep no advance and are centered on the pen, so the text layout centers them
 over their base. These files were made with FreeType 2.13.3; another
 FreeType version may hint a few glyphs differently.
 
@@ -72,7 +72,7 @@ Then rebuild, run the tests, and look at the goldens that use the UI face
 (`tests/golden/fonts.ppm`, `tests/golden/font_sizes.ppm`) before
 committing.
 
-**Licence.** These are a Modified Version of Noto Sans under the SIL Open
+**License.** These are a Modified Version of Noto Sans under the SIL Open
 Font License 1.1; see `third_party/noto/OFL.txt` and
 `third_party/README.md`.
 
