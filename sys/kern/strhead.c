@@ -2377,5 +2377,6 @@ static const struct vnodeops str_vnops = {
         spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, str_inactive,
-        spec_putpage, spec_reclaim, spec_getpage, str_poll, str_vioctl, NULL
+        spec_putpage, spec_reclaim, spec_getpage, str_poll, str_vioctl, NULL,
+        NULL
 };

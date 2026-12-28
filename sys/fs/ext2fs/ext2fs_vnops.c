@@ -842,5 +842,5 @@ const struct vnodeops ext2fs_vnodeops = {
         ext2fs_putpage,
         ext2fs_reclaim,
         ext2fs_vop_getpage,
-        fs_poll, NULL, NULL
+        fs_poll, NULL, NULL, NULL
 };

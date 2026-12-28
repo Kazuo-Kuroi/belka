@@ -335,6 +335,7 @@ static sy_call_t *const sysent[NSYSCALL] = {
         [SYS_memcntl] = sys_memcntl,
         [SYS_getcwd] = sys_getcwd,
         [SYS_mincore] = sys_mincore,
+        [SYS_revoke] = sys_revoke,
         [SYS_timer_create] = sys_timer_create,
         [SYS_timer_settime] = sys_timer_settime,
         [SYS_timer_gettime] = sys_timer_gettime,

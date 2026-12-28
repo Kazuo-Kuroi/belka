@@ -11,9 +11,11 @@
  * EVIOCGID, EVIOCGNAME, EVIOCGBIT, EVIOCGPROP, EVIOCGKEY, EVIOCGABS),
  * and reads without blocking (nothing is typed or moved, so EAGAIN,
  * and poll says nothing to read), grabs (once at a time), and revokes
- * (EVIOCREVOKEALL, the superuser's only, and EVIOCREVOKE). It prints
- * only "inputtest: N failures".
+ * (EVIOCREVOKEALL, the superuser's only, and EVIOCREVOKE, and revoke(2)
+ * of the node). It prints only "inputtest: N failures".
  */
+
+#define _DEFAULT_SOURCE                 /* revoke */
 
 #include <dirent.h>
 #include <errno.h>
@@ -145,6 +147,8 @@ device(const char *path)
  * ends fd (ENODEV; POLLHUP, as it is open only to read) and its grab;
  * EVIOCREVOKE ends the open it is made on.
  */
+static void revoke_node(const char *);
+
 static void
 revoking(const char *path, int fd)
 {
@@ -191,6 +195,56 @@ revoking(const char *path, int fd)
             read(fd2, ev, sizeof(ev)) < 0 && errno == ENODEV,
             "EVIOCREVOKE ends its own open", path);
         close(fd2);
+        revoke_node(path);
+}
+
+/*
+ * revoke(2) of the node: another user's (the node is root's) is EPERM;
+ * root's ends every open, the caller's too, and a new open reads.
+ */
+static void
+revoke_node(const char *path)
+{
+        struct input_event ev[4];
+        struct pollfd p;
+        pid_t pid;
+        int a, b, c, st = -1;
+
+        a = open(path, O_RDONLY | O_NONBLOCK);
+        b = open(path, O_RDONLY | O_NONBLOCK);
+        if (a < 0 || b < 0) {
+                check(0, "two opens, for revoke(2)", path);
+                return;
+        }
+        if ((pid = fork()) == 0) {
+                if (setuid(100) != 0)
+                        _exit(2);
+                _exit(revoke(path) < 0 && errno == EPERM ? 0 : 1);
+        }
+        errno = 0;
+        check(pid > 0 && waitpid(pid, &st, 0) == pid && WIFEXITED(st) &&
+            WEXITSTATUS(st) == 0, "revoke(2), not the owner: EPERM", path);
+        errno = 0;
+        check(read(a, ev, sizeof(ev)) < 0 && errno == EAGAIN,
+            "not revoked by the refusal", path);
+        check(revoke(path) == 0, "revoke(2)", path);
+        errno = 0;
+        check(read(a, ev, sizeof(ev)) < 0 && errno == ENODEV &&
+            read(b, ev, sizeof(ev)) < 0 && errno == ENODEV,
+            "revoke(2) ends every open", path);
+        p.fd = b;
+        p.events = POLLIN;
+        p.revents = 0;
+        check(poll(&p, 1, 0) == 1 && p.revents == POLLHUP,
+            "a revoked open polls POLLHUP", path);
+        c = open(path, O_RDONLY | O_NONBLOCK);
+        errno = 0;
+        check(c >= 0 && read(c, ev, sizeof(ev)) < 0 && errno == EAGAIN,
+            "a new open after revoke(2) reads", path);
+        if (c >= 0)
+                close(c);
+        close(a);
+        close(b);
 }
 
 int
@@ -227,6 +281,12 @@ main(void)
             "an unused node: ENOENT", "/dev/input/event31");
         check(open("/dev/input/event01", O_RDONLY) < 0,
             "a leading zero: not a node", "/dev/input/event01");
+        errno = 0;
+        check(revoke("/dev/null") < 0 && errno == ENOTSUP,
+            "revoke(2) of a device that cannot: ENOTSUP", "/dev/null");
+        errno = 0;
+        check(revoke("/tmp") < 0 && errno == EINVAL,
+            "revoke(2) of a directory: EINVAL", "/tmp");
         printf("inputtest: %d failures\n", failures);
         return failures != 0;
 }

@@ -321,5 +321,5 @@ const struct vnodeops lofs_vnodeops = {
         lofs_getpage,
         lofs_poll,
         lofs_ioctl,
-        NULL
+        NULL, NULL
 };

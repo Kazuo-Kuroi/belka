@@ -239,7 +239,7 @@ static const struct vnodeops mq_ops = {
         spec_access, spec_lookup, spec_create, spec_name1, spec_link,
         spec_rename, spec_mkdir, spec_name1, spec_readdir, spec_symlink,
         spec_readlink, spec_fsync, mq_inactive, spec_putpage, spec_reclaim,
-        spec_getpage, mq_poll, NULL, NULL
+        spec_getpage, mq_poll, NULL, NULL, NULL
 };
 
 /* A new queue, unnamed and unreferenced. */

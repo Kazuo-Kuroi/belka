@@ -553,6 +553,36 @@ sys_fchownat(const uint64_t *args, uint64_t *rv __unused)
             (gid_t)args[3], (int)args[4]);
 }
 
+/*
+ * revoke(path): every open of the character device path names cut off,
+ * by its owner or the superuser, as BSD's revoke(2): reads and ioctls
+ * fail from then on and poll says POLLHUP, while new opens are as
+ * before. Only devices whose nodes can (vop_revoke) do; ENOTSUP for
+ * the others, EINVAL for what is not a character device.
+ */
+int
+sys_revoke(const uint64_t *args, uint64_t *rv __unused)
+{
+        struct cred *cr = CRED();
+        struct vnode *vp;
+        struct vattr va;
+        int error;
+
+        if ((error = upath_lookup(AT_FDCWD, args[0], FOLLOW, &vp)) != 0)
+                return error;
+        va.va_mask = AT_UID;
+        if (vp->v_type != VCHR)
+                error = EINVAL;
+        else if ((error = VOP_GETATTR(vp, &va, cr)) == 0 &&
+            !CRED_ISROOT(cr) && cr->cr_uid != va.va_uid)
+                error = EPERM;
+        else if (error == 0)
+                error = vp->v_op->vop_revoke != NULL ?
+                    vp->v_op->vop_revoke(vp, cr) : ENOTSUP;
+        VN_RELE(vp);
+        return error;
+}
+
 /* Make vp, which the caller holds, the current directory. */
 static int
 set_cdir(struct vnode *vp)

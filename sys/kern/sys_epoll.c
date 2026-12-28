@@ -329,7 +329,7 @@ static const struct vnodeops ep_ops = {
         spec_access, spec_lookup, spec_create, spec_name1, spec_link,
         spec_rename, spec_mkdir, spec_name1, spec_readdir, spec_symlink,
         spec_readlink, spec_fsync, ep_inactive, spec_putpage, spec_reclaim,
-        spec_getpage, ep_poll, NULL, NULL
+        spec_getpage, ep_poll, NULL, NULL, NULL
 };
 
 /* A file's last close: it leaves every instance watching it. */

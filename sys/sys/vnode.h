@@ -197,6 +197,11 @@ struct vnodeops {
          */
         int     (*vop_map)(struct vnode *, off_t, size_t, unsigned int, int,
                     struct segdev_crargs *);
+        /*
+         * revoke(2): every open of the device ended, so that it reads
+         * no more; NULL (every node but those that can) is ENOTSUP.
+         */
+        int     (*vop_revoke)(struct vnode *, struct cred *);
 };
 
 #define VOP_OPEN(vpp, f, cr)            (*(vpp))->v_op->vop_open(vpp, f, cr)

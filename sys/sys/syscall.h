@@ -215,6 +215,7 @@
 
 #define SYS_getcwd      285     /* the current directory's path */
 #define SYS_mincore     286     /* which pages are in memory */
-#define NSYSCALL        287     /* table size: UnixWare's 210, and Belka's */
+#define SYS_revoke      287     /* every open of a device cut off */
+#define NSYSCALL        288     /* table size: UnixWare's 210, and Belka's */
 
 #endif /* _SYS_SYSCALL_H_ */

@@ -343,6 +343,34 @@ revoke(struct evdev *ev, struct evdev_client *c)
                 ungrab(ev);
 }
 
+/* Every client but c (or all, if NULL) revoked: whether any was. Locked. */
+static int
+revoke_others(struct evdev *ev, struct evdev_client *c)
+{
+        int any = 0;
+
+        for (struct evdev_client *o = ev->ev_clients; o != NULL;
+            o = o->ec_next)
+                if (o != c && !o->ec_revoked) {
+                        revoke(ev, o);
+                        any = 1;
+                }
+        return any;
+}
+
+/* revoke(2) of the device's node: every open of it revoked. */
+void
+evdev_revoke_all(struct evdev *ev)
+{
+        int s = spin_lock(&ev->ev_lock), wake = revoke_others(ev, NULL);
+
+        if (wake)
+                sv_broadcast(&ev->ev_sv);
+        spin_unlock(&ev->ev_lock, s);
+        if (wake)
+                pollwakeup(&ev->ev_ph);
+}
+
 void
 evdev_unregister(struct evdev *ev, void (*release)(struct evdev *))
 {
@@ -517,12 +545,7 @@ clients_ioctl(struct evdev_client *c, unsigned long cmd, uint64_t arg,
                 revoke(ev, c);
                 wake = 1;
         } else {
-                for (struct evdev_client *o = ev->ev_clients; o != NULL;
-                    o = o->ec_next)
-                        if (o != c && !o->ec_revoked) {
-                                revoke(ev, o);
-                                wake = 1;
-                        }
+                wake = revoke_others(ev, c);
         }
         if (wake)
                 sv_broadcast(&ev->ev_sv);

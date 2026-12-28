@@ -797,7 +797,7 @@ static const struct vnodeops sock_ops = {
         spec_access, spec_lookup, spec_create, spec_name1, spec_link,
         spec_rename, spec_mkdir, spec_name1, spec_readdir, spec_symlink,
         spec_readlink, spec_fsync, sock_inactive, spec_putpage, spec_reclaim,
-        spec_getpage, sock_poll, NULL, NULL
+        spec_getpage, sock_poll, NULL, NULL, NULL
 };
 
 static int
@@ -1522,7 +1522,7 @@ static const struct vnodeops local_ops = {
         spec_access, spec_lookup, spec_create, spec_name1, spec_link,
         spec_rename, spec_mkdir, spec_name1, spec_readdir, spec_symlink,
         spec_readlink, spec_fsync, local_inactive, spec_putpage, spec_reclaim,
-        spec_getpage, local_poll, NULL, NULL
+        spec_getpage, local_poll, NULL, NULL, NULL
 };
 
 int

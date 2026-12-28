@@ -111,6 +111,7 @@ struct evdev *evdev_unit(unsigned int);         /* whether there is one */
 struct evdev *evdev_hold(unsigned int);         /* held, for an open */
 void evdev_rele(struct evdev *);
 struct evdev_client *evdev_attach(struct evdev *);
+void evdev_revoke_all(struct evdev *);          /* revoke(2) */
 void evdev_detach(struct evdev_client *);
 int evdev_read(struct evdev_client *, struct uio *, int);
 int evdev_ioctl(struct evdev_client *, unsigned long, uint64_t, int);

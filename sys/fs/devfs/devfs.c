@@ -561,7 +561,7 @@ static const struct vnodeops devfs_dirops = {
         spec_setattr, spec_access, devfs_lookup, spec_create, spec_name1,
         spec_link, spec_rename, spec_mkdir, spec_name1, devfs_readdir,
         spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
-        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL, NULL
+        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL, NULL, NULL
 };
 
 /* --- null, zero, random and urandom (kern/kern_random.c). --- */
@@ -609,7 +609,7 @@ static const struct vnodeops devfs_memops = {
         spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
-        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL, NULL
+        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL, NULL, NULL
 };
 
 /* --- tty and ptmx: an open makes the file another vnode's. --- */
@@ -648,7 +648,7 @@ static const struct vnodeops devfs_cloneops = {
         spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
-        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL, NULL
+        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL, NULL, NULL
 };
 
 /*
@@ -731,7 +731,7 @@ static const struct vnodeops devfs_mntops = {
         spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
-        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL, NULL
+        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL, NULL, NULL
 };
 
 /* --- msgbuf: what the kernel has printed, for dmesg. --- */
@@ -765,7 +765,7 @@ static const struct vnodeops devfs_msgops = {
         spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
-        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL, NULL
+        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL, NULL, NULL
 };
 
 /* --- trace: process activity tracing (kern/kern_trace.c). --- */
@@ -815,7 +815,8 @@ static const struct vnodeops devfs_traceops = {
         spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
-        spec_putpage, spec_reclaim, spec_getpage, fs_poll, trace_ioctl, NULL
+        spec_putpage, spec_reclaim, spec_getpage, fs_poll, trace_ioctl, NULL,
+        NULL
 };
 
 /* --- uether<N>: user Ethernet interfaces' drivers (net/uether.c). --- */
@@ -874,7 +875,8 @@ static const struct vnodeops devfs_ueops = {
         spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
-        spec_putpage, spec_reclaim, spec_getpage, uen_poll, uen_ioctl, NULL
+        spec_putpage, spec_reclaim, spec_getpage, uen_poll, uen_ioctl, NULL,
+        NULL
 };
 
 /* --- pci: PCI function handles (dev/pci/pci_user.c). --- */
@@ -942,7 +944,7 @@ static const struct vnodeops devfs_pciops = {
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
         spec_putpage, spec_reclaim, spec_getpage, pcin_poll, pcin_ioctl,
-        pcin_map
+        pcin_map, NULL
 };
 
 /*
@@ -994,12 +996,26 @@ inn_rw(struct vnode *vp __unused, struct uio *uio __unused,
         return ENXIO;                   /* only an open reads */
 }
 
+/* revoke(2): the device's every open (its clients) revoked. */
+static int
+inn_revoke(struct vnode *vp, struct cred *cr __unused)
+{
+        struct evdev *ev = evdev_hold((unsigned int)(vp - dv_invn));
+
+        if (ev == NULL)
+                return 0;               /* gone: its opens are revoked */
+        evdev_revoke_all(ev);
+        evdev_rele(ev);
+        return 0;
+}
+
 static const struct vnodeops devfs_inops = {
         inn_open, devfs_close, inn_rw, inn_rw, spec_getattr,
         spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
-        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL, NULL
+        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL, NULL,
+        inn_revoke
 };
 
 static int
@@ -1062,7 +1078,7 @@ static const struct vnodeops devfs_inclops = {
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, incl_inactive,
         spec_putpage, spec_reclaim, spec_getpage, incl_poll, incl_ioctl,
-        NULL
+        NULL, NULL
 };
 
 /*
@@ -1146,7 +1162,7 @@ static const struct vnodeops devfs_ttyops = {
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
         spec_putpage, spec_reclaim, spec_getpage, ttyn_poll, ttyn_ioctl,
-        NULL
+        NULL, NULL
 };
 
 /*
@@ -1201,7 +1217,7 @@ static const struct vnodeops devfs_auops = {
         spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
-        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL, NULL
+        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL, NULL, NULL
 };
 
 static int
@@ -1264,7 +1280,7 @@ static const struct vnodeops devfs_auopops = {
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, auop_inactive,
         spec_putpage, spec_reclaim, spec_getpage, auop_poll, auop_ioctl,
-        auop_map
+        auop_map, NULL
 };
 
 /* --- the disks. --- */
@@ -1362,7 +1378,7 @@ static const struct vnodeops devfs_blkops = {
         spec_setattr, spec_access, spec_lookup, spec_create, spec_name1,
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, devfs_inactive,
-        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL, NULL
+        spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL, NULL, NULL
 };
 
 /* The disk vp is devfs's node for, or NULL (mount(2), umount(2)). */

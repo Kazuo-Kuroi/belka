@@ -1600,7 +1600,7 @@ static const struct vnodeops pci_dmabufops = {
         spec_link, spec_rename, spec_mkdir, spec_name1, spec_readdir,
         spec_symlink, spec_readlink, spec_fsync, dmab_inactive,
         spec_putpage, spec_reclaim, spec_getpage, fs_poll, NULL,
-        dmab_map
+        dmab_map, NULL
 };
 
 /*

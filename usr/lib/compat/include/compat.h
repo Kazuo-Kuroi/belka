@@ -257,7 +257,7 @@ char *compat_fgetln(FILE *, size_t *);
 
 /* <unistd.h> */
 int setlogin(const char *);
-int revoke(const char *);
+int revoke(const char *);       /* libc's; here for every feature level */
 int issetugid(void);
 void setproctitle(const char *, ...);
 

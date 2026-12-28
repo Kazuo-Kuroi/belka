@@ -9,9 +9,6 @@
  * Some are stand-ins until Belka has what they need:
  *
  *   setlogin   accepted and forgotten: the kernel keeps no login name
- *   revoke     does nothing: there is no call to revoke a terminal from
- *              the processes that have it open (a new session's
- *              TIOCSCTTY still takes it over)
  *   logout, logwtmp
  *              do nothing: there is no utmp or wtmp
  */
@@ -65,12 +62,6 @@ setlogin(const char *name)
                 return -1;
         }
         return 0;
-}
-
-int
-revoke(const char *path)
-{
-        return access(path, F_OK);
 }
 
 int
