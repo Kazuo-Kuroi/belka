@@ -1097,6 +1097,10 @@ check "audio manual pages" "" mandoc -Tlint -Wwarning \
 # The mixing scene, which the host measures in the capture (check-mix).
 status "mixscene" 0 sh /usr/tests/mixscene.sh
 
+# audiod's state: levels kept across a restart, and the device chosen
+# taken up when plugged in during playback (QEMU plugs it on cue).
+check "audio state" "audiostate: ok" sh /usr/tests/audiostate.sh
+
 # Shared memory: shm_open on /dev/shm (a tmpfs mounted at boot), a
 # buffer passed over a local socket, grown while mapped; MAP_ANON shared.
 check "vfstab: /dev/shm" "swap /dev/shm tmpfs" awk '$2 == "/dev/shm" { print $1, $2, $3 }' /etc/mnttab

@@ -1485,7 +1485,7 @@ xhci_new_device(struct xhci_softc *sc, struct usb_dev *hub, unsigned int port,
                         continue;
                 if (uhub_probe(ud, cfg + off, (size_t)got - off) == 0 ||
                     umass_probe(ud, cfg + off, (size_t)got - off) == 0 ||
-                    uaudio_probe(ud, cfg + off, (size_t)got - off) == 0 ||
+                    uaudio_probe(ud, cfg, (size_t)got, off) == 0 ||
                     ucom_probe(ud, cfg + off, (size_t)got - off) == 0 ||
                     uecm_probe(ud, cfg + off, (size_t)got - off) == 0)
                         continue;

@@ -234,7 +234,7 @@ test_gone(void)
 
                 dup2(fd, 1);
                 dup2(fd, 2);
-                execl("/usr/sbin/audiod", "audiod", "-d", "-s",
+                execl("/usr/sbin/audiod", "audiod", "-d", "-f", "", "-s",
                     PRIVATE_SOCK, (char *)NULL);
                 _exit(127);
         }

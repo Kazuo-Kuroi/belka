@@ -12002,3 +12002,49 @@ build (and even `make -n`, whose `+` recipes run) build GCC again.
 
 **Not yet:** GCC's own test suites, and a native three-stage bootstrap
 with these changes.
+
+## Audio: levels kept, the chosen device taken up, USB levels (2026-12-27)
+
+The three leftovers of [playback's milestone](#audioplay-audioctl-and-the-mix-heard-2026-12-17):
+
+- **audiod keeps its state** in `/var/db/audiod/state`, a text file of
+  the device chosen and each device's level and mute, by the devices'
+  names (`hda`, `ac97`, `uaudio`), written whole and renamed at each
+  change. A device takes its level again whenever it comes back,
+  unplugged or after a restart, clamped to its range. audiod makes
+  the directory as root and gives it to `_audio`; `-f` names another
+  file, or none (aporttest's own server keeps none). This replaces the
+  plan's `audioctl` at boot: the server is the one that knows when a
+  device comes, which a boot script does not.
+- **The device chosen is a name,** no longer a unit: units change as
+  devices come and go. While another device plays, audiod looks each
+  second for it, by the units' nodes: a node new since the last look
+  is opened to learn its name; one known to be the chosen device but
+  busy is tried again. When it opens, playback moves over to it at
+  once. As decided with the user, nothing else is taken up: a device
+  plugged in that was not chosen is left alone, as sndio does. Two
+  devices of one name share a level and a choice; names are drivers'
+  for now.
+- **USB Audio has a hardware level:** the first feature unit with a
+  volume control on the way from the stream's terminal to an output
+  terminal (through mixers and selectors), its master channel's, else
+  its first two channels' together, with mute if it has one. Its range
+  and step come from the unit (GET_MIN, MAX, RES), in 1/256 dB, cut to
+  whole steps about 0 dB so that 0 dB is a step; the level is set
+  again at each start. uaudio's probe is given the whole configuration
+  now, to find the control interface before the streaming one.
+
+**Tests.** test-boot's QEMU has a USB audio device to plug in on cue
+(`QEMU_MONITOR`), and `usr/tests/audiostate.sh`, from utiltest, checks:
+- a level and mute written to the state, and shown again after
+  `/etc/rc.d/audiod restart`;
+- the USB device listed with a level on its hardware, given its own,
+  and chosen;
+- unplugged, the HDA playing; plugged in again while the player plays
+  on, the USB device playing, with its level kept.
+
+By a capture of QEMU's USB audio device, mute silences it and each
+lower level is quieter, in order, but QEMU's model is not true to
+decibels: -20 dB came out 1.5 dB down, -120 dB 24.5 dB down. It
+spreads its own curve over the whole -128 to +8 dB range the device
+reports. A real device's levels are untested.

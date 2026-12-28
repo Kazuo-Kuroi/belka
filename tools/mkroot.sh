@@ -644,6 +644,7 @@ if [ $test -eq 1 ]; then
         install_prog aporttest usr/tests/aporttest
         install_prog wavgen usr/tests/wavgen
         cp usr/tests/mixscene.sh "$src/usr/tests/mixscene.sh"
+        cp usr/tests/audiostate.sh "$src/usr/tests/audiostate.sh"
         install_prog dmtest usr/tests/dmtest
         install_prog uktest usr/tests/uktest
         install_prog uvnettest usr/tests/uvnettest

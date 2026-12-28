@@ -260,7 +260,8 @@ int ums_selftest(void);
 int uhid_probe(struct usb_dev *, const uint8_t *, size_t);
 int uhid_count(void);
 int uhid_selftest(void);
-int uaudio_probe(struct usb_dev *, const uint8_t *, size_t);
+/* An interface at cfg + off, in the whole configuration (cfg, len). */
+int uaudio_probe(struct usb_dev *, const uint8_t *, size_t, size_t);
 int ucom_probe(struct usb_dev *, const uint8_t *, size_t);
 int uecm_probe(struct usb_dev *, const uint8_t *, size_t);
 

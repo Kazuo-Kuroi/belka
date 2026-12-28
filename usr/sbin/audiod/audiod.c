@@ -14,12 +14,17 @@
  * and itself runs as _audio, in one poll loop: the device's periods,
  * the listening socket, and the clients.
  *
- * The device: the first that opens with 48 kHz stereo (or the one a
- * client chose, AP_SETDEVICE), opened when a port starts and closed
- * once none has played for IDLE_MS, so that others may have it. It is
- * kept a ring ahead: at each period the mix fills the ring up to the
- * device's position, in chunks of a period. When it goes (unplugged),
- * the next is tried, and again each second while ports play.
+ * The device: the one a client chose (AP_SETDEVICE), by its name, else
+ * the first that opens with 48 kHz stereo, opened when a port starts
+ * and closed once none has played for IDLE_MS, so that others may have
+ * it. It is kept a ring ahead: at each period the mix fills the ring up
+ * to the device's position, in chunks of a period. When it goes
+ * (unplugged), the next is tried, and again each second while ports
+ * play. While another plays, the chosen one is looked for each second,
+ * and taken up when it comes (plugged in, or let go by another).
+ *
+ * The state, kept across restarts in STATEFILE: the device chosen, and
+ * each device's level as last set, both by the device's name.
  *
  * A port's ring is the client's to write as it likes, but not to
  * shrink: tmpfs refuses to cut a file that is mapped (ETXTBSY), so the
@@ -64,6 +69,10 @@
 #define RETRY_MS        1000
 #define SOFT_VOLMIN     (-9600)         /* a level done by the mix */
 #define SOFT_VOLSTEP    50
+#define STATEDIR        "/var/db/audiod"
+#define STATEFILE       STATEDIR "/state"
+#define NSAVED          16
+#define NAMELEN         32              /* audio_info's ai_name */
 
 /* What is known of a unit, from its last open. */
 struct unit {
@@ -109,7 +118,18 @@ static struct unit units[NUNITS];
 static struct client *clients[MAXCLIENTS];
 static int helper = -1;                 /* the root helper's socket */
 static int lsock = -1;
-static int prefer = -1;                 /* AP_SETDEVICE's unit */
+static char prefer[NAMELEN];            /* AP_SETDEVICE's; "": none */
+static const char *statepath = STATEFILE;
+static unsigned int present;            /* units whose node was there */
+static int64_t watchat;                 /* ms; when to look for prefer */
+
+/* A device's level, kept by its name. */
+struct saved {
+        char            name[NAMELEN];
+        struct audio_volume vol;
+};
+static struct saved saved[NSAVED];
+static unsigned int nsaved;
 static int debug;
 
 /* The device open, if dfd >= 0. */
@@ -208,6 +228,100 @@ unit_open(unsigned int u)
         return fd;
 }
 
+/* --- The state kept across restarts. --- */
+
+static struct saved *
+saved_find(const char *name)
+{
+        for (unsigned int i = 0; i < nsaved; i++)
+                if (strcmp(saved[i].name, name) == 0)
+                        return &saved[i];
+        return NULL;
+}
+
+/* A name of one word, as the state file holds it. */
+static int
+name_ok(const char *name)
+{
+        if (*name == '\0' || strlen(name) >= NAMELEN)
+                return 0;
+        for (; *name != '\0'; name++)
+                if (*name <= ' ' || *name > '~')
+                        return 0;
+        return 1;
+}
+
+static void
+state_load(void)
+{
+        char line[128], name[NAMELEN];
+        int level, mute;
+        FILE *f;
+
+        if (statepath == NULL || (f = fopen(statepath, "r")) == NULL)
+                return;
+        while (fgets(line, sizeof(line), f) != NULL) {
+                if (sscanf(line, "device %31s", name) == 1 && name_ok(name))
+                        memcpy(prefer, name, sizeof(prefer));
+                else if (sscanf(line, "level %31s %d %d", name, &level,
+                    &mute) == 3 && name_ok(name) && nsaved < NSAVED &&
+                    saved_find(name) == NULL) {
+                        memcpy(saved[nsaved].name, name, NAMELEN);
+                        saved[nsaved].vol.av_level = level;
+                        saved[nsaved++].vol.av_mute = mute != 0;
+                }
+        }
+        fclose(f);
+}
+
+/* Written whole to a new file, then renamed over the old. */
+static void
+state_save(void)
+{
+        char tmp[PATH_MAX];
+        FILE *f;
+        int bad;
+
+        if (statepath == NULL)
+                return;
+        if ((size_t)snprintf(tmp, sizeof(tmp), "%s.new", statepath) >=
+            sizeof(tmp) || (f = fopen(tmp, "w")) == NULL) {
+                syslog(LOG_WARNING, "%s: %m", statepath);
+                return;
+        }
+        fprintf(f, "# audiod's state: the device chosen, and the levels "
+            "(hundredths of a dB, muted).\n");
+        if (prefer[0] != '\0')
+                fprintf(f, "device %s\n", prefer);
+        for (unsigned int i = 0; i < nsaved; i++)
+                fprintf(f, "level %s %d %d\n", saved[i].name,
+                    (int)saved[i].vol.av_level, (int)saved[i].vol.av_mute);
+        bad = fflush(f) != 0 || fsync(fileno(f)) != 0;
+        if (fclose(f) != 0 || bad || rename(tmp, statepath) != 0) {
+                syslog(LOG_WARNING, "%s: %m", statepath);
+                (void)unlink(tmp);
+        }
+}
+
+/* The levels a unit may be set to: its hardware's, else the mix's. */
+static void
+unit_range(const struct unit *un, int32_t *lo, int32_t *hi)
+{
+        if ((un->info.ai_flags & AUDIO_HASVOL) != 0) {
+                *lo = un->info.ai_volmin;
+                *hi = un->info.ai_volmax;
+        } else {
+                *lo = SOFT_VOLMIN;
+                *hi = 0;
+        }
+}
+
+static int32_t
+clamp(int32_t v, int32_t lo, int32_t hi)
+{
+        return v < lo ? lo : v > hi ? hi : v;
+}
+
 /* What a unit is, from an open descriptor. */
 static int
 unit_learn(unsigned int u, int fd)
@@ -215,6 +329,7 @@ unit_learn(unsigned int u, int fd)
         struct unit *un = &units[u];
         struct audio_info ai;
         struct audio_volume v = { 0, 0 };
+        const struct saved *s;
 
         if (ioctl(fd, AUDIO_GETINFO, &ai) != 0)
                 return errno;
@@ -225,6 +340,14 @@ unit_learn(unsigned int u, int fd)
         un->info.ai_name[sizeof(un->info.ai_name) - 1] = '\0';
         un->known = 1;
         un->busy = 0;
+        if (!un->volset && (s = saved_find(un->info.ai_name)) != NULL) {
+                int32_t lo, hi;
+
+                unit_range(un, &lo, &hi);
+                un->vol.av_level = clamp(s->vol.av_level, lo, hi);
+                un->vol.av_mute = s->vol.av_mute;
+                un->volset = 1;
+        }
         if (!un->volset) {
                 if ((ai.ai_flags & AUDIO_HASVOL) != 0)
                         (void)ioctl(fd, AUDIO_GETVOL, &v);
@@ -555,19 +678,101 @@ fail:
         return err;
 }
 
+/* The units whose nodes are there. */
+static unsigned int
+units_present(void)
+{
+        unsigned int mask = 0;
+
+        for (unsigned int u = 0; u < NUNITS; u++) {
+                char path[32];
+                struct stat st;
+
+                snprintf(path, sizeof(path), "/dev/audio/%u", u);
+                if (stat(path, &st) == 0)
+                        mask |= 1u << u;
+        }
+        return mask;
+}
+
+static int
+is_prefer(unsigned int u)
+{
+        return prefer[0] != '\0' && units[u].known &&
+            strcmp(units[u].info.ai_name, prefer) == 0;
+}
+
 /* A device for the ports that play: the chosen one, else the first. */
 static int
 dev_need(void)
 {
         if (dfd >= 0)
                 return 0;
-        if (prefer >= 0 && dev_open((unsigned int)prefer) == 0)
-                return 0;
+        present = units_present();
+        watchat = now_ms() + RETRY_MS;
+        if (prefer[0] != '\0')
+                for (unsigned int u = 0; u < NUNITS; u++)
+                        if ((present & 1u << u) != 0 && unit_probe(u) == 0 &&
+                            is_prefer(u) && dev_open(u) == 0)
+                                return 0;
         for (unsigned int u = 0; u < NUNITS; u++)
-                if ((int)u != prefer && dev_open(u) == 0)
+                if (dev_open(u) == 0)
                         return 0;
         retryat = now_ms() + RETRY_MS;
         return ENODEV;
+}
+
+/* From the device playing over to unit u: 0, or an errno value. */
+static int
+dev_switch(unsigned int u)
+{
+        int err, old = dunit;
+
+        dev_close(0);
+        if ((err = dev_open(u)) != 0 && (old < 0 ||
+            dev_open((unsigned int)old) != 0))
+                (void)dev_need();
+        return err;
+}
+
+/*
+ * While another plays: the chosen device, if it has come (a node new
+ * since the last look) or is free again (one known to be it).
+ */
+static void
+dev_watch(void)
+{
+        unsigned int now = units_present();
+
+        watchat = now_ms() + RETRY_MS;
+        for (unsigned int u = 0; u < NUNITS; u++) {
+                unsigned int bit = 1u << u;
+                int fd, err;
+
+                if ((now & bit) == 0) {
+                        units[u].known = 0;
+                        continue;
+                }
+                if ((int)u == dunit ||
+                    ((present & bit) != 0 && !is_prefer(u)))
+                        continue;
+                if ((fd = unit_open(u)) < 0) {
+                        /* Another's: what it is, at the next look. */
+                        if (errno == EBUSY && !units[u].known)
+                                now &= ~bit;
+                        continue;
+                }
+                err = unit_learn(u, fd);
+                close(fd);
+                if (err == 0 && is_prefer(u)) {
+                        syslog(LOG_INFO, "/dev/audio/%u: %s, chosen, is "
+                            "here", u, prefer);
+                        present = now;
+                        (void)dev_switch(u);
+                        return;
+                }
+        }
+        present = now;
 }
 
 /* A period ended (or the device went). */
@@ -723,20 +928,20 @@ devices_list(struct ap_devices *d)
 static int
 device_set(uint32_t u)
 {
-        int err, old = dunit;
+        int err;
 
         if (u >= NUNITS)
                 return ENODEV;
         if ((err = unit_probe(u)) != 0)
                 return err == ENOENT ? ENODEV : err;
-        prefer = (int)u;
-        if (dfd < 0 || old == (int)u)
+        if (name_ok(units[u].info.ai_name)) {
+                memcpy(prefer, units[u].info.ai_name, sizeof(prefer));
+                state_save();
+        }
+        if (dfd < 0 || dunit == (int)u)
                 return 0;
         /* Playing: over to it now, if it opens; else stay. */
-        dev_close(0);
-        if ((err = dev_open(u)) != 0 && dev_open((unsigned int)old) != 0)
-                (void)dev_need();
-        return err;
+        return dev_switch(u);
 }
 
 static int
@@ -752,17 +957,22 @@ device_vol(const struct ap_devvol *dv)
         if ((err = unit_probe(dv->unit)) != 0 &&
             !(err == EBUSY && un->known))
                 return err == ENOENT ? ENODEV : err;
-        if ((un->info.ai_flags & AUDIO_HASVOL) != 0) {
-                lo = un->info.ai_volmin;
-                hi = un->info.ai_volmax;
-        } else {
-                lo = SOFT_VOLMIN;
-                hi = 0;
-        }
-        un->vol.av_level = dv->volume.level < lo ? lo :
-            dv->volume.level > hi ? hi : dv->volume.level;
+        unit_range(un, &lo, &hi);
+        un->vol.av_level = clamp(dv->volume.level, lo, hi);
         un->vol.av_mute = dv->volume.mute != 0;
         un->volset = 1;
+        if (name_ok(un->info.ai_name)) {
+                struct saved *s = saved_find(un->info.ai_name);
+
+                if (s == NULL && nsaved < NSAVED) {
+                        s = &saved[nsaved++];
+                        memcpy(s->name, un->info.ai_name, NAMELEN);
+                }
+                if (s != NULL) {
+                        s->vol = un->vol;
+                        state_save();
+                }
+        }
         if ((int)dv->unit == dunit) {
                 dgain = unit_softgain(un);
                 return unit_setvol(un, dfd);
@@ -1020,7 +1230,7 @@ listen_on(const char *path)
 static void
 usage(void)
 {
-        fprintf(stderr, "usage: audiod [-d] [-s socket]\n");
+        fprintf(stderr, "usage: audiod [-d] [-f state] [-s socket]\n");
         exit(2);
 }
 
@@ -1032,10 +1242,13 @@ main(int argc, char **argv)
         FILE *pf;
         int ch;
 
-        while ((ch = getopt(argc, argv, "ds:")) != -1) {
+        while ((ch = getopt(argc, argv, "df:s:")) != -1) {
                 switch (ch) {
                 case 'd':
                         debug = 1;
+                        break;
+                case 'f':
+                        statepath = *optarg != '\0' ? optarg : NULL;
                         break;
                 case 's':
                         path = optarg;
@@ -1068,6 +1281,11 @@ main(int argc, char **argv)
                 syslog(LOG_ERR, "the helper: %m");
                 return 1;
         }
+        /* The state's directory, _audio's (if it is the usual one). */
+        if (statepath != NULL && strcmp(statepath, STATEFILE) == 0 &&
+            ((mkdir(STATEDIR, 0755) != 0 && errno != EEXIST) ||
+            chown(STATEDIR, pw->pw_uid, pw->pw_gid) != 0))
+                syslog(LOG_WARNING, "%s: %m", STATEDIR);
         if (!debug && (pf = fopen(PIDFILE, "w")) != NULL) {
                 fprintf(pf, "%d\n", (int)getpid());
                 fclose(pf);
@@ -1078,6 +1296,7 @@ main(int argc, char **argv)
                 return 1;
         }
         rs_setup();
+        state_load();
         syslog(LOG_INFO, "serving %s", path);
 
         for (;;) {
@@ -1096,6 +1315,14 @@ main(int argc, char **argv)
                                 timeout = (int)(idlesince + IDLE_MS - t);
                 } else
                         idlesince = 0;
+                if (dfd >= 0 && active && prefer[0] != '\0' &&
+                    !is_prefer((unsigned int)dunit)) {
+                        if (t >= watchat)
+                                dev_watch();
+                        if (dfd >= 0)
+                                timeout = (int)(watchat > t ?
+                                    watchat - t : RETRY_MS);
+                }
                 if (dfd < 0 && active) {
                         if (t >= retryat)
                                 (void)dev_need();

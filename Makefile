@@ -746,6 +746,9 @@ test-reboot: $(REBOOT_ISO) $(LIBC_BINS)
 	    $(BUILD)/test-reboot-serial.log \
 	    $(QEMU) $(QEMU_FLAGS) -cdrom $(REBOOT_ISO)
 
+# The USB audio device test-boot plugs in for usr/tests/audiostate.sh.
+BOOT_UAUDIO     := device_add usb-audio,bus=xhci.0,port=4,audiodev=usbnone
+
 # check-mix: the mixing scene in test-boot's capture (below).
 MIXCHECK        := $(BUILD)/check-mix
 
@@ -758,7 +761,9 @@ $(MIXCHECK): tools/check-mix.c
 # an HDA controller and codec playing to nothing, for usr/tests/pcmtest.c
 # and, through audiod, usr/tests/audiodtest.c and aporttest.c; its output
 # is kept (test-boot.wav), and tools/check-mix.c finds and measures the
-# scene usr/tests/mixscene.sh played into it.
+# scene usr/tests/mixscene.sh played into it; and a USB audio device
+# that QEMU's monitor plugs in, unplugs and plugs in again when
+# usr/tests/audiostate.sh says so on the console.
 # usr/tests/boottest run from /etc/rc.local on the test root image. It
 # halts through uadmin, which must leave the image clean; the console
 # must have shown init's getty.
@@ -776,6 +781,7 @@ test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
                 $(SYS_DIR)/tmpfsrace $(SYS_DIR)/pcitest $(SYS_DIR)/inputtest $(SYS_DIR)/shmtest \
                 $(SYS_DIR)/pcmtest $(SYS_DIR)/mixtest $(SYS_DIR)/audiodtest \
                 $(SYS_DIR)/aporttest $(SYS_DIR)/wavgen usr/tests/mixscene.sh \
+                usr/tests/audiostate.sh \
                 $(MIXCHECK) \
                 $(SYS_DIR)/disptest $(SYS_DIR)/dmtest $(SYS_DIR)/uktest \
                 $(SYS_DIR)/uvnettest $(SYS_DIR)/dlpromisc \
@@ -795,6 +801,11 @@ test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
 	rm -f $(BUILD)/test-boot.wav
 	QEMU_TIMEOUT="$(if $(QEMU_TIMEOUT),$(QEMU_TIMEOUT),$(if $(wildcard build/native-compiler-sdk/compiler.stamp),600,60))" \
 	QEMU_EXPECT="boottest: 0 failures$$(printf '\nlogin: ')" \
+	QEMU_MONITOR="$$(printf '%s\n%s\n%s' \
+	    'audiostate: plug the USB audio device|$(BOOT_UAUDIO),id=ua1' \
+	    'audiostate: unplug the USB audio device|device_del ua1' \
+	    'audiostate: plug it again|$(BOOT_UAUDIO),id=ua2')" \
+	QEMU_MONITOR_LOG=$(BUILD)/test-boot-monitor.log \
 	    sh tools/qemu-test.sh pass $(BUILD)/test-boot-serial.log \
 	    $(QEMU) $(call QEMU_ROOT_FLAGS,$(ROOT_TEST_IMG)) -cdrom $(BOOT_ISO) \
 	    -drive file=$(DATA_TEST_IMG),if=none,id=vd1,format=raw \
@@ -819,7 +830,8 @@ test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
 	    -device usb-tablet,bus=xhci.0,port=3 \
 	    -audiodev wav,id=pcmaudio,path=$(BUILD)/test-boot.wav,out.frequency=48000 \
 	    -device ich9-intel-hda,id=hda \
-	    -device hda-output,bus=hda.0,audiodev=pcmaudio
+	    -device hda-output,bus=hda.0,audiodev=pcmaudio \
+	    -audiodev none,id=usbnone
 	$(MIXCHECK) $(BUILD)/test-boot.wav
 	$(FSCK_FAT) -n $(FAT_TEST_IMG)
 	$(E2FSCK) -fn $(ROOT_TEST_IMG)
