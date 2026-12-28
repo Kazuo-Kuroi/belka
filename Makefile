@@ -104,6 +104,7 @@ UAF_ISO         := $(BUILD)/belka-uaf.iso
 REBOOT_ISO      := $(BUILD)/belka-reboot.iso
 BOOT_ISO        := $(BUILD)/belka-boot.iso
 AUDIO_ISO       := $(BUILD)/belka-audio.iso
+AUDIO_REC_ISO   := $(BUILD)/belka-audio-rec.iso
 
 INCLUDES        := -nostdinc -isystem $(CC_INCLUDE) \
                    -Isys -Isys/arch/$(ARCH)/include -Isys/external
@@ -204,6 +205,10 @@ $(REBOOT_ISO): $(ISO_DEPS)
 	sh tools/mkiso.sh $(KERNEL) $(LIMINE_DIR) 0 "selftest debugexit testreboot" $@
 
 $(AUDIO_ISO): $(KERNEL) $(LIMINE_DIR)/.stamp tools/mkiso.sh
+	sh tools/mkiso.sh $(KERNEL) $(LIMINE_DIR) 0 \
+	    "audiotest audionorec=ac97-in debugexit" $@
+
+$(AUDIO_REC_ISO): $(KERNEL) $(LIMINE_DIR)/.stamp tools/mkiso.sh
 	sh tools/mkiso.sh $(KERNEL) $(LIMINE_DIR) 0 "audiotest debugexit" $@
 
 $(BOOT_ISO): $(ISO_DEPS)
@@ -1110,8 +1115,9 @@ $(AUDIOCHECK): tools/check-audio.c
 # Exercise both audio controllers without depending on a host sound server.
 # The HDA has three codecs: a line out and a speaker, which both play,
 # and between them a line out and line in on a backend that can record
-# (silence), for the recording device.
-test-audio: $(AUDIO_ISO) $(AUDIOCHECK)
+# (silence), for the recording device. The AC'97 plays to a file, which
+# cannot record, so a second boot checks its recording on that backend.
+test-audio: $(AUDIO_ISO) $(AUDIO_REC_ISO) $(AUDIOCHECK)
 	rm -f $(BUILD)/test-ac97.wav $(BUILD)/test-hda.wav \
 	    $(BUILD)/test-hda2.wav $(BUILD)/test-usbaudio.wav
 	QEMU_TIMEOUT="$(if $(QEMU_TIMEOUT),$(QEMU_TIMEOUT),60)" \
@@ -1130,6 +1136,11 @@ test-audio: $(AUDIO_ISO) $(AUDIOCHECK)
 	    -device qemu-xhci,id=audioxhci $(QEMU_USB_AUDIO)
 	$(AUDIOCHECK) $(BUILD)/test-ac97.wav $(BUILD)/test-hda.wav \
 	    $(BUILD)/test-hda2.wav $(BUILD)/test-usbaudio.wav
+	QEMU_TIMEOUT="$(if $(QEMU_TIMEOUT),$(QEMU_TIMEOUT),60)" \
+	QEMU_EXPECT="ac97: tone complete$$(printf '\nac97-in: capture complete')" \
+	    sh tools/qemu-test.sh pass $(BUILD)/test-audio-rec-serial.log \
+	    $(QEMU) $(QEMU_BASE) -display none -cdrom $(AUDIO_REC_ISO) \
+	    -audiodev none,id=ac97rec -device AC97,audiodev=ac97rec
 
 test-all: test test-fault test-apfault test-stack test-uaf test-reboot test-boot test-console test-sysinstall \
           test-gpupanic test-audio

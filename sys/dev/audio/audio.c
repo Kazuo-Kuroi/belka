@@ -19,6 +19,7 @@
 #include <sys/time.h>
 
 #include <machine/atomic.h>
+#include <machine/bootinfo.h>
 #include <machine/param.h>
 
 #include <vm/page.h>
@@ -760,9 +761,17 @@ audio_capture_one(unsigned int unit)
         return failures != 0 ? EIO : 0;
 }
 
+/*
+ * Each device's check. audionorec=NAME passes over the recording
+ * device of that name: one whose host has nothing to record from.
+ */
 int
 audio_test(void)
 {
+        char norec[16];
+
+        if (!boot_option_value("audionorec", norec, sizeof(norec)))
+                norec[0] = '\0';
         for (unsigned int n = 0; n < AUDIO_MAX; n++) {
                 struct audio_device *dev = audio_unit(n);
                 int error, capture;
@@ -770,6 +779,10 @@ audio_test(void)
                 if (dev == NULL)
                         continue;
                 capture = (dev->au_flags & AUDIO_CAPTURE) != 0;
+                if (capture && strcmp(dev->au_name, norec) == 0) {
+                        printf("%s: capture not checked\n", dev->au_name);
+                        continue;
+                }
                 if (!capture)
                         audio_tested++;
                 error = capture ? audio_capture_one(n) : audio_test_one(n);

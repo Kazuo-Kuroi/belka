@@ -12159,3 +12159,29 @@ silence, so no test checks that sound comes through, and its USB audio
 device has no input, so USB recording, the xHCI IN streams, mono
 microphones and the input feature-unit walk have not run. AC'97
 recording was not asked for and is not done.
+
+## AC'97 recording (2026-12-28)
+
+The AC'97 driver records too, as `ac97-in`, a capture device of its
+own like `hda-in`. Its PCM-in bus master is the PCM-out one at another
+register block, so the driver now keeps two channels (`struct
+ac97_chan`), each an audio device with its own ring and descriptor
+list, sharing the interrupt (each channel's status checked in turn)
+and bus mastering while either runs (`ac97_run`).
+
+- **Input:** the microphone, through the codec's record selector, with
+  its 20 dB boost on and its own path to the output muted, so it is
+  not heard through the speakers. AC'97 cannot sense jacks, so line in
+  is not offered; choosing between them would need a control audiod
+  does not have.
+- **Level:** the codec's record gain, 0 to +22.5 dB in 1.5 dB steps,
+  with mute.
+- **Not attached** if the codec never reports its converter ready.
+
+**Tests.** test-audio's AC'97 plays to a file, and QEMU's file backend
+cannot record, so the boot check now takes `audionorec=NAME` to pass
+over one recording device, and test-audio's first boot passes over
+`ac97-in`. A second boot, with only an AC'97 on QEMU's `none` backend,
+checks that both its playback and its recording run at the rate. As
+with HDA, QEMU records silence, so no test hears sound come through,
+and none of it has run on a real codec.
