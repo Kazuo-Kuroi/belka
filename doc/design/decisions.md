@@ -12048,3 +12048,49 @@ lower level is quieter, in order, but QEMU's model is not true to
 decibels: -20 dB came out 1.5 dB down, -120 dB 24.5 dB down. It
 spreads its own curve over the whole -128 to +8 dB range the device
 reports. A real device's levels are untested.
+
+## HDA: every output, jacks, 24-bit, any vendor (2026-12-27)
+
+The HDA driver played one route, chosen at attach: the first line out,
+else speaker, else headphones, on the first codec that had one. On a
+desktop with a rear line out and a front headphone jack only one of
+them played.
+
+- **Every output plays:** each connected line out, speaker and
+  headphone pin, on every codec (to eight), with a route to a
+  converter. A route takes a converter another output on the codec has
+  if it can reach one, else a free one, and is left out if it would set
+  a selector another route uses to another input. A line out other than
+  the first of its association (a surround pair's) is left out: the
+  stream is stereo.
+- **A stream for each codec,** all reading the one ring through one
+  descriptor list, programmed alike and started together through
+  SSYNC; the first's interrupts and position are the device's. QEMU
+  fetches a stream once for each codec listening to it, which played
+  two codecs at twice the rate on one stream, and a stream a codec is
+  as valid on real controllers. Codecs past the controller's output
+  streams are left out.
+- **The level** is set on each output's amplifier nearest its
+  converter, at the step nearest the level in decibels; the range shown
+  is the first output's. Mute is the amplifier's, or for an output
+  whose amplifier cannot mute, its pin turned off.
+- **Jacks:** as decided with the user, speakers go quiet while
+  headphones are in a jack that senses them; line outs play on. A
+  thread reads the jacks' presence twice a second (asking the codec to
+  sense first where a pin needs it), started only when there are both
+  such a jack and a speaker; the speakers' pins are turned off and on.
+  Unsolicited responses would need the CORB and RIRB, which the driver
+  does not use.
+- **24 and 32 bits:** if every output's converter has 32-bit samples,
+  or 24, the device offers `AUDIO_S32LE` too (24-bit samples in the
+  high bits of 32-bit containers), which audiod prefers.
+- **Any vendor's controller** of the HDA class attaches, not only
+  Intel's (AMD's, and others'). A controller with no analog output, a
+  graphics card's HDMI audio, attaches to nothing.
+
+**Tests.** test-audio's HDA has a second codec, QEMU's `hda-micro`
+(a speaker), with its own capture; both are checked for the tone, and
+the boot test's level checks run across both. Not covered by QEMU,
+whose codecs are 16-bit and have no headphone jack: the 24 and 32-bit
+formats, jack sensing and auto-mute, and real codecs' quirks. None of
+it has run on real hardware.

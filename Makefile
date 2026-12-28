@@ -1105,8 +1105,10 @@ $(AUDIOCHECK): tools/check-audio.c
 	$(HOSTCC) -std=c99 -O2 -Wall -Wextra -o $@ $<
 
 # Exercise both audio controllers without depending on a host sound server.
+# The HDA has two codecs, a line out and a speaker, which both play.
 test-audio: $(AUDIO_ISO) $(AUDIOCHECK)
-	rm -f $(BUILD)/test-ac97.wav $(BUILD)/test-hda.wav $(BUILD)/test-usbaudio.wav
+	rm -f $(BUILD)/test-ac97.wav $(BUILD)/test-hda.wav \
+	    $(BUILD)/test-hda2.wav $(BUILD)/test-usbaudio.wav
 	QEMU_TIMEOUT="$(if $(QEMU_TIMEOUT),$(QEMU_TIMEOUT),60)" \
 	QEMU_EXPECT="ac97: tone complete$$(printf '\nhda: tone complete\nuaudio: tone complete')" \
 	    sh tools/qemu-test.sh pass $(BUILD)/test-audio-serial.log \
@@ -1116,10 +1118,12 @@ test-audio: $(AUDIO_ISO) $(AUDIOCHECK)
 	    -audiodev wav,id=hdaudio,path=$(BUILD)/test-hda.wav,out.frequency=48000 \
 	    -device $(QEMU_HDA),id=hda \
 	    -device hda-output,bus=hda.0,audiodev=hdaudio \
+	    -audiodev wav,id=hdaudio2,path=$(BUILD)/test-hda2.wav,out.frequency=48000 \
+	    -device hda-micro,bus=hda.0,audiodev=hdaudio2 \
 	    -audiodev wav,id=usbaudio,path=$(BUILD)/test-usbaudio.wav,out.frequency=48000 \
 	    -device qemu-xhci,id=audioxhci $(QEMU_USB_AUDIO)
 	$(AUDIOCHECK) $(BUILD)/test-ac97.wav $(BUILD)/test-hda.wav \
-	    $(BUILD)/test-usbaudio.wav
+	    $(BUILD)/test-hda2.wav $(BUILD)/test-usbaudio.wav
 
 test-all: test test-fault test-apfault test-stack test-uaf test-reboot test-boot test-console test-sysinstall \
           test-gpupanic test-audio
