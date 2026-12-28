@@ -303,6 +303,9 @@ static void run_session(const struct user *u, struct dsp *d)
     pid_t pid;
 
     setsid();
+    /* Before the display is moved to its descriptor, which may be the
+     * one syslog's socket had: closelog() would close it. */
+    closelog();
     signal(SIGTERM, SIG_DFL);
     signal(SIGINT, SIG_DFL);
     signal(SIGHUP, SIG_DFL);
@@ -327,7 +330,6 @@ static void run_session(const struct user *u, struct dsp *d)
         maxfd = 65536;
     for (int i = keep; i < maxfd; i++)
         close(i);
-    closelog();
     if (initgroups(u->name, u->gid) != 0 || setgid(u->gid) != 0)
         _exit(1);
     if ((worker = auth_open(u, add_sess_env)) < 0)

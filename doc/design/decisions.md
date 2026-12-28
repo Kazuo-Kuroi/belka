@@ -12185,3 +12185,54 @@ over one recording device, and test-audio's first boot passes over
 checks that both its playback and its recording run at the rate. As
 with HDA, QEMU records silence, so no test hears sound come through,
 and none of it has run on a real codec.
+
+## Ukiyo-e 0.1.2, and revoke(2) (2026-12-28)
+
+`contrib/ukiyoe` is now Ukiyo-e 0.1.2 (import commit fbaab79e, as
+released, less what Belka leaves out as before). 0.1.2 took Belka's
+changes to 0.1.0 (ukdm, the Belka backend, the built-in keymap, the
+`/tmp/ukiyoe-UID` socket) and adds a terminal, `ukiyoe-term`, an
+xterm-compatible one on a pty, with its `termrc`, and manual pages for
+every program. Belka's two later changes, the epoll wait in the Belka
+backend and reaping the server's children on process descriptors, are
+applied again on top. Three more, found building and testing it, are
+meant for Ukiyo-e too (README.belka lists them):
+
+- the terminal defines `_GNU_SOURCE` on `__belka__` as on `__linux__`,
+  or Clang's build has no `posix_openpt`;
+- ukdm's input takes `<sys/input.h>` on Belka even though Belka's GCC
+  (the host's) also defines `__linux__`;
+- ukdm's session child called `closelog()` after moving the display
+  connection to descriptor 3, which syslog's socket had been, closing
+  the display; it now closes the log first.
+
+**Build** (`mk/ukiyoe.mk`): the terminal's library and program, with
+its pty methods set as Belka has them (posix_openpt and grantpt, no
+STREAMS modules to push, no openpty); ukdm from its Belka sources
+(`ukdm_belka.c`, the `/etc/shadow` check, the shared greeter, input and
+devices code), with `revoke(2)`. The images install `ukiyoe-term`,
+`termrc` and the manual pages (sections 1, 3, 5 and 8; the gallery's
+and hello's pages are links to the demo's), all in the ukiyoe fileset.
+
+**revoke(2)**, as decided with the user: 0.1.2's ukdm ends what a
+session left open on the input devices with `revoke(2)` rather than
+Belka's `EVIOCREVOKEALL`, so Belka has the call now (287), as BSD's:
+`revoke(path)` by the node's owner or the superuser cuts off every open
+of the character device, the caller's included; reads and ioctls fail
+(ENODEV for an input device), poll gives POLLHUP, and new opens are
+as before. A node does it through a new vnode operation,
+`vop_revoke`; only `/dev/input`'s nodes have one now (evdev's revoke
+of every client, which `EVIOCREVOKEALL` shares), and others give
+ENOTSUP, what is not a character device EINVAL. Terminals cannot be
+revoked yet. libc has `revoke`; the compat library's stand-in, which
+did nothing, is gone (NetBSD's init and nvi ignore its result, mksh
+warns).
+
+**Behaviour change in ukdm:** devices named with `-i` (a test's) are
+no longer given to the user; only the system's `/dev/input` devices
+are handed over and revoked. dmtest gives its keyboard FIFO to the
+user itself, so it no longer checks the hand-over; inputtest checks
+`revoke(2)` (another user's refused, root's ends every open, a new open
+reads, ENOTSUP and EINVAL). uktest runs `ukiyoe-term` with a shell
+that finds its terminal a `/dev/pts` slave, the window closing when it
+ends. The terminal has not been used by hand on a desktop.

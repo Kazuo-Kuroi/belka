@@ -124,8 +124,9 @@ install_prog audiorecord usr/bin/audiorecord
 install_prog audioctl usr/bin/audioctl
 # Ukiyo-e (contrib/ukiyoe): the server and desktop, its C programs, the
 # fonts compiled for it (build/ukiyoe-fonts), with their licences, and
-# its default chestrc and filetypes.
-for name in ukiyoe ukiyoe-hello ukiyoe-demo ukiyoe-files ukiyoe-open; do
+# its default chestrc, filetypes and termrc, and its manual pages.
+for name in ukiyoe ukiyoe-hello ukiyoe-demo ukiyoe-files ukiyoe-open \
+    ukiyoe-term; do
         install_prog $name usr/bin/$name
 done
 # The gallery is C++, built when GCC's cross compiler is.
@@ -140,7 +141,18 @@ cp contrib/ukiyoe/third_party/noto/OFL.txt \
 cp contrib/ukiyoe/third_party/noto-cjk/LICENSE \
     "$src/usr/share/ukiyoe/fonts/NotoSansCJK-OFL.txt"
 cp contrib/ukiyoe/data/chestrc contrib/ukiyoe/data/filetypes \
-    "$src/usr/share/ukiyoe/"
+    contrib/ukiyoe/data/termrc "$src/usr/share/ukiyoe/"
+mkdir -p "$src/usr/share/man/man1" "$src/usr/share/man/man3" \
+    "$src/usr/share/man/man5" "$src/usr/share/man/man8"
+for page in contrib/ukiyoe/man/*.[1358]; do
+        sect=${page##*.}
+        cp "$page" "$src/usr/share/man/man$sect/"
+done
+# ukiyoe-gallery(1) and ukiyoe-hello(1) are ukiyoe-demo(1).
+for alias in ukiyoe-gallery ukiyoe-hello; do
+        ln "$src/usr/share/man/man1/ukiyoe-demo.1" \
+            "$src/usr/share/man/man1/$alias.1"
+done
 cp contrib/ukiyoe/README.md contrib/ukiyoe/CHANGES contrib/ukiyoe/LICENSE \
     contrib/ukiyoe/docs/DESKTOP.md contrib/ukiyoe/docs/WIDGETS.md \
     contrib/ukiyoe/README.belka "$src/usr/share/doc/ukiyoe/"
@@ -488,7 +500,6 @@ cp usr/sbin/uvnetd/uvnetd.8 "$src/usr/share/man/man8/uvnetd.8"
 cp usr/sbin/rv100d/rv100d.8 "$src/usr/share/man/man8/rv100d.8"
 cp usr/sbin/skld/skld.8 "$src/usr/share/man/man8/skld.8"
 cp usr/sbin/audiod/audiod.8 "$src/usr/share/man/man8/audiod.8"
-cp contrib/ukiyoe/docs/ukdm.8 "$src/usr/share/man/man8/ukdm.8"
 cp usr/sbin/uadmin/uadmin.8 "$src/usr/share/man/man8/uadmin.8"
 cp usr/sbin/mount/mount.8 "$src/usr/share/man/man8/mount.8"
 ln "$src/usr/share/man/man8/mount.8" "$src/usr/share/man/man8/umount.8"

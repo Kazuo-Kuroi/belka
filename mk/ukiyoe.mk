@@ -11,7 +11,8 @@
 #   - the libraries, static: the common code, the client library, the
 #     widgets, the server's core and the desktop's parts;
 #   - the server (ukiyoe), the C programs (ukiyoe-hello, ukiyoe-demo,
-#     ukiyoe-files, ukiyoe-open) and ukdm, the display manager.
+#     ukiyoe-files, ukiyoe-open, ukiyoe-term) and ukdm, the display
+#     manager.
 #
 # The C++ binding (lk.hpp, lkw.hpp) is headers. The gallery, its C++
 # example, is built by GCC's g++ once the cross compiler is there (make
@@ -52,6 +53,7 @@ UK_CFLAGS       := $(OWN_CFLAGS) -std=c11 -D__belka__ \
                    -DUKIYOE_BUILD_FONT_DIR='"$(UK_SHARE)/fonts"' \
                    -DUKIYOE_INSTALLED_CHESTRC='"$(UK_SHARE)/chestrc"' \
                    -DUKIYOE_INSTALLED_FILETYPES='"$(UK_SHARE)/filetypes"' \
+                   -DUKIYOE_INSTALLED_TERMRC='"$(UK_SHARE)/termrc"' \
                    -DUKIYOE_UI_PX=$(UK_UI_PX) \
                    -DUKIYOE_UI_SIZES=$(subst $(eval) ,$(comma),$(UK_UI_SIZES)) \
                    -DUKIYOE_HAVE_SDL=0 -DUKIYOE_HAVE_KMS=0 -DUKIYOE_HAVE_BELKA=1
@@ -139,6 +141,10 @@ UK_SERVER_SRCS  := $(addprefix $(UK)/src/server/,uk_dl_validate.c \
                    uk_keymap_builtin.c)
 UK_DESKTOP_SRCS := $(addprefix $(UK)/src/desktop/,ukd_fileops.c \
                    ukd_filetypes.c ukd_icons.c)
+# The terminal's core. Belka's ptys are posix_openpt's, with no STREAMS
+# modules to push and no openpty in the build's headers' sense.
+UK_TERM_SRCS    := $(addprefix $(UK)/src/term/,ukt_pty_unix.c \
+                   ukt_screen.c ukt_config.c)
 
 UK_OBJS_OF      = $(patsubst $(UK)/%.c,$(UK_OBJ)/%.o,$(1))
 
@@ -154,6 +160,11 @@ UK_CLIENT_LIB   := $(UK_OBJ)/libukiyoe.a
 UK_WIDGET_LIB   := $(UK_OBJ)/libukiyoe-widgets.a
 UK_SERVER_LIB   := $(UK_OBJ)/libukiyoe_server_core.a
 UK_DESKTOP_LIB  := $(UK_OBJ)/libukiyoe_desktop.a
+UK_TERM_LIB     := $(UK_OBJ)/libukiyoe_term.a
+
+$(call UK_OBJS_OF,$(UK_TERM_SRCS) $(UK)/src/term/ukiyoe_term.c): \
+                UK_CFLAGS += -I$(UK)/src/term -DUKT_HAVE_POSIX_OPENPT=1 \
+                -DUKT_HAVE_GRANTPT=1 -DUKT_HAVE_STROPTS=0 -DUKT_HAVE_OPENPTY=0
 
 $(UK_COMMON_LIB): $(call UK_OBJS_OF,$(UK_COMMON_SRCS)) $(UK_OBJ)/gen/uk_unidata.o
 $(UK_CLIENT_LIB): $(call UK_OBJS_OF,$(UK_CLIENT_SRCS))
@@ -162,15 +173,16 @@ $(UK_SERVER_LIB): $(call UK_OBJS_OF,$(UK_SERVER_SRCS)) \
                 $(UK_OBJ)/gen/chestrc_default.o
 $(UK_DESKTOP_LIB): $(call UK_OBJS_OF,$(UK_DESKTOP_SRCS)) \
                 $(UK_OBJ)/gen/filetypes_default.o
+$(UK_TERM_LIB): $(call UK_OBJS_OF,$(UK_TERM_SRCS))
 $(UK_COMMON_LIB) $(UK_CLIENT_LIB) $(UK_WIDGET_LIB) $(UK_SERVER_LIB) \
-$(UK_DESKTOP_LIB):
+$(UK_DESKTOP_LIB) $(UK_TERM_LIB):
 	rm -f $@
 	ar rcs $@ $^
 
 # --- The programs. ---
 
 UK_PROGS        := $(addprefix $(SYS_DIR)/,ukiyoe ukiyoe-hello ukiyoe-demo \
-                   ukiyoe-files ukiyoe-open)
+                   ukiyoe-files ukiyoe-open ukiyoe-term)
 
 $(SYS_DIR)/ukiyoe: $(UK_OBJ)/src/server/main.o $(UK_SERVER_LIB) \
                 $(UK_COMMON_LIB) $(DSP_LIB) $(SYS_DEPS)
@@ -195,6 +207,11 @@ $(SYS_DIR)/ukiyoe-open: $(UK_OBJ)/src/desktop/ukiyoe_open.o \
 	$(call SYS_LINK,$(UK_OBJ)/src/desktop/ukiyoe_open.o \
 	    $(UK_DESKTOP_LIB) $(UK_COMMON_LIB))
 
+$(SYS_DIR)/ukiyoe-term: $(UK_OBJ)/src/term/ukiyoe_term.o $(UK_TERM_LIB) \
+                $(UK_WIDGET_LIB) $(UK_CLIENT_LIB) $(UK_COMMON_LIB) $(SYS_DEPS)
+	$(call SYS_LINK,$(UK_OBJ)/src/term/ukiyoe_term.o $(UK_TERM_LIB) \
+	    $(UK_WIDGET_LIB) $(UK_CLIENT_LIB) $(UK_COMMON_LIB))
+
 # The gallery: every widget, through the C++ binding.
 UK_CXX          := build/toolchain-cross/bin/x86_64-unknown-belka-g++
 # The installed runtime, which no rule makes: an image build must not
@@ -211,10 +228,15 @@ $(SYS_DIR)/ukiyoe-gallery: $(UK)/examples/gallery.cpp \
 	    $(UK_WIDGET_LIB) $(UK_CLIENT_LIB) $(UK_COMMON_LIB)
 endif
 
-# ukdm, the display manager (src/dm): its greeter's text is misc-fixed
-# 8x13, its passwords checked with the compat library's crypt.
-UKDM_OBJS       := $(call UK_OBJS_OF,$(wildcard $(UK)/src/dm/*.c))
-$(UKDM_OBJS): UK_CFLAGS += -I$(UK)/third_party/misc-fixed
+# ukdm, the display manager (src/dm), its Belka parts: its greeter's
+# text is misc-fixed 8x13, its passwords checked against /etc/shadow
+# with the compat library's crypt, and what a session left open on the
+# input devices revoked.
+UKDM_OBJS       := $(call UK_OBJS_OF,$(addprefix $(UK)/src/dm/,ukdm.c \
+                   ukdm_belka.c ukdm_auth_shadow.c ukdm_greet.c \
+                   ukdm_input.c ukdm_devices.c))
+$(UKDM_OBJS): UK_CFLAGS += -I$(UK)/src/dm -I$(UK)/third_party/misc-fixed \
+                -DUKDM_HAVE_REVOKE=1
 $(UKDM_OBJS): $(UK)/third_party/misc-fixed/ascii8x13.h
 $(SYS_DIR)/ukdm: $(UKDM_OBJS) $(DSP_LIB) $(SYS_DEPS)
 	$(call SYS_LINK,$(UKDM_OBJS) $(DSP_LIB))
@@ -224,7 +246,8 @@ ukiyoe: $(UK_PROGS) $(SYS_DIR)/ukdm $(UK_FONT_FILES)
 
 # On every root image (tools/mkroot.sh).
 UK_IMAGE_DEPS   := $(UK_PROGS) $(SYS_DIR)/ukdm $(UK_FONT_FILES) \
-                   $(wildcard $(UK)/data/* $(UK)/docs/* $(UK)/third_party/*/OFL*.txt \
+                   $(wildcard $(UK)/data/* $(UK)/docs/* $(UK)/man/* \
+                   $(UK)/third_party/*/OFL*.txt \
                    $(UK)/third_party/noto-cjk/LICENSE $(UK)/README* $(UK)/CHANGES \
                    $(UK)/LICENSE)
 $(ROOT_IMG) $(ROOT_LIVE_IMG) test-boot: $(UK_IMAGE_DEPS)

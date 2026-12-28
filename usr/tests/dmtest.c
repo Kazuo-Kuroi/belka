@@ -81,7 +81,7 @@ session(void)
         struct dsp_event ev;
         struct dsp_buf b;
         struct dsp *d;
-        int ok = 1, shown = 0;
+        int ok = 1, shown = 0, step = 0;
         FILE *f;
 
         ok &= getuid() == 100 && geteuid() == 100 && getgid() == 100;
@@ -92,11 +92,14 @@ session(void)
         ok &= getsid(0) == getpid();
         d = dsp_open(NULL);
         ok &= d != NULL && strcmp(dsp_driver(d), "skld") == 0;
-        if (d != NULL && dsp_state(d, &st) == 0 && st.live == 0 &&
-            dsp_create(d, st.width, st.height, &b) == 0) {
+        /* step: how far it got, for the result line. */
+        if (d != NULL && (step = 1, dsp_state(d, &st) == 0) &&
+            (step = 2, st.live == 0) && (step = 3,
+            dsp_create(d, st.width, st.height, &b) == 0)) {
+                step = 4;
                 for (uint32_t i = 0; i < b.size / 4; i++)
                         b.pixels[i] = 0x00336699;
-                if (dsp_present(d, &b, NULL, 0) == 0)
+                if (dsp_present(d, &b, NULL, 0) == 0 && (step = 5))
                         for (int i = 0; i < 100 && !shown; i++) {
                                 if (dsp_event(d, &ev, 0) > 0 &&
                                     ev.type == DSP_EV_PRESENTED)
@@ -106,9 +109,10 @@ session(void)
                         }
         }
         ok &= shown;
-        snprintf(line, sizeof(line), "%s uid %d home %s fd %s shown %d\n",
+        snprintf(line, sizeof(line),
+            "%s uid %d home %s fd %s shown %d step %d errno %d\n",
             ok ? "ok" : "bad", (int)getuid(), home ? home : "-",
-            fd ? fd : "-", shown);
+            fd ? fd : "-", shown, step, errno);
         if ((f = fopen(RESULT, "w")) != NULL) {
                 fputs(line, f);
                 fclose(f);
@@ -215,9 +219,9 @@ times_logged(const char *s)
 /*
  * A second login, whose session is Ukiyo-e's server: it takes the
  * display it is handed, starts ukiyoe-hello, whose frames it presents,
- * reads the keyboard after ukdm (the FIFO, as $UKIYOE_EVDEV), which ukdm
- * has given the user, and ends with Ctrl+Alt+Backspace; then the
- * greeter is back and the keyboard root's again.
+ * reads the keyboard after ukdm (the FIFO, as $UKIYOE_EVDEV), which this
+ * gives the user, and ends with Ctrl+Alt+Backspace; then the greeter is
+ * back.
  */
 static void
 ukiyoe_session(void)
@@ -232,14 +236,16 @@ ukiyoe_session(void)
                     "touch %s'\n", KBD, HELLO);
                 fclose(f);
         }
+        /*
+         * ukdm hands over only the system's input devices, not those -i
+         * names (a test's), so the keyboard is given to the user here.
+         */
+        CHECK(chown(KBD, 100, 100) == 0);
         type("test\tbelka-test\n");
         CHECK(logged("login: test", 5000));
         for (int i = 0; i < 400 && access(HELLO, F_OK) != 0; i++)
                 pause_ms(50);
         CHECK(access(HELLO, F_OK) == 0);
-        /* The keyboard is the user's while the session runs. */
-        CHECK(stat(KBD, &sb) == 0 && sb.st_uid == 100 &&
-            (sb.st_mode & 0777) == 0600);
         key(KEY_LEFTCTRL, 1);
         key(KEY_LEFTALT, 1);
         key(KEY_BACKSPACE, 1);
@@ -247,9 +253,7 @@ ukiyoe_session(void)
             times_logged("session for test ended (status 0)") < 2; i++)
                 pause_ms(50);
         CHECK(times_logged("session for test ended (status 0)") == 2);
-        /* And root's again after it. */
-        CHECK(stat(KBD, &sb) == 0 && sb.st_uid == 0 &&
-            (sb.st_mode & 0777) == 0600);
+        CHECK(chown(KBD, 0, 0) == 0 && stat(KBD, &sb) == 0);
         key(KEY_BACKSPACE, 0);
         key(KEY_LEFTALT, 0);
         key(KEY_LEFTCTRL, 0);

@@ -23,7 +23,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#ifdef __linux__
+#if defined(__linux__) && !defined(__belka__)
 #include <linux/input.h>
 #else
 #include <sys/input.h>

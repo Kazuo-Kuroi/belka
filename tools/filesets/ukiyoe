@@ -18,8 +18,12 @@ usr/bin/ukiyoe-files
 usr/bin/ukiyoe-gallery
 usr/bin/ukiyoe-hello
 usr/bin/ukiyoe-open
+usr/bin/ukiyoe-term
 usr/sbin/ukdm
 usr/share/doc/ukiyoe/**
+usr/share/man/man1/ukiyoe*.1
+usr/share/man/man3/libukiyoe*.3
+usr/share/man/man5/ukiyoe-*.5
 usr/share/man/man8/ukdm.8
 usr/share/ukiyoe/**
 usr/share/xbps.d/base/ukiyoe.plist

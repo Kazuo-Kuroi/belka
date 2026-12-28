@@ -14,7 +14,7 @@
  * draws the screen in the server's monospace face, scrolls back, selects
  * and copies, pastes, and reads the termrc settings (ukt_config.h).
  */
-#if defined(__linux__)
+#if defined(__linux__) || defined(__belka__)
 #define _GNU_SOURCE
 #endif
 

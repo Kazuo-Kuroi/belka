@@ -12,7 +12,7 @@
  *
  * The old BSD pairs need nothing and are always built, last.
  */
-#if defined(__linux__)
+#if defined(__linux__) || defined(__belka__)
 #define _GNU_SOURCE
 #elif defined(__sun)
 #define __EXTENSIONS__

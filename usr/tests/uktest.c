@@ -16,6 +16,8 @@
  *   - ukiyoe-gallery, the C++ binding's example on the shared C++
  *     runtime, when the image has it, opens its window, sets a slider
  *     and ends (--selftest);
+ *   - ukiyoe-term opens its window and runs a program on a pty, which
+ *     finds its terminal a /dev/pts slave, and ends with it;
  *   - a program the server starts (--exec) is reaped when it exits, its
  *     process descriptor saying so, and its status logged;
  *   - a second server cannot have the display (the driver's one client);
@@ -45,6 +47,7 @@
 #define KBD             "/tmp/ukt.kbd"
 #define LOG             "/tmp/ukt.log"
 #define DUMP            "/tmp/ukt.ppm"
+#define TTYOUT          "/tmp/ukt.tty"
 #define DIR             "/tmp/ukiyoe-0"
 #define SOCK            DIR "/ukiyoe-0"
 
@@ -199,6 +202,10 @@ main(void)
         char *hello[] = { "/usr/bin/ukiyoe-hello", "--animate", "--frames",
             "30", NULL };
         char *gallery[] = { "/usr/bin/ukiyoe-gallery", "--selftest", NULL };
+        char *term[] = { "/usr/bin/ukiyoe-term", "-e", "/bin/sh", "-c",
+            "tty > " TTYOUT, NULL };
+        char ttyname_[64] = "";
+        FILE *tf;
         struct stat sb;
         pid_t drv, srv = -1, two, cli;
         int kbd = -1, r, w, h, colours;
@@ -208,6 +215,7 @@ main(void)
         unlink(KBD);
         unlink(LOG);
         unlink(DUMP);
+        unlink(TTYOUT);
         unlink(SOCK);
         rmdir(DIR);
         unsetenv("XDG_RUNTIME_DIR");
@@ -237,6 +245,17 @@ main(void)
                         stop(cli);
                 CHECK(logged("ukiyoe-gallery: selftest ok", 0));
         }
+
+        cli = start(term, LOG);
+        CHECK(cli > 0 && (r = reap(cli, 30000)) == 0);
+        if (cli > 0 && r < 0)
+                stop(cli);
+        if ((tf = fopen(TTYOUT, "r")) != NULL) {
+                if (fgets(ttyname_, sizeof(ttyname_), tf) == NULL)
+                        ttyname_[0] = '\0';
+                fclose(tf);
+        }
+        CHECK(strncmp(ttyname_, "/dev/pts/", 9) == 0);
 
         /* The display is the first server's: a second (on a socket of
          * its own) is refused it. */
