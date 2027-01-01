@@ -12236,3 +12236,109 @@ user itself, so it no longer checks the hand-over; inputtest checks
 reads, ENOTSUP and EINVAL). uktest runs `ukiyoe-term` with a shell
 that finds its terminal a `/dev/pts` slave, the window closing when it
 ends. The terminal has not been used by hand on a desktop.
+
+## libsndio over audiod, and mlibc's default standards (2026-12-31)
+
+**libsndio** (`contrib/sndio`): sndio 1.10.0's library from OpenBSD
+(ISC), so ported programs with a sndio back end play and record on
+Belka, as the audio plan's "compatibility layer for ported programs"
+had it. Its interface files (`sio.c`, `mio.c`, `sioctl.c`, `debug.c`,
+the headers and manual pages) are imported as released; the Belka
+changes are small and marked: every device name (`default`, `snd/N`,
+`rsnd/N`) opens audiod, the aucat and sun back ends are gone, and MIDI
+and control devices open nothing (levels are `audioctl`'s). The back
+end is our own, `sio_aport.c` (MIT), over libaport, whose objects are
+linked in with hidden symbols, so the library exports only sndio's
+interface:
+
+- parameters are fixed to what audiod takes: 16-bit, or 24 and 32 as
+  32-bit words; one or two channels; 44100 or 48000 Hz; the buffer in
+  whole blocks of 10 ms, at least two;
+- a play port opens at `sio_start` and starts playing once its ring is
+  full (or at `sio_stop`, which drains); a record port opens at
+  `sio_start` too; `sio_setpar` after that reconnects;
+- positions (`sio_onmove`) come from the ring's counts, played as
+  written less what is still queued, recorded as read plus what is
+  ready; `sio_pollfd` waits on the connections' descriptors, and adds
+  POLLOUT when data can go now, so a non-blocking writer never blocks;
+- `sio_setvol` is the port's level, 20·log10(v/127) dB, 0 muting;
+- recording needs the `audio` group, as libaport's does.
+
+The image has `libsndio.so.7`, `<sndio.h>`, `sndio.pc` and the manual
+pages, and the base's world package provides `libsndio` and
+`sndio-devel`, so a port's sndio dependency is met by the base as
+curses is. sndiotest (in utiltest) plays a second in 4096-byte and
+6-byte writes and checks its time and positions, plays polled and
+non-blocking, records in short reads, is refused as another user, opens
+both ways with two descriptors, and finds no MIDI or control devices.
+
+**mlibc's default standards.** With no feature macros, mlibc defined
+`_DEFAULT_SOURCE` but no POSIX level, so everything mlibc guards with
+POSIX 2008 or later (`renameat`, for one) was hidden unless a program
+asked for it, which glibc and musl do not make them do. And C++ under
+`-std=c++NN` defines `__STRICT_ANSI__`, which hid POSIX altogether
+(`realpath`): Linux's g++ defines `_GNU_SOURCE` for every C++ file;
+Belka's does not. Now a program that names no standard, in C without
+`-std=c99`-style strictness or in any C++, sees POSIX 2024 and X/Open
+800 and the extensions; mlibc sets only its own internal levels, not
+`_POSIX_C_SOURCE` or `_XOPEN_SOURCE`, so a program that defines them
+after a header is not warned of a redefinition. Strict C (the base's
+`-std=c99`) sees what it did. Both full suites pass with it.
+
+## Ports phase 5, and two getaddrinfo fixes (2027-01-01)
+
+Phase 5 of the ports, in the fork: openrsync (OpenBSD's, ISC, with an
+`rsync` link, as it runs `rsync` for a local copy), wget, Ruby 3.4,
+moc (Music On Console, over libsndio), and C++ ports now that the
+runtime is shared: fmt, cppcheck (no GUI) and nghttp2's tools
+(`nghttp`, `nghttpd`, `h2load`, with libev and c-ares). libcurl was
+already curl's subpackage. Their libraries come too: libffi, libyaml,
+popt, libmad, libid3tag, libogg, libvorbis, flac, libsamplerate and
+gperf.
+
+The fork's own changes, in README.belka: the cmake build style uses
+the cmake port and make (Void's uses cmake-bootstrap and ninja);
+templates that regenerate configure do it in post_patch, before the
+hook that teaches libtool about Belka; distfiles are unpacked in
+C.UTF-8, as bsdtar won't write a file name that isn't ASCII in the C
+locale; the hook that rewrites Python interpreters no longer passes
+`--` to the base's sed.
+
+**`AI_ADDRCONFIG`** failed in every program (`EAI_SYSTEM`): mlibc
+leaves the check of which families are configured to each system, and
+Belka's had none. It is now musl's test, a UDP connect to each
+family's loopback address, which sends nothing, so loopback counts;
+nghttpd was the first to ask.
+
+**getaddrinfo with no host** gave the IPv4 loopback address byte-
+swapped (1.0.0.127): mlibc copied `INADDR_LOOPBACK` without `htonl`.
+Ruby's configure tests that answer and, finding it wrong, built its
+own getaddrinfo, which needs Solaris's `getipnodebyname`. It is in
+network order now (a Belka change in `lookup.cpp`), and boottest
+checks both the loopback and the passive answer.
+
+**The socket header.** Belka's `<sys/socket.h>` is mlibc's Linux one,
+so it lists families the kernel lacks (`AF_PACKET` and others), and a
+program that tests the constant alone, as Ruby's socket extension
+does, reaches for `<netpacket/packet.h>`. Ruby's template checks for
+the header too; a header of Belka's own families would be the better
+fix.
+
+**iconv.** mlibc's iconv has the Unicode forms and the ISO-8859 sets,
+but no Chinese, Japanese or Korean ones. autoconf's "working iconv"
+test asks for EUC-JP; moc's template answers it, as moc converts only
+to UTF-8.
+
+**The compiler's GMP.** The base's GMP, MPFR and MPC are the native
+compiler's own, static and built without `-fPIC`. Ruby's configure
+found `gmp.h` and linked `libgmp.a` into `libruby.so`, and illumos ld,
+where GNU ld refuses, left its data references as run-time `PC32`
+relocations (`TEXTREL`, `DF_1_DISPRELPND`), which mlibc's loader
+rejects: `ruby` died at its first start. Ruby is built
+`--without-gmp`; a port that needs GMP in a shared library needs a
+shared GMP port.
+
+**moc** chooses sndio first only on OpenBSD; a patch does the same on
+Belka. Its tags cache needs Berkeley DB and is left out, and a second
+patch keeps its Berkeley DB error wrapper behind the same guard as the
+rest of that code, which GCC 14 requires.

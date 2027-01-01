@@ -1293,6 +1293,21 @@ test_dns(void)
         CHECK(getaddrinfo("localhost.", NULL, &hints, &ai) == 0 &&
             ((struct sockaddr_in *)ai->ai_addr)->sin_addr.s_addr ==
             inet4(127, 0, 0, 1));
+        /* AI_ADDRCONFIG: IPv4 is configured (its loopback connects). */
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_flags = AI_ADDRCONFIG | AI_PASSIVE | AI_NUMERICHOST;
+        CHECK(getaddrinfo("127.0.0.1", "8082", &hints, &ai) == 0 &&
+            ai->ai_family == AF_INET);
+        /* No host: the loopback address, or any address when passive. */
+        hints.ai_family = AF_INET;
+        hints.ai_flags = 0;
+        CHECK(getaddrinfo(NULL, "8082", &hints, &ai) == 0 &&
+            ((struct sockaddr_in *)ai->ai_addr)->sin_addr.s_addr ==
+            inet4(127, 0, 0, 1));
+        hints.ai_flags = AI_PASSIVE;
+        CHECK(getaddrinfo(NULL, "8082", &hints, &ai) == 0 &&
+            ((struct sockaddr_in *)ai->ai_addr)->sin_addr.s_addr == 0);
+        hints.ai_flags = 0;
         sin.sin_port = 0;
         sin.sin_addr.s_addr = inet4(10, 20, 30, 40);
         CHECK(getnameinfo((struct sockaddr *)&sin, sizeof(sin), host,
