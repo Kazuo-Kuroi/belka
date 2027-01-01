@@ -143,7 +143,8 @@ cp contrib/ukiyoe/third_party/noto-cjk/LICENSE \
 cp contrib/ukiyoe/data/chestrc contrib/ukiyoe/data/filetypes \
     contrib/ukiyoe/data/termrc "$src/usr/share/ukiyoe/"
 mkdir -p "$src/usr/share/man/man1" "$src/usr/share/man/man3" \
-    "$src/usr/share/man/man5" "$src/usr/share/man/man8"
+    "$src/usr/share/man/man5" "$src/usr/share/man/man7" \
+    "$src/usr/share/man/man8"
 for page in contrib/ukiyoe/man/*.[1358]; do
         sect=${page##*.}
         cp "$page" "$src/usr/share/man/man$sect/"
@@ -354,6 +355,15 @@ for name in curses terminfo; do
             > "$src/usr/lib64/pkgconfig/$name.pc"
 done
 cp "$sys/curses-include/"*.h "$src/usr/include/"
+# sndio's library, over audiod, for ported programs (contrib/sndio)
+cp "$sys/libsndio.so.7" "$src/usr/lib64/"
+ln -s libsndio.so.7 "$src/usr/lib64/libsndio.so"
+cp contrib/sndio/sndio.h "$src/usr/include/"
+sed -e "s/@RELEASE@/$belka_release/" contrib/sndio/sndio.pc \
+    > "$src/usr/lib64/pkgconfig/sndio.pc"
+cp contrib/sndio/sio_open.3 contrib/sndio/mio_open.3 \
+    contrib/sndio/sioctl_open.3 "$src/usr/share/man/man3/"
+cp contrib/sndio/sndio.7 "$src/usr/share/man/man7/"
 
 cp "$sys/hostname" "$src/usr/bin/hostname"
 cp "$sys/stty" "$src/usr/bin/stty"
@@ -656,6 +666,7 @@ if [ $test -eq 1 ]; then
         install_prog audiodtest usr/tests/audiodtest
         install_prog aporttest usr/tests/aporttest
         install_prog rectest usr/tests/rectest
+        install_prog sndiotest usr/tests/sndiotest
         install_prog wavgen usr/tests/wavgen
         cp usr/tests/mixscene.sh "$src/usr/tests/mixscene.sh"
         cp usr/tests/audiostate.sh "$src/usr/tests/audiostate.sh"

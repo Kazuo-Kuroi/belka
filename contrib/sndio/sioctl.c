@@ -40,24 +40,9 @@ sioctl_open(const char *str, unsigned int mode, int nbio)
 		if (str == NULL)
 			str = devany;
 	}
-	if (strcmp(str, devany) == 0) {
-		hdl = _sioctl_aucat_open("snd/default", mode, nbio);
-		if (hdl != NULL)
-			return hdl;
-#if defined(USE_SUN_MIXER)
-		return _sioctl_sun_open("rsnd/0", mode, nbio);
-#else
-		return NULL;
-#endif
-	}
-	if (_sndio_parsetype(str, "snd"))
-		return _sioctl_aucat_open(str, mode, nbio);
-	if (_sndio_parsetype(str, "rsnd"))
-#if defined(USE_SUN_MIXER)
-		return _sioctl_sun_open(str, mode, nbio);
-#else
-		return NULL;
-#endif
+	/* Belka: no controls yet (audioctl sets levels), so none open. */
+	hdl = NULL;
+	(void)hdl;
 	DPRINTF("sioctl_open: %s: unknown device type\n", str);
 	return NULL;
 }

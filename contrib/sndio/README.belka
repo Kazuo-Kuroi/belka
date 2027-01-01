@@ -1,0 +1,19 @@
+sndio's library for Belka
+=========================
+
+libsndio from sndio 1.10.0 (https://sndio.org, ISC; see LICENSE), for
+ported programs: sndio.h, sio.c, mio.c, sioctl.c, debug.c and their
+private headers, and the manual pages. None of sndio's back ends,
+sndiod, aucat or the tools.
+
+Belka's changes:
+
+  - sio_aport.c (Belka's, MIT) is the one back end: every device name
+    (default, snd/..., rsnd/...) is audiod(8)'s, through libaport, whose
+    calls stay hidden in the library. See its first comment.
+  - sio.c's sio_open opens it; mio.c's mio_open and sioctl.c's
+    sioctl_open open nothing, as there is no MIDI and no control device.
+  - bsd-compat.h is Belka's: issetugid from the process's ids.
+  - sndio.pc is Belka's, for pkg-config.
+
+mk/userland.mk builds libsndio.so.7; usr/tests/sndiotest.c tests it.

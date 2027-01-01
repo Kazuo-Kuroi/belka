@@ -66,7 +66,8 @@ struct sio_ops {
 	void (*getvol)(struct sio_hdl *);
 };
 
-struct sio_hdl *_sio_aucat_open(const char *, unsigned, int);
+/* Belka: audiod's, the only back end. */
+struct sio_hdl *_sio_aport_open(const char *, unsigned, int);
 #ifdef USE_SUN
 struct sio_hdl *_sio_sun_open(const char *, unsigned, int);
 #endif

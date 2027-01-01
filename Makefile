@@ -786,7 +786,7 @@ test-boot: $(BOOT_ISO) $(ROOT_DEPS) $(SYS_DIR)/boottest $(SYS_DIR)/exectest \
                 $(SYS_DIR)/swaptest $(SYS_DIR)/waittest $(SYS_DIR)/proctest $(SYS_DIR)/ipctest $(SYS_DIR)/timertest $(SYS_DIR)/priotest $(SYS_DIR)/mlocktest $(SYS_DIR)/misctest \
                 $(SYS_DIR)/tmpfsrace $(SYS_DIR)/pcitest $(SYS_DIR)/inputtest $(SYS_DIR)/shmtest \
                 $(SYS_DIR)/pcmtest $(SYS_DIR)/mixtest $(SYS_DIR)/audiodtest \
-                $(SYS_DIR)/aporttest $(SYS_DIR)/rectest $(SYS_DIR)/wavgen \
+                $(SYS_DIR)/aporttest $(SYS_DIR)/rectest $(SYS_DIR)/sndiotest $(SYS_DIR)/wavgen \
                 usr/tests/mixscene.sh \
                 usr/tests/audiostate.sh \
                 $(MIXCHECK) \

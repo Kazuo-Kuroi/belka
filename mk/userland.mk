@@ -1141,7 +1141,7 @@ TERM_PROGS      := $(addprefix $(SYS_DIR)/,tic infocmp tput ed) \
 CURSES_SHARED   := $(TI_SO) $(CU_SO) $(CURSES_HDRS)
 SYS_PROGS       := $(addprefix $(SYS_DIR)/,init login getty reboot uadmin dmesg gpt mount chroot bindroot rcorder \
                    netcfg spfctl newfs_msdos fsck_msdos mksh tcsh zsh pkgconf bsdtar xz zstd accounts nologin syslogd swap \
-                   uvnetd rv100d skld disptest ukdm audiod audioplay audiorecord audioctl signify sysinstall) $(XBPS_PROGS)
+                   uvnetd rv100d skld disptest ukdm audiod audioplay audiorecord audioctl libsndio.so.7 signify sysinstall) $(XBPS_PROGS)
 
 sys-progs: $(SYS_PROGS) $(STAGE3_TOOLS)
 
@@ -1697,6 +1697,27 @@ $(APORT_LIB): $(APORT_OBJS)
 	rm -f $@
 	ar rcs $@ $^
 
+# libsndio (contrib/sndio): sndio's library, for ported programs, over
+# audiod through libaport, whose calls it keeps hidden inside.
+SNDIO           := contrib/sndio
+SNDIO_SRCS      := sio mio sioctl debug sio_aport
+SNDIO_PIC       := $(patsubst %,$(PIC_OBJ)/sndio/%.o,$(SNDIO_SRCS)) \
+                   $(patsubst usr/lib/libaport/%.c,$(PIC_OBJ)/sndio/aport-%.o,$(APORT_SRCS))
+SNDIO_HDRS      := $(wildcard $(SNDIO)/*.h) usr/lib/libaport/aport.h \
+                   usr/lib/libaport/aport_proto.h
+
+$(PIC_OBJ)/sndio/%.o: $(SNDIO)/%.c $(SNDIO_HDRS) $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(LIBC_CFLAGS) -D_DEFAULT_SOURCE -Wno-sign-compare \
+	    -Wno-unused-parameter $(if $(filter sio_aport,$*),,-Wno-error) -I$(SNDIO) \
+	    $(PIC_FLAGS) -c -o $@ $<
+$(PIC_OBJ)/sndio/aport-%.o: usr/lib/libaport/%.c $(SNDIO_HDRS) $(MLIBC)
+	@mkdir -p $(dir $@)
+	$(LIBC_CC) $(LIBC_CFLAGS) $(PIC_FLAGS) -fvisibility=hidden -c -o $@ $<
+$(SYS_DIR)/libsndio.so.7: $(SNDIO_PIC) $(MLIBC_SHARED) $(LD_DEPS)
+	$(call LINK_SHARED,libsndio.so.7) $(SNDIO_PIC) $(SYSLIB)/libc.so \
+	    $(LIBC_RTLIB)
+
 # audiod (usr/sbin/audiod): the audio server.
 AUDIOD_SRCS     := $(wildcard usr/sbin/audiod/*.c)
 AUDIOD_OBJS     := $(patsubst usr/sbin/audiod/%.c,$(SYS_OBJ)/audiod/%.o,$(AUDIOD_SRCS))
@@ -1761,6 +1782,10 @@ $(SYS_OBJ)/rectest.o: usr/tests/rectest.c usr/lib/libaport/aport.h \
                 usr/lib/libaport/aport_proto.h $(MLIBC)
 	@mkdir -p $(dir $@)
 	$(LIBC_CC) $(OWN_CFLAGS) -c -o $@ $<
+$(SYS_OBJ)/sndiotest.o: usr/tests/sndiotest.c $(SNDIO)/sndio.h $(MLIBC)
+	$(LIBC_CC) $(OWN_CFLAGS) -I$(SNDIO) -c -o $@ $<
+$(SYS_DIR)/sndiotest: $(SYS_OBJ)/sndiotest.o $(SYS_DIR)/libsndio.so.7 $(SYS_DYNDEPS)
+	$(call SYS_DYNLINK,$< $(SYS_DIR)/libsndio.so.7)
 $(SYS_DIR)/rectest: $(SYS_OBJ)/rectest.o $(APORT_LIB) $(SYS_DYNDEPS)
 	$(call SYS_DYNLINK,$< $(APORT_LIB))
 

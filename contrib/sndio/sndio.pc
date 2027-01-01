@@ -1,0 +1,5 @@
+Name: sndio
+Description: sndio's library, over Belka's audiod
+Version: 1.10.0
+Libs: -lsndio
+Cflags:

@@ -1060,6 +1060,7 @@ check "aporttest" "aporttest: 0 failures" /usr/tests/aporttest
 # Recording: through libaport at 48 and 44.1 kHz, an overrun, the
 # capture device listed, and who may record; then audiorecord's file.
 check "rectest" "rectest: 0 failures" /usr/tests/rectest
+check "sndiotest" "sndiotest: 0 failures" /usr/tests/sndiotest
 status "audiorecord" 0 audiorecord -d 1 /tmp/rec.wav
 check "audiorecord length" "192044" sh -c 'wc -c < /tmp/rec.wav | tr -d " "'
 

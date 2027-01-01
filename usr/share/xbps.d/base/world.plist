@@ -36,6 +36,8 @@ with no version of its own has the base's.
 		<string>tzdata-2026f_1</string>
 		<string>libgcc-14.2.0_1</string>
 		<string>libstdc++-14.2.0_1</string>
+		<string>libsndio-1.10.0_1</string>
+		<string>sndio-devel-1.10.0_1</string>
 	</array>
 	<key>shlib-provides</key>
 	<array>
@@ -43,6 +45,7 @@ with no version of its own has the base's.
 		<string>libcurses.so.1</string>
 		<string>libgcc_s.so.1</string>
 		<string>libmagic.so.1</string>
+		<string>libsndio.so.7</string>
 		<string>libstdc++.so.6</string>
 		<string>libterminfo.so.1</string>
 	</array>
